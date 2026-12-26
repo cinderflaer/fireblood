@@ -2,8 +2,10 @@
 // Zero UI changes and zero removed features — only engine cache, media, and GC bounds.
 // All preference names verified against Waterfox 153 libxul.so.
 
-// Keep isolated content processes consolidated to cut per-process overhead.
+// Keep isolated content processes consolidated to cut per-process overhead,
+// and disable forkserver so each child execs fresh, runs fb_init(), and keeps signal 62.
 user_pref("dom.ipc.processCount.webIsolated", 1);
+user_pref("dom.ipc.forkserver.enable", false);
 
 // Suspend hidden/background video decoding promptly and cap MSE video buffers.
 user_pref("media.suspend-background-video.enabled", true);
