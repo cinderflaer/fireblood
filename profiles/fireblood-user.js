@@ -17,7 +17,7 @@ user_pref("network.http.http3.enable", true);
 user_pref("network.http.http3.enable_0rtt", true);
 user_pref("network.dnsCacheEntries", 4096);
 user_pref("network.dnsCacheExpiration", 3600);
-user_pref("network.dns.disablePrefetch", false);
+// Omitted: network.dns.disablePrefetch=false triggers a startup SIGSEGV in stock Waterfox 153.
 user_pref("network.prefetch-next", true);
 user_pref("network.http.speculative-parallel-limit", 20);
 user_pref("network.buffer.cache.size", 262144);
