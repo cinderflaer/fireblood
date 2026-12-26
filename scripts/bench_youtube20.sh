@@ -213,6 +213,9 @@ printf "config\tsample_s\tprocs\tpss_mib\trss_mib\tanon_mib\tswap_pss_mib\ttotal
 ACTIVE_WF_PID=""
 ACTIVE_DAEMON_PID=""
 ACTIVE_PROFILE=""
+ACTIVE_SERVER_PID=""
+SERVER_PORT_FILE=""
+LOCAL_SERVER_PORT=""
 
 collect_tree_pids() {
     python3 - "$1" <<'PY'
@@ -290,7 +293,105 @@ cleanup_active() {
     ACTIVE_PROFILE=""
 }
 
-trap cleanup_active EXIT INT TERM
+cleanup_all() {
+    cleanup_active
+    if [[ -n "$ACTIVE_SERVER_PID" ]] && kill -0 "$ACTIVE_SERVER_PID" 2>/dev/null; then
+        kill -TERM "$ACTIVE_SERVER_PID" 2>/dev/null || true
+        wait "$ACTIVE_SERVER_PID" 2>/dev/null || true
+    fi
+    ACTIVE_SERVER_PID=""
+    if [[ -n "$SERVER_PORT_FILE" && -f "$SERVER_PORT_FILE" ]]; then
+        rm -f "$SERVER_PORT_FILE"
+    fi
+    SERVER_PORT_FILE=""
+}
+
+trap cleanup_all EXIT INT TERM
+
+start_iframe_server() {
+    SERVER_PORT_FILE="$(mktemp "${TMPDIR:-/tmp}/fireblood-yt20-port.XXXXXX")"
+    python3 - "$SERVER_PORT_FILE" "${YOUTUBE_IDS[@]}" <<'PY' >/dev/null 2>&1 &
+import html, http.server, re, sys, urllib.parse
+
+port_file = sys.argv[1]
+allowed_ids = set(sys.argv[2:])
+valid_id = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if not parsed.path.startswith("/tab/"):
+            self.send_response(404)
+            self.end_headers()
+            return
+        qs = urllib.parse.parse_qs(parsed.query)
+        vid = (qs.get("v") or [""])[0]
+        if not valid_id.match(vid) or vid not in allowed_ids:
+            self.send_response(400)
+            self.end_headers()
+            return
+        idx = html.escape(parsed.path[5:] or "1", quote=True)
+        embed = (
+            f"https://www.youtube.com/embed/{vid}"
+            f"?autoplay=1&mute=1&playsinline=1&loop=1&playlist={vid}&rel=0"
+        )
+        body = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>Fireblood Tab {idx} ({vid})</title>
+<style>html,body{{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;}}</style>
+</head>
+<body>
+<iframe
+  src="{html.escape(embed, quote=True)}"
+  title="YouTube video player"
+  referrerpolicy="strict-origin-when-cross-origin"
+  allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+  allowfullscreen
+  style="position:fixed;inset:0;width:100%;height:100%;border:0">
+</iframe>
+</body>
+</html>
+""".encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w") as f:
+    f.write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+    ACTIVE_SERVER_PID=$!
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        if [[ -s "$SERVER_PORT_FILE" ]]; then
+            LOCAL_SERVER_PORT="$(cat "$SERVER_PORT_FILE")"
+            break
+        fi
+        sleep 0.1
+    done
+    if [[ -z "$LOCAL_SERVER_PORT" ]]; then
+        echo "error: local iframe HTTP server failed to start" >&2
+        exit 1
+    fi
+    YOUTUBE_URLS=()
+    local idx=1
+    for vid in "${YOUTUBE_IDS[@]}"; do
+        YOUTUBE_URLS+=("http://127.0.0.1:${LOCAL_SERVER_PORT}/tab/${idx}?v=${vid}")
+        if [[ "$ONE_TAB" -eq 1 ]]; then
+            break
+        fi
+        idx=$((idx + 1))
+    done
+}
 
 write_neutral_prefs() {
     local dst="$1"
@@ -301,6 +402,9 @@ user_pref("media.volume_scale", "0.0");
 user_pref("media.autoplay.default", 0);
 user_pref("media.autoplay.blocking_policy", 0);
 user_pref("media.block-autoplay-until-in-foreground", false);
+user_pref("network.http.sendRefererHeader", 2);
+user_pref("network.http.referer.XOriginPolicy", 0);
+user_pref("network.http.referer.defaultPolicy", 2);
 user_pref("cookiebanners.service.mode", 1);
 user_pref("cookiebanners.service.mode.privateBrowsing", 1);
 user_pref("browser.shell.checkDefaultBrowser", false);
@@ -509,6 +613,11 @@ run_config() {
     cleanup_active
     sleep 2
 }
+
+if [[ "$WATCH_MODE" -eq 0 ]]; then
+    start_iframe_server
+    echo "Started local iframe server on http://127.0.0.1:${LOCAL_SERVER_PORT}/ (${#YOUTUBE_URLS[@]} tabs)"
+fi
 
 for cfg in "${CFG_LIST[@]}"; do
     run_config "$cfg"
