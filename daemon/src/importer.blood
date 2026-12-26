@@ -1,0 +1,346 @@
+namespace fireblood_daemon
+
+/// Discovered Waterfox or Firefox profile candidate for one-click import.
+pub struct BrowserProfile {
+    pub browser: str
+    pub name: str
+    pub path: str
+    pub is_default: bool
+}
+
+/// Summary of an import operation into a Fireblood profile.
+@derive(Copy)
+pub struct ImportSummary {
+    pub files_copied: u64
+    pub bytes_copied: u64
+}
+
+priv fn parse_profiles_ini(browser: str, base_dir: str, ini_text: str) -> Vec<BrowserProfile> {
+    let out: Vec<BrowserProfile> = Vec.new()
+    let in_profile = false
+    let cur_name = ""
+    let cur_path = ""
+    let cur_rel = true
+    let cur_def = false
+
+    let lines = ini_text.lines()
+    let i: u64 = 0
+    while (i < lines.len()) {
+        let line = lines[i].trim()
+        if (line.starts_with("[") && line.ends_with("]")) {
+            if (in_profile && !cur_path.is_empty()) {
+                let full = if (cur_rel) { "$base_dir/$cur_path" } else { cur_path.clone() }
+                out.push(BrowserProfile {
+                    browser: browser.clone(),
+                    name: if (cur_name.is_empty()) { cur_path.clone() } else { cur_name.clone() },
+                    path: full,
+                    is_default: cur_def,
+                })
+            }
+            in_profile = line.starts_with("[Profile")
+            cur_name = ""
+            cur_path = ""
+            cur_rel = true
+            cur_def = false
+        } else if (in_profile) {
+            if (line.starts_with("Name=")) {
+                cur_name = line[5..line.len()].trim()
+            } else if (line.starts_with("Path=")) {
+                cur_path = line[5..line.len()].trim()
+            } else if (line.starts_with("IsRelative=")) {
+                cur_rel = line[11..line.len()].trim() != "0"
+            } else if (line.starts_with("Default=")) {
+                cur_def = line[8..line.len()].trim() == "1"
+            }
+        }
+        i += 1
+    }
+
+    if (in_profile && !cur_path.is_empty()) {
+        let full = if (cur_rel) { "$base_dir/$cur_path" } else { cur_path.clone() }
+        out.push(BrowserProfile {
+            browser: browser.clone(),
+            name: if (cur_name.is_empty()) { cur_path.clone() } else { cur_name.clone() },
+            path: full,
+            is_default: cur_def,
+        })
+    }
+
+    out
+}
+
+/// Discovers existing Waterfox and Firefox profiles under `$HOME` (read-only).
+pub fn discover_browser_profiles() -> Vec<BrowserProfile> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<BrowserProfile> = Vec.new()
+    let home = std.sys.Env.var("HOME") ?? ""
+    if (home.is_empty()) {
+        return out
+    }
+    let roots: Vec<(str, str)> = [
+        ("waterfox", "$home/.waterfox"),
+        ("firefox", "$home/.mozilla/firefox"),
+    ]
+    for r in 0..roots.len() {
+        let (kind, base) = roots[r]
+        let ini_path = "$base/profiles.ini"
+        let has_ini = std.sys.Fs.exists(ini_path) catch { std.sys.IoError { .. } => false }
+        if (!has_ini) {
+            continue
+        }
+        let ini_text = std.sys.Fs.read_text(ini_path) catch {
+            std.sys.IoError { .. } => continue
+            std.Malformed { .. } => continue
+        }
+        let parsed = parse_profiles_ini(kind, base, ini_text)
+        for j in 0..parsed.len() {
+            let p = parsed[j]
+            let ok = std.sys.Fs.exists(p.path) catch { std.sys.IoError { .. } => false }
+            if (ok) {
+                out.push(BrowserProfile {
+                    browser: p.browser.clone(),
+                    name: p.name.clone(),
+                    path: p.path.clone(),
+                    is_default: p.is_default,
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn pick_best_profile(profiles: [BrowserProfile], filter: Option<str>) -> Option<BrowserProfile> {
+    let fallback: Option<BrowserProfile> = .None
+    for i in 0..profiles.len() {
+        let p = profiles[i]
+        let matches = match filter {
+            .None => true
+            .Some(f) => p.browser == f || p.name == f || p.path == f
+        }
+        if (!matches) {
+            continue
+        }
+        let cloned = BrowserProfile {
+            browser: p.browser.clone(),
+            name: p.name.clone(),
+            path: p.path.clone(),
+            is_default: p.is_default,
+        }
+        if (p.is_default) {
+            return .Some(cloned)
+        }
+        if (fallback.is_none()) {
+            fallback = .Some(cloned)
+        }
+    }
+    fallback
+}
+
+priv fn should_skip_name(name: str) -> bool {
+    name == "lock"
+        || name == ".parentlock"
+        || name == "parent.lock"
+        || name == "user.js"
+        || name == "chrome"
+        || name == "cache2"
+        || name == "startupCache"
+}
+
+priv fn copy_file_if_present(src: str, dst: str, mut sum: ImportSummary) needs { std.sys.Fs } {
+    let ok = std.sys.Fs.exists(src) catch { std.sys.IoError { .. } => false }
+    if (!ok) {
+        return
+    }
+    let bytes = std.sys.Fs.copy_file(src, dst) catch { std.sys.IoError { .. } => return }
+    sum.files_copied += 1
+    sum.bytes_copied += bytes
+}
+
+priv fn copy_dir_recursive(src_dir: str, dst_dir: str, depth: u64, mut sum: ImportSummary) needs { std.sys.Fs } {
+    if (depth > 8) {
+        return
+    }
+    let exists = std.sys.Fs.exists(src_dir) catch { std.sys.IoError { .. } => false }
+    if (!exists) {
+        return
+    }
+    let entries = std.sys.Fs.list(src_dir) catch { std.sys.IoError { .. } => return }
+    std.sys.Fs.make_dir_all(dst_dir) catch { std.sys.IoError { .. } => return }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if (should_skip_name(e.name)) {
+            continue
+        }
+        let s = "$src_dir/${e.name}"
+        let d = "$dst_dir/${e.name}"
+        let st = std.sys.Fs.lstat(s) catch { std.sys.IoError { .. } => continue }
+        if (st.kind == .Dir) {
+            copy_dir_recursive(s, d, depth + 1, mut sum)
+        } else if (st.kind == .File) {
+            let n = std.sys.Fs.copy_file(s, d) catch { std.sys.IoError { .. } => continue }
+            sum.files_copied += 1
+            sum.bytes_copied += n
+        }
+    }
+}
+
+/// Safely imports bookmarks, history, logins, keys, cookies, permissions, search engines,
+/// containers, and extensions from a Waterfox or Firefox profile into `dest_profile`.
+/// Strictly read-only on `src_profile`; never copies lockfiles, `user.js`, or `chrome/`.
+pub fn import_profile_data(src_profile: str, dest_profile: str) -> Result<ImportSummary, str> needs { std.sys.Fs } {
+    if (src_profile == dest_profile) {
+        return .Err("source and destination profile are identical")
+    }
+    let src_ok = std.sys.Fs.exists(src_profile) catch { std.sys.IoError { .. } => false }
+    if (!src_ok) {
+        return .Err("source profile does not exist: $src_profile")
+    }
+    std.sys.Fs.make_dir_all(dest_profile) catch {
+        std.sys.IoError { .. } => return .Err("failed to create destination profile: $dest_profile")
+    }
+
+    let sum = ImportSummary { files_copied: 0, bytes_copied: 0 }
+
+    // SQLite databases (+ WAL/SHM companions for consistent snapshot read).
+    let dbs: Vec<str> = [
+        "places.sqlite",
+        "favicons.sqlite",
+        "cookies.sqlite",
+        "permissions.sqlite",
+        "content-prefs.sqlite",
+        "formhistory.sqlite",
+        "webappsstore.sqlite",
+        "key4.db",
+        "cert9.db",
+    ]
+    for i in 0..dbs.len() {
+        let name = dbs[i]
+        copy_file_if_present("$src_profile/$name", "$dest_profile/$name", mut sum)
+        copy_file_if_present("$src_profile/$name-wal", "$dest_profile/$name-wal", mut sum)
+        copy_file_if_present("$src_profile/$name-shm", "$dest_profile/$name-shm", mut sum)
+    }
+
+    // Credentials, search, containers, handlers, and extension manifests.
+    let files: Vec<str> = [
+        "logins.json",
+        "pkcs11.txt",
+        "search.json.mozlz4",
+        "containers.json",
+        "handlers.json",
+        "extensions.json",
+        "extension-preferences.json",
+        "addonStartup.json.lz4",
+    ]
+    for i in 0..files.len() {
+        let name = files[i]
+        copy_file_if_present("$src_profile/$name", "$dest_profile/$name", mut sum)
+    }
+
+    // Installed extensions and extension storage.
+    copy_dir_recursive("$src_profile/extensions", "$dest_profile/extensions", 0, mut sum)
+    copy_dir_recursive("$src_profile/browser-extension-data", "$dest_profile/browser-extension-data", 0, mut sum)
+
+    // Record import marker so automatic first-run import never re-runs.
+    let marker = std.bytes.of_str("imported_from=$src_profile\n")
+    let _ = std.sys.Fs.write_atomic("$dest_profile/.fireblood-imported", marker.view_of()) catch {
+        std.sys.IoError { .. } => return .Ok(sum)
+    }
+
+    .Ok(sum)
+}
+
+/// Automatically imports the default Waterfox (or Firefox) profile once into a fresh Fireblood profile.
+pub fn maybe_auto_import(dest_profile: str) needs { std.sys.Env, std.sys.Fs } {
+    let marker_exists = std.sys.Fs.exists("$dest_profile/.fireblood-imported") catch { std.sys.IoError { .. } => true }
+    if (marker_exists) {
+        return
+    }
+    let has_places = std.sys.Fs.exists("$dest_profile/places.sqlite") catch { std.sys.IoError { .. } => true }
+    if (has_places) {
+        return
+    }
+    let profiles = discover_browser_profiles()
+    let .Some(chosen) = pick_best_profile(profiles.view_of(), .None) else {
+        return
+    }
+    match import_profile_data(chosen.path, dest_profile) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+pub fn run_import_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let list_only = false
+    let dest = default_profile_dir()
+    let source_arg: Option<str> = .None
+
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--list" || a == "-l") {
+            list_only = true
+        } else if (a == "--to" && i + 1 < args.len()) {
+            i += 1
+            dest = args[i].clone()
+        } else if (a == "-h" || a == "--help") {
+            write_stdout_line("Usage: fireblood import [--list] [--to DEST_PROFILE] [waterfox|firefox|PROFILE_PATH]\n")
+            return 0
+        } else {
+            source_arg = .Some(a.clone())
+        }
+        i += 1
+    }
+
+    let profiles = discover_browser_profiles()
+    if (list_only) {
+        if (profiles.len() == 0) {
+            write_stdout_line("No Waterfox or Firefox profiles found.\n")
+            return 0
+        }
+        for k in 0..profiles.len() {
+            let p = profiles[k]
+            let def_tag = if (p.is_default) { " (default)" } else { "" }
+            write_stdout_line("${p.browser}\t${p.name}$def_tag\t${p.path}\n")
+        }
+        return 0
+    }
+
+    let src_path = match source_arg {
+        .Some(s) if (s.starts_with("/") || s.starts_with("./")) => s
+        .Some(s) => match pick_best_profile(profiles.view_of(), .Some(s.clone())) {
+            .Some(p) => p.path
+            .None => {
+                std.sys.Stdio.eprintln("fireblood import: no profile matching '$s' found (try `fireblood import --list`)")
+                return 1
+            }
+        }
+        .None => match pick_best_profile(profiles.view_of(), .None) {
+            .Some(p) => p.path
+            .None => {
+                std.sys.Stdio.eprintln("fireblood import: no Waterfox or Firefox profile found")
+                return 1
+            }
+        }
+    }
+
+    match import_profile_data(src_path, dest) {
+        .Ok(sum) => {
+            let kib = (sum.bytes_copied + 1023) / 1024
+            write_stdout_line("Imported ${sum.files_copied} files (${kib} KiB) from $src_path -> $dest\n")
+            0
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("fireblood import: $e")
+            1
+        }
+    }
+}
+
+test "parse_profiles_ini finds waterfox and firefox profiles" {
+    let sample = "[Profile0]\nName=68-edition-default\nIsRelative=1\nPath=0od489n4.68-edition-default\nDefault=1\n\n[General]\nStartWithLastProfile=1\n"
+    let ps = parse_profiles_ini("waterfox", "/home/u/.waterfox", sample)
+    assert(ps.len() == 1)
+    assert(ps[0].browser == "waterfox")
+    assert(ps[0].name == "68-edition-default")
+    assert(ps[0].path == "/home/u/.waterfox/0od489n4.68-edition-default")
+    assert(ps[0].is_default)
+}

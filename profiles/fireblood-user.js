@@ -30,12 +30,12 @@ user_pref("nglayout.initialpaint.delay_in_oopif", 0);
 user_pref("content.notify.interval", 100000);
 user_pref("gfx.webrender.precache-shaders", true);
 user_pref("image.mem.decode_bytes_at_a_time", 262144);
-user_pref("image.mem.surfacecache.max_size_kb", 16384);
-user_pref("image.mem.surfacecache.min_expiration_ms", 3000);
+user_pref("image.mem.surfacecache.max_size_kb", 32768);
+user_pref("image.mem.surfacecache.min_expiration_ms", 30000);
 user_pref("image.mem.discardable", true);
 user_pref("image.mem.animated.discardable", true);
-user_pref("gfx.canvas.accelerated.cache-size", 16);
-user_pref("gfx.content.skia-font-cache-size", 5);
+user_pref("gfx.canvas.accelerated.cache-size", 32);
+user_pref("gfx.content.skia-font-cache-size", 32);
 
 // Aggressive JS bytecode caching + NVMe disk cache + larger in-memory cache for snappy loads.
 user_pref("dom.script_loader.bytecode_cache.enabled", true);
@@ -79,3 +79,27 @@ user_pref("dom.timeout.throttling_delay", 30000);
 
 // Enable Fireblood red chrome theme (chrome/userChrome.css, chrome/userContent.css).
 user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);
+
+// Skip Waterfox first-run onboarding wizard ("Welcome to Waterfox" / "Make it feel like yours")
+// and release-notes tab so Fireblood launches straight into the clean Fireblood new-tab page.
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.aboutwelcome.didSeeFinalScreen", true);
+user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
+user_pref("trailhead.firstrun.didHandleCampaignAction", true);
+user_pref("browser.preonboarding.enabled", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("startup.homepage_welcome_url", "");
+user_pref("startup.homepage_welcome_url.additional", "");
+user_pref("startup.homepage_override_url", "");
+user_pref("datareporting.policy.firstRunURL", "");
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.shell.skipDefaultBrowserCheckOnFirstRun", true);
+user_pref("browser.shell.didSkipDefaultBrowserCheckOnFirstRun", true);
+user_pref("browser.theme.enableWaterfoxCustomizations", false);
+
+// Tab wheel switching (tab bar + Alt+scrollwheel via built-in Fireblood extension).
+user_pref("toolkit.tabbox.switchByScrolling", true);
+user_pref("mousewheel.with_alt.action", 0);
+user_pref("extensions.autoDisableScopes", 0);
+user_pref("extensions.enabledScopes", 15);
+user_pref("xpinstall.signatures.required", false);

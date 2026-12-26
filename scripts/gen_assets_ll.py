@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Generate pure LLVM IR (daemon/assets_blob.ll) embedding libbloodalloc.so and Fireblood profile assets."""
 import hashlib
+import io
 import os
 import sys
+import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT_PATH = os.path.join(ROOT, "daemon", "assets_blob.ll")
@@ -14,6 +16,28 @@ ASSETS = [
     ("user_content", os.path.join(ROOT, "profiles", "chrome", "userContent.css")),
     ("logo_svg", os.path.join(ROOT, "profiles", "chrome", "fireblood-logo.svg")),
 ]
+
+EXT_DIR = os.path.join(ROOT, "profiles", "extensions", "fireblood-alt-scroll")
+
+
+def build_xpi_bytes(ext_dir: str) -> bytes:
+    buf = io.BytesIO()
+    logo_path = os.path.join(ROOT, "profiles", "chrome", "fireblood-logo.svg")
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for fname in sorted(os.listdir(ext_dir)):
+            full = os.path.join(ext_dir, fname)
+            if not os.path.isfile(full):
+                continue
+            zi = zipfile.ZipInfo(fname, date_time=(2026, 1, 1, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            with open(full, "rb") as f:
+                zf.writestr(zi, f.read())
+        if os.path.isfile(logo_path):
+            zi = zipfile.ZipInfo("icon.svg", date_time=(2026, 1, 1, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            with open(logo_path, "rb") as f:
+                zf.writestr(zi, f.read())
+    return buf.getvalue()
 
 
 def llvm_cstr(data: bytes) -> str:
@@ -39,6 +63,14 @@ def main() -> int:
         h.update(b":")
         h.update(data)
         blobs.append((name, data))
+
+    if not os.path.isdir(EXT_DIR):
+        print(f"error: missing extension dir: {EXT_DIR}", file=sys.stderr)
+        return 1
+    xpi = build_xpi_bytes(EXT_DIR)
+    h.update(b"alt_scroll_xpi:")
+    h.update(xpi)
+    blobs.append(("alt_scroll_xpi", xpi))
 
     digest = h.hexdigest()[:16].encode("ascii")
     blobs.append(("hash", digest))
