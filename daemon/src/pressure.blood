@@ -1,9 +1,17 @@
 namespace fireblood_daemon
 
 /// Linux x86_64 ABI constants for pidfd and process_madvise pressure control.
+const SYS_WRITE: i64 = 1
+const SYS_PREAD64: i64 = 17
+const SYS_OPENAT: i64 = 257
 const SYS_PIDFD_SEND_SIGNAL: i64 = 424
 const SYS_PIDFD_OPEN: i64 = 434
 const SYS_PROCESS_MADVISE: i64 = 440
+
+const AT_FDCWD: i64 = -100
+const O_RDONLY: i64 = 0
+const O_WRONLY: i64 = 1
+const O_CLOEXEC: i64 = 0x80000
 
 const MADV_COLD: i32 = 20
 const MADV_PAGEOUT: i32 = 21
@@ -37,6 +45,9 @@ pub struct MadviseOutcome {
 
 /// Low-level Linux syscall bindings (authorized by `daemon/package.blood`).
 pub shareable extern service PressureSys {
+    fn openat(num: i64, ...dirfd: i64, @ptr path: [u8], flags: i64, mode: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn write_fd(num: i64, ...fd: i64, @ptr buf: [u8], len: std.ffi.CSize) -> i64 fails { std.os.Errno } = "syscall"
+    fn pread64(num: i64, ...fd: i64, @ptr mut buf: [u8], len: std.ffi.CSize, offset: i64) -> i64 fails { std.os.Errno } = "syscall"
     fn pidfd_open(num: i64, ...pid: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall"
     fn pidfd_send_signal(num: i64, ...pidfd: i64, sig: i64, info: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall"
     fn process_madvise(num: i64, ...pidfd: i64, @ptr iov: [IoVec], vlen: std.ffi.CSize, advice: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall"
@@ -325,4 +336,62 @@ pub fn advise_pid_memory(pid: u32, pageout: bool) -> MadviseOutcome needs { std.
         err_code: 0
         note: note
     }
+}
+
+priv fn cstr_proc_bytes(pid: u32, name: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("/proc/")
+    b.push_u64(pid.to_u64())
+    b.push_byte('/')
+    b.push_str(name)
+    b.push_byte(0)
+    b
+}
+
+/// Arms working-set soft-dirty tracking on `pid` by writing `"4\n"` to
+/// `/proc/<pid>/clear_refs` (clears PTE soft-dirty bit 55 on all anonymous pages).
+/// Rejects `pid == 0`, `pid > MAX_PID`, and `pid == getpid()`.
+/// Uses direct `openat` + `write` (never atomic temp-file rename).
+pub fn arm_soft_dirty_tracking(pid: u32) -> bool needs { std.sys.Fs, PressureSys } {
+    if !valid_pid(pid) || pid == PressureSys.getpid().to_u32() {
+        return false
+    }
+    let exists = std.sys.Fs.exists("/proc/$pid/clear_refs") catch {
+        std.sys.IoError { .. } => return false
+    }
+    if !exists {
+        return false
+    }
+    let path = cstr_proc_bytes(pid, "clear_refs")
+    let fd_res: Result<i64, i32> = try {
+        .Ok(PressureSys.openat(SYS_OPENAT, AT_FDCWD, path.view_of(), O_WRONLY | O_CLOEXEC, 0)?)
+    } catch {
+        std.os.Errno { code } => .Err(code)
+    }
+    let fd = match fd_res {
+        .Ok(v) => v.to_i32()
+        .Err(_) => return false
+    }
+    defer close_fd_quiet(fd)
+
+    let payload: Vec<u8> = [52, 10] // "4\n"
+    let retries: u32 = 0
+    while true {
+        let w_res: Result<i64, i32> = try {
+            .Ok(PressureSys.write_fd(SYS_WRITE, fd.to_i64(), payload.view_of(), std.ffi.CSize.from_u64(2))?)
+        } catch {
+            std.os.Errno { code } => .Err(code)
+        }
+        match w_res {
+            .Ok(n) => return n == 2
+            .Err(code) => {
+                if code == std.os.EINTR && retries < EINTR_RETRIES {
+                    retries += 1
+                } else {
+                    return false
+                }
+            }
+        }
+    }
+    false
 }
