@@ -15,8 +15,7 @@ CHROME_DIR="${FIREBLOOD_CHROME_DIR:-$ROOT_DIR/profiles/chrome}"
 TARGET_MB="${FIREBLOOD_TARGET_MB:-900}"
 INTERVAL_SECS="${FIREBLOOD_INTERVAL_SECS:-2}"
 IDLE_SECS="${FIREBLOOD_IDLE_SECS:-8}"
-GRACE_SECS="${FIREBLOOD_GRACE_SECS:-12}"
-BUSY_TICKS="${FIREBLOOD_BUSY_TICKS:-80}"
+GRACE_SECS="${FIREBLOOD_GRACE_SECS:-15}"
 COOLDOWN_SECS="${FIREBLOOD_COOLDOWN_SECS:-12}"
 REAP_PARENT=1
 ENABLE_DAEMON=1
@@ -33,7 +32,6 @@ while [[ $# -gt 0 ]]; do
     --interval) INTERVAL_SECS="$2"; shift 2 ;;
     --idle-secs) IDLE_SECS="$2"; shift 2 ;;
     --grace-secs) GRACE_SECS="$2"; shift 2 ;;
-    --busy-ticks) BUSY_TICKS="$2"; shift 2 ;;
     --cooldown-secs) COOLDOWN_SECS="$2"; shift 2 ;;
     --apply-prefs) APPLY_PREFS=1; shift ;;
     --apply-theme) APPLY_THEME=1; shift ;;
@@ -101,7 +99,6 @@ if [[ "$ENABLE_DAEMON" -eq 1 && -x "$DAEMON_BIN" ]]; then
     --interval "$INTERVAL_SECS"
     --idle-secs "$IDLE_SECS"
     --grace-secs "$GRACE_SECS"
-    --busy-ticks "$BUSY_TICKS"
     --cooldown-secs "$COOLDOWN_SECS"
     --target-mb "$TARGET_MB"
     --purge-arenas
