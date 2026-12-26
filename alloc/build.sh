@@ -7,10 +7,11 @@ set -euo pipefail
 ALLOC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$ALLOC_DIR/.." && pwd)"
 BLOOD="${BLOOD:-/home/cinder/.blood/toolchains/v0.0.24/blood}"
-OUT="${OUT:-$REPO_ROOT/target/libbloodalloc.so}"
+OUT="${1:-${OUT:-$REPO_ROOT/target/libbloodalloc.so}}"
 LLVM_LINK="${LLVM_LINK:-llvm-link}"
 OPT="${OPT:-opt}"
 CC="${BLOOD_CC:-clang}"
+STRIP="${STRIP:-strip}"
 
 mkdir -p "$(dirname "$OUT")"
 
@@ -21,7 +22,7 @@ trap cleanup EXIT
 # Stage package with a minimal entry that roots all @c_fn wrappers + init/fini/hooks
 # so Blood emits them into shard_0 without modifying alloc/src/.
 mkdir -p "$TMP/src"
-cp "$ALLOC_DIR/package.blood" "$TMP/"
+cp "$ALLOC_DIR/package.blood" "$ALLOC_DIR/abi_rt.ll" "$TMP/"
 cp "$ALLOC_DIR"/src/*.blood "$TMP/src/"
 rm -f "$TMP/src/alloc_tests.blood"
 
@@ -131,12 +132,16 @@ open(sys.argv[3], "w").write("\n".join(stub) + "\n")
 PY
 
 "$LLVM_LINK" "$TMP/shard_clean.ll" "$ALLOC_DIR/abi_rt.ll" "$TMP/const_stub.ll" -o "$TMP/linked.bc"
-"$OPT" -O3 "$TMP/linked.bc" -o "$TMP/opt.bc"
-"$CC" -O3 -shared -fPIC "$TMP/opt.bc" -o "$OUT" \
+"$OPT" -passes='default<O3>' -mcpu=x86-64-v3 "$TMP/linked.bc" -o "$TMP/opt.bc"
+"$CC" -O3 -march=x86-64-v3 -fomit-frame-pointer -ffunction-sections -fdata-sections \
+    -shared -fPIC "$TMP/opt.bc" -o "$OUT" \
     -Wl,-soname,libbloodalloc.so \
     -Wl,--version-script="$ALLOC_DIR/libbloodalloc.ver" \
+    -Wl,--gc-sections \
+    -Wl,-O2 \
     -Wl,-init,fb_init \
     -Wl,-fini,fb_fini
+"$STRIP" --strip-unneeded "$OUT"
 
 # Hard gate: zero undefined malloc/calloc/realloc/free/pthread/__blood_ imports.
 BAD="$(nm -D -u "$OUT" | grep -E '[[:space:]](U|w)[[:space:]](malloc|calloc|realloc|free|posix_memalign|aligned_alloc|memalign|valloc|__blood_.*|pthread_.*)(@|$)' || true)"

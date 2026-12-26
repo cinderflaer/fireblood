@@ -47,6 +47,8 @@ pub const AR_MED_FREE_HEAD: u64 = 72u64
 pub const AR_META_CUR: u64 = 80u64
 pub const AR_META_END: u64 = 88u64
 pub const AR_META_FREE: u64 = 96u64
+pub const AR_LIVE_BYTES: u64 = 104u64
+pub const AR_PEAK_LIVE: u64 = 112u64
 pub const AR_SMALL_PARTIAL: u64 = 128u64 // 64 * 8 bytes = 512 bytes
 
 @derive(Copy)
@@ -74,6 +76,20 @@ struct SpanMapHit {
 
 fn arena_addr(state: u64, idx: u64) -> u64 needs { Sys } {
     load64(state + ST_ARENAS_PTR) + idx * ARENA_STRUCT_SIZE
+}
+
+// Per-arena live accounting (caller holds arena lock) avoids global atomic bouncing.
+fn arena_add_live(arena: u64, delta: u64) needs { Sys } {
+    let cur = load64(arena + AR_LIVE_BYTES) + delta
+    store64(arena + AR_LIVE_BYTES, cur)
+    if cur > load64(arena + AR_PEAK_LIVE) {
+        store64(arena + AR_PEAK_LIVE, cur)
+    }
+}
+
+fn arena_sub_live(arena: u64, delta: u64) needs { Sys } {
+    let cur = load64(arena + AR_LIVE_BYTES)
+    store64(arena + AR_LIVE_BYTES, if cur >= delta { cur - delta } else { 0u64 })
 }
 
 fn stat_add_live(state: u64, delta: u64) needs { Sys } {
@@ -111,7 +127,8 @@ fn stat_inc_munmap(state: u64) needs { Sys } {
 
 // --- SpanMap (open-addressed hash table for Medium + Large + over-aligned) ---
 
-fn span_map_insert_raw(table: u64, cap: u64, key: u64, kind: u64, base: u64, len: u64, usable: u64, arena_idx: u64, meta: u64, flags: u64) -> bool needs { Sys } {
+// Returns: 0 = table full (nothing inserted), 1 = reused tombstone, 2 = used fresh empty slot.
+fn span_map_insert_raw(table: u64, cap: u64, key: u64, kind: u64, base: u64, len: u64, usable: u64, arena_idx: u64, meta: u64, flags: u64) -> u64 needs { Sys } {
     let mask = cap - 1
     let idx = hash_ptr(key) & mask
     let first_tomb: u64 = std.u64.MAX
@@ -120,7 +137,8 @@ fn span_map_insert_raw(table: u64, cap: u64, key: u64, kind: u64, base: u64, len
         let entry = table + idx * SM_ENTRY_SIZE
         let k = load64(entry + SM_KEY)
         if k == 0 {
-            let slot = if first_tomb != std.u64.MAX { first_tomb } else { entry }
+            let reused = first_tomb != std.u64.MAX
+            let slot = if reused { first_tomb } else { entry }
             store64(slot + SM_KEY, key)
             store64(slot + SM_KIND, kind)
             store64(slot + SM_BASE, base)
@@ -129,7 +147,7 @@ fn span_map_insert_raw(table: u64, cap: u64, key: u64, kind: u64, base: u64, len
             store64(slot + SM_ARENA_IDX, arena_idx)
             store64(slot + SM_META, meta)
             store64(slot + SM_FLAGS, flags)
-            return first_tomb == std.u64.MAX
+            return if reused { 1u64 } else { 2u64 }
         }
         if k == SM_TOMB && first_tomb == std.u64.MAX {
             first_tomb = entry
@@ -137,7 +155,18 @@ fn span_map_insert_raw(table: u64, cap: u64, key: u64, kind: u64, base: u64, len
         idx = (idx + 1) & mask
         step += 1
     }
-    false
+    if first_tomb != std.u64.MAX {
+        store64(first_tomb + SM_KEY, key)
+        store64(first_tomb + SM_KIND, kind)
+        store64(first_tomb + SM_BASE, base)
+        store64(first_tomb + SM_LEN, len)
+        store64(first_tomb + SM_USABLE, usable)
+        store64(first_tomb + SM_ARENA_IDX, arena_idx)
+        store64(first_tomb + SM_META, meta)
+        store64(first_tomb + SM_FLAGS, flags)
+        return 1u64
+    }
+    0u64
 }
 
 fn span_map_rehash(state: u64, new_cap: u64) -> bool needs { Sys } {
@@ -185,7 +214,7 @@ fn span_map_put(state: u64, key: u64, kind: u64, base: u64, len: u64, usable: u6
     if (used + tomb) * 4 >= cap * 3 {
         let target_cap = if used * 2 >= cap { cap * 2 } else { cap }
         if !span_map_rehash(state, target_cap) {
-            if used >= cap - 1 {
+            if used >= cap {
                 spin_unlock(state + ST_SM_LOCK)
                 return false
             }
@@ -193,10 +222,16 @@ fn span_map_put(state: u64, key: u64, kind: u64, base: u64, len: u64, usable: u6
     }
     let table = load64(state + ST_SM_TABLE)
     let cur_cap = load64(state + ST_SM_CAP)
-    let used_fresh = span_map_insert_raw(table, cur_cap, key, kind, base, len, usable, arena_idx, meta, flags)
-    store64(state + ST_SM_USED, used + 1)
-    if !used_fresh && tomb > 0 {
-        store64(state + ST_SM_TOMB, tomb - 1)
+    let cur_tomb = load64(state + ST_SM_TOMB)
+    let cur_used = load64(state + ST_SM_USED)
+    let status = span_map_insert_raw(table, cur_cap, key, kind, base, len, usable, arena_idx, meta, flags)
+    if status == 0u64 {
+        spin_unlock(state + ST_SM_LOCK)
+        return false
+    }
+    store64(state + ST_SM_USED, cur_used + 1)
+    if status == 1u64 && cur_tomb > 0 {
+        store64(state + ST_SM_TOMB, cur_tomb - 1)
     }
     let _ = Sys.fb_atomic_add_u64(state + ST_NON_SMALL, 1u64)
     spin_unlock(state + ST_SM_LOCK)
@@ -335,20 +370,24 @@ pub fn core_set_dirty_budget_kb(state: u64, kb: u64) needs { Sys } {
 }
 
 fn pick_arena(state: u64) -> u64 needs { Sys } {
-    let start = Sys.fb_atomic_add_u64(state + ST_NEXT_ARENA, 1u64) % ARENA_COUNT
-    // Prefer an uncontended arena via trylock.
-    let i: u64 = 0
+    // Read-only load on the uncontended fast path avoids bouncing ST_NEXT_ARENA across cores.
+    let start = Sys.fb_atomic_load_u64(state + ST_NEXT_ARENA) & 7u64
+    let first = arena_addr(state, start)
+    if spin_try_lock(first + AR_LOCK) {
+        return first
+    }
+    let _ = Sys.fb_atomic_add_u64(state + ST_NEXT_ARENA, 1u64)
+    let i: u64 = 1
     while i < ARENA_COUNT {
-        let idx = (start + i) % ARENA_COUNT
+        let idx = (start + i) & 7u64
         let a = arena_addr(state, idx)
         if spin_try_lock(a + AR_LOCK) {
             return a
         }
         i += 1
     }
-    let fallback = arena_addr(state, start)
-    spin_lock(fallback + AR_LOCK)
-    fallback
+    spin_lock(first + AR_LOCK)
+    first
 }
 
 // --- Small span acquisition & reclamation (caller holds arena lock) ---
@@ -414,7 +453,7 @@ fn small_alloc_locked(state: u64, arena: u64, cls: u64, zero: bool) -> u64 needs
         store64(span + SH_LIST_KIND, SPAN_LIST_FULL)
     }
     if ptr != 0 {
-        stat_add_live(state, small_class_size(cls))
+        arena_add_live(arena, small_class_size(cls))
     }
     ptr
 }
@@ -467,8 +506,8 @@ fn small_free(state: u64, span: u64, ptr: u64) needs { Sys } {
     } else if was_kind == SPAN_LIST_FULL {
         list_push_front(arena + AR_SMALL_PARTIAL + cls * 8, span, SPAN_LIST_PARTIAL)
     }
+    arena_sub_live(arena, ssz)
     spin_unlock(arena + AR_LOCK)
-    stat_sub_live(state, ssz)
 }
 
 // --- Medium page-run allocator (4 KiB granular, immediate coalescing) ---
@@ -921,9 +960,21 @@ pub fn core_stats(state: u64) -> AllocStats needs { Sys } {
             purge_count: 0u64,
         }
     }
+    let live = Sys.fb_atomic_load_u64(state + ST_LIVE_BYTES)
+    let peak = Sys.fb_atomic_load_u64(state + ST_PEAK_LIVE)
+    let arenas = load64(state + ST_ARENAS_PTR)
+    if arenas != 0 {
+        let i: u64 = 0
+        while i < ARENA_COUNT {
+            let a = arenas + i * ARENA_STRUCT_SIZE
+            live += load64(a + AR_LIVE_BYTES)
+            peak += load64(a + AR_PEAK_LIVE)
+            i += 1
+        }
+    }
     AllocStats {
-        live_bytes: Sys.fb_atomic_load_u64(state + ST_LIVE_BYTES),
-        peak_live_bytes: Sys.fb_atomic_load_u64(state + ST_PEAK_LIVE),
+        live_bytes: live,
+        peak_live_bytes: peak,
         reclaimed_bytes: Sys.fb_atomic_load_u64(state + ST_RECLAIMED),
         madvise_calls: Sys.fb_atomic_load_u64(state + ST_MADVISE_CALLS),
         mmap_calls: Sys.fb_atomic_load_u64(state + ST_MMAP_CALLS),
