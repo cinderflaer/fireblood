@@ -5,7 +5,6 @@ const SYS_PIDFD_SEND_SIGNAL: i64 = 424
 const SYS_PIDFD_OPEN: i64 = 434
 const SYS_PROCESS_MADVISE: i64 = 440
 
-const SIGUSR2: i32 = 12
 const MADV_COLD: i32 = 20
 const MADV_PAGEOUT: i32 = 21
 const IOV_MAX: u64 = 1024
@@ -19,11 +18,12 @@ pub struct IoVec {
     pub iov_len: u64
 }
 
-/// Result of attempting a safe `SIGUSR2` arena purge on a target PID.
+/// Result of attempting a safe `SIGRTMAX-2` (62) or `SIGUSR2` (12) arena purge.
 pub struct PurgeOutcome {
     pub ok: bool
     pub skipped_reason: str
     pub err_code: i32
+    pub signal: i32
 }
 
 /// Result of attempting `process_madvise(MADV_COLD | MADV_PAGEOUT)` on a target PID.
@@ -86,54 +86,55 @@ priv fn close_fd_quiet(fd: i32) needs { PressureSys } {
     }
 }
 
-priv fn check_purge_eligibility(pid: u32) -> Result<(), PurgeOutcome> needs { std.sys.Fs, PressureSys } {
+priv fn check_purge_eligibility(pid: u32) -> Result<i32, PurgeOutcome> needs { std.sys.Fs, PressureSys } {
     if !valid_pid(pid) {
-        return .Err(PurgeOutcome { ok: false, skipped_reason: "invalid_pid", err_code: std.os.EINVAL })
+        return .Err(PurgeOutcome { ok: false, skipped_reason: "invalid_pid", err_code: std.os.EINVAL, signal: 0 })
     }
     if pid == PressureSys.getpid().to_u32() {
-        return .Err(PurgeOutcome { ok: false, skipped_reason: "self_pid", err_code: 0 })
+        return .Err(PurgeOutcome { ok: false, skipped_reason: "self_pid", err_code: 0, signal: 0 })
     }
     let maps_res = read_proc_file(pid, "maps")
     let maps_text = match maps_res {
         .Ok(t) => move t
         .Err(code) => {
-            return .Err(PurgeOutcome { ok: false, skipped_reason: "maps_unreadable", err_code: code })
+            return .Err(PurgeOutcome { ok: false, skipped_reason: "maps_unreadable", err_code: code, signal: 0 })
         }
     }
     let info = parse_maps(maps_text)
     if !info.has_bloodalloc {
-        return .Err(PurgeOutcome { ok: false, skipped_reason: "no_libbloodalloc", err_code: 0 })
+        return .Err(PurgeOutcome { ok: false, skipped_reason: "no_libbloodalloc", err_code: 0, signal: 0 })
     }
     let status_res = read_proc_file(pid, "status")
     let status_text = match status_res {
         .Ok(t) => move t
         .Err(code) => {
-            return .Err(PurgeOutcome { ok: false, skipped_reason: "status_unreadable", err_code: code })
+            return .Err(PurgeOutcome { ok: false, skipped_reason: "status_unreadable", err_code: code, signal: 0 })
         }
     }
-    if !sigusr2_caught(status_text) {
-        return .Err(PurgeOutcome { ok: false, skipped_reason: "sigusr2_not_caught", err_code: 0 })
+    let .Some(sig) = select_purge_signal(status_text) else {
+        return .Err(PurgeOutcome { ok: false, skipped_reason: "purge_signal_not_caught", err_code: 0, signal: 0 })
     }
-    .Ok(())
+    .Ok(sig)
 }
 
 /// Returns `true` iff `pid` is non-zero, not self, has `libbloodalloc.so` mapped
-/// in `/proc/<pid>/maps`, AND catches `SIGUSR2` (bit 11 = `0x800`) in
-/// `/proc/<pid>/status` `SigCgt`.
+/// in `/proc/<pid>/maps`, AND catches signal `62` (`SIGRTMAX-2`, bit 61) or
+/// `12` (`SIGUSR2`, bit 11) in `/proc/<pid>/status` `SigCgt`.
 pub fn can_safely_purge_pid(pid: u32) -> bool needs { std.sys.Fs, PressureSys } {
     check_purge_eligibility(pid).is_ok()
 }
 
-/// Verifies `libbloodalloc.so` mapping AND `SigCgt` bit 11 (`SIGUSR2`), then
-/// sends `SIGUSR2` (12). Uses `pidfd_open` + `pidfd_send_signal` when available
-/// to avoid PID-reuse races, falling back to `kill(pid, 12)` only on `ENOSYS`.
-/// NEVER sends `SIGUSR2` if either safety check fails.
+/// Verifies `libbloodalloc.so` mapping AND a caught purge signal in `SigCgt`
+/// (preferring signal `62` / bit 61, falling back to `SIGUSR2` `12` / bit 11).
+/// Uses `pidfd_open` + `pidfd_send_signal` when available to avoid PID-reuse
+/// races, falling back to `kill(pid, sig)` only on `ENOSYS`.
+/// NEVER sends a signal if either safety check fails.
 pub fn trigger_arena_purge(pid: u32) -> PurgeOutcome needs { std.sys.Fs, PressureSys } {
     if !valid_pid(pid) {
-        return PurgeOutcome { ok: false, skipped_reason: "invalid_pid", err_code: std.os.EINVAL }
+        return PurgeOutcome { ok: false, skipped_reason: "invalid_pid", err_code: std.os.EINVAL, signal: 0 }
     }
     if pid == PressureSys.getpid().to_u32() {
-        return PurgeOutcome { ok: false, skipped_reason: "self_pid", err_code: 0 }
+        return PurgeOutcome { ok: false, skipped_reason: "self_pid", err_code: 0, signal: 0 }
     }
 
     // Open pidfd before reading /proc so the signal targets the same process
@@ -150,42 +151,42 @@ pub fn trigger_arena_purge(pid: u32) -> PurgeOutcome needs { std.sys.Fs, Pressur
         }
         .Err(code) => {
             if code != std.os.ENOSYS {
-                return PurgeOutcome { ok: false, skipped_reason: "pidfd_open_failed", err_code: code }
+                return PurgeOutcome { ok: false, skipped_reason: "pidfd_open_failed", err_code: code, signal: 0 }
             }
         }
     }
     defer close_fd_quiet(pidfd)
 
-    // Strict safety gate: never signal without BOTH libbloodalloc.so AND SigCgt bit 11.
-    match check_purge_eligibility(pid) {
-        .Ok(()) => {}
+    // Strict safety gate: never signal without BOTH libbloodalloc.so AND matching SigCgt bit.
+    let sig: i32 = match check_purge_eligibility(pid) {
+        .Ok(s) => s
         .Err(skip) => return move skip
     }
 
     if pidfd >= 0 {
         let send_res: Result<i64, i32> = try {
-            .Ok(PressureSys.pidfd_send_signal(SYS_PIDFD_SEND_SIGNAL, pidfd.to_i64(), SIGUSR2.to_i64(), 0, 0)?)
+            .Ok(PressureSys.pidfd_send_signal(SYS_PIDFD_SEND_SIGNAL, pidfd.to_i64(), sig.to_i64(), 0, 0)?)
         } catch {
             std.os.Errno { code } => .Err(code)
         }
         match send_res {
-            .Ok(_) => return PurgeOutcome { ok: true, skipped_reason: "", err_code: 0 }
+            .Ok(_) => return PurgeOutcome { ok: true, skipped_reason: "", err_code: 0, signal: sig }
             .Err(code) => {
                 if code != std.os.ENOSYS {
-                    return PurgeOutcome { ok: false, skipped_reason: "signal_failed", err_code: code }
+                    return PurgeOutcome { ok: false, skipped_reason: "signal_failed", err_code: code, signal: sig }
                 }
             }
         }
     }
 
     let kill_res: Result<i32, i32> = try {
-        .Ok(PressureSys.kill(pid.to_i32(), SIGUSR2)?)
+        .Ok(PressureSys.kill(pid.to_i32(), sig)?)
     } catch {
         std.os.Errno { code } => .Err(code)
     }
     match kill_res {
-        .Ok(_) => PurgeOutcome { ok: true, skipped_reason: "", err_code: 0 }
-        .Err(code) => PurgeOutcome { ok: false, skipped_reason: "kill_failed", err_code: code }
+        .Ok(_) => PurgeOutcome { ok: true, skipped_reason: "", err_code: 0, signal: sig }
+        .Err(code) => PurgeOutcome { ok: false, skipped_reason: "kill_failed", err_code: code, signal: sig }
     }
 }
 
