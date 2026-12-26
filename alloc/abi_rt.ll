@@ -5,6 +5,7 @@ target triple = "x86_64-unknown-linux-gnu"
 
 @fb_state_bss = internal global [65536 x i8] zeroinitializer, align 4096
 @fb_maps_path = private unnamed_addr constant [16 x i8] c"/proc/self/maps\00", align 1
+@fb_pagemap_path = private unnamed_addr constant [19 x i8] c"/proc/self/pagemap\00", align 1
 
 declare hidden ccc void @fb_sigusr2_handler(i32)
 declare hidden ccc void @fb_atfork_prepare()
@@ -193,6 +194,118 @@ define internal ccc i64 @fb_raw_madvise(i64 %addr, i64 %len, i64 %advice) always
   ret i64 %ret
 }
 
+define internal ccc i64 @fb_raw_pread64(i64 %fd, ptr %buf, i64 %len, i64 %off) alwaysinline nounwind {
+  %bp = ptrtoint ptr %buf to i64
+  %ret = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},{r10},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 17, i64 %fd, i64 %bp, i64 %len, i64 %off) nounwind
+  ret i64 %ret
+}
+
+; Scans [start, end) via /proc/self/pagemap in 64-entry (512B) chunks and calls
+; madvise(MADV_PAGEOUT=21) ONLY on contiguous runs where PRESENT(63)==1 && SOFT_DIRTY(55)==0.
+define internal ccc i64 @fb_advise_vma_smart(i64 %start, i64 %end, i64 %pm_fd, ptr %pm_buf) nounwind {
+entry:
+  br label %chunk_loop
+
+chunk_loop:
+  %va = phi i64 [ %start, %entry ], [ %va_next, %chunk_done ]
+  %run_open = phi i1 [ false, %entry ], [ %run_open_after, %chunk_done ]
+  %run_start = phi i64 [ 0, %entry ], [ %run_start_after, %chunk_done ]
+  %advised_total = phi i64 [ 0, %entry ], [ %adv_after, %chunk_done ]
+  %done_vma = icmp uge i64 %va, %end
+  br i1 %done_vma, label %flush_end, label %read_chunk
+
+read_chunk:
+  %rem_bytes = sub i64 %end, %va
+  %rem_pages = lshr i64 %rem_bytes, 12
+  %over_64 = icmp ugt i64 %rem_pages, 64
+  %npages = select i1 %over_64, i64 64, i64 %rem_pages
+  %nbytes = shl i64 %npages, 3
+  %vpn = lshr i64 %va, 12
+  %pm_off = shl i64 %vpn, 3
+  %nread = call ccc i64 @fb_raw_pread64(i64 %pm_fd, ptr %pm_buf, i64 %nbytes, i64 %pm_off)
+  %read_bad = icmp slt i64 %nread, 8
+  br i1 %read_bad, label %flush_end, label %entry_loop_init
+
+entry_loop_init:
+  %got_entries = lshr i64 %nread, 3
+  br label %entry_loop
+
+entry_loop:
+  %idx = phi i64 [ 0, %entry_loop_init ], [ %idx_next, %entry_step ]
+  %cur_open = phi i1 [ %run_open, %entry_loop_init ], [ %next_open, %entry_step ]
+  %cur_start = phi i64 [ %run_start, %entry_loop_init ], [ %next_start, %entry_step ]
+  %cur_adv = phi i64 [ %advised_total, %entry_loop_init ], [ %next_adv, %entry_step ]
+  %idx_done = icmp uge i64 %idx, %got_entries
+  br i1 %idx_done, label %chunk_done, label %check_entry
+
+check_entry:
+  %eptr = getelementptr inbounds i64, ptr %pm_buf, i64 %idx
+  %ent = load i64, ptr %eptr, align 8
+  %pbit = and i64 %ent, -9223372036854775808 ; bit 63 (PRESENT)
+  %sdbit = and i64 %ent, 36028797018963968   ; bit 55 (SOFT_DIRTY)
+  %is_present = icmp ne i64 %pbit, 0
+  %is_clean = icmp eq i64 %sdbit, 0
+  %is_cold = and i1 %is_present, %is_clean
+  %page_off = shl i64 %idx, 12
+  %page_va = add i64 %va, %page_off
+  br i1 %is_cold, label %cold_page, label %hot_page
+
+cold_page:
+  %start_sel = select i1 %cur_open, i64 %cur_start, i64 %page_va
+  br label %entry_step
+
+hot_page:
+  br i1 %cur_open, label %flush_run, label %hot_noop
+
+flush_run:
+  %rlen = sub i64 %page_va, %cur_start
+  %frc = call ccc i64 @fb_raw_madvise(i64 %cur_start, i64 %rlen, i64 21)
+  %fok = icmp eq i64 %frc, 0
+  %fadd = select i1 %fok, i64 %rlen, i64 0
+  %adv_flushed = add i64 %cur_adv, %fadd
+  br label %entry_step
+
+hot_noop:
+  br label %entry_step
+
+entry_step:
+  %next_open = phi i1 [ true, %cold_page ], [ false, %flush_run ], [ false, %hot_noop ]
+  %next_start = phi i64 [ %start_sel, %cold_page ], [ 0, %flush_run ], [ 0, %hot_noop ]
+  %next_adv = phi i64 [ %cur_adv, %cold_page ], [ %adv_flushed, %flush_run ], [ %cur_adv, %hot_noop ]
+  %idx_next = add i64 %idx, 1
+  br label %entry_loop
+
+chunk_done:
+  %run_open_after = phi i1 [ %cur_open, %entry_loop ]
+  %run_start_after = phi i64 [ %cur_start, %entry_loop ]
+  %adv_after = phi i64 [ %cur_adv, %entry_loop ]
+  %step_bytes = shl i64 %got_entries, 12
+  %va_next = add i64 %va, %step_bytes
+  br label %chunk_loop
+
+flush_end:
+  %f_open = phi i1 [ %run_open, %chunk_loop ], [ %run_open, %read_chunk ]
+  %f_start = phi i64 [ %run_start, %chunk_loop ], [ %run_start, %read_chunk ]
+  %f_end = phi i64 [ %end, %chunk_loop ], [ %va, %read_chunk ]
+  %f_adv = phi i64 [ %advised_total, %chunk_loop ], [ %advised_total, %read_chunk ]
+  br i1 %f_open, label %do_final_flush, label %done_smart
+
+do_final_flush:
+  %has_flen = icmp ugt i64 %f_end, %f_start
+  br i1 %has_flen, label %call_final, label %done_smart
+
+call_final:
+  %flen = sub i64 %f_end, %f_start
+  %efrc = call ccc i64 @fb_raw_madvise(i64 %f_start, i64 %flen, i64 21)
+  %efok = icmp eq i64 %efrc, 0
+  %efadd = select i1 %efok, i64 %flen, i64 0
+  %final_total = add i64 %f_adv, %efadd
+  ret i64 %final_total
+
+done_smart:
+  ret i64 %f_adv
+}
+
 define internal ccc i64 @fb_hex_val(i8 %c) alwaysinline nounwind {
   %is_dig_lo = icmp uge i8 %c, 48
   %is_dig_hi = icmp ule i8 %c, 57
@@ -228,7 +341,7 @@ bad:
 ; Advises only rw-p 00:00 0 anonymous/heap/[anon:*] VMAs >= 65536 B, strictly
 ; skipping [stack], [vdso], [vvar], file-backed VMAs, [rsp - 2MiB, rsp + 2MiB],
 ; and [fb_state_bss, fb_state_bss + 65536).
-define internal ccc i64 @fb_advise_maps_line(ptr %line, i64 %len, i64 %advice, i64 %rsp_val, i64 %state_lo, i64 %state_hi) nounwind {
+define internal ccc i64 @fb_advise_maps_line(ptr %line, i64 %len, i64 %advice, i64 %rsp_val, i64 %state_lo, i64 %state_hi, i64 %pm_fd, ptr %pm_buf) nounwind {
 entry:
   br label %parse_start_init
 parse_start_init:
@@ -481,6 +594,27 @@ check_state_guard:
   br i1 %ov_st, label %skip, label %do_madvise
 
 do_madvise:
+  %is_smart = icmp eq i64 %advice, 22
+  br i1 %is_smart, label %do_smart_mode, label %do_direct_madvise
+
+do_smart_mode:
+  %has_pm = icmp sge i64 %pm_fd, 0
+  br i1 %has_pm, label %do_pagemap_scan, label %do_fallback_large
+
+do_pagemap_scan:
+  %sbytes = call ccc i64 @fb_advise_vma_smart(i64 %start_val, i64 %end_val, i64 %pm_fd, ptr %pm_buf)
+  ret i64 %sbytes
+
+do_fallback_large:
+  %is_large = icmp uge i64 %vlen, 262144
+  br i1 %is_large, label %do_fb_pageout, label %skip
+
+do_fb_pageout:
+  %fbrc = call ccc i64 @fb_raw_madvise(i64 %start_val, i64 %vlen, i64 21)
+  %fbok = icmp eq i64 %fbrc, 0
+  br i1 %fbok, label %done_ok, label %skip
+
+do_direct_madvise:
   %mrc = call ccc i64 @fb_raw_madvise(i64 %start_val, i64 %vlen, i64 %advice)
   %mok = icmp eq i64 %mrc, 0
   br i1 %mok, label %done_ok, label %skip
@@ -490,31 +624,46 @@ skip:
   ret i64 0
 }
 
-; Async-signal-safe self-madvise triggered from SIGUSR2 handler.
-; Uses strictly a 4 KiB stack buffer + raw openat/read/close/madvise syscalls.
+; Async-signal-safe self-madvise triggered from SIGUSR2 / signal 62 handler.
+; Uses strictly <= 1 KiB stack buffers (512B maps + 512B pagemap) + raw syscalls.
+; advice: 20=MADV_COLD, 21=MADV_PAGEOUT, 22=smart-pageout (cold pagemap runs only).
 ; Returns total bytes advised.
 define hidden ccc i64 @fb_sigusr2_self_advise(i32 %advice) nounwind {
 entry:
   %is_cold = icmp eq i32 %advice, 20
   %is_pageout = icmp eq i32 %advice, 21
-  %valid_adv = or i1 %is_cold, %is_pageout
+  %is_smart = icmp eq i32 %advice, 22
+  %valid_1 = or i1 %is_cold, %is_pageout
+  %valid_adv = or i1 %valid_1, %is_smart
   br i1 %valid_adv, label %open_maps, label %ret_zero
 
 open_maps:
-  %buf = alloca [4096 x i8], align 16
+  %buf = alloca [512 x i8], align 16
+  %pm_buf = alloca [512 x i8], align 16
   %rsp_val = ptrtoint ptr %buf to i64
   %state_lo = ptrtoint ptr @fb_state_bss to i64
   %state_hi = add i64 %state_lo, 65536
   %adv64 = zext i32 %advice to i64
   %fd = call ccc i64 @fb_raw_openat_ro(ptr @fb_maps_path)
   %fd_bad = icmp slt i64 %fd, 0
-  br i1 %fd_bad, label %ret_zero, label %read_loop
+  br i1 %fd_bad, label %ret_zero, label %maybe_open_pagemap
+
+maybe_open_pagemap:
+  br i1 %is_smart, label %open_pagemap, label %read_loop_entry
+
+open_pagemap:
+  %pm_open = call ccc i64 @fb_raw_openat_ro(ptr @fb_pagemap_path)
+  br label %read_loop_entry
+
+read_loop_entry:
+  %pm_fd = phi i64 [ -1, %maybe_open_pagemap ], [ %pm_open, %open_pagemap ]
+  br label %read_loop
 
 read_loop:
-  %carry = phi i64 [ 0, %open_maps ], [ %next_carry, %after_scan ]
-  %skip_line = phi i1 [ false, %open_maps ], [ %next_skip, %after_scan ]
-  %total_bytes = phi i64 [ 0, %open_maps ], [ %scan_bytes, %after_scan ]
-  %space = sub i64 4096, %carry
+  %carry = phi i64 [ 0, %read_loop_entry ], [ %next_carry, %after_scan ]
+  %skip_line = phi i1 [ false, %read_loop_entry ], [ %next_skip, %after_scan ]
+  %total_bytes = phi i64 [ 0, %read_loop_entry ], [ %scan_bytes, %after_scan ]
+  %space = sub i64 512, %carry
   %read_ptr = getelementptr inbounds i8, ptr %buf, i64 %carry
   %nread = call ccc i64 @fb_raw_read(i64 %fd, ptr %read_ptr, i64 %space)
   %eof = icmp sle i64 %nread, 0
@@ -548,7 +697,7 @@ nl_after_skip:
 nl_process:
   %lptr = getelementptr inbounds i8, ptr %buf, i64 %line_start
   %llen = sub i64 %pos, %line_start
-  %advised = call ccc i64 @fb_advise_maps_line(ptr %lptr, i64 %llen, i64 %adv64, i64 %rsp_val, i64 %state_lo, i64 %state_hi)
+  %advised = call ccc i64 @fb_advise_maps_line(ptr %lptr, i64 %llen, i64 %adv64, i64 %rsp_val, i64 %state_lo, i64 %state_hi, i64 %pm_fd, ptr %pm_buf)
   %acc_adv = add i64 %acc_bytes, %advised
   %pos_after_proc = add i64 %pos, 1
   br label %scan_step
@@ -566,7 +715,7 @@ scan_step:
 
 scan_done:
   %rem = sub i64 %buf_len, %line_start
-  %too_long = icmp uge i64 %rem, 4096
+  %too_long = icmp uge i64 %rem, 512
   %should_skip = or i1 %in_skip, %too_long
   br i1 %should_skip, label %drop_tail, label %move_tail
 
@@ -588,6 +737,14 @@ after_scan:
   br label %read_loop
 
 close_done:
+  %pm_open_close = icmp sge i64 %pm_fd, 0
+  br i1 %pm_open_close, label %close_pm, label %close_maps
+
+close_pm:
+  %unused_pm_cls = call ccc i64 @fb_raw_close(i64 %pm_fd)
+  br label %close_maps
+
+close_maps:
   %unused_cls = call ccc i64 @fb_raw_close(i64 %fd)
   ret i64 %total_bytes
 
