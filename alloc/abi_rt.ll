@@ -344,11 +344,90 @@ bad:
   ret i64 -1
 }
 
+; Returns true if pathname ends with a pure read-only data file suffix:
+; ".ja", ".ttf", ".otf", ".ttc", ".pak", ".dat", ".woff2", or "locale-archive".
+; Strictly excludes all ELF binaries / ".so" libraries so PT_GNU_RELRO COW pages
+; are NEVER wiped by MADV_DONTNEED.
+define internal ccc i1 @fb_is_safe_ro_data(ptr %line, i64 %start, i64 %len) nounwind {
+entry:
+  %span = sub i64 %len, %start
+  %has3 = icmp uge i64 %span, 3
+  br i1 %has3, label %chk_ja, label %no
+chk_ja:
+  %e1 = sub i64 %len, 1
+  %e2 = sub i64 %len, 2
+  %e3 = sub i64 %len, 3
+  %pe3 = getelementptr inbounds i8, ptr %line, i64 %e3
+  %pe2 = getelementptr inbounds i8, ptr %line, i64 %e2
+  %pe1 = getelementptr inbounds i8, ptr %line, i64 %e1
+  %c3 = load i8, ptr %pe3, align 1
+  %v2 = load i8, ptr %pe2, align 1
+  %v1 = load i8, ptr %pe1, align 1
+  %is_ja = icmp eq i8 %c3, 46
+  %is_ja2 = icmp eq i8 %v2, 106
+  %is_ja3 = icmp eq i8 %v1, 97
+  %ja_1 = and i1 %is_ja, %is_ja2
+  %ja_ok = and i1 %ja_1, %is_ja3
+  br i1 %ja_ok, label %yes, label %chk_4
+chk_4:
+  %has4 = icmp uge i64 %span, 4
+  br i1 %has4, label %load_4, label %no
+load_4:
+  %e4 = sub i64 %len, 4
+  %pe4 = getelementptr inbounds i8, ptr %line, i64 %e4
+  %s4 = load i32, ptr %pe4, align 1
+  ; Little-endian: ".ttf"=0x6674742e ".otf"=0x66746f2e ".ttc"=0x6374742e ".pak"=0x6b61702e ".dat"=0x7461642e
+  %m_ttf = icmp eq i32 %s4, 1718907950
+  %m_otf = icmp eq i32 %s4, 1718906670
+  %m_ttc = icmp eq i32 %s4, 1668576302
+  %m_pak = icmp eq i32 %s4, 1801547822
+  %m_dat = icmp eq i32 %s4, 1952539694
+  %m4a = or i1 %m_ttf, %m_otf
+  %m4b = or i1 %m_ttc, %m_pak
+  %m4c = or i1 %m4a, %m4b
+  %m4 = or i1 %m4c, %m_dat
+  br i1 %m4, label %yes, label %chk_woff2
+chk_woff2:
+  %has6 = icmp uge i64 %span, 6
+  br i1 %has6, label %load_woff2, label %no
+load_woff2:
+  %e6 = sub i64 %len, 6
+  %pe6 = getelementptr inbounds i8, ptr %line, i64 %e6
+  %w_lo = load i32, ptr %pe6, align 1 ; ".wof" = 0x666f772e
+  %w_hi = load i16, ptr %pe2, align 1 ; "f2"   = 0x3266
+  %mw1 = icmp eq i32 %w_lo, 1718581038
+  %mw2 = icmp eq i16 %w_hi, 12902
+  %mw = and i1 %mw1, %mw2
+  br i1 %mw, label %yes, label %chk_locale
+chk_locale:
+  %has14 = icmp uge i64 %span, 14
+  br i1 %has14, label %load_locale, label %no
+load_locale:
+  %ls0 = sub i64 %len, 14
+  %ls8 = sub i64 %len, 6
+  %lp0 = getelementptr inbounds i8, ptr %line, i64 %ls0
+  %lp8 = getelementptr inbounds i8, ptr %line, i64 %ls8
+  %l0 = load i64, ptr %lp0, align 1 ; "locale-a" = 0x612d656c61636f6c
+  %l8 = load i32, ptr %lp8, align 1 ; "rchi"     = 0x69686372
+  %l12 = load i16, ptr %pe2, align 1 ; "ve"      = 0x6576
+  %ml0 = icmp eq i64 %l0, 7002364511795769196
+  %ml1 = icmp eq i32 %l8, 1768448882
+  %ml2 = icmp eq i16 %l12, 25974
+  %mla = and i1 %ml0, %ml1
+  %ml = and i1 %mla, %ml2
+  br i1 %ml, label %yes, label %no
+yes:
+  ret i1 true
+no:
+  ret i1 false
+}
+
 ; Parses one complete NUL/LF-terminated /proc/self/maps line in [line, line+len).
-; Advises only rw-p 00:00 0 anonymous/heap/[anon:*] VMAs >= 65536 B, strictly
-; skipping [stack], [vdso], [vvar], file-backed VMAs, [rsp - 2MiB, rsp + 2MiB],
-; and [fb_state_bss, fb_state_bss + 65536).
-define internal ccc i64 @fb_advise_maps_line(ptr %line, i64 %len, i64 %advice, i64 %rsp_val, i64 %state_lo, i64 %state_hi, i64 %pm_fd, ptr %pm_buf) nounwind {
+; Advises rw-p 00:00 0 anonymous/heap/[anon:*] VMAs >= 16384 B (skipping [stack],
+; [vdso], [vvar], file-backed VMAs, [rsp - 2MiB, rsp + 2MiB], fb_state_bss), and
+; when advice==22 && ro_enabled!=0 also trims r--p file-backed VMAs >= 262144 B
+; (excluding [vvar]/[vdso]/libbloodalloc.so) with zero-swap MADV_DONTNEED(4).
+define internal ccc i64 @fb_advise_maps_line(ptr %line, i64 %len, i64 %advice, i64 %rsp_val, i64 %state_lo, i64 %state_hi, i64 %pm_fd, ptr %pm_buf, i32 %ro_enabled) nounwind {
 entry:
   br label %parse_start_init
 parse_start_init:
@@ -435,7 +514,143 @@ perms_load:
   %ok_2 = and i1 %ok_x, %ok_p
   %ok_3 = and i1 %ok_1, %ok_2
   %ok_perms = and i1 %ok_3, %ok_sp
-  br i1 %ok_perms, label %skip_offset_init, label %skip
+  br i1 %ok_perms, label %skip_offset_init, label %check_ro_perms
+
+check_ro_perms:
+  %is_smart_ro = icmp eq i64 %advice, 22
+  %ro_on = icmp ne i32 %ro_enabled, 0
+  %allow_ro = and i1 %is_smart_ro, %ro_on
+  br i1 %allow_ro, label %ro_match, label %skip
+
+ro_match:
+  %ro_w = icmp eq i8 %pw, 45 ; '-'
+  %ro_1 = and i1 %ok_r, %ro_w
+  %ro_2 = and i1 %ok_x, %ok_p
+  %ro_3 = and i1 %ro_1, %ro_2
+  %ok_ro = and i1 %ro_3, %ok_sp
+  br i1 %ok_ro, label %ro_skip_offset_init, label %skip
+
+ro_skip_offset_init:
+  %roi0 = add i64 %p0, 5
+  br label %ro_skip_offset
+ro_skip_offset:
+  %roi = phi i64 [ %roi0, %ro_skip_offset_init ], [ %roi_next, %ro_skip_offset_step ]
+  %ro_o_oob = icmp uge i64 %roi, %len
+  br i1 %ro_o_oob, label %skip, label %ro_skip_offset_load
+ro_skip_offset_load:
+  %rop = getelementptr inbounds i8, ptr %line, i64 %roi
+  %roc = load i8, ptr %rop, align 1
+  %ro_o_sp = icmp eq i8 %roc, 32
+  br i1 %ro_o_sp, label %ro_check_dev, label %ro_skip_offset_step
+ro_skip_offset_step:
+  %roi_next = add i64 %roi, 1
+  br label %ro_skip_offset
+
+ro_check_dev:
+  ; Require dev != "00:00" (file-backed mapping)
+  %rd0 = add i64 %roi, 1
+  %rd_end = add i64 %rd0, 6
+  %rd_oob = icmp ugt i64 %rd_end, %len
+  br i1 %rd_oob, label %skip, label %ro_dev_load
+ro_dev_load:
+  %rdp0 = getelementptr inbounds i8, ptr %line, i64 %rd0
+  %rdc0 = load i8, ptr %rdp0, align 1
+  %rdp1 = getelementptr inbounds i8, ptr %rdp0, i64 1
+  %rdc1 = load i8, ptr %rdp1, align 1
+  %rdp2 = getelementptr inbounds i8, ptr %rdp0, i64 2
+  %rdc2 = load i8, ptr %rdp2, align 1
+  %rdp3 = getelementptr inbounds i8, ptr %rdp0, i64 3
+  %rdc3 = load i8, ptr %rdp3, align 1
+  %rdp4 = getelementptr inbounds i8, ptr %rdp0, i64 4
+  %rdc4 = load i8, ptr %rdp4, align 1
+  %rz0 = icmp eq i8 %rdc0, 48
+  %rz1 = icmp eq i8 %rdc1, 48
+  %rz2 = icmp eq i8 %rdc2, 58
+  %rz3 = icmp eq i8 %rdc3, 48
+  %rz4 = icmp eq i8 %rdc4, 48
+  %rza = and i1 %rz0, %rz1
+  %rzb = and i1 %rz2, %rz3
+  %rzc = and i1 %rza, %rzb
+  %is_zero_dev = and i1 %rzc, %rz4
+  br i1 %is_zero_dev, label %skip, label %ro_skip_dev_init
+
+ro_skip_dev_init:
+  %rdev_i0 = add i64 %rd0, 5
+  br label %ro_skip_dev
+ro_skip_dev:
+  %rdev_i = phi i64 [ %rdev_i0, %ro_skip_dev_init ], [ %rdev_next, %ro_skip_dev_step ]
+  %rdev_oob = icmp uge i64 %rdev_i, %len
+  br i1 %rdev_oob, label %skip, label %ro_skip_dev_load
+ro_skip_dev_load:
+  %rdev_p = getelementptr inbounds i8, ptr %line, i64 %rdev_i
+  %rdev_c = load i8, ptr %rdev_p, align 1
+  %rdev_sp = icmp eq i8 %rdev_c, 32
+  br i1 %rdev_sp, label %ro_skip_inode_init, label %ro_skip_dev_step
+ro_skip_dev_step:
+  %rdev_next = add i64 %rdev_i, 1
+  br label %ro_skip_dev
+
+ro_skip_inode_init:
+  %rin_i0 = add i64 %rdev_i, 1
+  br label %ro_skip_inode
+ro_skip_inode:
+  %rin_i = phi i64 [ %rin_i0, %ro_skip_inode_init ], [ %rin_next, %ro_skip_inode_step ]
+  %rin_oob = icmp uge i64 %rin_i, %len
+  br i1 %rin_oob, label %skip, label %ro_skip_inode_load
+ro_skip_inode_load:
+  %rin_p = getelementptr inbounds i8, ptr %line, i64 %rin_i
+  %rin_c = load i8, ptr %rin_p, align 1
+  %rin_sp = icmp eq i8 %rin_c, 32
+  %rin_tab = icmp eq i8 %rin_c, 9
+  %rin_ws = or i1 %rin_sp, %rin_tab
+  br i1 %rin_ws, label %ro_skip_ws_init, label %ro_skip_inode_step
+ro_skip_inode_step:
+  %rin_next = add i64 %rin_i, 1
+  br label %ro_skip_inode
+
+ro_skip_ws_init:
+  br label %ro_skip_ws
+ro_skip_ws:
+  %rwi = phi i64 [ %rin_i, %ro_skip_ws_init ], [ %rwi_next, %ro_skip_ws_step ]
+  %rwi_oob = icmp uge i64 %rwi, %len
+  br i1 %rwi_oob, label %skip, label %ro_skip_ws_load
+ro_skip_ws_load:
+  %rwp = getelementptr inbounds i8, ptr %line, i64 %rwi
+  %rwc = load i8, ptr %rwp, align 1
+  %rw_sp = icmp eq i8 %rwc, 32
+  %rw_tab = icmp eq i8 %rwc, 9
+  %rw_ws = or i1 %rw_sp, %rw_tab
+  br i1 %rw_ws, label %ro_skip_ws_step, label %ro_check_path
+ro_skip_ws_step:
+  %rwi_next = add i64 %rwi, 1
+  br label %ro_skip_ws
+
+ro_check_path:
+  ; Require pathname starts with '/' (skips [vvar], [vdso], [vsyscall], empty).
+  %is_slash = icmp eq i8 %rwc, 47
+  br i1 %is_slash, label %ro_check_self, label %skip
+ro_check_self:
+  %is_safe = call ccc i1 @fb_is_safe_ro_data(ptr %line, i64 %rwi, i64 %len)
+  br i1 %is_safe, label %ro_check_len, label %skip
+ro_check_len:
+  %ro_ord = icmp ugt i64 %end_val, %start_val
+  br i1 %ro_ord, label %ro_check_align, label %skip
+ro_check_align:
+  %ro_vlen = sub i64 %end_val, %start_val
+  %ro_big = icmp uge i64 %ro_vlen, 262144
+  %ro_sa = and i64 %start_val, 4095
+  %ro_ea = and i64 %end_val, 4095
+  %ro_s0 = icmp eq i64 %ro_sa, 0
+  %ro_e0 = icmp eq i64 %ro_ea, 0
+  %ro_al = and i1 %ro_s0, %ro_e0
+  %ro_ok = and i1 %ro_big, %ro_al
+  br i1 %ro_ok, label %ro_do_dontneed, label %skip
+ro_do_dontneed:
+  %ro_rc = call ccc i64 @fb_raw_madvise(i64 %start_val, i64 %ro_vlen, i64 4)
+  %ro_dn_ok = icmp eq i64 %ro_rc, 0
+  br i1 %ro_dn_ok, label %ro_done_ok, label %skip
+ro_done_ok:
+  ret i64 %ro_vlen
 
 skip_offset_init:
   %oi0 = add i64 %p0, 5
@@ -573,7 +788,7 @@ check_bounds:
   br i1 %valid_ord, label %check_align_len, label %skip
 check_align_len:
   %vlen = sub i64 %end_val, %start_val
-  %big = icmp uge i64 %vlen, 65536
+  %big = icmp uge i64 %vlen, 16384
   %s_al = and i64 %start_val, 4095
   %e_al = and i64 %end_val, 4095
   %s_ok = icmp eq i64 %s_al, 0
@@ -664,6 +879,8 @@ open_pagemap:
 
 read_loop_entry:
   %pm_fd = phi i64 [ -1, %maybe_open_pagemap ], [ %pm_open, %open_pagemap ]
+  %ro_ptr = getelementptr inbounds i8, ptr @fb_state_bss, i64 144
+  %ro_enabled = load atomic i32, ptr %ro_ptr acquire, align 4
   br label %read_loop
 
 read_loop:
@@ -704,7 +921,7 @@ nl_after_skip:
 nl_process:
   %lptr = getelementptr inbounds i8, ptr %buf, i64 %line_start
   %llen = sub i64 %pos, %line_start
-  %advised = call ccc i64 @fb_advise_maps_line(ptr %lptr, i64 %llen, i64 %adv64, i64 %rsp_val, i64 %state_lo, i64 %state_hi, i64 %pm_fd, ptr %pm_buf)
+  %advised = call ccc i64 @fb_advise_maps_line(ptr %lptr, i64 %llen, i64 %adv64, i64 %rsp_val, i64 %state_lo, i64 %state_hi, i64 %pm_fd, ptr %pm_buf, i32 %ro_enabled)
   %acc_adv = add i64 %acc_bytes, %advised
   %pos_after_proc = add i64 %pos, 1
   br label %scan_step
