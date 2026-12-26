@@ -1,14 +1,53 @@
-// Fireblood memory/media tuning profile for Waterfox (Gecko 153).
-// Tuned for <1 GiB PSS with 20 muted tabs AND fast tab loading — zero UI changes, zero lost features.
-// Every preference name verified directly against Waterfox 153 libxul.so / browser/omni.ja.
+// Fireblood profile for Waterfox (Gecko 153): ultra-fast tab loads + <1 GiB idle/background PSS.
+// Zero UI changes, zero lost features. Every pref verified against Waterfox 153 libxul.so / omni.ja.
 
-// Consolidate isolated content across 2 processes (parallel loads, low Fission overhead).
-// Disable prelaunch spares and disable forkserver so every child execs fresh & keeps signal 62.
-user_pref("dom.ipc.processCount.webIsolated", 2);
-user_pref("dom.ipc.processPrelaunch.enabled", false);
+// 4x parallel isolated content processes + 1 prelaunched spare for instant new tabs.
+// Keep forkserver disabled so every child execs fresh, runs fb_init(), and keeps signal 62.
+user_pref("dom.ipc.processCount.webIsolated", 4);
+user_pref("dom.ipc.processPrelaunch.enabled", true);
+user_pref("dom.ipc.processPrelaunch.fission.number", 1);
 user_pref("dom.ipc.forkserver.enable", false);
 
-// Aggressive media cache & buffer bounds (massive win on multi-tab video).
+// Fast networking: HTTP/3 + 0-RTT, high parallelism, unpaced requests, warm DNS/TLS caches.
+user_pref("network.http.max-connections", 1800);
+user_pref("network.http.max-persistent-connections-per-server", 10);
+user_pref("network.http.max-urgent-start-excessive-connections-per-host", 5);
+user_pref("network.http.pacing.requests.enabled", false);
+user_pref("network.http.http3.enable", true);
+user_pref("network.http.http3.enable_0rtt", true);
+user_pref("network.dnsCacheEntries", 4096);
+user_pref("network.dnsCacheExpiration", 3600);
+user_pref("network.dns.disablePrefetch", false);
+user_pref("network.prefetch-next", true);
+user_pref("network.http.speculative-parallel-limit", 20);
+user_pref("network.buffer.cache.size", 262144);
+user_pref("network.buffer.cache.count", 128);
+user_pref("network.ssl_tokens_cache_capacity", 10240);
+
+// Instant first paint, WebRender shader precache, fast image decode (still discardable).
+user_pref("nglayout.initialpaint.delay", 0);
+user_pref("nglayout.initialpaint.delay_in_oopif", 0);
+user_pref("content.notify.interval", 100000);
+user_pref("gfx.webrender.precache-shaders", true);
+user_pref("image.mem.decode_bytes_at_a_time", 262144);
+user_pref("image.mem.surfacecache.max_size_kb", 32768);
+user_pref("image.mem.surfacecache.min_expiration_ms", 5000);
+user_pref("image.mem.discardable", true);
+user_pref("image.mem.animated.discardable", true);
+user_pref("gfx.canvas.accelerated.cache-size", 16);
+user_pref("gfx.content.skia-font-cache-size", 5);
+
+// Aggressive JS bytecode caching + NVMe disk cache + larger in-memory cache for snappy loads.
+user_pref("dom.script_loader.bytecode_cache.enabled", true);
+user_pref("dom.script_loader.bytecode_cache.strategy", -1);
+user_pref("browser.cache.disk.enable", true);
+user_pref("browser.cache.disk.smart_size.enabled", false);
+user_pref("browser.cache.disk.capacity", 1048576);
+user_pref("browser.cache.memory.capacity", 65536);
+user_pref("browser.sessionhistory.max_total_viewers", 0);
+user_pref("browser.sessionstore.max_tabs_undo", 5);
+
+// Low-RAM media cache & buffer bounds (massive win on multi-tab video).
 user_pref("media.memory_caches_combined_limit_pc_sysmem", 1);
 user_pref("media.memory_caches_combined_limit_kb", 16384);
 user_pref("media.memory_cache_max_size", 4096);
@@ -22,20 +61,7 @@ user_pref("media.suspend-background-video.delay-ms", 500);
 user_pref("media.video-queue.default-size", 3);
 user_pref("media.video-queue.hw-accel-size", 3);
 
-// Discardable, tightly bounded image & graphics surface caches (no image-decode throttle).
-user_pref("image.mem.surfacecache.max_size_kb", 24576);
-user_pref("image.mem.surfacecache.min_expiration_ms", 5000);
-user_pref("image.mem.discardable", true);
-user_pref("image.mem.animated.discardable", true);
-user_pref("gfx.canvas.accelerated.cache-size", 16);
-user_pref("gfx.content.skia-font-cache-size", 5);
-
-// Tighter in-memory HTTP cache, zero bfcache zombie tabs, fewer undo-tab snapshots.
-user_pref("browser.cache.memory.capacity", 16384);
-user_pref("browser.sessionhistory.max_total_viewers", 0);
-user_pref("browser.sessionstore.max_tabs_undo", 5);
-
-// Fast SpiderMonkey GC settings so loads never stutter, while still compacting idle heaps.
+// Fast SpiderMonkey GC settings so loads never stutter, while compacting idle heaps.
 user_pref("javascript.options.mem.gc_balanced_heap_limits", true);
 user_pref("javascript.options.mem.gc_compacting", true);
 user_pref("javascript.options.mem.gc_incremental_slice_ms", 5);
