@@ -316,13 +316,25 @@ def patch_runtime(repo_root: pathlib.Path, runtime_dir: pathlib.Path, work_base:
         ini = ini.replace("Profile=Waterfox", "Profile=Fireblood")
         app_ini.write_text(ini, encoding="utf-8")
 
-    # 2. Replace default window icons
+    # 2. Replace default window icons and Windows Start Menu tile PNGs
     icon_dir = runtime_dir / "browser" / "chrome" / "icons" / "default"
     if icon_dir.is_dir():
         for ico in icon_dir.glob("*.ico"):
             shutil.copyfile(logo_ico, ico)
         for sz in (16, 22, 24, 32, 48, 64, 128, 256):
             p = icon_dir / f"default{sz}.png"
+            if p.exists():
+                render_png(master_png, p, sz, sz)
+
+    ve_dir = runtime_dir / "browser" / "VisualElements"
+    if ve_dir.is_dir():
+        for fname, sz in (
+            ("VisualElements_150.png", 150),
+            ("VisualElements_70.png", 70),
+            ("PrivateBrowsing_150.png", 150),
+            ("PrivateBrowsing_70.png", 70),
+        ):
+            p = ve_dir / fname
             if p.exists():
                 render_png(master_png, p, sz, sz)
 
@@ -481,7 +493,15 @@ def patch_runtime(repo_root: pathlib.Path, runtime_dir: pathlib.Path, work_base:
     )
     (runtime_dir / "mozilla.cfg").write_text(MOZILLA_CFG, encoding="utf-8")
 
-    for dead in ("updater.exe", "updater.ini", "update-settings.ini", "maintenanceservice_installer.exe", "default-browser-agent.exe"):
+    for dead in (
+        "updater.exe",
+        "updater.ini",
+        "update-settings.ini",
+        "maintenanceservice_installer.exe",
+        "default-browser-agent.exe",
+        "waterfox.exe.sig",
+        "waterfox.VisualElementsManifest.xml",
+    ):
         p = runtime_dir / dead
         if p.exists():
             p.unlink()
