@@ -1,6 +1,747 @@
-namespace waterblood_torture
+namespace fireblood_torture
 
-// Stub for Track 3 (Stage 2 multithreaded + fork torture test)
+@derive(Copy)
+priv struct Config {
+    threads: u64
+    ops_per_thread: u64
+    forks: u64
+    rss_mb: u64
+    skip_rss: bool
+}
+
+@derive(Copy)
+priv struct WorkerStats {
+    allocs: u64
+    callocs: u64
+    reallocs: u64
+    frees: u64
+    memaligns: u64
+    aligned_allocs: u64
+    failures: u64
+}
+
+priv fn zero_stats() -> WorkerStats {
+    WorkerStats {
+        allocs: 0,
+        callocs: 0,
+        reallocs: 0,
+        frees: 0,
+        memaligns: 0,
+        aligned_allocs: 0,
+        failures: 0,
+    }
+}
+
+priv fn add_stats(a: WorkerStats, b: WorkerStats) -> WorkerStats {
+    WorkerStats {
+        allocs: a.allocs + b.allocs,
+        callocs: a.callocs + b.callocs,
+        reallocs: a.reallocs + b.reallocs,
+        frees: a.frees + b.frees,
+        memaligns: a.memaligns + b.memaligns,
+        aligned_allocs: a.aligned_allocs + b.aligned_allocs,
+        failures: a.failures + b.failures,
+    }
+}
+
+priv fn parse_args() -> Config needs { std.sys.Env } fails { std.Malformed } {
+    let cfg = Config {
+        threads: 16,
+        ops_per_thread: 4000,
+        forks: 32,
+        rss_mb: 100,
+        skip_rss: false,
+    }
+    let args = std.os.args()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--quick" {
+            cfg.ops_per_thread = 500
+            cfg.forks = 8
+            cfg.rss_mb = 64
+        } else if a == "--skip-rss" {
+            cfg.skip_rss = true
+        } else if a == "--threads" {
+            i += 1
+            if i >= args.len() { fail std.Malformed { at: i } }
+            cfg.threads = std.num.parse_u64(args[i]) catch {
+                std.Malformed { .. } => fail std.Malformed { at: i },
+                std.Overflow { .. } => fail std.Malformed { at: i },
+            }
+        } else if a == "--ops" {
+            i += 1
+            if i >= args.len() { fail std.Malformed { at: i } }
+            cfg.ops_per_thread = std.num.parse_u64(args[i]) catch {
+                std.Malformed { .. } => fail std.Malformed { at: i },
+                std.Overflow { .. } => fail std.Malformed { at: i },
+            }
+        } else if a == "--forks" {
+            i += 1
+            if i >= args.len() { fail std.Malformed { at: i } }
+            cfg.forks = std.num.parse_u64(args[i]) catch {
+                std.Malformed { .. } => fail std.Malformed { at: i },
+                std.Overflow { .. } => fail std.Malformed { at: i },
+            }
+        } else if a == "--rss-mb" {
+            i += 1
+            if i >= args.len() { fail std.Malformed { at: i } }
+            cfg.rss_mb = std.num.parse_u64(args[i]) catch {
+                std.Malformed { .. } => fail std.Malformed { at: i },
+                std.Overflow { .. } => fail std.Malformed { at: i },
+            }
+        } else {
+            fail std.Malformed { at: i }
+        }
+        i += 1
+    }
+    if cfg.threads == 0 {
+        fail std.Malformed { at: 0 }
+    }
+    cfg
+}
+
+/// Choose a realistic tiered allocation size in `[16, 8 MiB]`.
+/// Slots 0..2 are allowed to reach 8 MiB so 16 threads stay well under ~300 MiB peak RSS.
+priv fn pick_size(r: u64, slot: u64) -> u64 {
+    let bucket: u64 = r % 100
+    let mag: u64 = r >> 8
+    if bucket < 55 {
+        // Small: 16 B .. 1024 B
+        16 + (mag % 1009)
+    } else if bucket < 82 {
+        // Medium: 1025 B .. 64 KiB
+        1025 + (mag % 64_512)
+    } else if bucket < 95 {
+        // Large: 64 KiB .. 1 MiB
+        65_537 + (mag % 983_040)
+    } else if slot < 2 {
+        // Huge: 1 MiB .. 8 MiB
+        1_048_577 + (mag % 7_340_032)
+    } else {
+        // Keep non-huge slots bounded to 256 KiB
+        65_537 + (mag % 196_608)
+    }
+}
+
+priv fn pick_align(r: u64) -> u64 {
+    let idx: u64 = r % 10
+    match idx {
+        0 => 8,
+        1 => 16,
+        2 => 32,
+        3 => 64,
+        4 => 128,
+        5 => 256,
+        6 => 512,
+        7 => 1024,
+        8 => 2048,
+        _ => 4096,
+    }
+}
+
+priv fn round_up(n: u64, align: u64) -> u64 {
+    let rem: u64 = n % align
+    if rem == 0 { n } else { n + (align - rem) }
+}
+
+/// Stage 2a: deterministic contract checks for calloc, alignment, usable_size, realloc.
+priv fn run_api_checks() -> bool needs { Libc, std.Unsafe, std.sys.Stdio } {
+        // free(NULL) and malloc_usable_size(NULL)
+        Libc.free(0)
+        if Libc.malloc_usable_size(0) != 0 {
+            std.sys.Stdio.eprintln("FAIL: malloc_usable_size(NULL) != 0")
+            return false
+        }
+
+        // calloc overflow must return NULL
+        if Libc.calloc(std.u64.MAX, 2) != 0 {
+            std.sys.Stdio.eprintln("FAIL: calloc overflow returned non-NULL")
+            return false
+        }
+
+        // calloc zero-initialization checks across size classes
+        let csizes: Vec<u64> = [16, 127, 4096, 65_536, 262_144, 2_097_152]
+        for sz in csizes {
+            let p = Libc.calloc(1, sz)
+            if p == 0 {
+                std.sys.Stdio.eprintln("FAIL: calloc($sz) returned NULL")
+                return false
+            }
+            if !verify_zeroed(p, sz) {
+                Libc.free(p)
+                std.sys.Stdio.eprintln("FAIL: calloc($sz) not zeroed")
+                return false
+            }
+            let u = Libc.malloc_usable_size(p)
+            if u < sz {
+                Libc.free(p)
+                std.sys.Stdio.eprintln("FAIL: malloc_usable_size($sz) = $u < requested")
+                return false
+            }
+            Libc.free(p)
+        }
+
+        // posix_memalign across alignments 8..4096
+        let aligns: Vec<u64> = [8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
+        let test_sizes: Vec<u64> = [1, 16, 4096, 65_537, 1_048_576]
+        let out_slot: Vec<u64> = [0]
+        for al in aligns {
+            for sz in test_sizes {
+                out_slot[0] = 0
+                let rc = Libc.posix_memalign(mut out_slot, al, sz)
+                if rc != 0 {
+                    std.sys.Stdio.eprintln("FAIL: posix_memalign(align=$al, size=$sz) rc=$rc")
+                    return false
+                }
+                let p = out_slot[0]
+                if p == 0 || (p % al) != 0 {
+                    if p != 0 { Libc.free(p) }
+                    std.sys.Stdio.eprintln("FAIL: posix_memalign(align=$al, size=$sz) misaligned ptr=$p")
+                    return false
+                }
+                if Libc.malloc_usable_size(p) < sz {
+                    Libc.free(p)
+                    std.sys.Stdio.eprintln("FAIL: posix_memalign usable_size < $sz")
+                    return false
+                }
+                fill_pattern(p, sz, al ^ sz)
+                if !verify_pattern(p, sz, al ^ sz) {
+                    Libc.free(p)
+                    std.sys.Stdio.eprintln("FAIL: posix_memalign pattern mismatch align=$al size=$sz")
+                    return false
+                }
+                Libc.free(p)
+            }
+        }
+
+        // aligned_alloc across alignments 16..4096
+        let aa_aligns: Vec<u64> = [16, 64, 256, 4096]
+        for al in aa_aligns {
+            let sz = round_up(12_345, al)
+            let p = Libc.aligned_alloc(al, sz)
+            if p == 0 || (p % al) != 0 {
+                if p != 0 { Libc.free(p) }
+                std.sys.Stdio.eprintln("FAIL: aligned_alloc(align=$al, size=$sz) misaligned")
+                return false
+            }
+            fill_pattern(p, sz, 0xA116_0000 ^ al)
+            if !verify_pattern(p, sz, 0xA116_0000 ^ al) {
+                Libc.free(p)
+                std.sys.Stdio.eprintln("FAIL: aligned_alloc pattern mismatch align=$al")
+                return false
+            }
+            Libc.free(p)
+        }
+
+        // realloc(NULL, sz) and small->medium->large->huge->small transitions
+        let steps: Vec<u64> = [24, 512, 16_384, 65_537, 262_144, 2_097_200, 131_072, 4096, 32]
+        let ptr: u64 = 0
+        let cur_sz: u64 = 0
+        let cur_seed: u64 = 0x51A6_1234_5678_9ABC
+        for next_sz in steps {
+            let next_ptr = Libc.realloc(ptr, next_sz)
+            if next_ptr == 0 {
+                if ptr != 0 { Libc.free(ptr) }
+                std.sys.Stdio.eprintln("FAIL: realloc($cur_sz -> $next_sz) returned NULL")
+                return false
+            }
+            let keep: u64 = if cur_sz < next_sz { cur_sz } else { next_sz }
+            if keep > 0 && !verify_all_bytes(next_ptr, keep, cur_seed) {
+                Libc.free(next_ptr)
+                std.sys.Stdio.eprintln("FAIL: realloc($cur_sz -> $next_sz) corrupted prefix")
+                return false
+            }
+            if Libc.malloc_usable_size(next_ptr) < next_sz {
+                Libc.free(next_ptr)
+                std.sys.Stdio.eprintln("FAIL: realloc usable_size < $next_sz")
+                return false
+            }
+            cur_seed = xorshift64(cur_seed)
+            fill_all_bytes(next_ptr, next_sz, cur_seed)
+            ptr = next_ptr
+            cur_sz = next_sz
+        }
+        Libc.free(ptr)
+        true
+}
+
+/// One worker thread's randomized alloc/calloc/realloc/free/align loop (16 B .. 8 MiB).
+/// Uses only `shareable extern service Libc` + `memcpy`/`memcmp` against immutable `ref_buf`
+/// so Blood's `PoolTasks` allows parallel execution with zero `std.Unsafe` capture.
+@overflow(wrap)
+priv fn run_worker(
+    tid: u64,
+    ops: u64,
+    ref_buf: u64,
+    ref_slack: u64,
+    zero_buf: u64,
+    zero_len: u64,
+) -> WorkerStats needs { Libc } {
+        let slots: u64 = 24
+        let ptrs: Vec<u64> = Vec.filled<u64>(slots, 0)
+        let sizes: Vec<u64> = Vec.filled<u64>(slots, 0)
+        let seeds: Vec<u64> = Vec.filled<u64>(slots, 0)
+        let aligns: Vec<u64> = Vec.filled<u64>(slots, 1)
+        let out_slot: Vec<u64> = [0]
+
+        let rng: u64 = (tid + 1) * 0xD1B5_4A32_D192_ED03
+        let st = zero_stats()
+
+        let step: u64 = 0
+        while step < ops {
+            rng = xorshift64(rng)
+            let slot: u64 = rng % slots
+            let action: u64 = (rng >> 12) % 100
+            let cur_p = ptrs[slot]
+
+            if cur_p == 0 {
+                rng = xorshift64(rng)
+                let sz = pick_size(rng, slot)
+                let seed = rng ^ ((tid + 1) << 48) ^ (step << 16) ^ slot
+                if action < 45 {
+                    let p = Libc.malloc(sz)
+                    if p == 0 || (p % 8) != 0 || Libc.malloc_usable_size(p) < sz {
+                        if p != 0 { Libc.free(p) }
+                        st.failures += 1
+                    } else {
+                        fill_from_ref(p, sz, ref_buf, ref_slack, seed)
+                        ptrs[slot] = p
+                        sizes[slot] = sz
+                        seeds[slot] = seed
+                        aligns[slot] = 8
+                        st.allocs += 1
+                    }
+                } else if action < 68 {
+                    let p = Libc.calloc(1, sz)
+                    if p == 0 || (p % 8) != 0 || Libc.malloc_usable_size(p) < sz {
+                        if p != 0 { Libc.free(p) }
+                        st.failures += 1
+                    } else if sz <= 262_144 && !verify_zeroed_ref(p, sz, zero_buf, zero_len) {
+                        Libc.free(p)
+                        st.failures += 1
+                    } else {
+                        fill_from_ref(p, sz, ref_buf, ref_slack, seed)
+                        ptrs[slot] = p
+                        sizes[slot] = sz
+                        seeds[slot] = seed
+                        aligns[slot] = 8
+                        st.callocs += 1
+                    }
+                } else if action < 85 {
+                    rng = xorshift64(rng)
+                    let al = pick_align(rng)
+                    out_slot[0] = 0
+                    let rc = Libc.posix_memalign(mut out_slot, al, sz)
+                    let p = out_slot[0]
+                    if rc != 0 || p == 0 || (p % al) != 0 || Libc.malloc_usable_size(p) < sz {
+                        if p != 0 { Libc.free(p) }
+                        st.failures += 1
+                    } else {
+                        fill_from_ref(p, sz, ref_buf, ref_slack, seed)
+                        ptrs[slot] = p
+                        sizes[slot] = sz
+                        seeds[slot] = seed
+                        aligns[slot] = al
+                        st.memaligns += 1
+                    }
+                } else {
+                    rng = xorshift64(rng)
+                    let al = pick_align(rng)
+                    let eff_al: u64 = if al < 16 { 16 } else { al }
+                    let asz = round_up(sz, eff_al)
+                    let p = Libc.aligned_alloc(eff_al, asz)
+                    if p == 0 || (p % eff_al) != 0 || Libc.malloc_usable_size(p) < asz {
+                        if p != 0 { Libc.free(p) }
+                        st.failures += 1
+                    } else {
+                        fill_from_ref(p, asz, ref_buf, ref_slack, seed)
+                        ptrs[slot] = p
+                        sizes[slot] = asz
+                        seeds[slot] = seed
+                        aligns[slot] = eff_al
+                        st.aligned_allocs += 1
+                    }
+                }
+            } else {
+                let cur_sz = sizes[slot]
+                let cur_seed = seeds[slot]
+                let cur_al = aligns[slot]
+                if (cur_p % cur_al) != 0 || !verify_from_ref(cur_p, cur_sz, ref_buf, ref_slack, cur_seed) {
+                    st.failures += 1
+                }
+                if action < 45 {
+                    rng = xorshift64(rng)
+                    let next_sz = pick_size(rng, slot)
+                    let new_p = Libc.realloc(cur_p, next_sz)
+                    if new_p == 0 || (new_p % 8) != 0 || Libc.malloc_usable_size(new_p) < next_sz {
+                        if new_p != 0 {
+                            Libc.free(new_p)
+                        } else {
+                            Libc.free(cur_p)
+                        }
+                        ptrs[slot] = 0
+                        sizes[slot] = 0
+                        st.failures += 1
+                    } else {
+                        let keep: u64 = if cur_sz < next_sz { cur_sz } else { next_sz }
+                        if !verify_from_ref(new_p, keep, ref_buf, ref_slack, cur_seed) {
+                            st.failures += 1
+                        }
+                        let new_seed = rng ^ ((tid + 1) << 48) ^ (step << 16) ^ slot
+                        fill_from_ref(new_p, next_sz, ref_buf, ref_slack, new_seed)
+                        ptrs[slot] = new_p
+                        sizes[slot] = next_sz
+                        seeds[slot] = new_seed
+                        aligns[slot] = 8
+                        st.reallocs += 1
+                    }
+                } else {
+                    Libc.free(cur_p)
+                    ptrs[slot] = 0
+                    sizes[slot] = 0
+                    seeds[slot] = 0
+                    aligns[slot] = 1
+                    st.frees += 1
+                }
+            }
+            step += 1
+        }
+
+        // Verify and free every remaining slot.
+        let s: u64 = 0
+        while s < slots {
+            let p = ptrs[s]
+            if p != 0 {
+                if (p % aligns[s]) != 0 || !verify_from_ref(p, sizes[s], ref_buf, ref_slack, seeds[s]) {
+                    st.failures += 1
+                }
+                Libc.free(p)
+                st.frees += 1
+            }
+            s += 1
+        }
+        st
+}
+
+/// Child-side fork verifier: ZERO Blood heap allocations allowed; exits via `_exit`.
+@overflow(wrap)
+priv fn run_fork_child(
+    iter: u64,
+    buf0: u64,
+    sz0: u64,
+    seed0: u64,
+    buf1: u64,
+    sz1: u64,
+    seed1: u64,
+    buf2: u64,
+    sz2: u64,
+    seed2: u64,
+    ref_buf: u64,
+    ref_slack: u64,
+) -> i32 needs { Libc } {
+        if !verify_from_ref(buf0, sz0, ref_buf, ref_slack, seed0) { return 10 }
+        if !verify_from_ref(buf1, sz1, ref_buf, ref_slack, seed1) { return 11 }
+        if !verify_from_ref(buf2, sz2, ref_buf, ref_slack, seed2) { return 12 }
+
+        let rng: u64 = (iter + 1) * 0x9E37_79B9_7F4A_7C15
+        let k: u64 = 0
+        while k < 32 {
+            rng = xorshift64(rng)
+            let sz: u64 = 16 + (rng % 262_144)
+            let p = Libc.malloc(sz)
+            if p == 0 { return 20 }
+            let seed = rng ^ (k << 20)
+            fill_from_ref(p, sz, ref_buf, ref_slack, seed)
+            if !verify_from_ref(p, sz, ref_buf, ref_slack, seed) {
+                Libc.free(p)
+                return 21
+            }
+            let sz2_local: u64 = 32 + ((rng >> 8) % 524_288)
+            let p2 = Libc.realloc(p, sz2_local)
+            if p2 == 0 {
+                Libc.free(p)
+                return 22
+            }
+            let keep: u64 = if sz < sz2_local { sz } else { sz2_local }
+            if !verify_from_ref(p2, keep, ref_buf, ref_slack, seed) {
+                Libc.free(p2)
+                return 23
+            }
+            fill_from_ref(p2, sz2_local, ref_buf, ref_slack, seed ^ 0x55AA)
+            if !verify_from_ref(p2, sz2_local, ref_buf, ref_slack, seed ^ 0x55AA) {
+                Libc.free(p2)
+                return 24
+            }
+            Libc.free(p2)
+            k += 1
+        }
+        0
+}
+
+/// Concurrent allocator churn worker used during the fork stress test.
+@overflow(wrap)
+priv fn run_fork_churn(
+    wid: u64,
+    stop: std.sync.Atomic<bool>,
+    ref_buf: u64,
+    ref_slack: u64,
+) -> u64 needs { Libc } {
+        let rng: u64 = (wid + 17) * 0xBF58_476D_1CE4_E5B9
+        while !stop.load(std.sync.Ordering.Relaxed) {
+            rng = xorshift64(rng)
+            let sz: u64 = 16 + (rng % 131_072)
+            let p = Libc.malloc(sz)
+            if p == 0 {
+                return 1
+            }
+            let seed = rng ^ wid
+            fill_from_ref(p, sz, ref_buf, ref_slack, seed)
+            if !verify_from_ref(p, sz, ref_buf, ref_slack, seed) {
+                Libc.free(p)
+                return 2
+            }
+            let sz2: u64 = 32 + ((rng >> 10) % 262_144)
+            let p2 = Libc.realloc(p, sz2)
+            if p2 == 0 {
+                Libc.free(p)
+                return 3
+            }
+            let keep: u64 = if sz < sz2 { sz } else { sz2 }
+            if !verify_from_ref(p2, keep, ref_buf, ref_slack, seed) {
+                Libc.free(p2)
+                return 4
+            }
+            Libc.free(p2)
+        }
+        0
+}
+
+/// Stage 2c: fork() repeatedly while background workers churn the allocator.
+priv fn run_fork_stress(
+    forks: u64,
+    ref_buf: u64,
+    ref_slack: u64,
+) -> bool needs { Libc, std.tasks.Tasks, std.sys.Stdio } {
+        let sz0: u64 = 64
+        let sz1: u64 = 32_768
+        let sz2: u64 = 1_048_576
+        let seed0: u64 = 0x1111_2222_3333_4444
+        let seed1: u64 = 0x5555_6666_7777_8888
+        let seed2: u64 = 0x9999_AAAA_BBBB_CCCC
+
+        let buf0 = Libc.malloc(sz0)
+        let buf1 = Libc.malloc(sz1)
+        let buf2 = Libc.malloc(sz2)
+        if buf0 == 0 || buf1 == 0 || buf2 == 0 {
+            if buf0 != 0 { Libc.free(buf0) }
+            if buf1 != 0 { Libc.free(buf1) }
+            if buf2 != 0 { Libc.free(buf2) }
+            std.sys.Stdio.eprintln("FAIL: fork stress pre-alloc failed")
+            return false
+        }
+        fill_from_ref(buf0, sz0, ref_buf, ref_slack, seed0)
+        fill_from_ref(buf1, sz1, ref_buf, ref_slack, seed1)
+        fill_from_ref(buf2, sz2, ref_buf, ref_slack, seed2)
+
+        let stop = std.sync.Atomic.new<bool>(false)
+        let child_status: Vec<i32> = [0]
+        let fork_failures: u64 = 0
+
+        scope {
+            let t0 = fork { run_fork_churn(0, stop, ref_buf, ref_slack) }
+            let t1 = fork { run_fork_churn(1, stop, ref_buf, ref_slack) }
+            let t2 = fork { run_fork_churn(2, stop, ref_buf, ref_slack) }
+            let t3 = fork { run_fork_churn(3, stop, ref_buf, ref_slack) }
+
+            let i: u64 = 0
+            while i < forks {
+                let pid = Libc.fork()
+                if pid < 0 {
+                    std.sys.Stdio.eprintln("FAIL: fork() returned $pid at iter $i")
+                    fork_failures += 1
+                    break
+                } else if pid == 0 {
+                    let rc = run_fork_child(i, buf0, sz0, seed0, buf1, sz1, seed1, buf2, sz2, seed2, ref_buf, ref_slack)
+                    Libc.c_exit(rc)
+                } else {
+                    child_status[0] = 0
+                    let w = Libc.waitpid(pid, mut child_status, 0)
+                    let st = child_status[0]
+                    let sig = st & 0x7F
+                    let exit_code = (st >> 8) & 0xFF
+                    if w != pid || sig != 0 || exit_code != 0 {
+                        std.sys.Stdio.eprintln("FAIL: fork child pid=$pid wait=$w sig=$sig exit=$exit_code at iter $i")
+                        fork_failures += 1
+                        break
+                    }
+                }
+                i += 1
+            }
+
+            stop.store(true, std.sync.Ordering.Relaxed)
+            fork_failures += std.tasks.Task.join_ok(move t0)
+            fork_failures += std.tasks.Task.join_ok(move t1)
+            fork_failures += std.tasks.Task.join_ok(move t2)
+            fork_failures += std.tasks.Task.join_ok(move t3)
+        }
+
+        let parent_ok = verify_from_ref(buf0, sz0, ref_buf, ref_slack, seed0)
+            && verify_from_ref(buf1, sz1, ref_buf, ref_slack, seed1)
+            && verify_from_ref(buf2, sz2, ref_buf, ref_slack, seed2)
+        Libc.free(buf0)
+        Libc.free(buf1)
+        Libc.free(buf2)
+
+        if !parent_ok {
+            std.sys.Stdio.eprintln("FAIL: fork stress parent buffer corrupted")
+            return false
+        }
+        fork_failures == 0
+}
+
+/// Stage 2d: allocate `rss_mb` MiB in 4 MiB chunks, fault every page, free, verify RSS drop.
+priv fn run_rss_check(rss_mb: u64) -> bool needs { Libc, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+        let before_kb = read_self_rss_kb() catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("FAIL: cannot read /proc/self/smaps_rollup (before)")
+                return false
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("FAIL: cannot parse Rss from /proc/self/smaps_rollup (before)")
+                return false
+            },
+        }
+
+        let chunk_sz: u64 = 4 * 1024 * 1024
+        let count: u64 = if rss_mb < 4 { 1 } else { rss_mb / 4 }
+        let chunks: Vec<u64> = Vec.with_capacity<u64>(count)
+        let i: u64 = 0
+        while i < count {
+            let p = Libc.malloc(chunk_sz)
+            if p == 0 {
+                for old in chunks { Libc.free(old) }
+                std.sys.Stdio.eprintln("FAIL: RSS check malloc failed at chunk $i")
+                return false
+            }
+            touch_pages(p, chunk_sz, (i + 1).to_u8())
+            chunks.push(p)
+            i += 1
+        }
+
+        let peak_kb = read_self_rss_kb() catch {
+            std.sys.IoError { .. } => {
+                for old in chunks { Libc.free(old) }
+                std.sys.Stdio.eprintln("FAIL: cannot read /proc/self/smaps_rollup (peak)")
+                return false
+            },
+            std.Malformed { .. } => {
+                for old in chunks { Libc.free(old) }
+                std.sys.Stdio.eprintln("FAIL: cannot parse Rss from /proc/self/smaps_rollup (peak)")
+                return false
+            },
+        }
+
+        for p in chunks {
+            Libc.free(p)
+        }
+
+        let after_kb = read_self_rss_kb() catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("FAIL: cannot read /proc/self/smaps_rollup (after)")
+                return false
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("FAIL: cannot parse Rss from /proc/self/smaps_rollup (after)")
+                return false
+            },
+        }
+
+        let allocated_kb: u64 = count * 4 * 1024
+        let grown_kb: u64 = if peak_kb > before_kb { peak_kb - before_kb } else { 0 }
+        let dropped_kb: u64 = if peak_kb > after_kb { peak_kb - after_kb } else { 0 }
+        let min_grow_kb: u64 = (allocated_kb * 70) / 100
+        let min_drop_kb: u64 = (allocated_kb * 60) / 100
+
+        let msg = "rss_check: target=${allocated_kb}KiB before=${before_kb}KiB peak=${peak_kb}KiB after=${after_kb}KiB grown=${grown_kb}KiB dropped=${dropped_kb}KiB\n"
+        let _ = try std.sys.Stdio.write_out(msg)
+
+        if grown_kb < min_grow_kb {
+            std.sys.Stdio.eprintln("FAIL: RSS did not grow as expected (grown=${grown_kb}KiB < ${min_grow_kb}KiB)")
+            return false
+        }
+        if dropped_kb < min_drop_kb {
+            std.sys.Stdio.eprintln("FAIL: RSS did not drop after free (dropped=${dropped_kb}KiB < ${min_drop_kb}KiB)")
+            return false
+        }
+        true
+}
+
 pub fn main() -> u8 {
-    0
+    provide { std.sys.Host, std.tasks.PoolTasks, Libc, std.Unsafe } {
+        let cfg = parse_args() catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("usage: fireblood_torture [--quick] [--skip-rss] [--threads N] [--ops N] [--forks N] [--rss-mb N]")
+                return 2
+            },
+        }
+
+        let hdr = "fireblood_torture: threads=${cfg.threads} ops=${cfg.ops_per_thread} forks=${cfg.forks} rss_mb=${cfg.rss_mb}\n"
+        let _ = try std.sys.Stdio.write_out(hdr)
+
+        if !run_api_checks() {
+            std.sys.Stdio.eprintln("FAIL: api_checks")
+            return 1
+        }
+        let _ = try std.sys.Stdio.write_out("ok: api_checks\n")
+
+        let ref_slack: u64 = 65_536
+        let ref_len: u64 = 8_388_608 + 4096 + ref_slack
+        let ref_buf = Libc.malloc(ref_len)
+        let zero_len: u64 = 65_536
+        let zero_buf = Libc.calloc(1, zero_len)
+        if ref_buf == 0 || zero_buf == 0 {
+            if ref_buf != 0 { Libc.free(ref_buf) }
+            if zero_buf != 0 { Libc.free(zero_buf) }
+            std.sys.Stdio.eprintln("FAIL: reference buffer allocation failed")
+            return 1
+        }
+        fill_all_bytes(ref_buf, ref_len, 0xF1AE_B100_D000_0001)
+
+        let ops = cfg.ops_per_thread
+        let results = std.tasks.run_workers(cfg.threads, { tid => run_worker(tid, ops, ref_buf, ref_slack, zero_buf, zero_len) })
+        let total = zero_stats()
+        for r in results {
+            total = add_stats(total, r)
+        }
+        let mt_msg = "mt_torture: allocs=${total.allocs} callocs=${total.callocs} reallocs=${total.reallocs} memaligns=${total.memaligns} aligned_allocs=${total.aligned_allocs} frees=${total.frees} failures=${total.failures}\n"
+        let _ = try std.sys.Stdio.write_out(mt_msg)
+        if total.failures != 0 {
+            Libc.free(ref_buf)
+            Libc.free(zero_buf)
+            std.sys.Stdio.eprintln("FAIL: mt_torture failures=${total.failures}")
+            return 1
+        }
+        let _ = try std.sys.Stdio.write_out("ok: mt_torture\n")
+
+        let fork_ok = run_fork_stress(cfg.forks, ref_buf, ref_slack)
+        Libc.free(ref_buf)
+        Libc.free(zero_buf)
+        if !fork_ok {
+            std.sys.Stdio.eprintln("FAIL: fork_stress")
+            return 1
+        }
+        let _ = try std.sys.Stdio.write_out("ok: fork_stress\n")
+
+        if !cfg.skip_rss {
+            if !run_rss_check(cfg.rss_mb) {
+                std.sys.Stdio.eprintln("FAIL: rss_check")
+                return 1
+            }
+            let _ = try std.sys.Stdio.write_out("ok: rss_check\n")
+        }
+
+        let _ = try std.sys.Stdio.write_out("PASS: all torture stages clean\n")
+        0
+    }
 }
