@@ -1,20 +1,27 @@
 // Fireblood profile (Gecko 153): ultra-fast tab loads + <1 GiB idle/background PSS.
 // Zero lost features. Every pref verified against Gecko 153 libxul.so / omni.ja.
 
-// 4x parallel isolated content processes + 1 prelaunched spare for instant new tabs.
-// Keep forkserver disabled so every child execs fresh, runs fb_init(), and keeps signal 62.
+// 4x parallel isolated content processes + 3 prelaunched warm spares for 0ms new-tab spawns.
+// Keep forkserver disabled so every child runs fb_init() and preserves signal 62 (smart-pageout).
 user_pref("dom.ipc.processCount.webIsolated", 4);
 user_pref("dom.ipc.processPrelaunch.enabled", true);
-user_pref("dom.ipc.processPrelaunch.fission.number", 1);
+user_pref("dom.ipc.processPrelaunch.fission.number", 3);
 user_pref("dom.ipc.forkserver.enable", false);
+user_pref("browser.tabs.remote.warmup.enabled", true);
+user_pref("browser.tabs.remote.warmup.maxTabs", 5);
+user_pref("browser.tabs.remote.warmup.unloadDelayMs", 4000);
 
-// Fast networking: HTTP/3 + 0-RTT, high parallelism, unpaced requests, warm DNS/TLS caches.
+// Fast networking: HTTP/3 + 0-RTT + TLS 1.3 0-RTT + Early Hints + RCWN + unpaced requests.
 user_pref("network.http.max-connections", 1800);
 user_pref("network.http.max-persistent-connections-per-server", 10);
 user_pref("network.http.max-urgent-start-excessive-connections-per-host", 5);
 user_pref("network.http.pacing.requests.enabled", false);
 user_pref("network.http.http3.enable", true);
 user_pref("network.http.http3.enable_0rtt", true);
+user_pref("security.tls.enable_0rtt_data", true);
+user_pref("network.http.rcwn.enabled", true);
+user_pref("network.early-hints.enabled", true);
+user_pref("network.early-hints.preconnect.enabled", true);
 user_pref("network.dnsCacheEntries", 4096);
 user_pref("network.dnsCacheExpiration", 3600);
 // Omitted: network.dns.disablePrefetch=false triggers a startup SIGSEGV in Gecko 153.
@@ -27,7 +34,7 @@ user_pref("network.ssl_tokens_cache_capacity", 10240);
 // Instant first paint, WebRender shader precache, fast image decode (still discardable).
 user_pref("nglayout.initialpaint.delay", 0);
 user_pref("nglayout.initialpaint.delay_in_oopif", 0);
-user_pref("content.notify.interval", 100000);
+user_pref("content.notify.interval", 50000);
 user_pref("gfx.webrender.precache-shaders", true);
 user_pref("image.mem.decode_bytes_at_a_time", 262144);
 user_pref("image.mem.surfacecache.max_size_kb", 32768);
@@ -37,13 +44,15 @@ user_pref("image.mem.animated.discardable", true);
 user_pref("gfx.canvas.accelerated.cache-size", 32);
 user_pref("gfx.content.skia-font-cache-size", 32);
 
-// Aggressive JS bytecode caching + NVMe disk cache + larger in-memory cache for snappy loads.
+// Aggressive JS bytecode caching + NVMe disk cache + in-RAM metadata index + bounded RAM cache.
 user_pref("dom.script_loader.bytecode_cache.enabled", true);
 user_pref("dom.script_loader.bytecode_cache.strategy", -1);
 user_pref("browser.cache.disk.enable", true);
 user_pref("browser.cache.disk.smart_size.enabled", false);
 user_pref("browser.cache.disk.capacity", 1048576);
-user_pref("browser.cache.memory.capacity", 65536);
+user_pref("browser.cache.disk.metadata_memory_limit", 2048);
+user_pref("browser.cache.memory.capacity", 32768);
+user_pref("browser.cache.memory.max_entry_size", 4096);
 user_pref("browser.sessionhistory.max_total_viewers", 0);
 user_pref("browser.sessionstore.max_tabs_undo", 5);
 
