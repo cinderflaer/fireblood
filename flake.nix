@@ -1,5 +1,5 @@
 {
-  description = "Waterblood — Pure Blood v0.0.24 low-RAM toolkit for Waterfox (Linux x86_64)";
+  description = "Fireblood — Pure Blood v0.0.24 low-RAM toolkit for Waterfox (Linux x86_64)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
