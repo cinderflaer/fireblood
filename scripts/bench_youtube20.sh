@@ -20,16 +20,18 @@ CHROME_DIR="${CHROME_DIR:-$REPO_ROOT/profiles/chrome}"
 
 CONFIGS="stock,preload,fireblood"
 SAMPLE_TIMES="20,45,75"
-TARGET_MB=750
+TARGET_MB=500
 GRACE_SECS=15
 BUSY_TICKS=0
-COOLDOWN_SECS=8
-MOZ_DIRTY_MODIFIER="${FIREBLOOD_MOZ_DIRTY_MODIFIER:--5}"
+COOLDOWN_SECS=6
+ARM_WAIT_SECS=2
+MOZ_DIRTY_MODIFIER="${FIREBLOOD_MOZ_DIRTY_MODIFIER:--6}"
 PRELOAD_MOZ_DIRTY_MODIFIER="${PRELOAD_MOZ_DIRTY_MODIFIER:-$MOZ_DIRTY_MODIFIER}"
 SIGUSR2_ADVISE="${FIREBLOOD_SIGUSR2_ADVISE:-smart-pageout}"
 HEADLESS=0
 WATCH_MODE=0
 ONE_TAB=0
+TAB_COUNT=20
 NO_THEME=0
 CHECK_URLS=0
 DRY_RUN=0
@@ -42,12 +44,14 @@ Usage: scripts/bench_youtube20.sh [options]
 Options:
   --configs LIST        Comma-separated subset of: stock,preload,fireblood (default: all three)
   --sample-times LIST   Comma-separated seconds after launch (default: 20,45,75)
-  --target-mb N         fireblood-d closed-loop PSS target in MiB (default: 750)
+  --target-mb N         fireblood-d closed-loop PSS target in MiB (default: 500)
   --grace-secs N        fireblood-d boot grace period in seconds (default: 15)
   --busy-ticks N        fireblood-d optional busy-tick cap (default: 0 = disabled)
-  --cooldown-secs N     fireblood-d per-PID cooldown in seconds (default: 8)
-  --watch               Use youtube.com/watch?v= URLs instead of local iframe host
-  --one-tab             Launch only the first video (quick sanity check)
+  --cooldown-secs N     fireblood-d per-PID cooldown in seconds (default: 6)
+  --arm-wait-secs N     fireblood-d soft-dirty arm->reap wait in seconds (default: 2)
+  --tabs N              Number of YouTube tabs to open (1..20, default: 20)
+  --watch               Use youtube.com/watch?v= URLs instead of local YT.Player host
+  --one-tab             Launch only the first video (alias for --tabs 1)
   --no-theme            Skip copying profiles/chrome/* into fireblood profile
   --headless            Pass --headless to Waterfox (default: real GUI window)
   --check-urls          Verify all selected YouTube URLs return HTTP 200 and allow embedding
@@ -65,8 +69,10 @@ while [[ $# -gt 0 ]]; do
         --grace-secs) GRACE_SECS="$2"; shift 2 ;;
         --busy-ticks) BUSY_TICKS="$2"; shift 2 ;;
         --cooldown-secs) COOLDOWN_SECS="$2"; shift 2 ;;
+        --arm-wait-secs) ARM_WAIT_SECS="$2"; shift 2 ;;
+        --tabs) TAB_COUNT="$2"; shift 2 ;;
         --watch) WATCH_MODE=1; shift ;;
-        --one-tab) ONE_TAB=1; shift ;;
+        --one-tab) ONE_TAB=1; TAB_COUNT=1; shift ;;
         --no-theme) NO_THEME=1; shift ;;
         --headless) HEADLESS=1; shift ;;
         --check-urls) CHECK_URLS=1; shift ;;
@@ -76,6 +82,11 @@ while [[ $# -gt 0 ]]; do
         *) echo "error: unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
 done
+
+if [[ ! "$TAB_COUNT" =~ ^[0-9]+$ ]] || (( TAB_COUNT < 1 || TAB_COUNT > 20 )); then
+    echo "error: --tabs must be an integer in 1..20 (got '$TAB_COUNT')" >&2
+    exit 2
+fi
 
 # 20 distinct real public YouTube video IDs (verified HTTP 200 + embeddable).
 YOUTUBE_IDS=(
@@ -103,13 +114,13 @@ YOUTUBE_IDS=(
 
 YOUTUBE_URLS=()
 for vid in "${YOUTUBE_IDS[@]}"; do
+    if (( ${#YOUTUBE_URLS[@]} >= TAB_COUNT )); then
+        break
+    fi
     if [[ "$WATCH_MODE" -eq 1 ]]; then
         YOUTUBE_URLS+=("https://www.youtube.com/watch?v=${vid}")
     else
         YOUTUBE_URLS+=("https://www.youtube.com/embed/${vid}?autoplay=1&mute=1&playsinline=1&loop=1&playlist=${vid}&rel=0")
-    fi
-    if [[ "$ONE_TAB" -eq 1 ]]; then
-        break
     fi
 done
 
@@ -198,6 +209,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "  grace_secs:     $GRACE_SECS"
     echo "  busy_ticks:     $BUSY_TICKS"
     echo "  cooldown_secs:  $COOLDOWN_SECS"
+    echo "  arm_wait_secs:  $ARM_WAIT_SECS"
     echo "  preload_mod:    $PRELOAD_MOZ_DIRTY_MODIFIER"
     echo "  fireblood_mod:  $MOZ_DIRTY_MODIFIER"
     echo "  sigusr2_advise: $SIGUSR2_ADVISE"
@@ -235,20 +247,22 @@ fi
 
 mkdir -p "$OUT_DIR"
 SUMMARY_TSV="$OUT_DIR/summary.tsv"
-printf "config\tsample_s\tprocs\tpss_mib\trss_mib\tanon_mib\tswap_pss_mib\ttotal_mib\tmoz_dirty_modifier\tsigusr2_advise\ttarget_mb\n" > "$SUMMARY_TSV"
+printf "config\tsample_s\tprocs\tpss_mib\trss_mib\tanon_mib\tswap_pss_mib\ttotal_mib\tready_tabs\tplaying_tabs\terror_tabs\tmoz_dirty_modifier\tsigusr2_advise\ttarget_mb\n" > "$SUMMARY_TSV"
 REQUEST_LOG="$OUT_DIR/iframe-requests.tsv"
+BEACON_LOG="$OUT_DIR/yt-beacons.tsv"
 ACTIVE_CFG_FILE="$OUT_DIR/.active-config"
 printf "config\ttab\tvid\tepoch_ms\tserve_ms\n" > "$REQUEST_LOG"
+printf "config\ttab\tvid\tev\ts\tepoch_ms\n" > "$BEACON_LOG"
 
 python3 - "$OUT_DIR/run-meta.json" \
     "$WATERFOX_BIN" "$ALLOC_SO" "$DAEMON_BIN" "$PROFILE_USER_JS" "$CHROME_DIR" \
-    "$CONFIGS" "$SAMPLE_TIMES" "$TARGET_MB" "$GRACE_SECS" "$BUSY_TICKS" "$COOLDOWN_SECS" \
+    "$CONFIGS" "$SAMPLE_TIMES" "$TARGET_MB" "$GRACE_SECS" "$BUSY_TICKS" "$COOLDOWN_SECS" "$ARM_WAIT_SECS" \
     "$PRELOAD_MOZ_DIRTY_MODIFIER" "$MOZ_DIRTY_MODIFIER" "$SIGUSR2_ADVISE" \
     "$WATCH_MODE" "$ONE_TAB" "$NO_THEME" "$HEADLESS" "${#YOUTUBE_URLS[@]}" <<'PY'
 import json, sys, time
 (
     out_path, waterfox_bin, alloc_so, daemon_bin, profile_user_js, chrome_dir,
-    configs, sample_times, target_mb, grace_secs, busy_ticks, cooldown_secs,
+    configs, sample_times, target_mb, grace_secs, busy_ticks, cooldown_secs, arm_wait_secs,
     preload_mod, fireblood_mod, sigusr2_advise,
     watch_mode, one_tab, no_theme, headless, url_count,
 ) = sys.argv[1:]
@@ -265,6 +279,7 @@ meta = {
     "grace_secs": int(grace_secs),
     "busy_ticks": int(busy_ticks),
     "cooldown_secs": int(cooldown_secs),
+    "arm_wait_secs": int(arm_wait_secs),
     "preload_env": {
         "FIREBLOOD_MOZ_DIRTY_MODIFIER": preload_mod,
     },
@@ -282,7 +297,7 @@ with open(out_path, "w") as f:
     json.dump(meta, f, indent=2)
 PY
 
-echo "Effective env: preload(MOD=$PRELOAD_MOZ_DIRTY_MODIFIER) fireblood(MOD=$MOZ_DIRTY_MODIFIER, ADVISE=$SIGUSR2_ADVISE, target=${TARGET_MB}MiB, grace=${GRACE_SECS}s, busy_ticks=${BUSY_TICKS}, cooldown=${COOLDOWN_SECS}s)"
+echo "Effective env: preload(MOD=$PRELOAD_MOZ_DIRTY_MODIFIER) fireblood(MOD=$MOZ_DIRTY_MODIFIER, ADVISE=$SIGUSR2_ADVISE, target=${TARGET_MB}MiB, grace=${GRACE_SECS}s, busy_ticks=${BUSY_TICKS}, cooldown=${COOLDOWN_SECS}s, arm_wait=${ARM_WAIT_SECS}s)"
 
 ACTIVE_WF_PID=""
 ACTIVE_DAEMON_PID=""
@@ -385,13 +400,14 @@ trap cleanup_all EXIT INT TERM
 
 start_iframe_server() {
     SERVER_PORT_FILE="$(mktemp "${TMPDIR:-/tmp}/fireblood-yt20-port.XXXXXX")"
-    python3 - "$SERVER_PORT_FILE" "$REQUEST_LOG" "$ACTIVE_CFG_FILE" "${YOUTUBE_IDS[@]}" <<'PY' >/dev/null 2>&1 &
+    python3 - "$SERVER_PORT_FILE" "$REQUEST_LOG" "$BEACON_LOG" "$ACTIVE_CFG_FILE" "${YOUTUBE_IDS[@]}" <<'PY' >/dev/null 2>&1 &
 import html, http.server, re, sys, threading, time, urllib.parse
 
 port_file = sys.argv[1]
 req_log = sys.argv[2]
-active_cfg_file = sys.argv[3]
-allowed_ids = set(sys.argv[4:])
+beacon_log = sys.argv[3]
+active_cfg_file = sys.argv[4]
+allowed_ids = set(sys.argv[5:])
 valid_id = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
 log_lock = threading.Lock()
 
@@ -409,44 +425,92 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         t0 = time.monotonic()
         parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == "/beacon":
+            tab = re.sub(r"[^0-9]", "", (qs.get("tab") or ["0"])[0]) or "0"
+            vid = (qs.get("v") or [""])[0]
+            if not valid_id.match(vid):
+                vid = "unknown"
+            ev = re.sub(r"[^a-z]", "", (qs.get("ev") or [""])[0])[:16] or "unknown"
+            state = re.sub(r"[^0-9-]", "", (qs.get("s") or [""])[0])[:8]
+            epoch_ms = int(time.time() * 1000)
+            cfg = current_cfg()
+            with log_lock:
+                with open(beacon_log, "a") as f:
+                    f.write(f"{cfg}\t{tab}\t{vid}\t{ev}\t{state}\t{epoch_ms}\n")
+            self.send_response(204)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
         if not parsed.path.startswith("/tab/"):
             self.send_response(404)
             self.end_headers()
             return
-        qs = urllib.parse.parse_qs(parsed.query)
         vid = (qs.get("v") or [""])[0]
         if not valid_id.match(vid) or vid not in allowed_ids:
             self.send_response(400)
             self.end_headers()
             return
         idx = html.escape(parsed.path[5:] or "1", quote=True)
-        embed = (
-            f"https://www.youtube.com/embed/{vid}"
-            f"?autoplay=1&mute=1&playsinline=1&loop=1&playlist={vid}&rel=0"
-        )
         body = f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <title>Fireblood Tab {idx} ({vid})</title>
-<style>html,body{{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;}}</style>
+<style>html,body,#p{{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;}}</style>
 </head>
 <body>
-<iframe
-  src="{html.escape(embed, quote=True)}"
-  title="YouTube video player"
-  referrerpolicy="strict-origin-when-cross-origin"
-  allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
-  allowfullscreen
-  style="position:fixed;inset:0;width:100%;height:100%;border:0">
-</iframe>
+<div id="p"></div>
+<script>
+const TAB = "{idx}";
+const VID = "{vid}";
+function beacon(ev, s) {{
+  const q = "/beacon?tab=" + encodeURIComponent(TAB)
+    + "&v=" + encodeURIComponent(VID)
+    + "&ev=" + encodeURIComponent(ev)
+    + "&s=" + encodeURIComponent(s || "");
+  fetch(q, {{ keepalive: true, cache: "no-store" }}).catch(() => {{}});
+}}
+beacon("page", "");
+window.onYouTubeIframeAPIReady = function() {{
+  new YT.Player("p", {{
+    videoId: VID,
+    host: "https://www.youtube.com",
+    width: "100%",
+    height: "100%",
+    playerVars: {{
+      autoplay: 1,
+      mute: 1,
+      playsinline: 1,
+      loop: 1,
+      playlist: VID,
+      rel: 0,
+      origin: location.origin,
+    }},
+    events: {{
+      onReady: function(e) {{
+        beacon("ready", "");
+        try {{ e.target.mute(); e.target.playVideo(); }} catch (_) {{}}
+      }},
+      onStateChange: function(e) {{
+        beacon("state", String(e.data));
+      }},
+      onError: function(e) {{
+        beacon("error", String(e.data));
+      }},
+    }},
+  }});
+}};
+</script>
+<script src="https://www.youtube.com/iframe_api" referrerpolicy="strict-origin-when-cross-origin"></script>
 </body>
 </html>
 """.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -477,10 +541,10 @@ PY
     YOUTUBE_URLS=()
     local idx=1
     for vid in "${YOUTUBE_IDS[@]}"; do
-        YOUTUBE_URLS+=("http://127.0.0.1:${LOCAL_SERVER_PORT}/tab/${idx}?v=${vid}")
-        if [[ "$ONE_TAB" -eq 1 ]]; then
+        if (( idx > TAB_COUNT )); then
             break
         fi
+        YOUTUBE_URLS+=("http://127.0.0.1:${LOCAL_SERVER_PORT}/tab/${idx}?v=${vid}")
         idx=$((idx + 1))
     done
 }
@@ -490,6 +554,7 @@ write_neutral_prefs() {
     cat > "$dst" <<'EOF'
 // Fireblood benchmark neutral prefs: silent background autoplay, no first-run/cookie popups, unmodified UI.
 user_pref("browser.link.open_newwindow.override.external", 3);
+user_pref("browser.tabs.loadInBackground", true);
 user_pref("media.volume_scale", "0.0");
 user_pref("media.autoplay.default", 0);
 user_pref("media.autoplay.blocking_policy", 0);
@@ -666,38 +731,76 @@ print_load_timing() {
     if [[ "$WATCH_MODE" -eq 1 || ! -f "$REQUEST_LOG" ]]; then
         return 0
     fi
-    python3 - "$cfg" "$launch_ms" "$expected_tabs" "$REQUEST_LOG" "$OUT_DIR/${cfg}-load.json" <<'PY'
-import csv, json, sys
-cfg, launch_ms, expected_tabs, req_log, out_json = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5]
+    python3 - "$cfg" "$launch_ms" "$expected_tabs" "$REQUEST_LOG" "$BEACON_LOG" "$OUT_DIR/${cfg}-load.json" <<'PY'
+import csv, json, statistics, sys
+cfg, launch_ms, expected_tabs, req_log, beacon_log, out_json = (
+    sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6]
+)
 rows = []
 with open(req_log, "r") as f:
     for r in csv.DictReader(f, delimiter="\t"):
         if r["config"] == cfg:
             rows.append((r["tab"], r["vid"], int(r["epoch_ms"]), float(r["serve_ms"])))
 seen_tabs = {r[0] for r in rows}
-if not rows:
-    print(f"  load_timing ({cfg}): 0/{expected_tabs} iframe requests recorded")
-    data = {"config": cfg, "served_tabs": 0, "expected_tabs": expected_tabs}
-else:
+
+ready_first = {}
+playing_first = {}
+error_codes = {}
+with open(beacon_log, "r") as f:
+    for r in csv.DictReader(f, delimiter="\t"):
+        if r["config"] != cfg:
+            continue
+        tab = r["tab"]
+        ev = r["ev"]
+        st = r["s"]
+        ts = int(r["epoch_ms"]) - launch_ms
+        if ev == "ready" and tab not in ready_first:
+            ready_first[tab] = ts
+        elif ev == "state" and st == "1" and tab not in playing_first:
+            playing_first[tab] = ts
+        elif ev == "error":
+            error_codes[tab] = st
+
+def pct95(vals):
+    if not vals:
+        return None
+    s = sorted(vals)
+    return s[min(len(s) - 1, int(0.95 * len(s)))]
+
+def med(vals):
+    return round(float(statistics.median(vals)), 1) if vals else None
+
+ready_vals = list(ready_first.values())
+play_vals = list(playing_first.values())
+data = {
+    "config": cfg,
+    "expected_tabs": expected_tabs,
+    "served_tabs": len(seen_tabs),
+    "ready_tabs": len(ready_first),
+    "playing_tabs": len(playing_first),
+    "error_tabs": len(error_codes),
+    "error_codes": error_codes,
+    "median_ready_ms": med(ready_vals),
+    "p95_ready_ms": pct95(ready_vals),
+    "median_playing_ms": med(play_vals),
+    "p95_playing_ms": pct95(play_vals),
+}
+if rows:
     first_ms = min(r[2] for r in rows) - launch_ms
     last_ms = max(r[2] for r in rows) - launch_ms
-    span_ms = last_ms - first_ms
     serves = sorted(r[3] for r in rows)
-    p95_idx = min(len(serves) - 1, int(0.95 * len(serves)))
-    p95_serve_ms = serves[p95_idx]
-    print(
-        f"  load_timing ({cfg}): served={len(seen_tabs)}/{expected_tabs} tabs  "
-        f"first={first_ms}ms  all={last_ms}ms  span={span_ms}ms  p95_serve={p95_serve_ms:.2f}ms"
-    )
-    data = {
-        "config": cfg,
-        "served_tabs": len(seen_tabs),
-        "expected_tabs": expected_tabs,
+    data.update({
         "first_tab_ms": first_ms,
         "all_tabs_ms": last_ms,
-        "span_ms": span_ms,
-        "p95_serve_ms": round(p95_serve_ms, 2),
-    }
+        "span_ms": last_ms - first_ms,
+        "p95_serve_ms": round(serves[min(len(serves) - 1, int(0.95 * len(serves)))], 2),
+    })
+print(
+    f"  yt_status ({cfg}): served={len(seen_tabs)}/{expected_tabs}  "
+    f"ready={len(ready_first)}/{expected_tabs} (med={data['median_ready_ms']}ms p95={data['p95_ready_ms']}ms)  "
+    f"playing={len(playing_first)}/{expected_tabs} (med={data['median_playing_ms']}ms p95={data['p95_playing_ms']}ms)  "
+    f"errors={len(error_codes)}"
+)
 with open(out_json, "w") as f:
     json.dump(data, f, indent=2)
 PY
@@ -707,6 +810,7 @@ record_sample() {
     local cfg="$1"
     local sample_s="$2"
     local root_pid="$3"
+    local launch_ms="$4"
     local raw_json
     raw_json="$(sample_tree_json "$root_pid")"
     local json_path="$OUT_DIR/${cfg}-t${sample_s}.json"
@@ -723,9 +827,9 @@ record_sample() {
         eff_target="$TARGET_MB"
     fi
 
-    python3 - "$cfg" "$sample_s" "$raw_json" "$SUMMARY_TSV" "$eff_mod" "$eff_advise" "$eff_target" <<'PY'
-import json, sys
-cfg, sample_s, raw, tsv_path, eff_mod, eff_advise, eff_target = sys.argv[1:]
+    python3 - "$cfg" "$sample_s" "$raw_json" "$SUMMARY_TSV" "$BEACON_LOG" "$eff_mod" "$eff_advise" "$eff_target" <<'PY'
+import csv, json, os, sys
+cfg, sample_s, raw, tsv_path, beacon_log, eff_mod, eff_advise, eff_target = sys.argv[1:]
 d = json.loads(raw)
 procs = len(d.get("processes", []))
 pss_mib = d.get("total_pss_kb", 0) / 1024.0
@@ -733,12 +837,33 @@ rss_mib = d.get("total_rss_kb", 0) / 1024.0
 anon_mib = d.get("total_anon_kb", 0) / 1024.0
 swap_mib = d.get("total_swap_pss_kb", 0) / 1024.0
 tot_mib = d.get("total_pss_plus_swap_kb", d.get("total_pss_kb", 0) + d.get("total_swap_pss_kb", 0)) / 1024.0
-line = f"{cfg}\t{sample_s}\t{procs}\t{pss_mib:.2f}\t{rss_mib:.2f}\t{anon_mib:.2f}\t{swap_mib:.2f}\t{tot_mib:.2f}\t{eff_mod}\t{eff_advise}\t{eff_target}\n"
+ready_set, playing_set, err_set = set(), set(), set()
+if os.path.exists(beacon_log):
+    with open(beacon_log, "r") as bf:
+        for r in csv.DictReader(bf, delimiter="\t"):
+            if r["config"] != cfg:
+                continue
+            if r["ev"] == "ready":
+                ready_set.add(r["tab"])
+            elif r["ev"] == "state" and r["s"] == "1":
+                playing_set.add(r["tab"])
+            elif r["ev"] == "error":
+                err_set.add(r["tab"])
+line = (
+    f"{cfg}\t{sample_s}\t{procs}\t{pss_mib:.2f}\t{rss_mib:.2f}\t{anon_mib:.2f}\t"
+    f"{swap_mib:.2f}\t{tot_mib:.2f}\t{len(ready_set)}\t{len(playing_set)}\t{len(err_set)}\t"
+    f"{eff_mod}\t{eff_advise}\t{eff_target}\n"
+)
 with open(tsv_path, "a") as f:
     f.write(line)
-print(f"[{cfg:9s} T+{sample_s:>2s}s] procs={procs:2d}  PSS={pss_mib:7.2f} MiB  RSS={rss_mib:7.2f} MiB  Anon={anon_mib:7.2f} MiB  SwapPss={swap_mib:6.2f} MiB  Total={tot_mib:7.2f} MiB")
+print(
+    f"[{cfg:9s} T+{sample_s:>2s}s] procs={procs:2d}  PSS={pss_mib:7.2f} MiB  RSS={rss_mib:7.2f} MiB  "
+    f"Anon={anon_mib:7.2f} MiB  SwapPss={swap_mib:6.2f} MiB  Total={tot_mib:7.2f} MiB  "
+    f"ready={len(ready_set)} play={len(playing_set)} err={len(err_set)}"
+)
 PY
 
+    print_load_timing "$cfg" "$launch_ms" "${#YOUTUBE_URLS[@]}"
     if [[ "$sample_s" == "$LAST_SAMPLE_S" ]]; then
         print_process_breakdown "$cfg" "$sample_s" "$json_path"
     fi
@@ -810,6 +935,7 @@ run_config() {
                 --grace-secs "$GRACE_SECS" \
                 --busy-ticks "$BUSY_TICKS" \
                 --cooldown-secs "$COOLDOWN_SECS" \
+                --arm-wait-secs "$ARM_WAIT_SECS" \
                 --purge-arenas \
                 --reap-parent \
                 --madvise-cold \
@@ -820,9 +946,8 @@ run_config() {
     esac
 
     echo "  launched WF_PID=$ACTIVE_WF_PID profile=$ACTIVE_PROFILE"
-    [[ -n "$ACTIVE_DAEMON_PID" ]] && echo "  launched DAEMON_PID=$ACTIVE_DAEMON_PID (target=${TARGET_MB}MiB, grace=${GRACE_SECS}s, busy_ticks=${BUSY_TICKS}, cooldown=${COOLDOWN_SECS}s)"
+    [[ -n "$ACTIVE_DAEMON_PID" ]] && echo "  launched DAEMON_PID=$ACTIVE_DAEMON_PID (target=${TARGET_MB}MiB, grace=${GRACE_SECS}s, busy_ticks=${BUSY_TICKS}, cooldown=${COOLDOWN_SECS}s, arm_wait=${ARM_WAIT_SECS}s)"
 
-    local timing_printed=0
     for target_s in "${SAMPLE_LIST[@]}"; do
         while true; do
             local now_ts
@@ -843,11 +968,7 @@ run_config() {
             cleanup_active
             return 1
         fi
-        if [[ "$timing_printed" -eq 0 ]]; then
-            print_load_timing "$cfg" "$launch_ms" "${#YOUTUBE_URLS[@]}"
-            timing_printed=1
-        fi
-        record_sample "$cfg" "$target_s" "$ACTIVE_WF_PID"
+        record_sample "$cfg" "$target_s" "$ACTIVE_WF_PID" "$launch_ms"
     done
 
     cleanup_active
@@ -882,6 +1003,9 @@ with open(tsv_path, "r") as f:
             "anon_mib": float(r["anon_mib"]),
             "swap_pss_mib": float(r["swap_pss_mib"]),
             "total_mib": float(r["total_mib"]),
+            "ready_tabs": int(r["ready_tabs"]),
+            "playing_tabs": int(r["playing_tabs"]),
+            "error_tabs": int(r["error_tabs"]),
             "moz_dirty_modifier": r["moz_dirty_modifier"],
             "sigusr2_advise": r["sigusr2_advise"],
             "target_mb": int(r["target_mb"]),
@@ -893,6 +1017,43 @@ for name in os.listdir(out_dir):
     if name.endswith("-load.json"):
         cfg = name[:-10]
         load_timings[cfg] = json.load(open(os.path.join(out_dir, name)))
+daemon_trough = None
+daemon_log = os.path.join(out_dir, "fireblood-daemon.log")
+if os.path.exists(daemon_log):
+    import re
+    pat = re.compile(
+        r"^\s*TOTAL\s+(\d+)\s+procs\s+-\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)"
+    )
+    ticks = []
+    with open(daemon_log, "r") as f:
+        for line in f:
+            m = pat.match(line)
+            if m:
+                ticks.append({
+                    "tick": len(ticks) + 1,
+                    "procs": int(m.group(1)),
+                    "pss_mib": float(m.group(2)),
+                    "rss_mib": float(m.group(3)),
+                    "anon_mib": float(m.group(4)),
+                    "swap_pss_mib": float(m.group(5)),
+                    "total_mib": float(m.group(6)),
+                })
+    if ticks:
+        peak = max(ticks, key=lambda t: t["pss_mib"])
+        post_peak = [t for t in ticks if t["tick"] > peak["tick"]]
+        trough = min(post_peak, key=lambda t: t["pss_mib"]) if post_peak else min(ticks, key=lambda t: t["pss_mib"])
+        daemon_trough = {
+            "ticks": len(ticks),
+            "peak": peak,
+            "trough_post_peak": trough,
+            "raw_min_pss_mib": min(t["pss_mib"] for t in ticks),
+        }
+        print(
+            f"Daemon trough (post-peak, tick {trough['tick']}/{len(ticks)}): "
+            f"PSS={trough['pss_mib']:.1f} MiB  RSS={trough['rss_mib']:.1f} MiB  "
+            f"Anon={trough['anon_mib']:.1f} MiB  SwapPss={trough['swap_pss_mib']:.1f} MiB  "
+            f"Total={trough['total_mib']:.1f} MiB (peak={peak['pss_mib']:.1f} MiB @ tick {peak['tick']})"
+        )
 with open(out_json, "w") as f:
     json.dump({
         "meta": meta,
@@ -900,6 +1061,7 @@ with open(out_json, "w") as f:
         "sigusr2_advise": meta.get("fireblood_env", {}).get("FIREBLOOD_SIGUSR2_ADVISE"),
         "target_mb": meta.get("target_mb"),
         "load_timings": load_timings,
+        "daemon_trough": daemon_trough,
         "results": rows,
     }, f, indent=2)
 PY
