@@ -20,10 +20,10 @@ CHROME_DIR="${CHROME_DIR:-$REPO_ROOT/profiles/chrome}"
 
 CONFIGS="stock,preload,fireblood"
 SAMPLE_TIMES="20,45,75"
-TARGET_MB=900
+TARGET_MB=750
 GRACE_SECS=15
 BUSY_TICKS=0
-COOLDOWN_SECS=12
+COOLDOWN_SECS=8
 MOZ_DIRTY_MODIFIER="${FIREBLOOD_MOZ_DIRTY_MODIFIER:--5}"
 PRELOAD_MOZ_DIRTY_MODIFIER="${PRELOAD_MOZ_DIRTY_MODIFIER:-$MOZ_DIRTY_MODIFIER}"
 SIGUSR2_ADVISE="${FIREBLOOD_SIGUSR2_ADVISE:-smart-pageout}"
@@ -42,10 +42,10 @@ Usage: scripts/bench_youtube20.sh [options]
 Options:
   --configs LIST        Comma-separated subset of: stock,preload,fireblood (default: all three)
   --sample-times LIST   Comma-separated seconds after launch (default: 20,45,75)
-  --target-mb N         fireblood-d closed-loop PSS target in MiB (default: 900)
+  --target-mb N         fireblood-d closed-loop PSS target in MiB (default: 750)
   --grace-secs N        fireblood-d boot grace period in seconds (default: 15)
   --busy-ticks N        fireblood-d optional busy-tick cap (default: 0 = disabled)
-  --cooldown-secs N     fireblood-d per-PID cooldown in seconds (default: 12)
+  --cooldown-secs N     fireblood-d per-PID cooldown in seconds (default: 8)
   --watch               Use youtube.com/watch?v= URLs instead of local iframe host
   --one-tab             Launch only the first video (quick sanity check)
   --no-theme            Skip copying profiles/chrome/* into fireblood profile
