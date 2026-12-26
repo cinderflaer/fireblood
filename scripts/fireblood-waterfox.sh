@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Drop-in Fireblood launcher for Waterfox.
-# Leaves existing user profiles untouched unless --profile / --apply-prefs is explicitly passed.
+# Leaves existing user profiles untouched unless --profile + (--apply-prefs | --apply-theme) is passed.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,13 +10,15 @@ WATERFOX_BIN="${WATERFOX_BIN:-/run/current-system/sw/bin/waterfox}"
 ALLOC_SO="${FIREBLOOD_ALLOC_SO:-$ROOT_DIR/target/libbloodalloc.so}"
 DAEMON_BIN="${FIREBLOOD_DAEMON_BIN:-$ROOT_DIR/target/fireblood-d}"
 USER_JS="${FIREBLOOD_USER_JS:-$ROOT_DIR/profiles/fireblood-user.js}"
+CHROME_DIR="${FIREBLOOD_CHROME_DIR:-$ROOT_DIR/profiles/chrome}"
 
 TARGET_MB="${FIREBLOOD_TARGET_MB:-950}"
 INTERVAL_SECS="${FIREBLOOD_INTERVAL_SECS:-2}"
-IDLE_SECS="${FIREBLOOD_IDLE_SECS:-10}"
-COOLDOWN_SECS="${FIREBLOOD_COOLDOWN_SECS:-5}"
+IDLE_SECS="${FIREBLOOD_IDLE_SECS:-8}"
+COOLDOWN_SECS="${FIREBLOOD_COOLDOWN_SECS:-15}"
 ENABLE_DAEMON=1
 APPLY_PREFS=0
+APPLY_THEME=0
 EXTRA_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -27,6 +29,7 @@ while [[ $# -gt 0 ]]; do
     --idle-secs) IDLE_SECS="$2"; shift 2 ;;
     --cooldown-secs) COOLDOWN_SECS="$2"; shift 2 ;;
     --apply-prefs) APPLY_PREFS=1; shift ;;
+    --apply-theme) APPLY_THEME=1; shift ;;
     --) shift; EXTRA_ARGS+=("$@"); break ;;
     *) EXTRA_ARGS+=("$1"); shift ;;
   esac
@@ -41,8 +44,8 @@ if [[ ! -r "$ALLOC_SO" ]]; then
   exit 1
 fi
 
-if [[ "$APPLY_PREFS" -eq 1 ]]; then
-  # Only apply prefs to an explicit --profile dir (never guess or mutate ~/.waterfox).
+if [[ "$APPLY_PREFS" -eq 1 || "$APPLY_THEME" -eq 1 ]]; then
+  # Only mutate an explicit --profile dir (never guess or touch ~/.waterfox).
   PROFILE_DIR=""
   for ((i = 0; i < ${#EXTRA_ARGS[@]}; i++)); do
     if [[ "${EXTRA_ARGS[$i]}" == "--profile" && $((i + 1)) -lt ${#EXTRA_ARGS[@]} ]]; then
@@ -51,11 +54,22 @@ if [[ "$APPLY_PREFS" -eq 1 ]]; then
     fi
   done
   if [[ -z "$PROFILE_DIR" ]]; then
-    echo "fireblood-waterfox: --apply-prefs requires explicit --profile <dir>" >&2
+    echo "fireblood-waterfox: --apply-prefs/--apply-theme requires explicit --profile <dir>" >&2
     exit 2
   fi
   mkdir -p "$PROFILE_DIR"
-  cp -f "$USER_JS" "$PROFILE_DIR/user.js"
+  if [[ "$APPLY_PREFS" -eq 1 && -f "$USER_JS" ]]; then
+    cp -f "$USER_JS" "$PROFILE_DIR/user.js"
+  fi
+  if [[ -d "$CHROME_DIR" ]]; then
+    mkdir -p "$PROFILE_DIR/chrome"
+    if [[ -f "$CHROME_DIR/userChrome.css" ]]; then
+      cp -f "$CHROME_DIR/userChrome.css" "$PROFILE_DIR/chrome/userChrome.css"
+    fi
+    if [[ -f "$CHROME_DIR/userContent.css" ]]; then
+      cp -f "$CHROME_DIR/userContent.css" "$PROFILE_DIR/chrome/userContent.css"
+    fi
+  fi
 fi
 
 WF_PID=""
@@ -68,7 +82,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-FIREBLOOD_MOZ_DIRTY_MODIFIER="${FIREBLOOD_MOZ_DIRTY_MODIFIER:--6}" \
+FIREBLOOD_MOZ_DIRTY_MODIFIER="${FIREBLOOD_MOZ_DIRTY_MODIFIER:--4}" \
 FIREBLOOD_SIGUSR2_ADVISE="${FIREBLOOD_SIGUSR2_ADVISE:-pageout}" \
 LD_PRELOAD="${ALLOC_SO}${LD_PRELOAD:+:$LD_PRELOAD}" \
   "$WATERFOX_BIN" "${EXTRA_ARGS[@]}" &
