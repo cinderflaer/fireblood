@@ -30,12 +30,12 @@ build_alloc() {
   fi
   if command -v nm >/dev/null 2>&1; then
     local bad_undef
-    bad_undef="$(nm -u "$TARGET_DIR/libbloodalloc.so" | grep -E '[[:space:]]U[[:space:]](malloc|calloc|realloc|free)$' || true)"
+    bad_undef="$(nm -D -u "$TARGET_DIR/libbloodalloc.so" | grep -E '[[:space:]]U[[:space:]](malloc|calloc|realloc|free)$' || true)"
     if [[ -n "$bad_undef" ]]; then
       echo "WARNING: libbloodalloc.so has undefined allocator imports:" >&2
       echo "$bad_undef" >&2
     else
-      echo "OK: zero undefined malloc/calloc/realloc/free imports in libbloodalloc.so"
+      echo "OK: zero undefined malloc/calloc/realloc/free imports in libbloodalloc.so (dynamic)"
     fi
   fi
   ls -lh "$TARGET_DIR/libbloodalloc.so"
