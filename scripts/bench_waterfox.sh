@@ -293,20 +293,21 @@ EOF
     daemon_pid=$!
   fi
 
+  local fmt_py='import json,sys; d=json.load(sys.stdin); print("procs=%d PSS=%.2fMiB RSS=%.2fMiB Anon=%.2fMiB Swap=%.2fMiB" % (d["proc_count"], d["pss_mib"], d["rss_mib"], d["anon_mib"], d["swappss_mib"]))'
   sleep 15
   local s15
   s15="$(read_tree_json "$wf_pid")"
-  echo "  T+15s: $(echo "$s15" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(f"procs={d[\"proc_count\"]} PSS={d[\"pss_mib\"]}MiB RSS={d[\"rss_mib\"]}MiB Anon={d[\"anon_mib\"]}MiB Swap={d[\"swappss_mib\"]}MiB")')"
+  echo "  T+15s: $(echo "$s15" | python3 -c "$fmt_py")"
 
   sleep 30
   local s45
   s45="$(read_tree_json "$wf_pid")"
-  echo "  T+45s: $(echo "$s45" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(f"procs={d[\"proc_count\"]} PSS={d[\"pss_mib\"]}MiB RSS={d[\"rss_mib\"]}MiB Anon={d[\"anon_mib\"]}MiB Swap={d[\"swappss_mib\"]}MiB")')"
+  echo "  T+45s: $(echo "$s45" | python3 -c "$fmt_py")"
 
   sleep 20
   local s65
   s65="$(read_tree_json "$wf_pid")"
-  echo "  T+65s: $(echo "$s65" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(f"procs={d[\"proc_count\"]} PSS={d[\"pss_mib\"]}MiB RSS={d[\"rss_mib\"]}MiB Anon={d[\"anon_mib\"]}MiB Swap={d[\"swappss_mib\"]}MiB")')"
+  echo "  T+65s: $(echo "$s65" | python3 -c "$fmt_py")"
 
   python3 - "$name" "$s15" "$s45" "$s65" >"$RESULTS_DIR/wf_${name}.json" <<'PY'
 import json, sys

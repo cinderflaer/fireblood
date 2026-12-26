@@ -13,13 +13,14 @@ if [[ ! -f "$LIB" ]]; then
   exit 1
 fi
 
-echo "==> [3a] LD_PRELOAD /bin/ls smoke"
-LS_OUT="$(LD_PRELOAD="$LIB" /bin/ls -la "$ROOT")"
+LS_BIN="$(command -v ls)"
+echo "==> [3a] LD_PRELOAD $LS_BIN smoke"
+LS_OUT="$(LD_PRELOAD="$LIB" "$LS_BIN" -la "$ROOT")"
 if [[ -z "$LS_OUT" ]]; then
-  echo "FAIL: /bin/ls produced empty output" >&2
+  echo "FAIL: ls produced empty output" >&2
   exit 1
 fi
-echo "PASS [3a]: /bin/ls exited 0 ($(echo "$LS_OUT" | wc -l) lines)"
+echo "PASS [3a]: $LS_BIN exited 0 ($(echo "$LS_OUT" | wc -l) lines)"
 
 echo "==> [3b] LD_PRELOAD python3 100 MiB spike & RSS reclamation + SIGUSR2"
 LD_PRELOAD="$LIB" FIREBLOOD_DIRTY_BUDGET_KB=256 python3 - <<'PY' | tee "$RESULTS_DIR/smoke_python_rss.json"
