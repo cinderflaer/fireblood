@@ -1,0 +1,334 @@
+namespace fireblood_alloc
+
+// Stage 1 unit tests for Fireblood allocator core (`size_class`, `span`, `arena`).
+// Runs under `blood test` using an isolated mmap'd AllocatorState per test.
+
+// Minimal local Sys service for standalone `blood test` before `sys.blood` merges.
+// (Removed/deduped cleanly when `feat/abi` merges `sys.blood` if names overlap;
+//  see `alloc_tests.blood` note in handoff.)
+
+fn test_state_new(budget_kb: u64) -> u64 needs { Sys } {
+    let st = raw_mmap(STATE_STRUCT_SIZE)
+    if st == 0 {
+        return 0u64
+    }
+    if !core_init(st, budget_kb) {
+        let _ = raw_munmap(st, STATE_STRUCT_SIZE)
+        return 0u64
+    }
+    st
+}
+
+fn fill_pattern(addr: u64, len: u64, seed: u8) needs { Sys } {
+    let i: u64 = 0
+    while i < len {
+        let b = ((i * 31u64 + seed.to_u64() * 17u64) & 0xFFu64).to_u8()
+        store8(addr + i, b)
+        i += 1
+    }
+}
+
+fn check_pattern(addr: u64, len: u64, seed: u8) -> bool needs { Sys } {
+    let i: u64 = 0
+    while i < len {
+        let expected = ((i * 31u64 + seed.to_u64() * 17u64) & 0xFFu64).to_u8()
+        if load8(addr + i) != expected {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn check_all_zero(addr: u64, len: u64) -> bool needs { Sys } {
+    let i: u64 = 0
+    while i + 8 <= len {
+        if load64(addr + i) != 0u64 {
+            return false
+        }
+        i += 8
+    }
+    while i < len {
+        if load8(addr + i) != 0u8 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn read_self_rss_kib(scratch: u64) -> u64 needs { Sys } {
+    // Write "/proc/self/smaps_rollup\0" into scratch[0..24]
+    let path_str = "/proc/self/smaps_rollup"
+    let plen = path_str.len()
+    let i: u64 = 0
+    while i < plen {
+        store8(scratch + i, path_str.byte(i))
+        i += 1
+    }
+    store8(scratch + plen, 0u8)
+
+    let fd = Sys.sys_open(scratch, O_RDONLY, 0i32)
+    if fd < 0i32 {
+        return 0u64
+    }
+    let buf = scratch + 64u64
+    let n = Sys.sys_read(fd, buf, 4000u64)
+    let _ = Sys.sys_close(fd)
+    if n <= 0i64 {
+        return 0u64
+    }
+    let len = n.to_u64()
+    // Find "Rss:" and parse decimal KiB value.
+    let j: u64 = 0
+    while j + 4 < len {
+        let is_start = j == 0 || load8(buf + j - 1) == 10u8
+        if is_start
+            && load8(buf + j) == 82u8
+            && load8(buf + j + 1) == 115u8
+            && load8(buf + j + 2) == 115u8
+            && load8(buf + j + 3) == 58u8
+        {
+            let k = j + 4
+            while k < len && (load8(buf + k) == 32u8 || load8(buf + k) == 9u8) {
+                k += 1
+            }
+            let val: u64 = 0
+            while k < len {
+                let ch = load8(buf + k)
+                if ch >= 48u8 && ch <= 57u8 {
+                    val = val * 10u64 + (ch - 48u8).to_u64()
+                    k += 1
+                } else {
+                    break
+                }
+            }
+            return val
+        }
+        j += 1
+    }
+    0u64
+}
+
+test "size_class boundaries and <=12.5% waste" {
+    assert(small_class_index(0) == 0)
+    assert(small_class_index(1) == 0)
+    assert(small_class_index(16) == 0)
+    assert(small_class_size(0) == 16)
+    assert(small_class_index(17) == 1)
+    assert(small_class_size(1) == 32)
+    assert(small_class_index(128) == 7)
+    assert(small_class_size(7) == 128)
+    assert(small_class_index(129) == 8)
+    assert(small_class_size(8) == 144)
+    assert(small_class_index(SMALL_MAX) == 63)
+    assert(small_class_size(63) == SMALL_MAX)
+
+    let prev: u64 = 0
+    for cls in 0..SMALL_CLASS_COUNT {
+        let ssz = small_class_size(cls)
+        assert(ssz > prev)
+        assert((ssz & 15u64) == 0)
+        assert(small_class_index(ssz) == cls)
+        if prev > 0 {
+            assert(small_class_index(prev + 1) == cls)
+        }
+        prev = ssz
+    }
+
+    // Verify <= 12.5% internal fragmentation:
+    //   (class_size - req) / class_size <= 12.5% for all req >= 112 B
+    //   (class_size - req) / req        <= 12.5% for all req >= 120 B
+    let sz: u64 = 112
+    while sz <= SMALL_MAX {
+        let cls = small_class_index(sz)
+        let ssz = small_class_size(cls)
+        assert(ssz >= sz)
+        let waste = ssz - sz
+        assert(waste * 8 <= ssz)
+        if sz >= 120 {
+            assert(waste * 8 <= sz)
+        }
+        sz += 1
+    }
+
+    assert(classify_alloc(16, 16) == KIND_SMALL)
+    assert(classify_alloc(SMALL_MAX, 16) == KIND_SMALL)
+    assert(classify_alloc(SMALL_MAX + 1, 16) == KIND_MEDIUM)
+    assert(classify_alloc(MEDIUM_MAX, 16) == KIND_MEDIUM)
+    assert(classify_alloc(MEDIUM_MAX + 1, 16) == KIND_LARGE)
+    assert(classify_alloc(64, 8192) == KIND_LARGE)
+    assert(classify_alloc(48, 32) == KIND_MEDIUM)
+}
+
+test "alignment 16..4096 across small medium large" {
+    provide { Sys } {
+        let st = test_state_new(256u64)
+        assert(st != 0)
+
+        let aligns: Vec<u64> = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]
+        let sizes: Vec<u64> = [0, 1, 24, 48, 128, 513, 4096, 20000, 131072, 2200000]
+        for a in aligns {
+            for s in sizes {
+                let p = core_alloc(st, s, a, false)
+                assert(p != 0)
+                assert((p & (a - 1)) == 0)
+                let usable = core_usable_size(st, p)
+                let expect_min = if s == 0 { 16u64 } else { s }
+                assert(usable >= expect_min)
+                if s > 0 && s <= 65536 {
+                    fill_pattern(p, s, (a & 0xFFu64).to_u8())
+                    assert(check_pattern(p, s, (a & 0xFFu64).to_u8()))
+                }
+                core_free(st, p)
+            }
+        }
+        let stats = core_stats(st)
+        assert(stats.live_bytes == 0)
+    }
+}
+
+test "calloc zeroing and reused dirty slots" {
+    provide { Sys } {
+        let st = test_state_new(256u64)
+        assert(st != 0)
+
+        // Small: dirty slot, free, calloc same size -> must be zeroed.
+        let p1 = core_alloc(st, 96u64, 16u64, true)
+        assert(p1 != 0)
+        assert(check_all_zero(p1, 96u64))
+        fill_pattern(p1, 96u64, 0xA5u8)
+        core_free(st, p1)
+
+        let p2 = core_alloc(st, 96u64, 16u64, true)
+        assert(p2 != 0)
+        assert(check_all_zero(p2, 96u64))
+        core_free(st, p2)
+
+        // Medium: dirty run, free, calloc -> must be zeroed.
+        let m1 = core_alloc(st, 65536u64, 16u64, true)
+        assert(m1 != 0)
+        assert(check_all_zero(m1, 65536u64))
+        fill_pattern(m1, 4096u64, 0x5Au8)
+        let anchor = core_alloc(st, 65536u64, 16u64, false)
+        assert(anchor != 0)
+        core_free(st, m1)
+
+        let m2 = core_alloc(st, 65536u64, 16u64, true)
+        assert(m2 != 0)
+        assert(check_all_zero(m2, 65536u64))
+        core_free(st, m2)
+        core_free(st, anchor)
+
+        // Large: always kernel-zeroed fresh mmap.
+        let l1 = core_alloc(st, 3145728u64, 4096u64, true)
+        assert(l1 != 0)
+        assert(check_all_zero(l1, 8192u64))
+        core_free(st, l1)
+    }
+}
+
+test "realloc grow shrink inplace null zero preserve bytes" {
+    provide { Sys } {
+        let st = test_state_new(256u64)
+        assert(st != 0)
+
+        // realloc(NULL, n) == malloc(n)
+        let p = core_realloc(st, 0u64, 100u64)
+        assert(p != 0)
+        fill_pattern(p, 100u64, 7u8)
+
+        // Same-class in-place resize
+        let p_same = core_realloc(st, p, 108u64)
+        assert(p_same == p)
+        assert(check_pattern(p_same, 100u64, 7u8))
+
+        // Grow small -> medium
+        let p_med = core_realloc(st, p_same, 40000u64)
+        assert(p_med != 0)
+        assert(check_pattern(p_med, 100u64, 7u8))
+        fill_pattern(p_med, 40000u64, 19u8)
+
+        // Grow medium -> large
+        let p_lg = core_realloc(st, p_med, 3000000u64)
+        assert(p_lg != 0)
+        assert(check_pattern(p_lg, 40000u64, 19u8))
+
+        // Shrink large -> small (> 2x shrink copies and frees large)
+        let p_sm = core_realloc(st, p_lg, 64u64)
+        assert(p_sm != 0)
+        assert(check_pattern(p_sm, 64u64, 19u8))
+
+        // realloc(p, 0) frees and returns NULL
+        let p_nil = core_realloc(st, p_sm, 0u64)
+        assert(p_nil == 0)
+
+        // Overflow size returns NULL
+        let p_ov = core_alloc(st, std.u64.MAX, 16u64, false)
+        assert(p_ov == 0)
+
+        let stats = core_stats(st)
+        assert(stats.live_bytes == 0)
+    }
+}
+
+test "usable_size accuracy and medium coalescing" {
+    provide { Sys } {
+        let st = test_state_new(256u64)
+        assert(st != 0)
+
+        let a = core_alloc(st, 20000u64, 16u64, false)
+        let b = core_alloc(st, 20000u64, 16u64, false)
+        let c = core_alloc(st, 20000u64, 16u64, false)
+        assert(a != 0 && b != 0 && c != 0)
+        assert(core_usable_size(st, a) == 20480u64)
+        assert(core_usable_size(st, b) == 20480u64)
+        core_free(st, b)
+        core_free(st, a)
+        core_free(st, c)
+
+        let stats = core_stats(st)
+        assert(stats.live_bytes == 0)
+        assert(stats.reclaimed_bytes > 0)
+    }
+}
+
+test "real RSS reclamation via smaps_rollup" {
+    provide { Sys } {
+        let st = test_state_new(256u64)
+        let scratch = raw_mmap(8192u64)
+        assert(st != 0 && scratch != 0)
+
+        let before = read_self_rss_kib(scratch)
+        let count: u64 = 32
+        let block_size: u64 = 3145728u64 // 3 MiB each = 96 MiB total
+        let ptrs: Vec<u64> = Vec.with_capacity(count)
+        let i: u64 = 0
+        while i < count {
+            let p = core_alloc(st, block_size, 4096u64, false)
+            assert(p != 0)
+            // Touch every page so Linux faults physical RAM in.
+            let off: u64 = 0
+            while off < block_size {
+                store8(p + off, (i & 0xFFu64).to_u8())
+                off += PAGE_SIZE
+            }
+            ptrs.push(p)
+            i += 1
+        }
+        let peak_rss = read_self_rss_kib(scratch)
+        assert(peak_rss > before + 65536u64)
+
+        for p in ptrs {
+            core_free(st, p)
+        }
+        let _ = core_purge_all(st, false)
+        let after = read_self_rss_kib(scratch)
+        assert(after + 65536u64 < peak_rss)
+
+        let stats = core_stats(st)
+        assert(stats.live_bytes == 0)
+        assert(stats.reclaimed_bytes >= count * block_size)
+        let _ = raw_munmap(scratch, 8192u64)
+    }
+}

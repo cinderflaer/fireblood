@@ -1,0 +1,361 @@
+namespace fireblood_alloc
+
+// Raw memory primitives, 64 KiB-aligned Small spans, Medium coalescing page runs,
+// and open-addressed SpanMap for Medium/Large/over-aligned allocations.
+//
+// Zero Blood heap allocations, zero TLS, zero provide blocks.
+
+pub const SPAN_MAGIC: u64 = 0x57424C4F4F445331u64
+pub const SPAN_MAGIC_END: u64 = 0x46425350414E454Eu64
+
+pub const CHUNK_SIZE: u64 = 524288u64 // 512 KiB = 8 x 64 KiB spans
+pub const POOL_DEFAULT_SIZE: u64 = 2097152u64 // 2 MiB = 512 x 4 KiB pages
+pub const META_SLAB_SIZE: u64 = 65536u64 // 64 KiB = 1024 x 64 B descriptors
+pub const META_DESC_SIZE: u64 = 64u64
+pub const MAX_CLEAN_SPANS_PER_ARENA: u64 = 2u64
+
+pub const SPAN_LIST_PARTIAL: u64 = 0u64
+pub const SPAN_LIST_FULL: u64 = 1u64
+pub const SPAN_LIST_EMPTY_DIRTY: u64 = 2u64
+pub const SPAN_LIST_EMPTY_CLEAN: u64 = 3u64
+
+// SpanHeader field offsets (128 bytes at offset 0 of every 64 KiB Small span)
+pub const SH_MAGIC: u64 = 0u64
+pub const SH_CLASS_IDX: u64 = 8u64
+pub const SH_SLOT_SIZE: u64 = 16u64
+pub const SH_TOTAL_SLOTS: u64 = 24u64
+pub const SH_IN_USE: u64 = 32u64
+pub const SH_BUMP_CURSOR: u64 = 40u64
+pub const SH_FREE_HEAD: u64 = 48u64
+pub const SH_ARENA_IDX: u64 = 56u64
+pub const SH_PREV: u64 = 64u64
+pub const SH_NEXT: u64 = 72u64
+pub const SH_LIST_KIND: u64 = 80u64
+pub const SH_DATA_OFFSET: u64 = 88u64
+pub const SH_IS_PURGED: u64 = 96u64
+pub const SH_MAGIC_END: u64 = 104u64
+pub const SH_FRESH_ZERO: u64 = 112u64
+
+// PoolDesc field offsets (64 bytes, out-of-band)
+pub const PD_BASE: u64 = 0u64
+pub const PD_TOTAL_PAGES: u64 = 8u64
+pub const PD_FREE_PAGES: u64 = 16u64
+pub const PD_USED_RUNS: u64 = 24u64
+pub const PD_PREV: u64 = 32u64
+pub const PD_NEXT: u64 = 40u64
+pub const PD_FIRST_RUN: u64 = 48u64
+
+// RunDesc field offsets (64 bytes, out-of-band)
+pub const RD_ADDR: u64 = 0u64
+pub const RD_PAGES: u64 = 8u64
+pub const RD_POOL: u64 = 16u64
+pub const RD_STATE: u64 = 24u64
+pub const RD_PREV_PHYS: u64 = 32u64
+pub const RD_NEXT_PHYS: u64 = 40u64
+pub const RD_PREV_FREE: u64 = 48u64
+pub const RD_NEXT_FREE: u64 = 56u64
+
+pub const RD_FLAG_FREE: u64 = 1u64
+pub const RD_FLAG_ZERO: u64 = 2u64
+pub const RD_FLAG_DIRTY: u64 = 4u64
+
+// SpanMapEntry field offsets (64 bytes)
+pub const SM_KEY: u64 = 0u64
+pub const SM_KIND: u64 = 8u64
+pub const SM_BASE: u64 = 16u64
+pub const SM_LEN: u64 = 24u64
+pub const SM_USABLE: u64 = 32u64
+pub const SM_ARENA_IDX: u64 = 40u64
+pub const SM_META: u64 = 48u64
+pub const SM_FLAGS: u64 = 56u64
+pub const SM_ENTRY_SIZE: u64 = 64u64
+pub const SM_INITIAL_CAP: u64 = 16384u64
+pub const SM_TOMB: u64 = 1u64
+
+// Raw memory accessors (alwaysinline LLVM IR ops via Sys, zero std.Unsafe so @c_fn signal_safe calls cleanly)
+pub fn load64(addr: u64) -> u64 needs { Sys } {
+    Sys.fb_read_u64(addr)
+}
+
+pub fn store64(addr: u64, val: u64) needs { Sys } {
+    Sys.fb_write_u64(addr, val)
+}
+
+pub fn load8(addr: u64) -> u8 needs { Sys } {
+    Sys.fb_read_u8(addr)
+}
+
+pub fn store8(addr: u64, val: u8) needs { Sys } {
+    Sys.fb_write_u8(addr, val)
+}
+
+pub fn mem_zero(addr: u64, len: u64) needs { Sys } {
+    if len == 0 {
+        return
+    }
+    Sys.fb_zero_bytes(addr, len)
+}
+
+pub fn mem_copy(dst: u64, src: u64, len: u64) needs { Sys } {
+    if dst == src || len == 0 {
+        return
+    }
+    Sys.fb_copy_bytes(dst, src, len)
+}
+
+pub fn raw_mmap(len: u64) -> u64 needs { Sys } {
+    let p = Sys.sys_mmap(0u64, len, PROT_RW, MAP_PRIVATE_ANON, -1i32, 0i64)
+    if p == -1i64 || p == 0i64 {
+        0u64
+    } else {
+        p.to_u64()
+    }
+}
+
+pub fn raw_munmap(addr: u64, len: u64) -> i32 needs { Sys } {
+    Sys.sys_munmap(addr, len)
+}
+
+pub fn raw_madvise_dontneed(addr: u64, len: u64) -> i32 needs { Sys } {
+    Sys.sys_madvise(addr, len, MADV_DONTNEED)
+}
+
+// Allocates a mapping of `size` bytes strictly aligned to `align` (power of 2, >= PAGE_SIZE).
+// Trims leading and trailing slack pages via munmap. Returns 0 on failure.
+pub fn mmap_aligned(size: u64, align: u64) -> u64 needs { Sys } {
+    let eff_align = if align < PAGE_SIZE { PAGE_SIZE } else { align }
+    let map_len = align_up(size, PAGE_SIZE)
+    if map_len == 0 {
+        return 0u64
+    }
+    // Fast path: direct mmap is often already aligned for 4 KiB..64 KiB.
+    if eff_align <= PAGE_SIZE {
+        return raw_mmap(map_len)
+    }
+    let p = raw_mmap(map_len)
+    if p == 0 {
+        return 0u64
+    }
+    if (p & (eff_align - 1)) == 0 {
+        return p
+    }
+    let _ = raw_munmap(p, map_len)
+
+    // Slow path: over-allocate by eff_align and trim head/tail.
+    if map_len > std.u64.MAX - eff_align {
+        return 0u64
+    }
+    let extra = map_len + eff_align
+    let raw = raw_mmap(extra)
+    if raw == 0 {
+        return 0u64
+    }
+    let aligned = align_up(raw, eff_align)
+    if aligned == 0 {
+        let _ = raw_munmap(raw, extra)
+        return 0u64
+    }
+    let head = aligned - raw
+    if head > 0 {
+        let _ = raw_munmap(raw, head)
+    }
+    let used_end = aligned + map_len
+    let raw_end = raw + extra
+    if raw_end > used_end {
+        let _ = raw_munmap(used_end, raw_end - used_end)
+    }
+    aligned
+}
+
+// Spinlock with brief spin + cpu pause + sched_yield backoff (zero allocations, zero TLS).
+pub fn spin_try_lock(lock_addr: u64) -> bool needs { Sys } {
+    Sys.fb_atomic_cas_u64(lock_addr, 0u64, 1u64) == 0u64
+}
+
+pub fn spin_lock(lock_addr: u64) needs { Sys } {
+    if spin_try_lock(lock_addr) {
+        return
+    }
+    let spins: u64 = 0
+    while true {
+        while Sys.fb_atomic_load_u64(lock_addr) != 0u64 {
+            Sys.fb_cpu_pause()
+            spins += 1
+            if spins >= 64 {
+                let _ = Sys.sys_sched_yield()
+                spins = 0
+            }
+        }
+        if spin_try_lock(lock_addr) {
+            return
+        }
+    }
+}
+
+pub fn spin_unlock(lock_addr: u64) needs { Sys } {
+    Sys.fb_atomic_store_u64(lock_addr, 0u64)
+}
+
+@overflow(wrap)
+pub fn hash_ptr(ptr: u64) -> u64 {
+    let z = ptr >> 12
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31)
+}
+
+pub fn span_is_valid(span_base: u64) -> bool needs { Sys } {
+    if span_base == 0 {
+        return false
+    }
+    load64(span_base + SH_MAGIC) == SPAN_MAGIC && load64(span_base + SH_MAGIC_END) == SPAN_MAGIC_END
+}
+
+pub fn span_init(span_base: u64, cls: u64, arena_idx: u64, fresh_zero: u64) needs { Sys } {
+    let ssz = small_class_size(cls)
+    let off = small_span_data_offset(ssz)
+    let count = small_span_slot_count(ssz)
+    store64(span_base + SH_MAGIC, SPAN_MAGIC)
+    store64(span_base + SH_CLASS_IDX, cls)
+    store64(span_base + SH_SLOT_SIZE, ssz)
+    store64(span_base + SH_TOTAL_SLOTS, count)
+    store64(span_base + SH_IN_USE, 0u64)
+    store64(span_base + SH_BUMP_CURSOR, 0u64)
+    store64(span_base + SH_FREE_HEAD, 0u64)
+    store64(span_base + SH_ARENA_IDX, arena_idx)
+    store64(span_base + SH_PREV, 0u64)
+    store64(span_base + SH_NEXT, 0u64)
+    store64(span_base + SH_LIST_KIND, SPAN_LIST_PARTIAL)
+    store64(span_base + SH_DATA_OFFSET, off)
+    store64(span_base + SH_IS_PURGED, if fresh_zero != 0 { 1u64 } else { 0u64 })
+    store64(span_base + SH_MAGIC_END, SPAN_MAGIC_END)
+    store64(span_base + SH_FRESH_ZERO, fresh_zero)
+}
+
+pub fn span_pop_slot(span_base: u64, zero: bool) -> u64 needs { Sys } {
+    let ssz = load64(span_base + SH_SLOT_SIZE)
+    let free_head = load64(span_base + SH_FREE_HEAD)
+    if free_head != 0 {
+        let next = load64(free_head)
+        store64(span_base + SH_FREE_HEAD, next)
+        let in_use = load64(span_base + SH_IN_USE)
+        store64(span_base + SH_IN_USE, in_use + 1)
+        if zero {
+            mem_zero(free_head, ssz)
+        } else {
+            store64(free_head, 0u64)
+        }
+        return free_head
+    }
+    let cursor = load64(span_base + SH_BUMP_CURSOR)
+    let total = load64(span_base + SH_TOTAL_SLOTS)
+    if cursor >= total {
+        return 0u64
+    }
+    let off = load64(span_base + SH_DATA_OFFSET)
+    let slot = span_base + off + cursor * ssz
+    store64(span_base + SH_BUMP_CURSOR, cursor + 1)
+    let in_use = load64(span_base + SH_IN_USE)
+    store64(span_base + SH_IN_USE, in_use + 1)
+    if zero {
+        let fresh = load64(span_base + SH_FRESH_ZERO)
+        let purged = load64(span_base + SH_IS_PURGED)
+        // Fresh mmap spans are kernel-zeroed everywhere; purged clean spans are
+        // kernel-zeroed for all bytes at offset >= PAGE_SIZE (page 0 keeps header).
+        let is_zeroed = fresh != 0 || (purged != 0 && slot >= span_base + PAGE_SIZE)
+        if !is_zeroed {
+            mem_zero(slot, ssz)
+        }
+    }
+    slot
+}
+
+pub fn span_push_slot(span_base: u64, ptr: u64) needs { Sys } {
+    let old_head = load64(span_base + SH_FREE_HEAD)
+    store64(ptr, old_head)
+    store64(span_base + SH_FREE_HEAD, ptr)
+    let in_use = load64(span_base + SH_IN_USE)
+    if in_use > 0 {
+        store64(span_base + SH_IN_USE, in_use - 1)
+    }
+}
+
+pub fn span_has_free(span_base: u64) -> bool needs { Sys } {
+    load64(span_base + SH_FREE_HEAD) != 0 || load64(span_base + SH_BUMP_CURSOR) < load64(span_base + SH_TOTAL_SLOTS)
+}
+
+pub fn list_unlink(head_addr: u64, span_base: u64) needs { Sys } {
+    let prev = load64(span_base + SH_PREV)
+    let next = load64(span_base + SH_NEXT)
+    if prev != 0 {
+        store64(prev + SH_NEXT, next)
+    } else if load64(head_addr) == span_base {
+        store64(head_addr, next)
+    }
+    if next != 0 {
+        store64(next + SH_PREV, prev)
+    }
+    store64(span_base + SH_PREV, 0u64)
+    store64(span_base + SH_NEXT, 0u64)
+}
+
+pub fn list_push_front(head_addr: u64, span_base: u64, list_kind: u64) needs { Sys } {
+    let old = load64(head_addr)
+    store64(span_base + SH_PREV, 0u64)
+    store64(span_base + SH_NEXT, old)
+    store64(span_base + SH_LIST_KIND, list_kind)
+    if old != 0 {
+        store64(old + SH_PREV, span_base)
+    }
+    store64(head_addr, span_base)
+}
+
+pub fn run_list_unlink(head_addr: u64, run: u64) needs { Sys } {
+    let prev = load64(run + RD_PREV_FREE)
+    let next = load64(run + RD_NEXT_FREE)
+    if prev != 0 {
+        store64(prev + RD_NEXT_FREE, next)
+    } else if load64(head_addr) == run {
+        store64(head_addr, next)
+    }
+    if next != 0 {
+        store64(next + RD_PREV_FREE, prev)
+    }
+    store64(run + RD_PREV_FREE, 0u64)
+    store64(run + RD_NEXT_FREE, 0u64)
+}
+
+pub fn run_list_push_front(head_addr: u64, run: u64) needs { Sys } {
+    let old = load64(head_addr)
+    store64(run + RD_PREV_FREE, 0u64)
+    store64(run + RD_NEXT_FREE, old)
+    if old != 0 {
+        store64(old + RD_PREV_FREE, run)
+    }
+    store64(head_addr, run)
+}
+
+pub fn pool_list_unlink(head_addr: u64, pool: u64) needs { Sys } {
+    let prev = load64(pool + PD_PREV)
+    let next = load64(pool + PD_NEXT)
+    if prev != 0 {
+        store64(prev + PD_NEXT, next)
+    } else if load64(head_addr) == pool {
+        store64(head_addr, next)
+    }
+    if next != 0 {
+        store64(next + PD_PREV, prev)
+    }
+    store64(pool + PD_PREV, 0u64)
+    store64(pool + PD_NEXT, 0u64)
+}
+
+pub fn pool_list_push_front(head_addr: u64, pool: u64) needs { Sys } {
+    let old = load64(head_addr)
+    store64(pool + PD_PREV, 0u64)
+    store64(pool + PD_NEXT, old)
+    if old != 0 {
+        store64(old + PD_PREV, pool)
+    }
+    store64(head_addr, pool)
+}
