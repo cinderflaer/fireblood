@@ -23,6 +23,8 @@ TARGET_MB=950
 MOZ_DIRTY_MODIFIER="${FIREBLOOD_MOZ_DIRTY_MODIFIER:--6}"
 SIGUSR2_ADVISE="${FIREBLOOD_SIGUSR2_ADVISE:-pageout}"
 HEADLESS=0
+WATCH_MODE=0
+ONE_TAB=0
 CHECK_URLS=0
 DRY_RUN=0
 OUT_DIR=""
@@ -35,8 +37,10 @@ Options:
   --configs LIST        Comma-separated subset of: stock,preload,fireblood (default: all three)
   --sample-times LIST   Comma-separated seconds after launch (default: 20,45,75)
   --target-mb N         fireblood-d closed-loop PSS target in MiB (default: 950)
+  --watch               Use youtube.com/watch?v= URLs instead of youtube-nocookie.com/embed/
+  --one-tab             Launch only the first video (quick sanity check)
   --headless            Pass --headless to Waterfox (default: real GUI window)
-  --check-urls          Verify all 20 YouTube URLs return HTTP 200 via oEmbed before launch
+  --check-urls          Verify all selected YouTube URLs return HTTP 200 and allow embedding
   --out DIR             Output directory for logs and summary JSON
   --dry-run             Print plan and resolved paths without launching Waterfox
   -h, --help            Show this help message
@@ -48,6 +52,8 @@ while [[ $# -gt 0 ]]; do
         --configs) CONFIGS="$2"; shift 2 ;;
         --sample-times) SAMPLE_TIMES="$2"; shift 2 ;;
         --target-mb) TARGET_MB="$2"; shift 2 ;;
+        --watch) WATCH_MODE=1; shift ;;
+        --one-tab) ONE_TAB=1; shift ;;
         --headless) HEADLESS=1; shift ;;
         --check-urls) CHECK_URLS=1; shift ;;
         --out) OUT_DIR="$2"; shift 2 ;;
@@ -57,29 +63,41 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# 20 distinct real public YouTube watch URLs (verified HTTP 200 via oEmbed).
-YOUTUBE_URLS=(
-    "https://www.youtube.com/watch?v=aqz-KE-bpKQ"  # Big Buck Bunny 60fps 4K (Blender)
-    "https://www.youtube.com/watch?v=eRsGyueVLvQ"  # Sintel (Blender)
-    "https://www.youtube.com/watch?v=R6MlUcmOul8"  # Tears of Steel (Blender)
-    "https://www.youtube.com/watch?v=Y-rmzh0PI3c"  # Cosmos Laundromat (Blender)
-    "https://www.youtube.com/watch?v=WhWc3b3KhnY"  # Spring (Blender)
-    "https://www.youtube.com/watch?v=UXqq0ZvbOnk"  # CHARGE (Blender)
-    "https://www.youtube.com/watch?v=YE7VzlLtp-4"  # Big Buck Bunny Original (Blender)
-    "https://www.youtube.com/watch?v=TLkA0RELQ1g"  # Elephants Dream (Blender)
-    "https://www.youtube.com/watch?v=_cMxraX_5RE"  # Sprite Fright (Blender)
-    "https://www.youtube.com/watch?v=SkVqJ1SGeL0"  # Caminandes 3: Llamigos (Blender)
-    "https://www.youtube.com/watch?v=mN0zPOpADL4"  # Agent 327 (Blender)
-    "https://www.youtube.com/watch?v=LXb3EKWsInQ"  # Costa Rica in 4K 60fps HDR
-    "https://www.youtube.com/watch?v=aircAruvnKk"  # 3Blue1Brown: Neural Networks
-    "https://www.youtube.com/watch?v=spUNpyF58BY"  # 3Blue1Brown: Fourier Transform
-    "https://www.youtube.com/watch?v=HEfHFsfGXjs"  # 3Blue1Brown: Colliding Blocks
-    "https://www.youtube.com/watch?v=fNk_zzaMoSs"  # 3Blue1Brown: Vectors
-    "https://www.youtube.com/watch?v=WUvTyaaNkzM"  # 3Blue1Brown: Essence of Calculus
-    "https://www.youtube.com/watch?v=PFDu9oVAE-g"  # 3Blue1Brown: Eigenvectors
-    "https://www.youtube.com/watch?v=M7lc1UVf-VE"  # YouTube Developers Live
-    "https://www.youtube.com/watch?v=jNQXAC9IVRw"  # Me at the zoo
+# 20 distinct real public YouTube video IDs (verified HTTP 200 + embeddable).
+YOUTUBE_IDS=(
+    "aqz-KE-bpKQ"  # Big Buck Bunny 60fps 4K (Blender)
+    "eRsGyueVLvQ"  # Sintel (Blender)
+    "R6MlUcmOul8"  # Tears of Steel (Blender)
+    "Y-rmzh0PI3c"  # Cosmos Laundromat (Blender)
+    "WhWc3b3KhnY"  # Spring (Blender)
+    "UXqq0ZvbOnk"  # CHARGE (Blender)
+    "YE7VzlLtp-4"  # Big Buck Bunny Original (Blender)
+    "TLkA0RELQ1g"  # Elephants Dream (Blender)
+    "_cMxraX_5RE"  # Sprite Fright (Blender)
+    "SkVqJ1SGeL0"  # Caminandes 3: Llamigos (Blender)
+    "mN0zPOpADL4"  # Agent 327 (Blender)
+    "LXb3EKWsInQ"  # Costa Rica in 4K 60fps HDR
+    "aircAruvnKk"  # 3Blue1Brown: Neural Networks
+    "spUNpyF58BY"  # 3Blue1Brown: Fourier Transform
+    "HEfHFsfGXjs"  # 3Blue1Brown: Colliding Blocks
+    "fNk_zzaMoSs"  # 3Blue1Brown: Vectors
+    "WUvTyaaNkzM"  # 3Blue1Brown: Essence of Calculus
+    "PFDu9oVAE-g"  # 3Blue1Brown: Eigenvectors
+    "M7lc1UVf-VE"  # YouTube Developers Live
+    "jNQXAC9IVRw"  # Me at the zoo
 )
+
+YOUTUBE_URLS=()
+for vid in "${YOUTUBE_IDS[@]}"; do
+    if [[ "$WATCH_MODE" -eq 1 ]]; then
+        YOUTUBE_URLS+=("https://www.youtube.com/watch?v=${vid}")
+    else
+        YOUTUBE_URLS+=("https://www.youtube-nocookie.com/embed/${vid}?autoplay=1&mute=1&playsinline=1&loop=1&playlist=${vid}")
+    fi
+    if [[ "$ONE_TAB" -eq 1 ]]; then
+        break
+    fi
+done
 
 if [[ -z "$OUT_DIR" ]]; then
     OUT_DIR="$REPO_ROOT/results/youtube20-$(date +%Y%m%d-%H%M%S)"
@@ -106,22 +124,38 @@ for t in "${SAMPLE_LIST[@]}"; do
 done
 
 check_urls() {
-    python3 - "${YOUTUBE_URLS[@]}" <<'PY'
+    python3 - "$WATCH_MODE" "$ONE_TAB" "${YOUTUBE_IDS[@]}" <<'PY'
 import json, sys, urllib.request
+watch_mode = sys.argv[1] == "1"
+one_tab = sys.argv[2] == "1"
+ids = sys.argv[3:4] if one_tab else sys.argv[3:]
 bad = 0
-for url in sys.argv[1:]:
-    oembed = f"https://www.youtube.com/oembed?url={url}&format=json"
+for vid in ids:
+    watch_url = f"https://www.youtube.com/watch?v={vid}"
+    oembed = f"https://www.youtube.com/oembed?url={watch_url}&format=json"
     try:
         req = urllib.request.Request(oembed, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=10) as resp:
             if resp.status != 200:
-                print(f"FAIL {resp.status} {url}", file=sys.stderr)
+                print(f"FAIL {resp.status} {vid}", file=sys.stderr)
                 bad += 1
-            else:
-                data = json.loads(resp.read().decode())
-                print(f"OK   {url} | {data.get('title', '')[:56]}")
+                continue
+            data = json.loads(resp.read().decode())
+        if not watch_mode:
+            e_url = f"https://www.youtube-nocookie.com/embed/{vid}?autoplay=1&mute=1&playsinline=1&loop=1&playlist={vid}"
+            ereq = urllib.request.Request(e_url, headers={
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0",
+                "Referer": "https://example.com/",
+            })
+            with urllib.request.urlopen(ereq, timeout=10) as eresp:
+                html = eresp.read().decode("utf-8", "replace")
+                if eresp.status != 200 or "UNPLAYABLE" in html or "EMBED_NOT_ALLOWED" in html or "Video unavailable" in html:
+                    print(f"FAIL embed blocked {vid}", file=sys.stderr)
+                    bad += 1
+                    continue
+        print(f"OK   {vid} | {data.get('title', '')[:56]}")
     except Exception as exc:
-        print(f"FAIL {url} | {exc}", file=sys.stderr)
+        print(f"FAIL {vid} | {exc}", file=sys.stderr)
         bad += 1
 sys.exit(1 if bad else 0)
 PY
@@ -140,6 +174,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "  configs:    ${CFG_LIST[*]}"
     echo "  samples_s:  ${SAMPLE_LIST[*]}"
     echo "  target_mb:  $TARGET_MB"
+    echo "  mode:       $([[ "$WATCH_MODE" -eq 1 ]] && echo watch || echo embed)"
     echo "  headless:   $HEADLESS"
     echo "  urls:       ${#YOUTUBE_URLS[@]}"
     echo "  out_dir:    $OUT_DIR"
@@ -260,20 +295,28 @@ trap cleanup_active EXIT INT TERM
 write_neutral_prefs() {
     local dst="$1"
     cat > "$dst" <<'EOF'
-// Fireblood benchmark neutral prefs: silent autoplay, no modal prompts, unmodified UI.
+// Fireblood benchmark neutral prefs: silent background autoplay, no first-run/cookie popups, unmodified UI.
 user_pref("browser.link.open_newwindow.override.external", 3);
 user_pref("media.volume_scale", "0.0");
 user_pref("media.autoplay.default", 0);
 user_pref("media.autoplay.blocking_policy", 0);
+user_pref("media.block-autoplay-until-in-foreground", false);
+user_pref("cookiebanners.service.mode", 1);
+user_pref("cookiebanners.service.mode.privateBrowsing", 1);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.tabs.warnOnClose", false);
 user_pref("browser.tabs.warnOnCloseOtherTabs", false);
+user_pref("browser.warnOnQuit", false);
 user_pref("browser.sessionstore.resume_from_crash", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
 user_pref("browser.aboutwelcome.enabled", false);
+user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
 user_pref("browser.startup.firstrunSkipsHomepage", true);
+user_pref("browser.messaging-system.whatsNewPanel.enabled", false);
 user_pref("toolkit.startup.max_resumed_crashes", -1);
+user_pref("datareporting.policy.firstRunURL", "");
 user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
 user_pref("datareporting.healthreport.uploadEnabled", false);
 user_pref("toolkit.telemetry.enabled", false);
 EOF
@@ -392,6 +435,8 @@ run_config() {
         write_neutral_prefs "$ACTIVE_PROFILE/user.js.neutral"
         cat "$ACTIVE_PROFILE/user.js.neutral" >> "$ACTIVE_PROFILE/user.js"
         rm -f "$ACTIVE_PROFILE/user.js.neutral"
+    else
+        write_neutral_prefs "$ACTIVE_PROFILE/user.js"
     fi
 
     # On a fresh --no-remote --profile, passing URLs positionally opens all 20 as tabs in one window.
