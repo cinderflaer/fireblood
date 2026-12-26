@@ -1,0 +1,33 @@
+{
+  description = "Waterblood — Pure Blood v0.0.24 low-RAM toolkit for Waterfox (Linux x86_64)";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  };
+
+  outputs = { self, nixpkgs }:
+    let
+      system = "x86_64-linux";
+      pkgs = import nixpkgs { inherit system; };
+    in
+    {
+      devShells.${system}.default = pkgs.mkShell {
+        packages = with pkgs; [
+          clang
+          lld
+          git
+          python3
+          binutils
+          coreutils
+          procps
+        ];
+
+        shellHook = ''
+          if [ -x "$HOME/.blood/toolchains/v0.0.24/blood" ]; then
+            export BLOOD="$HOME/.blood/toolchains/v0.0.24/blood"
+            export PATH="$HOME/.blood/toolchains/v0.0.24:$PATH"
+          fi
+        '';
+      };
+    };
+}
