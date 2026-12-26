@@ -9,6 +9,7 @@ declare hidden ccc void @fb_sigusr2_handler(i32)
 declare hidden ccc void @fb_atfork_prepare()
 declare hidden ccc void @fb_atfork_parent()
 declare hidden ccc void @fb_atfork_child()
+declare extern_weak void @moz_set_max_dirty_page_modifier(i32)
 
 declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
 declare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)
@@ -153,4 +154,16 @@ define hidden ccc i64 @fb_atfork_parent_addr() nounwind willreturn mustprogress 
 define hidden ccc i64 @fb_atfork_child_addr() nounwind willreturn mustprogress {
   %p = ptrtoint ptr @fb_atfork_child to i64
   ret i64 %p
+}
+
+; Calls Waterfox's static mozjemalloc dirty-page modifier only when present (ELF weak).
+; Returns 1 if invoked, 0 otherwise. Must never be called from a signal handler.
+define hidden ccc i32 @fb_try_moz_dirty_modifier(i32 %mod) nounwind {
+  %present = icmp ne ptr @moz_set_max_dirty_page_modifier, null
+  br i1 %present, label %do_call, label %skip
+do_call:
+  call void @moz_set_max_dirty_page_modifier(i32 %mod)
+  ret i32 1
+skip:
+  ret i32 0
 }
