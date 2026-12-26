@@ -69,6 +69,9 @@ if [[ "$APPLY_PREFS" -eq 1 || "$APPLY_THEME" -eq 1 ]]; then
     if [[ -f "$CHROME_DIR/userContent.css" ]]; then
       cp -f "$CHROME_DIR/userContent.css" "$PROFILE_DIR/chrome/userContent.css"
     fi
+    if [[ -f "$CHROME_DIR/fireblood-logo.svg" ]]; then
+      cp -f "$CHROME_DIR/fireblood-logo.svg" "$PROFILE_DIR/chrome/fireblood-logo.svg"
+    fi
   fi
 fi
 
