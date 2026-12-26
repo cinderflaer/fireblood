@@ -4,18 +4,18 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LIB="${LIB:-$ROOT/target/libbloodalloc.so}"
 DAEMON="${DAEMON:-$ROOT/target/fireblood-d}"
-WATERFOX="${WATERFOX:-/run/current-system/sw/bin/waterfox}"
+BROWSER_BIN="${FIREBLOOD_BROWSER_BIN:-/run/current-system/sw/lib/fireblood-runtime/bin/fireblood-browser}"
 HEADLESS="${HEADLESS:-1}"
 RESULTS_DIR="$ROOT/results"
-SKIP_WATERFOX=0
-WATERFOX_ONLY=0
+SKIP_BROWSER=0
+BROWSER_ONLY=0
 
 for arg in "$@"; do
   case "$arg" in
-    --skip-waterfox) SKIP_WATERFOX=1 ;;
-    --waterfox-only) WATERFOX_ONLY=1 ;;
+    --skip-browser) SKIP_BROWSER=1 ;;
+    --browser-only) BROWSER_ONLY=1 ;;
     *)
-      echo "usage: $0 [--skip-waterfox|--waterfox-only]" >&2
+      echo "usage: $0 [--skip-browser|--browser-only]" >&2
       exit 2
       ;;
   esac
@@ -23,10 +23,10 @@ done
 
 mkdir -p "$RESULTS_DIR"
 
-# Record pre-existing Waterfox PIDs so we never touch them.
-LIVE_WF_PIDS="$(pgrep -x waterfox 2>/dev/null || true)"
+# Record pre-existing browser PIDs so we never touch them.
+LIVE_WF_PIDS="$(pgrep -x fireblood-browser 2>/dev/null || true)"
 if [[ -n "$LIVE_WF_PIDS" ]]; then
-  echo "Note: live Waterfox PID(s) detected and strictly untouched: $(echo "$LIVE_WF_PIDS" | tr '\n' ' ')"
+  echo "Note: live browser PID(s) detected and strictly untouched: $(echo "$LIVE_WF_PIDS" | tr '\n' ' ')"
 fi
 
 read_tree_json() {
@@ -229,7 +229,7 @@ PY
   SERVER_PID=$!
 }
 
-run_waterfox_case() {
+run_browser_case() {
   local name="$1"
   local use_preload="$2"
   local use_daemon="$3"
@@ -264,7 +264,7 @@ EOF
   fi
   wf_args+=("${urls[@]}")
 
-  echo "==> Waterfox run [$name] (preload=$use_preload daemon=$use_daemon headless=$HEADLESS)"
+  echo "==> Browser run [$name] (preload=$use_preload daemon=$use_daemon headless=$HEADLESS)"
   local wf_pid=""
   local daemon_pid=""
   cleanup_case() {
@@ -281,9 +281,9 @@ EOF
   trap cleanup_case RETURN
 
   if [[ "$use_preload" == "1" ]]; then
-    LD_PRELOAD="$LIB" FIREBLOOD_DIRTY_BUDGET_KB=256 "$WATERFOX" "${wf_args[@]}" >"$RESULTS_DIR/wf_${name}.log" 2>&1 &
+    LD_PRELOAD="$LIB" FIREBLOOD_DIRTY_BUDGET_KB=256 "$BROWSER_BIN" "${wf_args[@]}" >"$RESULTS_DIR/wf_${name}.log" 2>&1 &
   else
-    "$WATERFOX" "${wf_args[@]}" >"$RESULTS_DIR/wf_${name}.log" 2>&1 &
+    "$BROWSER_BIN" "${wf_args[@]}" >"$RESULTS_DIR/wf_${name}.log" 2>&1 &
   fi
   wf_pid=$!
 
@@ -444,13 +444,13 @@ for r in results:
 PY
 }
 
-if [[ "$WATERFOX_ONLY" != "1" ]]; then
+if [[ "$BROWSER_ONLY" != "1" ]]; then
   run_python_multiproc_bench
 fi
 
-if [[ "$SKIP_WATERFOX" != "1" ]]; then
-  if [[ ! -x "$WATERFOX" ]]; then
-    echo "error: Waterfox not found at $WATERFOX" >&2
+if [[ "$SKIP_BROWSER" != "1" ]]; then
+  if [[ ! -x "$BROWSER_BIN" ]]; then
+    echo "error: Browser not found at $BROWSER_BIN" >&2
     exit 1
   fi
   PORT_FILE="$(mktemp -t fireblood-port-XXXXXX)"
@@ -468,11 +468,11 @@ if [[ "$SKIP_WATERFOX" != "1" ]]; then
   fi
   echo "Local deterministic 10-tab server listening on http://127.0.0.1:$PORT"
 
-  run_waterfox_case "stock" 0 0 "$PORT"
+  run_browser_case "stock" 0 0 "$PORT"
   if [[ -f "$LIB" ]]; then
-    run_waterfox_case "preload" 1 0 "$PORT"
+    run_browser_case "preload" 1 0 "$PORT"
     if [[ -x "$DAEMON" ]]; then
-      run_waterfox_case "preload_daemon" 1 1 "$PORT"
+      run_browser_case "preload_daemon" 1 1 "$PORT"
     fi
   fi
 
@@ -499,7 +499,7 @@ if os.path.exists(py_path):
 
 wf_files = [f for f in ("wf_stock.json", "wf_preload.json", "wf_preload_daemon.json") if os.path.exists(os.path.join(res_dir, f))]
 if wf_files:
-    lines.append("## Isolated Waterfox (10 deterministic tabs; tabs 5..9 close at T+50s)")
+    lines.append("## Isolated Gecko Browser (10 deterministic tabs; tabs 5..9 close at T+50s)")
     lines.append("")
     lines.append("| Mode | T+15s PSS/RSS (MiB) | T+45s PSS/RSS (MiB) | T+65s PSS/RSS (MiB) | T+65s Procs |")
     lines.append("| --- | ---: | ---: | ---: | ---: |")

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Drop-in Fireblood launcher for Waterfox.
+# Drop-in Fireblood browser launcher.
 # Leaves existing user profiles untouched unless --profile + (--apply-prefs | --apply-theme) is passed.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
-WATERFOX_BIN="${WATERFOX_BIN:-/run/current-system/sw/bin/waterfox}"
+BROWSER_BIN="${FIREBLOOD_BROWSER_BIN:-/run/current-system/sw/lib/fireblood-runtime/bin/fireblood-browser}"
 ALLOC_SO="${FIREBLOOD_ALLOC_SO:-$ROOT_DIR/target/libbloodalloc.so}"
 DAEMON_BIN="${FIREBLOOD_DAEMON_BIN:-$ROOT_DIR/target/fireblood-d}"
 USER_JS="${FIREBLOOD_USER_JS:-$ROOT_DIR/profiles/fireblood-user.js}"
@@ -42,17 +42,17 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ ! -x "$WATERFOX_BIN" ]]; then
-  echo "fireblood-waterfox: waterfox binary not found: $WATERFOX_BIN" >&2
+if [[ ! -x "$BROWSER_BIN" ]]; then
+  echo "fireblood-launch: browser binary not found: $BROWSER_BIN" >&2
   exit 1
 fi
 if [[ ! -r "$ALLOC_SO" ]]; then
-  echo "fireblood-waterfox: libbloodalloc.so not found: $ALLOC_SO" >&2
+  echo "fireblood-launch: libbloodalloc.so not found: $ALLOC_SO" >&2
   exit 1
 fi
 
 if [[ "$APPLY_PREFS" -eq 1 || "$APPLY_THEME" -eq 1 ]]; then
-  # Only mutate an explicit --profile dir (never guess or touch ~/.waterfox).
+  # Only mutate an explicit --profile dir (never guess or touch default profiles).
   PROFILE_DIR=""
   for ((i = 0; i < ${#EXTRA_ARGS[@]}; i++)); do
     if [[ "${EXTRA_ARGS[$i]}" == "--profile" && $((i + 1)) -lt ${#EXTRA_ARGS[@]} ]]; then
@@ -61,7 +61,7 @@ if [[ "$APPLY_PREFS" -eq 1 || "$APPLY_THEME" -eq 1 ]]; then
     fi
   done
   if [[ -z "$PROFILE_DIR" ]]; then
-    echo "fireblood-waterfox: --apply-prefs/--apply-theme requires explicit --profile <dir>" >&2
+    echo "fireblood-launch: --apply-prefs/--apply-theme requires explicit --profile <dir>" >&2
     exit 2
   fi
   mkdir -p "$PROFILE_DIR"
@@ -91,7 +91,7 @@ trap cleanup EXIT INT TERM
 FIREBLOOD_MOZ_DIRTY_MODIFIER="${FIREBLOOD_MOZ_DIRTY_MODIFIER:--6}" \
 FIREBLOOD_SIGUSR2_ADVISE="${FIREBLOOD_SIGUSR2_ADVISE:-smart-pageout}" \
 LD_PRELOAD="${ALLOC_SO}${LD_PRELOAD:+:$LD_PRELOAD}" \
-  "$WATERFOX_BIN" "${EXTRA_ARGS[@]}" &
+  "$BROWSER_BIN" "${EXTRA_ARGS[@]}" &
 WF_PID=$!
 
 if [[ "$ENABLE_DAEMON" -eq 1 && -x "$DAEMON_BIN" ]]; then

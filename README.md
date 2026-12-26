@@ -4,21 +4,21 @@
   <img src="assets/fireblood-logo.svg" width="128" alt="Fireblood logo" />
 </p>
 
-Standalone Linux `x86_64` drop-in memory-reduction toolkit for **Waterfox (Gecko/Fission)** written in **Pure Blood `v0.0.24`** — zero Gecko C++ rebuilds, zero `.c`/`.h` helper files.
+Standalone Linux `x86_64` low-RAM browser runtime, drop-in allocator, and working-set reaper daemon (**Gecko/Fission**) written in **Pure Blood `v0.0.24`** — zero C++ rebuilds, zero `.c`/`.h` helper files.
 
 ## Components
 - `alloc/` (`fireblood_alloc`) — `target/libbloodalloc.so` (`42,816 B` stripped `x86-64-v3` shared library via `--emit ir` + `llvm-link` + `opt -passes='default<O3>' -mcpu=x86-64-v3` + `clang -shared` + `strip --strip-unneeded`):
   - Exports `malloc`, `calloc`, `realloc`, `free`, `posix_memalign`, `aligned_alloc`, `memalign`, `valloc`, `malloc_usable_size`, `cfree` with **zero** undefined `malloc`/`calloc`/`realloc`/`free`/`pthread`/`__blood_` dynamic imports.
   - 1-cycle `%fs:0x10` glibc TCB-keyed direct-mapped TCache (`<= 64 KiB`, 32 classes `16..2048 B`, fork-safe cross-thread TCache reset in `fb_atfork_child`, zero `PT_TLS`), tight `<= 12.5%` waste small classes (`16 B .. 16 KiB`), page-granular medium coalescing (`16 KiB .. 2 MiB`), direct `mmap`/`munmap` large (`> 2 MiB`), aggressive `MADV_DONTNEED` reclamation (`FIREBLOOD_DIRTY_BUDGET_KB`, default `256`).
-  - Weak ELF hook `moz_set_max_dirty_page_modifier(mod)` (`FIREBLOOD_MOZ_DIRTY_MODIFIER`, default `-6`, `0` disables) so statically linked `mozjemalloc` inside `waterfox-bin` slashes dirty pages across every Fission process with zero cross-allocator frees.
+  - Weak ELF hook `moz_set_max_dirty_page_modifier(mod)` (`FIREBLOOD_MOZ_DIRTY_MODIFIER`, default `-6`, `0` disables) so statically linked `mozjemalloc` inside Gecko slashes dirty pages across every Fission process with zero cross-allocator frees.
   - Async-signal-safe purge + working-set `smart-pageout` (`FIREBLOOD_SIGUSR2_ADVISE=off|cold|pageout|smart-pageout`) on both `SIGUSR2` (12) and `SIGRTMAX-2` (62, `SigCgt` bit 61), plus zero-swap `MADV_DONTNEED` on pure read-only data files (`FIREBLOOD_ADVISE_RO_FILE=1`, strict allowlist: `.ja`, `.ttf`, `.otf`, `.ttc`, `.pak`, `.dat`, `.woff2`, `locale-archive` — never `.so`/RELRO).
 - `daemon/` (`fireblood_daemon`) — `target/fireblood-d` (`541 KiB`):
   - Process tree monitor (`--root-pid`), two-phase closed-loop `--target-mb` controller (`arm_soft_dirty_tracking` via `/proc/<pid>/clear_refs=4` -> signal `62` `smart-pageout`, optional `--reap-parent`; defaults `--target-mb 500 --interval 2 --grace-secs 15 --cooldown-secs 6 --arm-wait-secs 2 --busy-ticks 0`).
   - Fail-closed signal safety: requires `libbloodalloc.so` in `/proc/<pid>/maps` **and** matching `SigCgt` bit (`62` preferred, `12` fallback).
   - Uses `pidfd_open` + `process_madvise` with graceful `EPERM` reporting without `CAP_SYS_NICE`.
-- `profiles/` — neutral-gray + red-accent Waterfox theme (`chrome/userChrome.css`, `chrome/userContent.css`, `chrome/fireblood-logo.svg`, including Fireblood new-tab wordmark & favicon) and tuned ultra-fast-load + low-RAM prefs (`fireblood-user.js`, `dom.ipc.forkserver.enable=false`, `dom.ipc.processCount.webIsolated=4`, HTTP/3 0-RTT, eager JS bytecode cache, `initialpaint.delay=0`, `dom.timeout.throttling_delay=30000`, `media.mediasource.eviction_threshold.video=2097152`, `network.dns.disablePrefetch` omitted due to a startup `SIGSEGV` in stock Waterfox 153).
+- `profiles/` — neutral-gray + red-accent Fireblood theme (`chrome/userChrome.css`, `chrome/userContent.css`, `chrome/fireblood-logo.svg`, including Fireblood new-tab wordmark & favicon) and tuned ultra-fast-load + low-RAM prefs (`fireblood-user.js`, `dom.ipc.forkserver.enable=false`, `dom.ipc.processCount.webIsolated=4`, HTTP/3 0-RTT, eager JS bytecode cache, `initialpaint.delay=0`, `dom.timeout.throttling_delay=30000`, `media.mediasource.eviction_threshold.video=2097152`, `network.dns.disablePrefetch` omitted due to a startup `SIGSEGV` in Gecko 153).
 - `tests/torture/` (`fireblood_torture`) — 16-thread + concurrent `fork()` allocator torture test with full byte-pattern integrity checks and `/proc/self/smaps_rollup` RSS reclamation check.
-- `scripts/` — `build.sh`, `smoke_preload.sh`, `bench_waterfox.sh`, `bench_youtube20.sh` (official `YT.Player` `/beacon` verification), and drop-in launcher `fireblood-waterfox.sh`.
+- `scripts/` — `build.sh`, `smoke_preload.sh`, `bench_browser.sh`, `bench_youtube20.sh` (official `YT.Player` `/beacon` verification), and drop-in launcher `fireblood-launch.sh`.
 - `system.conf` + `system.lock` — reproducible `vsection 0.0.3` disposable FHS sandbox config (verified `cache.nixos.org-1` Ed25519-signed NARs).
 
 ## Toolchain
@@ -34,14 +34,14 @@ export PATH="$HOME/.blood/toolchains/v0.0.24:$PATH"
 ./scripts/build.sh
 ./scripts/smoke_preload.sh
 
-# Launch Waterfox with Fireblood (explicit profile)
-./scripts/fireblood-waterfox.sh --profile /path/to/profile --apply-prefs --apply-theme
+# Launch Fireblood with an explicit profile
+./scripts/fireblood-launch.sh --profile /path/to/profile --apply-prefs --apply-theme
 
 # Disposable FHS verification via vsection 0.0.3
 vsection run -c system.conf --copy ./target -- sh -c 'cd target && LD_PRELOAD=./libbloodalloc.so ./fireblood-torture --quick'
 ```
 
-## Verified Benchmarks (Linux `x86_64`, Waterfox 153)
+## Verified Benchmarks (Linux `x86_64`, Gecko 153)
 
 ### Stage 1–3 — Tests, Throughput, Torture & `smart-pageout`
 - **Workspace Blood `v0.0.24` gates:** `blood check` OK, `blood lint` `0` findings, `blood test --release` **`33/33` passed (`refused=0`)**.
@@ -58,14 +58,14 @@ vsection run -c system.conf --copy ./target -- sh -c 'cd target && LD_PRELOAD=./
 | `libbloodalloc` | `228.49 / 257.93` | `104.25 / 133.45` | **`-33.0%` (`-51.30 MiB`)** |
 | `libbloodalloc + fireblood-d` | `228.71 / 257.99` | `104.22 / 133.51` | **`-33.0%` (`-51.33 MiB`)** |
 
-### Stage 4A — Isolated Waterfox (10 deterministic tabs; tabs 5–9 close at T+50s, 14 procs, `FIREBLOOD_MOZ_DIRTY_MODIFIER=-4`)
+### Stage 4A — Isolated Gecko Browser (10 deterministic tabs; tabs 5–9 close at T+50s, 14 procs, `FIREBLOOD_MOZ_DIRTY_MODIFIER=-4`)
 | Mode | T+15s PSS / RSS (MiB) | T+45s PSS / RSS (MiB) | T+65s PSS / RSS (MiB) | vs Stock @T+65s |
 | --- | ---: | ---: | ---: | ---: |
 | `stock` | `720.91 / 1799.95` | `908.92 / 1993.48` | `771.29 / 1859.11` | baseline |
 | `preload` (`-4`) | `700.10 / 1783.98` | `729.02 / 1817.63` | `595.34 / 1687.27` | **`-22.8%` (`-175.95 MiB`)** |
 | `preload + fireblood-d` (`-4`) | `702.12 / 1781.02` | `713.76 / 1797.45` | `556.00 / 1682.83` | **`-27.9%` (`-215.29 MiB`)** |
 
-### Stage 4F — Real GUI Waterfox (`20/20` `YT.Player` Playing Muted YouTube Embeds, VA-API, Zero Crashes)
+### Stage 4F — Real GUI Browser (`20/20` `YT.Player` Playing Muted YouTube Embeds, VA-API, Zero Crashes)
 Source: `results/youtube20-20261226-223240/summary.{tsv,json}` (`preload` and `fireblood` both use `FIREBLOOD_MOZ_DIRTY_MODIFIER=-6`; `fireblood` uses `FIREBLOOD_SIGUSR2_ADVISE=smart-pageout`, `--target-mb 500`, `--grace-secs 15`, `--busy-ticks 0`, `--cooldown-secs 6`, `--arm-wait-secs 2`, `--reap-parent`, `profiles/fireblood-user.js`, and Fireblood red theme).
 
 | Config | Procs | Ready / Playing (T+20s -> T+45s -> T+75s) | Playing Med / p95 (T+75s) | T+20s PSS / Total (MiB) | T+45s PSS / Total (MiB) | T+75s PSS / Total (MiB) | vs Stock @T+75s PSS (RSS) |
@@ -77,4 +77,4 @@ Source: `results/youtube20-20261226-223240/summary.{tsv,json}` (`preload` and `f
 *`Total` reports `PSS + SwapPss` honestly (`SwapPss=988.70 MiB`, `Anon=1058.70 MiB` at T+75s for `fireblood`, so `Total` is **`-30.7%` / `-956.41 MiB`** below stock `3113.02 MiB`). The post-peak daemon trough (tick 27/35, `raw_min_pss_mib=506.3`) reached **`537.0 MiB` PSS** (`434.7 MiB` Anon, `1620.1 MiB` RSS, `1593.1 MiB` SwapPss, `2130.1 MiB` Total) with zero crashes and `0` player errors. At T+75s, `parent` was `93.21 MiB` PSS (`242.89 MiB` SwapPss), the 20-tab `tab-isolated` process was `841.70 MiB` PSS (`651.84 MiB` SwapPss, down from `2458.51 MiB` stock), and the other 10 processes totaled `232.99 MiB` PSS.*
 
 ## ELF Interposition Transparency
-`waterfox-bin` links `mozjemalloc` statically with `BIND_NOW`, so `libxul.so` keeps its internal heap on `mozjemalloc` (zero cross-allocator frees). `libbloodalloc.so` intercepts dynamic libc allocations in helper binaries/Python/workloads **and** tunes Gecko's static `mozjemalloc` safely via weak symbol `moz_set_max_dirty_page_modifier`.
+Gecko links `mozjemalloc` statically with `BIND_NOW`, so `libxul.so` keeps its internal heap on `mozjemalloc` (zero cross-allocator frees). `libbloodalloc.so` intercepts dynamic libc allocations in helper binaries/Python/workloads **and** tunes Gecko's static `mozjemalloc` safely via weak symbol `moz_set_max_dirty_page_modifier`.

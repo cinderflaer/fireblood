@@ -1,5 +1,5 @@
-// Fireblood profile for Waterfox (Gecko 153): ultra-fast tab loads + <1 GiB idle/background PSS.
-// Zero UI changes, zero lost features. Every pref verified against Waterfox 153 libxul.so / omni.ja.
+// Fireblood profile (Gecko 153): ultra-fast tab loads + <1 GiB idle/background PSS.
+// Zero lost features. Every pref verified against Gecko 153 libxul.so / omni.ja.
 
 // 4x parallel isolated content processes + 1 prelaunched spare for instant new tabs.
 // Keep forkserver disabled so every child execs fresh, runs fb_init(), and keeps signal 62.
@@ -17,7 +17,7 @@ user_pref("network.http.http3.enable", true);
 user_pref("network.http.http3.enable_0rtt", true);
 user_pref("network.dnsCacheEntries", 4096);
 user_pref("network.dnsCacheExpiration", 3600);
-// Omitted: network.dns.disablePrefetch=false triggers a startup SIGSEGV in stock Waterfox 153.
+// Omitted: network.dns.disablePrefetch=false triggers a startup SIGSEGV in Gecko 153.
 user_pref("network.prefetch-next", true);
 user_pref("network.http.speculative-parallel-limit", 20);
 user_pref("network.buffer.cache.size", 262144);
@@ -80,8 +80,8 @@ user_pref("dom.timeout.throttling_delay", 30000);
 // Enable Fireblood red chrome theme (chrome/userChrome.css, chrome/userContent.css).
 user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);
 
-// Skip Waterfox first-run onboarding wizard ("Welcome to Waterfox" / "Make it feel like yours")
-// and release-notes tab so Fireblood launches straight into the clean Fireblood new-tab page.
+// Skip first-run onboarding wizard and release-notes tab so Fireblood launches straight
+// into the clean Fireblood new-tab page.
 user_pref("browser.aboutwelcome.enabled", false);
 user_pref("browser.aboutwelcome.didSeeFinalScreen", true);
 user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
@@ -97,9 +97,7 @@ user_pref("browser.shell.skipDefaultBrowserCheckOnFirstRun", true);
 user_pref("browser.shell.didSkipDefaultBrowserCheckOnFirstRun", true);
 user_pref("browser.theme.enableWaterfoxCustomizations", false);
 
-// Tab wheel switching (tab bar + Alt+scrollwheel via built-in Fireblood extension).
+// Tab wheel switching (tab bar + hardcoded native Alt+scrollwheel in Fireblood AutoConfig).
 user_pref("toolkit.tabbox.switchByScrolling", true);
 user_pref("mousewheel.with_alt.action", 0);
-user_pref("extensions.autoDisableScopes", 0);
-user_pref("extensions.enabledScopes", 15);
 user_pref("xpinstall.signatures.required", false);

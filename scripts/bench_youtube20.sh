@@ -2,17 +2,17 @@
 set -euo pipefail
 
 # Fireblood Ultimate Benchmark: 20 muted real YouTube tabs in an isolated
-# unmodified Waterfox GUI window targeting < 1024 MiB total PSS.
+# Fireblood GUI window targeting < 1024 MiB total PSS.
 #
 # Safety guarantees:
 # - Always creates a fresh mktemp profile per config (--no-remote --profile).
-# - NEVER touches ~/.waterfox or any pre-existing Waterfox process.
+# - NEVER touches existing user profiles or pre-existing browser processes.
 # - Kills only the descendant tree rooted at its own launched $WF_PID.
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
-WATERFOX_BIN="${WATERFOX_BIN:-$(command -v waterfox || echo /run/current-system/sw/bin/waterfox)}"
+BROWSER_BIN="${FIREBLOOD_BROWSER_BIN:-/run/current-system/sw/lib/fireblood-runtime/bin/fireblood-browser}"
 ALLOC_SO="${ALLOC_SO:-$REPO_ROOT/target/libbloodalloc.so}"
 DAEMON_BIN="${DAEMON_BIN:-$REPO_ROOT/target/fireblood-d}"
 PROFILE_USER_JS="${PROFILE_USER_JS:-$REPO_ROOT/profiles/fireblood-user.js}"
@@ -53,10 +53,10 @@ Options:
   --watch               Use youtube.com/watch?v= URLs instead of local YT.Player host
   --one-tab             Launch only the first video (alias for --tabs 1)
   --no-theme            Skip copying profiles/chrome/* into fireblood profile
-  --headless            Pass --headless to Waterfox (default: real GUI window)
+  --headless            Pass --headless to browser (default: real GUI window)
   --check-urls          Verify all selected YouTube URLs return HTTP 200 and allow embedding
   --out DIR             Output directory for logs and summary JSON
-  --dry-run             Print plan and resolved paths without launching Waterfox
+  --dry-run             Print plan and resolved paths without launching browser
   -h, --help            Show this help message
 EOF
 }
@@ -198,7 +198,7 @@ fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "DRY RUN: bench_youtube20.sh"
-    echo "  waterfox:       $WATERFOX_BIN"
+    echo "  browser:        $BROWSER_BIN"
     echo "  alloc_so:       $ALLOC_SO (exists=$([[ -f "$ALLOC_SO" ]] && echo yes || echo no))"
     echo "  daemon:         $DAEMON_BIN (exists=$([[ -x "$DAEMON_BIN" ]] && echo yes || echo no))"
     echo "  user.js:        $PROFILE_USER_JS (exists=$([[ -f "$PROFILE_USER_JS" ]] && echo yes || echo no))"
@@ -220,8 +220,8 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     exit 0
 fi
 
-if [[ ! -x "$WATERFOX_BIN" ]]; then
-    echo "error: waterfox binary not executable: $WATERFOX_BIN" >&2
+if [[ ! -x "$BROWSER_BIN" ]]; then
+    echo "error: browser binary not executable: $BROWSER_BIN" >&2
     exit 1
 fi
 
@@ -255,20 +255,20 @@ printf "config\ttab\tvid\tepoch_ms\tserve_ms\n" > "$REQUEST_LOG"
 printf "config\ttab\tvid\tev\ts\tepoch_ms\n" > "$BEACON_LOG"
 
 python3 - "$OUT_DIR/run-meta.json" \
-    "$WATERFOX_BIN" "$ALLOC_SO" "$DAEMON_BIN" "$PROFILE_USER_JS" "$CHROME_DIR" \
+    "$BROWSER_BIN" "$ALLOC_SO" "$DAEMON_BIN" "$PROFILE_USER_JS" "$CHROME_DIR" \
     "$CONFIGS" "$SAMPLE_TIMES" "$TARGET_MB" "$GRACE_SECS" "$BUSY_TICKS" "$COOLDOWN_SECS" "$ARM_WAIT_SECS" \
     "$PRELOAD_MOZ_DIRTY_MODIFIER" "$MOZ_DIRTY_MODIFIER" "$SIGUSR2_ADVISE" \
     "$WATCH_MODE" "$ONE_TAB" "$NO_THEME" "$HEADLESS" "${#YOUTUBE_URLS[@]}" <<'PY'
 import json, sys, time
 (
-    out_path, waterfox_bin, alloc_so, daemon_bin, profile_user_js, chrome_dir,
+    out_path, browser_bin, alloc_so, daemon_bin, profile_user_js, chrome_dir,
     configs, sample_times, target_mb, grace_secs, busy_ticks, cooldown_secs, arm_wait_secs,
     preload_mod, fireblood_mod, sigusr2_advise,
     watch_mode, one_tab, no_theme, headless, url_count,
 ) = sys.argv[1:]
 meta = {
     "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    "waterfox_bin": waterfox_bin,
+    "browser_bin": browser_bin,
     "alloc_so": alloc_so,
     "daemon_bin": daemon_bin,
     "profile_user_js": profile_user_js,
@@ -375,7 +375,7 @@ cleanup_active() {
 
     if [[ -n "$ACTIVE_PROFILE" && -d "$ACTIVE_PROFILE" ]]; then
         case "$ACTIVE_PROFILE" in
-            "$HOME/.waterfox"*) echo "refusing to delete ~/.waterfox path: $ACTIVE_PROFILE" >&2 ;;
+            "$HOME/.fireblood"*) echo "refusing to delete ~/.fireblood path: $ACTIVE_PROFILE" >&2 ;;
             */fireblood-yt20.*) rm -rf "$ACTIVE_PROFILE" ;;
         esac
     fi
@@ -877,7 +877,7 @@ run_config() {
 
     ACTIVE_PROFILE="$(mktemp -d "${TMPDIR:-/tmp}/fireblood-yt20.XXXXXX")"
     case "$ACTIVE_PROFILE" in
-        "$HOME/.waterfox"*) echo "error: temp profile unexpectedly inside ~/.waterfox" >&2; exit 1 ;;
+        "$HOME/.fireblood"*) echo "error: temp profile unexpectedly inside ~/.fireblood" >&2; exit 1 ;;
     esac
 
     write_neutral_prefs "$ACTIVE_PROFILE/prefs.js"
@@ -902,7 +902,7 @@ run_config() {
     fi
     wf_args+=("${YOUTUBE_URLS[@]}")
 
-    local wf_log="$OUT_DIR/${cfg}-waterfox.log"
+    local wf_log="$OUT_DIR/${cfg}-browser.log"
     local launch_ts
     launch_ts="$(date +%s)"
     local launch_ms
@@ -910,13 +910,13 @@ run_config() {
 
     case "$cfg" in
         stock)
-            "$WATERFOX_BIN" "${wf_args[@]}" >"$wf_log" 2>&1 &
+            "$BROWSER_BIN" "${wf_args[@]}" >"$wf_log" 2>&1 &
             ACTIVE_WF_PID=$!
             ;;
         preload)
             LD_PRELOAD="$ALLOC_SO" \
             FIREBLOOD_MOZ_DIRTY_MODIFIER="$PRELOAD_MOZ_DIRTY_MODIFIER" \
-                "$WATERFOX_BIN" "${wf_args[@]}" >"$wf_log" 2>&1 &
+                "$BROWSER_BIN" "${wf_args[@]}" >"$wf_log" 2>&1 &
             ACTIVE_WF_PID=$!
             echo "  env: FIREBLOOD_MOZ_DIRTY_MODIFIER=$PRELOAD_MOZ_DIRTY_MODIFIER"
             ;;
@@ -924,10 +924,10 @@ run_config() {
             LD_PRELOAD="$ALLOC_SO" \
             FIREBLOOD_MOZ_DIRTY_MODIFIER="$MOZ_DIRTY_MODIFIER" \
             FIREBLOOD_SIGUSR2_ADVISE="$SIGUSR2_ADVISE" \
-                "$WATERFOX_BIN" "${wf_args[@]}" >"$wf_log" 2>&1 &
+                "$BROWSER_BIN" "${wf_args[@]}" >"$wf_log" 2>&1 &
             ACTIVE_WF_PID=$!
             echo "  env: FIREBLOOD_MOZ_DIRTY_MODIFIER=$MOZ_DIRTY_MODIFIER FIREBLOOD_SIGUSR2_ADVISE=$SIGUSR2_ADVISE"
-            # Wait briefly for Waterfox main process to register its mapping before starting daemon.
+            # Wait briefly for browser main process to register its mapping before starting daemon.
             sleep 2
             "$DAEMON_BIN" run \
                 --root-pid "$ACTIVE_WF_PID" \
@@ -957,14 +957,14 @@ run_config() {
                 break
             fi
             if ! kill -0 "$ACTIVE_WF_PID" 2>/dev/null; then
-                echo "error: waterfox PID $ACTIVE_WF_PID exited early before T+${target_s}s (see $wf_log)" >&2
+                echo "error: browser PID $ACTIVE_WF_PID exited early before T+${target_s}s (see $wf_log)" >&2
                 cleanup_active
                 return 1
             fi
             sleep 1
         done
         if ! kill -0 "$ACTIVE_WF_PID" 2>/dev/null; then
-            echo "error: waterfox PID $ACTIVE_WF_PID exited before sample T+${target_s}s (see $wf_log)" >&2
+            echo "error: browser PID $ACTIVE_WF_PID exited before sample T+${target_s}s (see $wf_log)" >&2
             cleanup_active
             return 1
         fi

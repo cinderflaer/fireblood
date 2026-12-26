@@ -165,7 +165,7 @@ define hidden ccc i64 @fb_atfork_child_addr() nounwind willreturn mustprogress {
   ret i64 %p
 }
 
-; Calls Waterfox's static mozjemalloc dirty-page modifier only when present (ELF weak).
+; Calls Gecko's static mozjemalloc dirty-page modifier only when present (ELF weak).
 ; Returns 1 if invoked, 0 otherwise. Must never be called from a signal handler.
 define hidden ccc i32 @fb_try_moz_dirty_modifier(i32 %mod) nounwind {
   %present = icmp ne ptr @moz_set_max_dirty_page_modifier, null
