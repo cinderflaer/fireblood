@@ -1,0 +1,276 @@
+namespace fireblood_win
+
+/// Per-PID idle & cooldown tracking for the Windows working-set reaper.
+@derive(Copy)
+pub struct TrimState {
+    pub last_cpu_100ns: u64
+    pub idle_ms: u64
+    pub age_ms: u64
+    pub has_trimmed: bool
+    pub last_trim_ms: u64
+}
+
+/// Collected telemetry row for one Windows Fireblood process.
+pub struct WinReportRow {
+    pub pid: u32
+    pub is_root: bool
+    pub exe: str
+    pub ws_kb: u64
+    pub private_kb: u64
+    pub idle: bool
+    pub action: str
+}
+
+/// Idle CPU threshold per 2s poll: 50ms of CPU = 500,000 100ns ticks.
+const IDLE_CPU_MAX_100NS: u64 = 500_000u64
+
+pub fn to_ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 'A' && b <= 'Z') {
+            buf.push_byte(b + 32)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn collect_tree_pids(procs: [WinProc], root_pid: u32) -> Set<u32> {
+    let children: Map<u32, Vec<u32>> = Map.new()
+    let present: Set<u32> = Set.new()
+    for p in procs {
+        let _ = present.insert(p.pid)
+        if (children.lookup(p.ppid) is .Some(list)) {
+            list.push(p.pid)
+            children.insert(p.ppid, move list)
+        } else {
+            let v: Vec<u32> = Vec.new()
+            v.push(p.pid)
+            children.insert(p.ppid, move v)
+        }
+    }
+    let out: Set<u32> = Set.new()
+    if (!present.contains(root_pid)) {
+        return out
+    }
+    let q: Vec<u32> = Vec.new()
+    q.push(root_pid)
+    let _ = out.insert(root_pid)
+    let head: u64 = 0
+    while (head < q.len()) {
+        let cur = q[head]
+        head += 1
+        if (children.get_view(cur) is .Some(kids)) {
+            for i in 0..kids.len() {
+                let k = kids[i]
+                if (!out.contains(k)) {
+                    let _ = out.insert(k)
+                    q.push(k)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn is_fireblood_exe(exe: str) -> bool {
+    let lo = to_ascii_lower(exe)
+    lo == "fireblood-browser.exe" || lo == "fireblood.exe"
+}
+
+pub fn advance_trim_state(prev: Option<TrimState>, cpu_100ns: u64, elapsed_ms: u64) -> TrimState {
+    match prev {
+        .Some(p) => {
+            let delta = if (cpu_100ns >= p.last_cpu_100ns) { cpu_100ns - p.last_cpu_100ns } else { 0 }
+            let next_idle = if (delta > IDLE_CPU_MAX_100NS) { 0 } else { p.idle_ms + elapsed_ms }
+            TrimState {
+                last_cpu_100ns: cpu_100ns,
+                idle_ms: next_idle,
+                age_ms: p.age_ms + elapsed_ms,
+                has_trimmed: p.has_trimmed,
+                last_trim_ms: p.last_trim_ms,
+            }
+        }
+        .None => TrimState {
+            last_cpu_100ns: cpu_100ns,
+            idle_ms: 0,
+            age_ms: 0,
+            has_trimmed: false,
+            last_trim_ms: 0,
+        }
+    }
+}
+
+pub fn fmt_mib(kb: u64) -> str {
+    let tenths = (kb * 10 + 512) / 1024
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.$frac"
+}
+
+/// Configuration for one Windows working-set scan & optional trim pass.
+@derive(Copy)
+pub struct WinTickConfig {
+    pub root_pid: Option<u32>
+    pub target_mb: u64
+    pub grace_secs: u64
+    pub cooldown_secs: u64
+    pub reap_parent: bool
+    pub do_trim: bool
+}
+
+/// Runs one Windows working-set scan & optional closed-loop trim tick.
+/// Never trims the parent UI process unless `cfg.reap_parent` is true.
+pub fn run_win_tick(
+    cfg: WinTickConfig,
+    mut tracker: Map<u32, TrimState>,
+    elapsed_ms: u64,
+    now_ms: u64,
+) -> (Vec<WinReportRow>, u64) needs { WinSys } {
+    let all = snapshot_processes()
+    let allowed: Option<Set<u32>> = match cfg.root_pid {
+        .Some(rp) => .Some(collect_tree_pids(all.view_of(), rp))
+        .None => .None
+    }
+
+    let pids: Vec<u32> = Vec.new()
+    let exes: Vec<str> = Vec.new()
+    let mems: Vec<WinMemInfo> = Vec.new()
+    let states: Vec<TrimState> = Vec.new()
+    let total_ws_kb: u64 = 0
+
+    for p in all {
+        let matched = match allowed {
+            .Some(tree) => tree.contains(p.pid)
+            .None => is_fireblood_exe(p.exe)
+        }
+        if (!matched) {
+            continue
+        }
+        let m = query_proc_mem(p.pid)
+        if (!m.ok) {
+            continue
+        }
+        let st = advance_trim_state(tracker.lookup(p.pid), m.cpu_ticks_100ns, elapsed_ms)
+        total_ws_kb += m.working_set_kb
+        pids.push(p.pid)
+        exes.push(p.exe.clone())
+        mems.push(m)
+        states.push(st)
+    }
+
+    let target_kb = cfg.target_mb * 1024
+    let grace_ms = cfg.grace_secs * 1000
+    let cooldown_ms = cfg.cooldown_secs * 1000
+    let reclaimed_kb: u64 = 0
+    let actions: Vec<str> = Vec.with_capacity(pids.len())
+    for _ in 0..pids.len() {
+        actions.push("-")
+    }
+
+    // Sort candidate indices: idle first, then largest working set descending.
+    let order: Vec<u64> = Vec.with_capacity(pids.len())
+    for i in 0..pids.len() {
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        let ai = states[a].idle_ms >= 8000
+        let bi = states[b].idle_ms >= 8000
+        if (ai && !bi) {
+            .Less
+        } else if (!ai && bi) {
+            .Greater
+        } else if (mems[a].working_set_kb > mems[b].working_set_kb) {
+            .Less
+        } else if (mems[a].working_set_kb < mems[b].working_set_kb) {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let running_ws_kb = total_ws_kb
+    if (cfg.do_trim && cfg.target_mb > 0 && running_ws_kb > target_kb) {
+        for k in 0..order.len() {
+            if (running_ws_kb <= target_kb) {
+                break
+            }
+            let idx = order[k]
+            let pid = pids[idx]
+            let is_root = match cfg.root_pid {
+                .Some(rp) => pid == rp
+                .None => false
+            }
+            if (is_root && !cfg.reap_parent) {
+                continue
+            }
+            let st = states[idx]
+            if (st.age_ms < grace_ms) {
+                continue
+            }
+            if (st.has_trimmed && now_ms < st.last_trim_ms + cooldown_ms) {
+                actions[idx] = "cooldown"
+                continue
+            }
+            let before = mems[idx].working_set_kb
+            if (trim_proc_working_set(pid)) {
+                let after = query_proc_mem(pid)
+                let saved = if (after.ok && before > after.working_set_kb) {
+                    before - after.working_set_kb
+                } else {
+                    0
+                }
+                reclaimed_kb += saved
+                running_ws_kb = if (running_ws_kb > saved) { running_ws_kb - saved } else { 0 }
+                if (after.ok) {
+                    mems[idx] = after
+                }
+                st.has_trimmed = true
+                st.last_trim_ms = now_ms
+                states[idx] = st
+                actions[idx] = "trimmed:${fmt_mib(saved)}MiB"
+            } else {
+                actions[idx] = "trim:skip"
+            }
+        }
+    }
+
+    let rows: Vec<WinReportRow> = Vec.with_capacity(pids.len())
+    for i in 0..pids.len() {
+        tracker.insert(pids[i], states[i])
+        let is_root = match cfg.root_pid {
+            .Some(rp) => pids[i] == rp
+            .None => false
+        }
+        rows.push(WinReportRow {
+            pid: pids[i],
+            is_root: is_root,
+            exe: exes[i].clone(),
+            ws_kb: mems[i].working_set_kb,
+            private_kb: mems[i].private_kb,
+            idle: states[i].idle_ms >= 8000,
+            action: actions[i].clone(),
+        })
+    }
+
+    (rows, reclaimed_kb)
+}
+
+pub fn render_win_table(rows: [WinReportRow], reclaimed_kb: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("PID       ROLE      WS MiB    PRIV MiB  STATE   ACTION\n")
+    let tot_ws: u64 = 0
+    let tot_priv: u64 = 0
+    for r in rows {
+        tot_ws += r.ws_kb
+        tot_priv += r.private_kb
+        let role = if (r.is_root) { "parent  " } else { "child   " }
+        let state = if (r.idle) { "idle  " } else { "active" }
+        b.push_str("${r.pid}\t$role\t${fmt_mib(r.ws_kb)}\t${fmt_mib(r.private_kb)}\t$state\t${r.action}\n")
+    }
+    b.push_str("------------------------------------------------------------\n")
+    b.push_str("TOTAL (${rows.len()} procs): WS=${fmt_mib(tot_ws)} MiB  PRIV=${fmt_mib(tot_priv)} MiB  reclaimed=${fmt_mib(reclaimed_kb)} MiB\n")
+    b.to_str() catch { std.Malformed { .. } => "<render-error>\n" }
+}
