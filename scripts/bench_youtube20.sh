@@ -16,15 +16,20 @@ WATERFOX_BIN="${WATERFOX_BIN:-$(command -v waterfox || echo /run/current-system/
 ALLOC_SO="${ALLOC_SO:-$REPO_ROOT/target/libbloodalloc.so}"
 DAEMON_BIN="${DAEMON_BIN:-$REPO_ROOT/target/fireblood-d}"
 PROFILE_USER_JS="${PROFILE_USER_JS:-$REPO_ROOT/profiles/fireblood-user.js}"
+CHROME_DIR="${CHROME_DIR:-$REPO_ROOT/profiles/chrome}"
 
 CONFIGS="stock,preload,fireblood"
 SAMPLE_TIMES="20,45,75"
-TARGET_MB=950
-MOZ_DIRTY_MODIFIER="${FIREBLOOD_MOZ_DIRTY_MODIFIER:--6}"
-SIGUSR2_ADVISE="${FIREBLOOD_SIGUSR2_ADVISE:-pageout}"
+TARGET_MB=900
+GRACE_SECS=12
+COOLDOWN_SECS=12
+MOZ_DIRTY_MODIFIER="${FIREBLOOD_MOZ_DIRTY_MODIFIER:--5}"
+PRELOAD_MOZ_DIRTY_MODIFIER="${PRELOAD_MOZ_DIRTY_MODIFIER:-$MOZ_DIRTY_MODIFIER}"
+SIGUSR2_ADVISE="${FIREBLOOD_SIGUSR2_ADVISE:-smart-pageout}"
 HEADLESS=0
 WATCH_MODE=0
 ONE_TAB=0
+NO_THEME=0
 CHECK_URLS=0
 DRY_RUN=0
 OUT_DIR=""
@@ -36,9 +41,12 @@ Usage: scripts/bench_youtube20.sh [options]
 Options:
   --configs LIST        Comma-separated subset of: stock,preload,fireblood (default: all three)
   --sample-times LIST   Comma-separated seconds after launch (default: 20,45,75)
-  --target-mb N         fireblood-d closed-loop PSS target in MiB (default: 950)
-  --watch               Use youtube.com/watch?v= URLs instead of youtube-nocookie.com/embed/
+  --target-mb N         fireblood-d closed-loop PSS target in MiB (default: 900)
+  --grace-secs N        fireblood-d boot grace period in seconds (default: 12)
+  --cooldown-secs N     fireblood-d per-PID cooldown in seconds (default: 12)
+  --watch               Use youtube.com/watch?v= URLs instead of local iframe host
   --one-tab             Launch only the first video (quick sanity check)
+  --no-theme            Skip copying profiles/chrome/* into fireblood profile
   --headless            Pass --headless to Waterfox (default: real GUI window)
   --check-urls          Verify all selected YouTube URLs return HTTP 200 and allow embedding
   --out DIR             Output directory for logs and summary JSON
@@ -52,8 +60,11 @@ while [[ $# -gt 0 ]]; do
         --configs) CONFIGS="$2"; shift 2 ;;
         --sample-times) SAMPLE_TIMES="$2"; shift 2 ;;
         --target-mb) TARGET_MB="$2"; shift 2 ;;
+        --grace-secs) GRACE_SECS="$2"; shift 2 ;;
+        --cooldown-secs) COOLDOWN_SECS="$2"; shift 2 ;;
         --watch) WATCH_MODE=1; shift ;;
         --one-tab) ONE_TAB=1; shift ;;
+        --no-theme) NO_THEME=1; shift ;;
         --headless) HEADLESS=1; shift ;;
         --check-urls) CHECK_URLS=1; shift ;;
         --out) OUT_DIR="$2"; shift 2 ;;
@@ -92,7 +103,7 @@ for vid in "${YOUTUBE_IDS[@]}"; do
     if [[ "$WATCH_MODE" -eq 1 ]]; then
         YOUTUBE_URLS+=("https://www.youtube.com/watch?v=${vid}")
     else
-        YOUTUBE_URLS+=("https://www.youtube-nocookie.com/embed/${vid}?autoplay=1&mute=1&playsinline=1&loop=1&playlist=${vid}")
+        YOUTUBE_URLS+=("https://www.youtube.com/embed/${vid}?autoplay=1&mute=1&playsinline=1&loop=1&playlist=${vid}&rel=0")
     fi
     if [[ "$ONE_TAB" -eq 1 ]]; then
         break
@@ -105,6 +116,7 @@ fi
 
 IFS=',' read -r -a CFG_LIST <<< "$CONFIGS"
 IFS=',' read -r -a SAMPLE_LIST <<< "$SAMPLE_TIMES"
+LAST_SAMPLE_S="${SAMPLE_LIST[$(( ${#SAMPLE_LIST[@]} - 1 ))]}"
 
 # Validate config names and monotonic positive sample times.
 for cfg in "${CFG_LIST[@]}"; do
@@ -142,7 +154,7 @@ for vid in ids:
                 continue
             data = json.loads(resp.read().decode())
         if not watch_mode:
-            e_url = f"https://www.youtube-nocookie.com/embed/{vid}?autoplay=1&mute=1&playsinline=1&loop=1&playlist={vid}"
+            e_url = f"https://www.youtube.com/embed/{vid}?autoplay=1&mute=1&playsinline=1&loop=1&playlist={vid}&rel=0"
             ereq = urllib.request.Request(e_url, headers={
                 "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0",
                 "Referer": "https://example.com/",
@@ -165,19 +177,30 @@ if [[ "$CHECK_URLS" -eq 1 ]]; then
     check_urls
 fi
 
+theme_present="no"
+if [[ -f "$CHROME_DIR/userChrome.css" && -f "$CHROME_DIR/userContent.css" && -f "$CHROME_DIR/fireblood-logo.svg" ]]; then
+    theme_present="yes"
+fi
+
 if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "DRY RUN: bench_youtube20.sh"
-    echo "  waterfox:   $WATERFOX_BIN"
-    echo "  alloc_so:   $ALLOC_SO (exists=$([[ -f "$ALLOC_SO" ]] && echo yes || echo no))"
-    echo "  daemon:     $DAEMON_BIN (exists=$([[ -x "$DAEMON_BIN" ]] && echo yes || echo no))"
-    echo "  user.js:    $PROFILE_USER_JS (exists=$([[ -f "$PROFILE_USER_JS" ]] && echo yes || echo no))"
-    echo "  configs:    ${CFG_LIST[*]}"
-    echo "  samples_s:  ${SAMPLE_LIST[*]}"
-    echo "  target_mb:  $TARGET_MB"
-    echo "  mode:       $([[ "$WATCH_MODE" -eq 1 ]] && echo watch || echo embed)"
-    echo "  headless:   $HEADLESS"
-    echo "  urls:       ${#YOUTUBE_URLS[@]}"
-    echo "  out_dir:    $OUT_DIR"
+    echo "  waterfox:       $WATERFOX_BIN"
+    echo "  alloc_so:       $ALLOC_SO (exists=$([[ -f "$ALLOC_SO" ]] && echo yes || echo no))"
+    echo "  daemon:         $DAEMON_BIN (exists=$([[ -x "$DAEMON_BIN" ]] && echo yes || echo no))"
+    echo "  user.js:        $PROFILE_USER_JS (exists=$([[ -f "$PROFILE_USER_JS" ]] && echo yes || echo no))"
+    echo "  chrome_dir:     $CHROME_DIR (complete=$theme_present, no_theme=$NO_THEME)"
+    echo "  configs:        ${CFG_LIST[*]}"
+    echo "  samples_s:      ${SAMPLE_LIST[*]}"
+    echo "  target_mb:      $TARGET_MB"
+    echo "  grace_secs:     $GRACE_SECS"
+    echo "  cooldown_secs:  $COOLDOWN_SECS"
+    echo "  preload_mod:    $PRELOAD_MOZ_DIRTY_MODIFIER"
+    echo "  fireblood_mod:  $MOZ_DIRTY_MODIFIER"
+    echo "  sigusr2_advise: $SIGUSR2_ADVISE"
+    echo "  mode:           $([[ "$WATCH_MODE" -eq 1 ]] && echo watch || echo iframe)"
+    echo "  headless:       $HEADLESS"
+    echo "  urls:           ${#YOUTUBE_URLS[@]}"
+    echo "  out_dir:        $OUT_DIR"
     exit 0
 fi
 
@@ -208,7 +231,53 @@ fi
 
 mkdir -p "$OUT_DIR"
 SUMMARY_TSV="$OUT_DIR/summary.tsv"
-printf "config\tsample_s\tprocs\tpss_mib\trss_mib\tanon_mib\tswap_pss_mib\ttotal_mib\n" > "$SUMMARY_TSV"
+printf "config\tsample_s\tprocs\tpss_mib\trss_mib\tanon_mib\tswap_pss_mib\ttotal_mib\tmoz_dirty_modifier\tsigusr2_advise\ttarget_mb\n" > "$SUMMARY_TSV"
+REQUEST_LOG="$OUT_DIR/iframe-requests.tsv"
+ACTIVE_CFG_FILE="$OUT_DIR/.active-config"
+printf "config\ttab\tvid\tepoch_ms\tserve_ms\n" > "$REQUEST_LOG"
+
+python3 - "$OUT_DIR/run-meta.json" \
+    "$WATERFOX_BIN" "$ALLOC_SO" "$DAEMON_BIN" "$PROFILE_USER_JS" "$CHROME_DIR" \
+    "$CONFIGS" "$SAMPLE_TIMES" "$TARGET_MB" "$GRACE_SECS" "$COOLDOWN_SECS" \
+    "$PRELOAD_MOZ_DIRTY_MODIFIER" "$MOZ_DIRTY_MODIFIER" "$SIGUSR2_ADVISE" \
+    "$WATCH_MODE" "$ONE_TAB" "$NO_THEME" "$HEADLESS" "${#YOUTUBE_URLS[@]}" <<'PY'
+import json, sys, time
+(
+    out_path, waterfox_bin, alloc_so, daemon_bin, profile_user_js, chrome_dir,
+    configs, sample_times, target_mb, grace_secs, cooldown_secs,
+    preload_mod, fireblood_mod, sigusr2_advise,
+    watch_mode, one_tab, no_theme, headless, url_count,
+) = sys.argv[1:]
+meta = {
+    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    "waterfox_bin": waterfox_bin,
+    "alloc_so": alloc_so,
+    "daemon_bin": daemon_bin,
+    "profile_user_js": profile_user_js,
+    "chrome_dir": chrome_dir,
+    "configs": configs.split(","),
+    "sample_times_s": [int(x) for x in sample_times.split(",")],
+    "target_mb": int(target_mb),
+    "grace_secs": int(grace_secs),
+    "cooldown_secs": int(cooldown_secs),
+    "preload_env": {
+        "FIREBLOOD_MOZ_DIRTY_MODIFIER": preload_mod,
+    },
+    "fireblood_env": {
+        "FIREBLOOD_MOZ_DIRTY_MODIFIER": fireblood_mod,
+        "FIREBLOOD_SIGUSR2_ADVISE": sigusr2_advise,
+    },
+    "mode": "watch" if watch_mode == "1" else "iframe",
+    "one_tab": one_tab == "1",
+    "no_theme": no_theme == "1",
+    "headless": headless == "1",
+    "tab_count": int(url_count),
+}
+with open(out_path, "w") as f:
+    json.dump(meta, f, indent=2)
+PY
+
+echo "Effective env: preload(MOD=$PRELOAD_MOZ_DIRTY_MODIFIER) fireblood(MOD=$MOZ_DIRTY_MODIFIER, ADVISE=$SIGUSR2_ADVISE, target=${TARGET_MB}MiB, grace=${GRACE_SECS}s, cooldown=${COOLDOWN_SECS}s)"
 
 ACTIVE_WF_PID=""
 ACTIVE_DAEMON_PID=""
@@ -304,24 +373,36 @@ cleanup_all() {
         rm -f "$SERVER_PORT_FILE"
     fi
     SERVER_PORT_FILE=""
+    rm -f "$ACTIVE_CFG_FILE"
 }
 
 trap cleanup_all EXIT INT TERM
 
 start_iframe_server() {
     SERVER_PORT_FILE="$(mktemp "${TMPDIR:-/tmp}/fireblood-yt20-port.XXXXXX")"
-    python3 - "$SERVER_PORT_FILE" "${YOUTUBE_IDS[@]}" <<'PY' >/dev/null 2>&1 &
-import html, http.server, re, sys, urllib.parse
+    python3 - "$SERVER_PORT_FILE" "$REQUEST_LOG" "$ACTIVE_CFG_FILE" "${YOUTUBE_IDS[@]}" <<'PY' >/dev/null 2>&1 &
+import html, http.server, re, sys, threading, time, urllib.parse
 
 port_file = sys.argv[1]
-allowed_ids = set(sys.argv[2:])
+req_log = sys.argv[2]
+active_cfg_file = sys.argv[3]
+allowed_ids = set(sys.argv[4:])
 valid_id = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
+log_lock = threading.Lock()
+
+def current_cfg():
+    try:
+        with open(active_cfg_file, "r") as f:
+            return f.read().strip() or "unknown"
+    except OSError:
+        return "unknown"
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
     def do_GET(self):
+        t0 = time.monotonic()
         parsed = urllib.parse.urlparse(self.path)
         if not parsed.path.startswith("/tab/"):
             self.send_response(404)
@@ -364,6 +445,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+        serve_ms = (time.monotonic() - t0) * 1000.0
+        epoch_ms = int(time.time() * 1000)
+        cfg = current_cfg()
+        with log_lock:
+            with open(req_log, "a") as f:
+                f.write(f"{cfg}\t{idx}\t{vid}\t{epoch_ms}\t{serve_ms:.2f}\n")
 
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 with open(port_file, "w") as f:
@@ -426,6 +513,28 @@ user_pref("toolkit.telemetry.enabled", false);
 EOF
 }
 
+copy_fireblood_theme() {
+    local profile_dir="$1"
+    if [[ "$NO_THEME" -eq 1 ]]; then
+        return 0
+    fi
+    if [[ -d "$CHROME_DIR" ]]; then
+        mkdir -p "$profile_dir/chrome"
+        local copied=0
+        for f in userChrome.css userContent.css fireblood-logo.svg; do
+            if [[ -f "$CHROME_DIR/$f" ]]; then
+                cp "$CHROME_DIR/$f" "$profile_dir/chrome/$f"
+                copied=$((copied + 1))
+            fi
+        done
+        if (( copied > 0 )); then
+            echo "  applied Fireblood theme ($copied files from $CHROME_DIR)"
+        else
+            echo "  warning: no theme files found in $CHROME_DIR" >&2
+        fi
+    fi
+}
+
 sample_tree_json() {
     local root_pid="$1"
     if [[ -x "$DAEMON_BIN" ]]; then
@@ -463,6 +572,12 @@ while stack:
     visited.add(pid)
     if not os.path.exists(f"/proc/{pid}"):
         continue
+    comm = ""
+    try:
+        with open(f"/proc/{pid}/comm", "r") as f:
+            comm = f.read().strip()
+    except OSError:
+        pass
     pss = rss = anon = swap = 0
     try:
         with open(f"/proc/{pid}/smaps_rollup", "r") as f:
@@ -480,7 +595,15 @@ while stack:
                     swap = int(parts[1])
     except OSError:
         continue
-    procs.append({"pid": pid, "pss_kb": pss, "rss_kb": rss, "anon_kb": anon, "swap_pss_kb": swap})
+    procs.append({
+        "pid": pid,
+        "role": "root" if pid == root else "child",
+        "comm": comm,
+        "pss_kb": pss,
+        "rss_kb": rss,
+        "anon_kb": anon,
+        "swap_pss_kb": swap,
+    })
     tot_pss += pss
     tot_rss += rss
     tot_anon += anon
@@ -492,8 +615,86 @@ print(json.dumps({
     "total_rss_kb": tot_rss,
     "total_anon_kb": tot_anon,
     "total_swap_pss_kb": tot_swap,
+    "total_pss_plus_swap_kb": tot_pss + tot_swap,
     "reclaimed_kb": 0,
 }))
+PY
+}
+
+print_process_breakdown() {
+    local cfg="$1"
+    local sample_s="$2"
+    local json_path="$3"
+    local out_tsv="$OUT_DIR/${cfg}-breakdown-t${sample_s}.tsv"
+    python3 - "$cfg" "$sample_s" "$json_path" "$out_tsv" <<'PY'
+import json, sys
+cfg, sample_s, json_path, out_tsv = sys.argv[1:]
+d = json.load(open(json_path))
+procs = sorted(
+    d.get("processes", []),
+    key=lambda p: p.get("pss_kb", 0) + p.get("swap_pss_kb", 0),
+    reverse=True,
+)
+tot_all = sum(p.get("pss_kb", 0) + p.get("swap_pss_kb", 0) for p in procs) or 1
+print(f"  --- Per-process breakdown ({cfg} @ T+{sample_s}s, {len(procs)} procs) ---")
+print(f"  {'PID':>8s}  {'ROLE':<16s}  {'COMM':<16s}  {'PSS':>8s}  {'SwapPss':>8s}  {'Total':>8s}  {'RSS':>8s}  {'Anon':>8s}  {'Share':>6s}")
+with open(out_tsv, "w") as f:
+    f.write("pid\trole\tcomm\tpss_mib\tswap_pss_mib\ttotal_mib\trss_mib\tanon_mib\tshare_pct\n")
+    for p in procs:
+        pss = p.get("pss_kb", 0) / 1024.0
+        swp = p.get("swap_pss_kb", 0) / 1024.0
+        tot = pss + swp
+        rss = p.get("rss_kb", 0) / 1024.0
+        anon = p.get("anon_kb", 0) / 1024.0
+        share = (p.get("pss_kb", 0) + p.get("swap_pss_kb", 0)) * 100.0 / tot_all
+        role = (p.get("role") or "-")[:16]
+        comm = (p.get("comm") or "-")[:16]
+        print(f"  {p['pid']:>8d}  {role:<16s}  {comm:<16s}  {pss:8.2f}  {swp:8.2f}  {tot:8.2f}  {rss:8.2f}  {anon:8.2f}  {share:5.1f}%")
+        f.write(f"{p['pid']}\t{role}\t{comm}\t{pss:.2f}\t{swp:.2f}\t{tot:.2f}\t{rss:.2f}\t{anon:.2f}\t{share:.1f}\n")
+PY
+}
+
+print_load_timing() {
+    local cfg="$1"
+    local launch_ms="$2"
+    local expected_tabs="$3"
+    if [[ "$WATCH_MODE" -eq 1 || ! -f "$REQUEST_LOG" ]]; then
+        return 0
+    fi
+    python3 - "$cfg" "$launch_ms" "$expected_tabs" "$REQUEST_LOG" "$OUT_DIR/${cfg}-load.json" <<'PY'
+import csv, json, sys
+cfg, launch_ms, expected_tabs, req_log, out_json = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5]
+rows = []
+with open(req_log, "r") as f:
+    for r in csv.DictReader(f, delimiter="\t"):
+        if r["config"] == cfg:
+            rows.append((r["tab"], r["vid"], int(r["epoch_ms"]), float(r["serve_ms"])))
+seen_tabs = {r[0] for r in rows}
+if not rows:
+    print(f"  load_timing ({cfg}): 0/{expected_tabs} iframe requests recorded")
+    data = {"config": cfg, "served_tabs": 0, "expected_tabs": expected_tabs}
+else:
+    first_ms = min(r[2] for r in rows) - launch_ms
+    last_ms = max(r[2] for r in rows) - launch_ms
+    span_ms = last_ms - first_ms
+    serves = sorted(r[3] for r in rows)
+    p95_idx = min(len(serves) - 1, int(0.95 * len(serves)))
+    p95_serve_ms = serves[p95_idx]
+    print(
+        f"  load_timing ({cfg}): served={len(seen_tabs)}/{expected_tabs} tabs  "
+        f"first={first_ms}ms  all={last_ms}ms  span={span_ms}ms  p95_serve={p95_serve_ms:.2f}ms"
+    )
+    data = {
+        "config": cfg,
+        "served_tabs": len(seen_tabs),
+        "expected_tabs": expected_tabs,
+        "first_tab_ms": first_ms,
+        "all_tabs_ms": last_ms,
+        "span_ms": span_ms,
+        "p95_serve_ms": round(p95_serve_ms, 2),
+    }
+with open(out_json, "w") as f:
+    json.dump(data, f, indent=2)
 PY
 }
 
@@ -503,29 +704,46 @@ record_sample() {
     local root_pid="$3"
     local raw_json
     raw_json="$(sample_tree_json "$root_pid")"
-    printf "%s\n" "$raw_json" > "$OUT_DIR/${cfg}-t${sample_s}.json"
+    local json_path="$OUT_DIR/${cfg}-t${sample_s}.json"
+    printf "%s\n" "$raw_json" > "$json_path"
 
-    python3 - "$cfg" "$sample_s" "$raw_json" "$SUMMARY_TSV" <<'PY'
+    local eff_mod="none"
+    local eff_advise="none"
+    local eff_target=0
+    if [[ "$cfg" == "preload" ]]; then
+        eff_mod="$PRELOAD_MOZ_DIRTY_MODIFIER"
+    elif [[ "$cfg" == "fireblood" ]]; then
+        eff_mod="$MOZ_DIRTY_MODIFIER"
+        eff_advise="$SIGUSR2_ADVISE"
+        eff_target="$TARGET_MB"
+    fi
+
+    python3 - "$cfg" "$sample_s" "$raw_json" "$SUMMARY_TSV" "$eff_mod" "$eff_advise" "$eff_target" <<'PY'
 import json, sys
-cfg, sample_s, raw, tsv_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+cfg, sample_s, raw, tsv_path, eff_mod, eff_advise, eff_target = sys.argv[1:]
 d = json.loads(raw)
 procs = len(d.get("processes", []))
 pss_mib = d.get("total_pss_kb", 0) / 1024.0
 rss_mib = d.get("total_rss_kb", 0) / 1024.0
 anon_mib = d.get("total_anon_kb", 0) / 1024.0
 swap_mib = d.get("total_swap_pss_kb", 0) / 1024.0
-tot_mib = pss_mib + swap_mib
-line = f"{cfg}\t{sample_s}\t{procs}\t{pss_mib:.2f}\t{rss_mib:.2f}\t{anon_mib:.2f}\t{swap_mib:.2f}\t{tot_mib:.2f}\n"
+tot_mib = d.get("total_pss_plus_swap_kb", d.get("total_pss_kb", 0) + d.get("total_swap_pss_kb", 0)) / 1024.0
+line = f"{cfg}\t{sample_s}\t{procs}\t{pss_mib:.2f}\t{rss_mib:.2f}\t{anon_mib:.2f}\t{swap_mib:.2f}\t{tot_mib:.2f}\t{eff_mod}\t{eff_advise}\t{eff_target}\n"
 with open(tsv_path, "a") as f:
     f.write(line)
 print(f"[{cfg:9s} T+{sample_s:>2s}s] procs={procs:2d}  PSS={pss_mib:7.2f} MiB  RSS={rss_mib:7.2f} MiB  Anon={anon_mib:7.2f} MiB  SwapPss={swap_mib:6.2f} MiB  Total={tot_mib:7.2f} MiB")
 PY
+
+    if [[ "$sample_s" == "$LAST_SAMPLE_S" ]]; then
+        print_process_breakdown "$cfg" "$sample_s" "$json_path"
+    fi
 }
 
 run_config() {
     local cfg="$1"
     echo ""
-    echo "=== Running config: $cfg (20 muted YouTube tabs) ==="
+    echo "=== Running config: $cfg (${#YOUTUBE_URLS[@]} muted YouTube tabs) ==="
+    printf "%s\n" "$cfg" > "$ACTIVE_CFG_FILE"
 
     ACTIVE_PROFILE="$(mktemp -d "${TMPDIR:-/tmp}/fireblood-yt20.XXXXXX")"
     case "$ACTIVE_PROFILE" in
@@ -539,6 +757,10 @@ run_config() {
         write_neutral_prefs "$ACTIVE_PROFILE/user.js.neutral"
         cat "$ACTIVE_PROFILE/user.js.neutral" >> "$ACTIVE_PROFILE/user.js"
         rm -f "$ACTIVE_PROFILE/user.js.neutral"
+        if [[ "$NO_THEME" -eq 0 ]]; then
+            printf 'user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);\n' >> "$ACTIVE_PROFILE/user.js"
+            copy_fireblood_theme "$ACTIVE_PROFILE"
+        fi
     else
         write_neutral_prefs "$ACTIVE_PROFILE/user.js"
     fi
@@ -553,6 +775,8 @@ run_config() {
     local wf_log="$OUT_DIR/${cfg}-waterfox.log"
     local launch_ts
     launch_ts="$(date +%s)"
+    local launch_ms
+    launch_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
 
     case "$cfg" in
         stock)
@@ -561,8 +785,10 @@ run_config() {
             ;;
         preload)
             LD_PRELOAD="$ALLOC_SO" \
+            FIREBLOOD_MOZ_DIRTY_MODIFIER="$PRELOAD_MOZ_DIRTY_MODIFIER" \
                 "$WATERFOX_BIN" "${wf_args[@]}" >"$wf_log" 2>&1 &
             ACTIVE_WF_PID=$!
+            echo "  env: FIREBLOOD_MOZ_DIRTY_MODIFIER=$PRELOAD_MOZ_DIRTY_MODIFIER"
             ;;
         fireblood)
             LD_PRELOAD="$ALLOC_SO" \
@@ -570,23 +796,27 @@ run_config() {
             FIREBLOOD_SIGUSR2_ADVISE="$SIGUSR2_ADVISE" \
                 "$WATERFOX_BIN" "${wf_args[@]}" >"$wf_log" 2>&1 &
             ACTIVE_WF_PID=$!
+            echo "  env: FIREBLOOD_MOZ_DIRTY_MODIFIER=$MOZ_DIRTY_MODIFIER FIREBLOOD_SIGUSR2_ADVISE=$SIGUSR2_ADVISE"
             # Wait briefly for Waterfox main process to register its mapping before starting daemon.
             sleep 2
             "$DAEMON_BIN" run \
                 --root-pid "$ACTIVE_WF_PID" \
                 --target-mb "$TARGET_MB" \
+                --grace-secs "$GRACE_SECS" \
+                --cooldown-secs "$COOLDOWN_SECS" \
                 --purge-arenas \
+                --reap-parent \
                 --madvise-cold \
                 --interval 2 \
-                --idle-secs 5 \
                 >"$OUT_DIR/${cfg}-daemon.log" 2>&1 &
             ACTIVE_DAEMON_PID=$!
             ;;
     esac
 
     echo "  launched WF_PID=$ACTIVE_WF_PID profile=$ACTIVE_PROFILE"
-    [[ -n "$ACTIVE_DAEMON_PID" ]] && echo "  launched DAEMON_PID=$ACTIVE_DAEMON_PID (target=${TARGET_MB} MiB)"
+    [[ -n "$ACTIVE_DAEMON_PID" ]] && echo "  launched DAEMON_PID=$ACTIVE_DAEMON_PID (target=${TARGET_MB}MiB, grace=${GRACE_SECS}s, cooldown=${COOLDOWN_SECS}s)"
 
+    local timing_printed=0
     for target_s in "${SAMPLE_LIST[@]}"; do
         while true; do
             local now_ts
@@ -606,6 +836,10 @@ run_config() {
             echo "error: waterfox PID $ACTIVE_WF_PID exited before sample T+${target_s}s (see $wf_log)" >&2
             cleanup_active
             return 1
+        fi
+        if [[ "$timing_printed" -eq 0 ]]; then
+            print_load_timing "$cfg" "$launch_ms" "${#YOUTUBE_URLS[@]}"
+            timing_printed=1
         fi
         record_sample "$cfg" "$target_s" "$ACTIVE_WF_PID"
     done
@@ -627,10 +861,11 @@ echo ""
 echo "=== Summary ($SUMMARY_TSV) ==="
 column -t -s $'\t' "$SUMMARY_TSV" 2>/dev/null || cat "$SUMMARY_TSV"
 
-python3 - "$SUMMARY_TSV" "$OUT_DIR/summary.json" <<'PY'
-import csv, json, sys
+python3 - "$SUMMARY_TSV" "$OUT_DIR" "$OUT_DIR/summary.json" <<'PY'
+import csv, json, os, sys
+tsv_path, out_dir, out_json = sys.argv[1:]
 rows = []
-with open(sys.argv[1], "r") as f:
+with open(tsv_path, "r") as f:
     for r in csv.DictReader(f, delimiter="\t"):
         rows.append({
             "config": r["config"],
@@ -641,9 +876,26 @@ with open(sys.argv[1], "r") as f:
             "anon_mib": float(r["anon_mib"]),
             "swap_pss_mib": float(r["swap_pss_mib"]),
             "total_mib": float(r["total_mib"]),
+            "moz_dirty_modifier": r["moz_dirty_modifier"],
+            "sigusr2_advise": r["sigusr2_advise"],
+            "target_mb": int(r["target_mb"]),
         })
-with open(sys.argv[2], "w") as f:
-    json.dump({"results": rows}, f, indent=2)
+meta_path = os.path.join(out_dir, "run-meta.json")
+meta = json.load(open(meta_path)) if os.path.exists(meta_path) else {}
+load_timings = {}
+for name in os.listdir(out_dir):
+    if name.endswith("-load.json"):
+        cfg = name[:-10]
+        load_timings[cfg] = json.load(open(os.path.join(out_dir, name)))
+with open(out_json, "w") as f:
+    json.dump({
+        "meta": meta,
+        "moz_dirty_modifier": meta.get("fireblood_env", {}).get("FIREBLOOD_MOZ_DIRTY_MODIFIER"),
+        "sigusr2_advise": meta.get("fireblood_env", {}).get("FIREBLOOD_SIGUSR2_ADVISE"),
+        "target_mb": meta.get("target_mb"),
+        "load_timings": load_timings,
+        "results": rows,
+    }, f, indent=2)
 PY
 
 echo "Saved logs and summary JSON to: $OUT_DIR"
