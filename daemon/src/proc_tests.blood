@@ -1,0 +1,126 @@
+namespace fireblood_daemon
+
+priv fn mk_stat(pid: u32, ppid: u32) -> ProcStat {
+    ProcStat {
+        pid: pid, ppid: ppid, state: 'S', comm: "p", utime: 0, stime: 0, starttime: 1,
+    }
+}
+
+test "parse_smaps_rollup full sample" {
+    let sample = "62d08e4d1000-7ffeb868c000 ---p 00000000 00:00 0 [rollup]\nRss:                5776 kB\nPss:                3567 kB\nAnonymous:           564 kB\nSwapPss:             128 kB\n"
+    let r = parse_smaps_rollup(sample)
+    assert(r.rss_kb == 5776)
+    assert(r.pss_kb == 3567)
+    assert(r.anon_kb == 564)
+    assert(r.swap_pss_kb == 128)
+}
+
+test "parse_smaps_rollup empty and partial" {
+    let r0 = parse_smaps_rollup("")
+    assert(r0.rss_kb == 0 && r0.pss_kb == 0 && r0.anon_kb == 0 && r0.swap_pss_kb == 0)
+    let r1 = parse_smaps_rollup("Pss: 42 kB\n")
+    assert(r1.pss_kb == 42 && r1.rss_kb == 0)
+}
+
+test "parse_proc_stat handles spaces and nested parens in comm" {
+    let line = "2654895 (Iso (Web) Co) S 2654894 2654894 2654894 34819 2654894 4194304 1418 0 0 0 123 45 0 0 20 0 1 0 37830403 19324928 3165"
+    let .Some(st) = parse_proc_stat(line) else { assert(false); return }
+    assert(st.pid == 2654895)
+    assert(st.ppid == 2654894)
+    assert(st.state == 'S')
+    assert(st.comm == "Iso (Web) Co")
+    assert(st.utime == 123)
+    assert(st.stime == 45)
+    assert(st.starttime == 37830403)
+}
+
+test "parse_proc_stat rejects malformed line" {
+    assert(parse_proc_stat("").is_none())
+    assert(parse_proc_stat("123 no parens").is_none())
+    assert(parse_proc_stat("123 (short) S 1 2").is_none())
+}
+
+test "parse_cmdline_display joins nul args cleanly" {
+    let raw: Vec<u8> = [119, 102, 0, 45, 99, 0, 49, 50]
+    assert(parse_cmdline_display(raw.view_of()) == "wf -c 12")
+}
+
+test "is_waterfox_process and classify_role" {
+    assert(is_waterfox_process("waterfox-bin", "/usr/bin/waterfox"))
+    assert(is_waterfox_process("Isolated Web Co", "wf -contentproc 3"))
+    assert(!is_waterfox_process("sshd", "/usr/sbin/sshd"))
+    assert(classify_role("Isolated Web Co", "", false) == "tab-isolated")
+    assert(classify_role("waterfox-bin", "", true) == "parent")
+}
+
+test "collect_tree_pids isolates --root-pid descendants" {
+    let stats: Vec<ProcStat> = [
+        mk_stat(100, 1),
+        mk_stat(101, 100),
+        mk_stat(102, 101),
+        mk_stat(200, 1),
+        mk_stat(201, 200),
+    ]
+    let tree = collect_tree_pids(stats.view_of(), 100)
+    assert(tree.contains(100))
+    assert(tree.contains(101))
+    assert(tree.contains(102))
+    assert(!tree.contains(200))
+    assert(!tree.contains(201))
+}
+
+test "advance_idle_state tracks idle ms and resets on activity or pid reuse" {
+    let s0 = advance_idle_state(.None, 1000, 50, 0)
+    assert(s0.idle_ms == 0)
+    let s1 = advance_idle_state(.Some(s0), 1000, 50, 2000)
+    assert(s1.idle_ms == 2000)
+    let s2 = advance_idle_state(.Some(s1), 1000, 55, 2000)
+    assert(s2.idle_ms == 0 && s2.last_ticks == 55)
+    let s3 = advance_idle_state(.Some(s1), 9999, 50, 2000)
+    assert(s3.idle_ms == 0 && s3.starttime == 9999)
+}
+
+test "cli parse_args supports status, once, run, and flags" {
+    let a1: Vec<str> = ["status", "--root-pid", "4242", "--json"]
+    let .Ok(c1) = parse_args(a1.view_of()) else { assert(false); return }
+    assert(c1.mode == .Status)
+    assert(c1.root_pid == .Some(4242))
+    assert(c1.json)
+
+    let a2: Vec<str> = ["--once", "--root-pid", "99", "--purge-arenas", "--madvise-cold"]
+    let .Ok(c2) = parse_args(a2.view_of()) else { assert(false); return }
+    assert(c2.mode == .Once && c2.purge_arenas && c2.madvise_cold && !c2.madvise_pageout)
+
+    let a3: Vec<str> = ["run", "--interval", "3", "--idle-secs", "15", "--match", "worker", "--max-ticks", "2"]
+    let .Ok(c3) = parse_args(a3.view_of()) else { assert(false); return }
+    assert(c3.mode == .Run && c3.interval_secs == 3 && c3.idle_secs == 15)
+    assert(c3.match_pat == .Some("worker") && c3.max_ticks == .Some(2))
+}
+
+test "fmt_mib and render_table/render_json" {
+    assert(fmt_mib(0) == "0.0")
+    assert(fmt_mib(1024) == "1.0")
+    assert(fmt_mib(1536) == "1.5")
+    let rows: Vec<ReportRow> = [
+        ReportRow {
+            pid: 42, role: "tab-isolated", comm: "Isolated Web Co",
+            state: "idle", pss_kb: 2048, rss_kb: 4096, anon_kb: 1024, swap_pss_kb: 0,
+            actions: "sigusr2:sent",
+        },
+    ]
+    let sum = summarize_rows(rows.view_of(), 512)
+    assert(sum.total_pss_kb == 2048 && sum.reclaimed_kb == 512)
+    let tbl = render_table(rows.view_of(), sum)
+    assert(tbl.contains("42") && tbl.contains("tab-isolated") && tbl.contains("reclaimed=0.5 MiB"))
+    let js = render_json(rows.view_of(), sum)
+    assert(js.contains("\"pid\":42") && js.contains("\"total_pss_kb\":2048"))
+}
+
+test "live self smaps_rollup read" {
+    provide { std.sys.Host } {
+        let .Some(smaps) = read_proc_text("/proc/self/smaps_rollup") else { assert(false); return }
+        let rollup = parse_smaps_rollup(smaps)
+        assert(rollup.rss_kb > 0)
+        assert(rollup.pss_kb > 0)
+    }
+}

@@ -1,0 +1,368 @@
+namespace fireblood_daemon
+
+/// Process metadata and CPU tick accounting parsed from `/proc/<pid>/stat`.
+@derive(std.Eq, std.Show)
+pub struct ProcStat {
+    pub pid: u32
+    pub ppid: u32
+    pub state: u8
+    pub comm: str
+    pub utime: u64
+    pub stime: u64
+    pub starttime: u64
+}
+
+/// Snapshot of one discovered target process.
+pub struct ProcEntry {
+    pub pid: u32
+    pub ppid: u32
+    pub comm: str
+    pub cmdline: str
+    pub role: str
+    pub is_root: bool
+    pub ticks: u64
+    pub starttime: u64
+    pub rollup: SmapsRollup
+}
+
+/// Per-PID CPU tick idle tracker keyed by PID (checked against `starttime` to guard PID reuse).
+@derive(Copy, std.Eq, std.Show)
+pub struct IdleState {
+    pub starttime: u64
+    pub last_ticks: u64
+    pub idle_ms: u64
+    pub acted_purge: bool
+    pub acted_madvise: bool
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn split_ws_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n = s.len()
+    let i: u64 = 0
+    while (i < n) {
+        while (i < n && is_ws(s.byte(i))) {
+            i += 1
+        }
+        let start = i
+        while (i < n && !is_ws(s.byte(i))) {
+            i += 1
+        }
+        if (i > start) {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+/// Lowercases ASCII bytes of `s`.
+pub fn to_ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 'A' && b <= 'Z') {
+            buf.push_byte(b + 32)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Parses `/proc/<pid>/stat`, handling spaces and nested parentheses inside `(comm)`.
+pub fn parse_proc_stat(text: str) -> Option<ProcStat> {
+    let line = text.trim()
+    let n = line.len()
+    if (n == 0) {
+        return .None
+    }
+    let first_lparen: Option<u64> = .None
+    let last_rparen: Option<u64> = .None
+    for i in 0..n {
+        let b = line.byte(i)
+        if (b == '(' && first_lparen.is_none()) {
+            first_lparen = .Some(i)
+        }
+        if (b == ')') {
+            last_rparen = .Some(i)
+        }
+    }
+    let .Some(lp) = first_lparen else { return .None }
+    let .Some(rp) = last_rparen else { return .None }
+    if (rp <= lp || rp + 1 >= n) {
+        return .None
+    }
+    let pid_u64 = std.num.parse_u64(line[0..lp].trim()) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if (pid_u64 > std.u32.MAX.to_u64()) {
+        return .None
+    }
+    let comm = line[(lp + 1)..rp].clone()
+    let toks = split_ws_tokens(line[(rp + 1)..n])
+    // Fields after ')': 0=state, 1=ppid, 11=utime, 12=stime, 19=starttime.
+    if (toks.len() < 20) {
+        return .None
+    }
+    let state_b: u8 = if (toks[0].len() > 0) { toks[0].byte(0) } else { '?' }
+    let ppid_u64 = std.num.parse_u64(toks[1]) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    let utime = std.num.parse_u64(toks[11]) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    let stime = std.num.parse_u64(toks[12]) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    let starttime = std.num.parse_u64(toks[19]) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(ProcStat {
+        pid: pid_u64.to_u32(),
+        ppid: ppid_u64.to_u32(),
+        state: state_b,
+        comm: comm,
+        utime: utime,
+        stime: stime,
+        starttime: starttime,
+    })
+}
+
+/// Converts raw NUL-separated `/proc/<pid>/cmdline` bytes to a printable string.
+pub fn parse_cmdline_display(raw: [u8]) -> str {
+    let buf = std.bytes.Bytes.new()
+    let prev_space = true
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if (b == 0 || b == '\n' || b == '\r' || b == '\t') {
+            if (!prev_space) {
+                buf.push_byte(' ')
+                prev_space = true
+            }
+        } else if (b >= 32 && b < 127) {
+            buf.push_byte(b)
+            prev_space = false
+        } else {
+            buf.push_byte('?')
+            prev_space = false
+        }
+    }
+    let s = buf.to_str() catch { std.Malformed { .. } => "<invalid-utf8>" }
+    s.trim()
+}
+
+/// Checks if a `/proc` directory entry name consists solely of ASCII digits.
+pub fn is_numeric_pid(name: str) -> bool {
+    if (name.is_empty()) {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if (b < '0' || b > '9') {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` if `comm`/`cmdline` matches a Waterfox/Gecko process role.
+pub fn is_waterfox_process(comm: str, cmdline: str) -> bool {
+    let c = to_ascii_lower(comm)
+    let cmd = to_ascii_lower(cmdline)
+    if (c == "waterfox" || c == "waterfox-bin" || c == "waterfox-wrappe") {
+        return true
+    }
+    if (c == "isolated web co" || c == "webextensions" || c == "rdd" || c == "rdd process") {
+        return true
+    }
+    if (c == "utility" || c == "utility process" || c == "privileged cont" || c == "socket process") {
+        return true
+    }
+    if (c == "web content" || c == "preallocated" || c == "forkserver") {
+        return true
+    }
+    if (cmd.contains("waterfox") && (cmd.contains("-contentproc") || cmd.contains("waterfox-bin"))) {
+        return true
+    }
+    false
+}
+
+/// Returns a concise role label for table display.
+pub fn classify_role(comm: str, cmdline: str, is_root: bool) -> str {
+    let c = to_ascii_lower(comm)
+    if (is_root && (c.contains("waterfox") || cmdline.contains("waterfox"))) {
+        return "parent"
+    }
+    if (c == "isolated web co") { return "tab-isolated" }
+    if (c == "webextensions") { return "webext" }
+    if (c == "rdd" || c == "rdd process") { return "rdd" }
+    if (c == "utility" || c == "utility process") { return "utility" }
+    if (c == "privileged cont") { return "priv-content" }
+    if (c == "socket process") { return "socket" }
+    if (c == "web content") { return "web-content" }
+    if (c == "forkserver") { return "forkserver" }
+    if (c == "preallocated") { return "prealloc" }
+    if (is_root) { return "root" }
+    comm.clone()
+}
+
+/// Computes the set containing `root_pid` and all its descendants from `stats`.
+pub fn collect_tree_pids(stats: [ProcStat], root_pid: u32) -> Set<u32> {
+    let children: Map<u32, Vec<u32>> = Map.new()
+    let present: Set<u32> = Set.new()
+    for s in stats {
+        let _ = present.insert(s.pid)
+        if (children.lookup(s.ppid) is .Some(list)) {
+            list.push(s.pid)
+            children.insert(s.ppid, move list)
+        } else {
+            let v: Vec<u32> = Vec.new()
+            v.push(s.pid)
+            children.insert(s.ppid, move v)
+        }
+    }
+    let result: Set<u32> = Set.new()
+    if (!present.contains(root_pid)) {
+        return result
+    }
+    let queue: Vec<u32> = Vec.new()
+    queue.push(root_pid)
+    let _ = result.insert(root_pid)
+    let head: u64 = 0
+    while (head < queue.len()) {
+        let cur = queue[head]
+        head += 1
+        if (children.get_view(cur) is .Some(kids)) {
+            for i in 0..kids.len() {
+                let k = kids[i]
+                if (!result.contains(k)) {
+                    let _ = result.insert(k)
+                    queue.push(k)
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Updates idle tracking state for a process tick delta (resets on CPU progress or PID reuse).
+pub fn advance_idle_state(prev: Option<IdleState>, starttime: u64, ticks: u64, elapsed_ms: u64) -> IdleState {
+    match prev {
+        .Some(p) if p.starttime == starttime => {
+            if (ticks > p.last_ticks) {
+                IdleState {
+                    starttime: starttime,
+                    last_ticks: ticks,
+                    idle_ms: 0,
+                    acted_purge: false,
+                    acted_madvise: false,
+                }
+            } else {
+                IdleState {
+                    starttime: starttime,
+                    last_ticks: ticks,
+                    idle_ms: p.idle_ms + elapsed_ms,
+                    acted_purge: p.acted_purge,
+                    acted_madvise: p.acted_madvise,
+                }
+            }
+        }
+        _ => IdleState {
+            starttime: starttime,
+            last_ticks: ticks,
+            idle_ms: 0,
+            acted_purge: false,
+            acted_madvise: false,
+        }
+    }
+}
+
+priv fn read_proc_cmdline(pid: u32) -> str needs { std.sys.Fs } {
+    let path = "/proc/$pid/cmdline"
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return "" }
+    parse_cmdline_display(raw.view_of())
+}
+
+/// Discovers matching processes in `/proc`.
+/// When `root_pid` is `.Some(r)`, discovery is strictly limited to `r` and its descendants.
+pub fn discover_processes(
+    root_pid: Option<u32>,
+    match_pat: Option<str>,
+) -> Vec<ProcEntry> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => return Vec.new() }
+    let all_stats: Vec<ProcStat> = Vec.new()
+    for e in entries {
+        if (!is_numeric_pid(e.name)) {
+            continue
+        }
+        let .Some(stat_txt) = read_proc_text("/proc/${e.name}/stat") else { continue }
+        let .Some(st) = parse_proc_stat(stat_txt) else { continue }
+        all_stats.push(move st)
+    }
+
+    let allowed: Option<Set<u32>> = if (root_pid is .Some(rp)) {
+        .Some(collect_tree_pids(all_stats.view_of(), rp))
+    } else {
+        .None
+    }
+
+    let pat_lower: Option<str> = if (match_pat is .Some(p)) {
+        .Some(to_ascii_lower(p))
+    } else {
+        .None
+    }
+
+    let out: Vec<ProcEntry> = Vec.new()
+    for st in all_stats {
+        if (allowed is .Some(tree)) {
+            if (!tree.contains(st.pid)) {
+                continue
+            }
+        }
+        let comm = if (read_proc_text("/proc/${st.pid}/comm") is .Some(c)) {
+            c.trim()
+        } else {
+            st.comm.clone()
+        }
+        let cmdline = read_proc_cmdline(st.pid)
+
+        let matched = match pat_lower {
+            .Some(pl) => to_ascii_lower(comm).contains(pl) || to_ascii_lower(cmdline).contains(pl)
+            .None => if (root_pid.is_some()) { true } else { is_waterfox_process(comm, cmdline) }
+        }
+        if (!matched) {
+            continue
+        }
+
+        let is_root = match root_pid {
+            .Some(rp) => st.pid == rp
+            .None => !cmdline.contains("-contentproc")
+        }
+        let rollup = read_smaps_rollup(st.pid)
+        let role = classify_role(comm, cmdline, is_root)
+        out.push(ProcEntry {
+            pid: st.pid,
+            ppid: st.ppid,
+            comm: comm,
+            cmdline: cmdline,
+            role: role,
+            is_root: is_root,
+            ticks: st.utime + st.stime,
+            starttime: st.starttime,
+            rollup: rollup,
+        })
+    }
+
+    out.sort_by { a, b =>
+        if (a.pid < b.pid) { .Less } else if (a.pid > b.pid) { .Greater } else { .Equal }
+    }
+    out
+}

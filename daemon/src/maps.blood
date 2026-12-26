@@ -1,0 +1,210 @@
+namespace fireblood_daemon
+
+/// One page-aligned writable private anonymous VMA from `/proc/<pid>/maps`.
+@derive(Copy, std.Eq)
+pub struct VmaRange {
+    pub start: u64
+    pub len: u64
+}
+
+/// Parsed summary of a process's `/proc/<pid>/maps`.
+pub struct MapsInfo {
+    pub has_bloodalloc: bool
+    pub anon_rw: Vec<VmaRange>
+}
+
+const PAGE_SIZE: u64 = 4096
+const SIGUSR2_CAUGHT_MASK: u64 = 0x800 // bit 11 (SIGUSR2 = 12)
+
+/// Parses a non-empty unsigned hexadecimal integer (1..=16 hex digits).
+pub fn parse_hex_u64(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    let n = s.len()
+    if n == 0 || n > 16 {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0..n {
+        let b = s.byte(i)
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u64()
+        } else {
+            return .None
+        }
+        acc = (acc << 4) | digit
+    }
+    .Some(acc)
+}
+
+priv fn is_space_or_tab(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn skip_ws(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n && is_space_or_tab(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn next_ws(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n && !is_space_or_tab(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn is_bloodalloc_pathname(pathname: str) -> bool {
+    if pathname.is_empty() || pathname.starts_with("[") {
+        return false
+    }
+    let needle = "libbloodalloc.so"
+    let nlen = needle.len()
+    let plen = pathname.len()
+    let search_from: u64 = 0
+    while search_from < plen {
+        let pos = pathname.find_from(needle, search_from) catch {
+            NotFound => return false
+        }
+        let left_ok = if pos == 0 {
+            true
+        } else {
+            pathname.byte(pos - 1) == '/'
+        }
+        let after = pos + nlen
+        let right_ok = if after >= plen {
+            true
+        } else {
+            let c = pathname.byte(after)
+            c == '.' || c == ' ' || c == '\t'
+        }
+        if left_ok && right_ok {
+            return true
+        }
+        search_from = pos + 1
+    }
+    false
+}
+
+priv fn is_advisable_anon_path(pathname: str) -> bool {
+    if pathname.is_empty() {
+        return true
+    }
+    if pathname == "[heap]" {
+        return true
+    }
+    pathname.starts_with("[anon:") && pathname.ends_with("]")
+}
+
+/// Parses Linux `/proc/<pid>/maps` text for `libbloodalloc.so` presence and
+/// writable private anonymous VMAs (`rw-p`, `dev == 00:00`, `inode == 0`).
+/// Excludes `[stack]`, `[stack:*]`, `[vdso]`, `[vvar]`, `[vsyscall]`, JIT/exec,
+/// shared mappings (`rw-s`), and file-backed mappings.
+pub fn parse_maps(maps_text: str) -> MapsInfo {
+    let has_bloodalloc = false
+    let anon_rw: Vec<VmaRange> = []
+    let lines = maps_text.lines()
+    for line_raw in lines {
+        let line = line_raw.trim()
+        if line.is_empty() {
+            continue
+        }
+        // Column 1: start-end
+        let c1_start = skip_ws(line, 0)
+        let c1_end = next_ws(line, c1_start)
+        let addr_col = line[c1_start..c1_end]
+
+        // Column 2: perms
+        let c2_start = skip_ws(line, c1_end)
+        let c2_end = next_ws(line, c2_start)
+        if c2_end <= c2_start {
+            continue
+        }
+        let perms = line[c2_start..c2_end]
+
+        // Column 3: offset
+        let c3_start = skip_ws(line, c2_end)
+        let c3_end = next_ws(line, c3_start)
+        if c3_end <= c3_start {
+            continue
+        }
+
+        // Column 4: dev
+        let c4_start = skip_ws(line, c3_end)
+        let c4_end = next_ws(line, c4_start)
+        if c4_end <= c4_start {
+            continue
+        }
+        let dev = line[c4_start..c4_end]
+
+        // Column 5: inode
+        let c5_start = skip_ws(line, c4_end)
+        let c5_end = next_ws(line, c5_start)
+        if c5_end <= c5_start {
+            continue
+        }
+        let inode = line[c5_start..c5_end]
+
+        // Column 6: optional pathname (remainder of line, trimmed)
+        let path_start = skip_ws(line, c5_end)
+        let pathname = if path_start < line.len() {
+            line[path_start..line.len()].trim()
+        } else {
+            ""
+        }
+
+        if !has_bloodalloc && is_bloodalloc_pathname(pathname) {
+            has_bloodalloc = true
+        }
+
+        if perms == "rw-p" && dev == "00:00" && inode == "0" && is_advisable_anon_path(pathname) {
+            let dash = addr_col.find("-") catch {
+                NotFound => continue
+            }
+            if dash == 0 || dash + 1 >= addr_col.len() {
+                continue
+            }
+            let .Some(start) = parse_hex_u64(addr_col[0..dash]) else {
+                continue
+            }
+            let .Some(end) = parse_hex_u64(addr_col[dash + 1..addr_col.len()]) else {
+                continue
+            }
+            if end <= start {
+                continue
+            }
+            let len = end - start
+            if start % PAGE_SIZE == 0 && len % PAGE_SIZE == 0 {
+                anon_rw.push(VmaRange { start: start, len: len })
+            }
+        }
+    }
+    MapsInfo { has_bloodalloc: has_bloodalloc, anon_rw: move anon_rw }
+}
+
+/// Returns `true` iff `/proc/<pid>/status` reports `SIGUSR2` (signal 12,
+/// bit 11 = `0x800`) set in `SigCgt:`. Fails closed (`false`) if missing or malformed.
+pub fn sigusr2_caught(status_text: str) -> bool {
+    let prefix = "SigCgt:"
+    let plen = prefix.len()
+    let lines = status_text.lines()
+    for line_raw in lines {
+        let line = line_raw.trim()
+        if line.starts_with(prefix) {
+            let rest = line[plen..line.len()].trim()
+            let .Some(mask) = parse_hex_u64(rest) else {
+                return false
+            }
+            return (mask & SIGUSR2_CAUGHT_MASK) != 0
+        }
+    }
+    false
+}

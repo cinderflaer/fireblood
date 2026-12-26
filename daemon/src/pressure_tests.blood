@@ -1,0 +1,153 @@
+namespace fireblood_daemon
+
+test "parse_hex_u64 valid and invalid" {
+    assert(parse_hex_u64("0") == .Some(0))
+    assert(parse_hex_u64("0000000000000800") == .Some(0x800))
+    assert(parse_hex_u64("7fff1234abcd") == .Some(0x7fff1234abcd))
+    assert(parse_hex_u64("  DeadBeef \t") == .Some(0xdeadbeef))
+    assert(parse_hex_u64("ffffffffffffffff") == .Some(0xffffffffffffffff))
+    assert(parse_hex_u64("") == .None)
+    assert(parse_hex_u64("   ") == .None)
+    assert(parse_hex_u64("0x800") == .None)
+    assert(parse_hex_u64("00000000000000800") == .None) // 17 chars
+    assert(parse_hex_u64("800z") == .None)
+}
+
+test "sigusr2_caught checks bit 11 fail-closed" {
+    let caught_exact = "Name:\ttest\nSigBlk:\t0000000000000000\nSigCgt:\t0000000000000800\n"
+    assert(sigusr2_caught(caught_exact))
+
+    let caught_multi = "SigCgt:\t0000000180004a40\n"
+    assert(sigusr2_caught(caught_multi))
+
+    // Bit 10 (0x400, SIGUSR1) must NOT match SIGUSR2
+    let only_usr1 = "SigCgt:\t0000000000000400\n"
+    assert(!sigusr2_caught(only_usr1))
+
+    // Bit 12 (0x1000, SIGPIPE) must NOT match SIGUSR2
+    let only_pipe = "SigCgt:\t0000000000001000\n"
+    assert(!sigusr2_caught(only_pipe))
+
+    // Missing / zero / malformed must fail closed
+    assert(!sigusr2_caught("Name:\ttest\nSigIgn:\t0000000000000800\n"))
+    assert(!sigusr2_caught("SigCgt:\t0000000000000000\n"))
+    assert(!sigusr2_caught("SigCgt:\tnot-hex\n"))
+    assert(!sigusr2_caught(""))
+}
+
+test "parse_maps detects libbloodalloc.so and filters anon rw VMAs" {
+    let sample = """
+55aa00000000-55aa00010000 r-xp 00000000 00:24 12345                      /usr/bin/app
+55aa00200000-55aa00221000 rw-p 00000000 00:00 0                          [heap]
+7f0000000000-7f0000100000 rw-p 00000000 00:00 0 
+7f0000100000-7f0000104000 rw-p 00000000 00:00 0                          [anon:js-gc-heap]
+7f0000200000-7f0000204000 rw-s 00000000 00:00 0 
+7f0000300000-7f0000304000 rwxp 00000000 00:00 0 
+7f0000400000-7f0000404000 rw-p 00000000 00:24 99999                      /tmp/data.bin
+7f0000500000-7f0000504000 rw-p 00000000 00:00 0                          [stack:42]
+7f0000600000-7f0000620000 r--p 00000000 00:24 77777                      /home/u/target/libbloodalloc.so (deleted)
+7f0000700000-7f0000704000 rw-p 00000000 00:00 0                          [anon:libbloodalloc.so]
+7fff00000000-7fff00021000 rw-p 00000000 00:00 0                          [stack]
+7fff00090000-7fff00092000 r-xp 00000000 00:00 0                          [vdso]
+7f0000800100-7f0000802100 rw-p 00000000 00:00 0 
+7f0000900000-7f0000900000 rw-p 00000000 00:00 0 
+"""
+    let info = parse_maps(sample)
+    assert(info.has_bloodalloc)
+    assert(info.anon_rw.len() == 4)
+
+    assert(info.anon_rw[0].start == 0x55aa00200000 && info.anon_rw[0].len == 0x21000)
+    assert(info.anon_rw[1].start == 0x7f0000000000 && info.anon_rw[1].len == 0x100000)
+    assert(info.anon_rw[2].start == 0x7f0000100000 && info.anon_rw[2].len == 0x4000)
+    assert(info.anon_rw[3].start == 0x7f0000700000 && info.anon_rw[3].len == 0x4000)
+}
+
+test "parse_maps rejects lookalike libbloodalloc names" {
+    let sample = """
+7f0000000000-7f0000010000 r-xp 00000000 00:24 1                          /tmp/not_libbloodalloc.so
+7f0000010000-7f0000020000 r-xp 00000000 00:24 2                          /tmp/libbloodalloc.so_bak
+7f0000020000-7f0000030000 rw-p 00000000 00:00 0                          [anon:libbloodalloc.so]
+"""
+    let info = parse_maps(sample)
+    assert(!info.has_bloodalloc)
+    assert(info.anon_rw.len() == 1)
+}
+
+test "parse_maps detects versioned and plain libbloodalloc.so paths" {
+    let s1 = "7f0000000000-7f0000010000 r-xp 00000000 00:24 1 /nix/store/abc-fireblood/lib/libbloodalloc.so\n"
+    let s2 = "7f0000000000-7f0000010000 r-xp 00000000 00:24 1 /tmp/libbloodalloc.so.0.1\n"
+    let s3 = "7f0000000000-7f0000010000 r-xp 00000000 00:24 1 libbloodalloc.so\n"
+    assert(parse_maps(s1).has_bloodalloc)
+    assert(parse_maps(s2).has_bloodalloc)
+    assert(parse_maps(s3).has_bloodalloc)
+}
+
+test "live self safety check never purges process without libbloodalloc.so" {
+    provide { std.sys.SystemFs } {
+        provide { PressureSys } {
+            let self_pid = PressureSys.getpid().to_u32()
+            assert(self_pid > 0)
+            assert(!can_safely_purge_pid(self_pid))
+
+            let bad = trigger_arena_purge(0)
+            assert(!bad.ok)
+            assert(bad.skipped_reason == "invalid_pid")
+
+            let outcome = trigger_arena_purge(self_pid)
+            assert(!outcome.ok)
+            assert(outcome.skipped_reason == "self_pid")
+
+            let missing = trigger_arena_purge(2147483640)
+            assert(!missing.ok)
+            assert(missing.err_code > 0)
+        }
+    }
+}
+
+test "live advise_pid_memory handles invalid, nonexistent, and self PID gracefully" {
+    provide { std.sys.SystemFs } {
+        provide { PressureSys } {
+            let bad = advise_pid_memory(0, false)
+            assert(!bad.ok)
+            assert(bad.err_code == std.os.EINVAL)
+
+            let missing = advise_pid_memory(2147483640, false)
+            assert(!missing.ok)
+            assert(missing.err_code > 0)
+
+            // Calling on self must succeed or return graceful permission/support errno (never EFAULT/EINVAL).
+            let self_pid = PressureSys.getpid().to_u32()
+            let res_cold = advise_pid_memory(self_pid, false)
+            if !res_cold.ok {
+                assert(
+                    res_cold.err_code == std.os.EPERM
+                        || res_cold.err_code == std.os.EACCES
+                        || res_cold.err_code == std.os.ENOSYS
+                        || res_cold.err_code == std.os.ESRCH
+                )
+                assert(!res_cold.note.is_empty())
+            } else {
+                assert(res_cold.vma_count > 0)
+                assert(res_cold.bytes_advised > 0)
+                assert(res_cold.err_code == 0)
+                assert(res_cold.note == "madv_cold")
+            }
+
+            let res_pageout = advise_pid_memory(self_pid, true)
+            if !res_pageout.ok {
+                assert(
+                    res_pageout.err_code == std.os.EPERM
+                        || res_pageout.err_code == std.os.EACCES
+                        || res_pageout.err_code == std.os.ENOSYS
+                        || res_pageout.err_code == std.os.ESRCH
+                )
+                assert(!res_pageout.note.is_empty())
+            } else {
+                assert(res_pageout.vma_count > 0)
+                assert(res_pageout.bytes_advised > 0)
+                assert(res_pageout.err_code == 0)
+                assert(res_pageout.note == "madv_pageout")
+            }
+        }
+    }
+}

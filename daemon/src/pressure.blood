@@ -1,0 +1,327 @@
+namespace fireblood_daemon
+
+/// Linux x86_64 ABI constants for pidfd and process_madvise pressure control.
+const SYS_PIDFD_SEND_SIGNAL: i64 = 424
+const SYS_PIDFD_OPEN: i64 = 434
+const SYS_PROCESS_MADVISE: i64 = 440
+
+const SIGUSR2: i32 = 12
+const MADV_COLD: i32 = 20
+const MADV_PAGEOUT: i32 = 21
+const IOV_MAX: u64 = 1024
+const MAX_PID: u32 = 2147483647
+const EINTR_RETRIES: u32 = 3
+
+/// Linux `struct iovec` layout on 64-bit x86_64.
+@repr(C) @derive(Copy)
+pub struct IoVec {
+    pub iov_base: u64
+    pub iov_len: u64
+}
+
+/// Result of attempting a safe `SIGUSR2` arena purge on a target PID.
+pub struct PurgeOutcome {
+    pub ok: bool
+    pub skipped_reason: str
+    pub err_code: i32
+}
+
+/// Result of attempting `process_madvise(MADV_COLD | MADV_PAGEOUT)` on a target PID.
+pub struct MadviseOutcome {
+    pub ok: bool
+    pub bytes_advised: u64
+    pub vma_count: u64
+    pub err_code: i32
+    pub note: str
+}
+
+/// Low-level Linux syscall bindings (authorized by `daemon/package.blood`).
+pub shareable extern service PressureSys {
+    fn pidfd_open(num: i64, ...pid: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn pidfd_send_signal(num: i64, ...pidfd: i64, sig: i64, info: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn process_madvise(num: i64, ...pidfd: i64, @ptr iov: [IoVec], vlen: std.ffi.CSize, advice: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+    fn getpid() -> i32 = "getpid"
+}
+
+priv fn keep_iovecs(_v: Vec<IoVec>) {}
+
+priv fn io_kind_errno(kind: std.sys.IoKind) -> i32 {
+    match kind {
+        .NotFound => std.os.ENOENT
+        .Denied => std.os.EACCES
+        .Exists => std.os.EEXIST
+        .NotDir => std.os.ENOTDIR
+        .IsDir => std.os.EISDIR
+        .Invalid => std.os.EINVAL
+        .Other { code } => code
+        .NotEmpty => std.os.ENOTEMPTY
+        .TimedOut => std.os.ETIMEDOUT
+        .BrokenPipe => std.os.EPIPE
+        .UnexpectedEof => std.os.EIO
+        .WouldBlock => std.os.EAGAIN
+        .NotPermitted => std.os.EPERM
+    }
+}
+
+priv fn valid_pid(pid: u32) -> bool {
+    pid > 0 && pid <= MAX_PID
+}
+
+priv fn read_proc_file(pid: u32, name: str) -> Result<str, i32> needs { std.sys.Fs } {
+    let path = "/proc/$pid/$name"
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => return .Err(io_kind_errno(kind))
+        Malformed => return .Err(std.os.EINVAL)
+    }
+    .Ok(move text)
+}
+
+priv fn close_fd_quiet(fd: i32) needs { PressureSys } {
+    if fd >= 0 {
+        let _ = PressureSys.close(fd) catch {
+            std.os.Errno { .. } => 0
+        }
+    }
+}
+
+priv fn check_purge_eligibility(pid: u32) -> Result<(), PurgeOutcome> needs { std.sys.Fs, PressureSys } {
+    if !valid_pid(pid) {
+        return .Err(PurgeOutcome { ok: false, skipped_reason: "invalid_pid", err_code: std.os.EINVAL })
+    }
+    if pid == PressureSys.getpid().to_u32() {
+        return .Err(PurgeOutcome { ok: false, skipped_reason: "self_pid", err_code: 0 })
+    }
+    let maps_res = read_proc_file(pid, "maps")
+    let maps_text = match maps_res {
+        .Ok(t) => move t
+        .Err(code) => {
+            return .Err(PurgeOutcome { ok: false, skipped_reason: "maps_unreadable", err_code: code })
+        }
+    }
+    let info = parse_maps(maps_text)
+    if !info.has_bloodalloc {
+        return .Err(PurgeOutcome { ok: false, skipped_reason: "no_libbloodalloc", err_code: 0 })
+    }
+    let status_res = read_proc_file(pid, "status")
+    let status_text = match status_res {
+        .Ok(t) => move t
+        .Err(code) => {
+            return .Err(PurgeOutcome { ok: false, skipped_reason: "status_unreadable", err_code: code })
+        }
+    }
+    if !sigusr2_caught(status_text) {
+        return .Err(PurgeOutcome { ok: false, skipped_reason: "sigusr2_not_caught", err_code: 0 })
+    }
+    .Ok(())
+}
+
+/// Returns `true` iff `pid` is non-zero, not self, has `libbloodalloc.so` mapped
+/// in `/proc/<pid>/maps`, AND catches `SIGUSR2` (bit 11 = `0x800`) in
+/// `/proc/<pid>/status` `SigCgt`.
+pub fn can_safely_purge_pid(pid: u32) -> bool needs { std.sys.Fs, PressureSys } {
+    check_purge_eligibility(pid).is_ok()
+}
+
+/// Verifies `libbloodalloc.so` mapping AND `SigCgt` bit 11 (`SIGUSR2`), then
+/// sends `SIGUSR2` (12). Uses `pidfd_open` + `pidfd_send_signal` when available
+/// to avoid PID-reuse races, falling back to `kill(pid, 12)` only on `ENOSYS`.
+/// NEVER sends `SIGUSR2` if either safety check fails.
+pub fn trigger_arena_purge(pid: u32) -> PurgeOutcome needs { std.sys.Fs, PressureSys } {
+    if !valid_pid(pid) {
+        return PurgeOutcome { ok: false, skipped_reason: "invalid_pid", err_code: std.os.EINVAL }
+    }
+    if pid == PressureSys.getpid().to_u32() {
+        return PurgeOutcome { ok: false, skipped_reason: "self_pid", err_code: 0 }
+    }
+
+    // Open pidfd before reading /proc so the signal targets the same process
+    // instance that passed maps + SigCgt verification.
+    let pidfd: i32 = -1
+    let open_res: Result<i64, i32> = try {
+        .Ok(PressureSys.pidfd_open(SYS_PIDFD_OPEN, pid.to_i64(), 0)?)
+    } catch {
+        std.os.Errno { code } => .Err(code)
+    }
+    match open_res {
+        .Ok(fd) => {
+            pidfd = fd.to_i32()
+        }
+        .Err(code) => {
+            if code != std.os.ENOSYS {
+                return PurgeOutcome { ok: false, skipped_reason: "pidfd_open_failed", err_code: code }
+            }
+        }
+    }
+    defer close_fd_quiet(pidfd)
+
+    // Strict safety gate: never signal without BOTH libbloodalloc.so AND SigCgt bit 11.
+    match check_purge_eligibility(pid) {
+        .Ok(()) => {}
+        .Err(skip) => return move skip
+    }
+
+    if pidfd >= 0 {
+        let send_res: Result<i64, i32> = try {
+            .Ok(PressureSys.pidfd_send_signal(SYS_PIDFD_SEND_SIGNAL, pidfd.to_i64(), SIGUSR2.to_i64(), 0, 0)?)
+        } catch {
+            std.os.Errno { code } => .Err(code)
+        }
+        match send_res {
+            .Ok(_) => return PurgeOutcome { ok: true, skipped_reason: "", err_code: 0 }
+            .Err(code) => {
+                if code != std.os.ENOSYS {
+                    return PurgeOutcome { ok: false, skipped_reason: "signal_failed", err_code: code }
+                }
+            }
+        }
+    }
+
+    let kill_res: Result<i32, i32> = try {
+        .Ok(PressureSys.kill(pid.to_i32(), SIGUSR2)?)
+    } catch {
+        std.os.Errno { code } => .Err(code)
+    }
+    match kill_res {
+        .Ok(_) => PurgeOutcome { ok: true, skipped_reason: "", err_code: 0 }
+        .Err(code) => PurgeOutcome { ok: false, skipped_reason: "kill_failed", err_code: code }
+    }
+}
+
+priv fn madvise_error_note(code: i32) -> str {
+    if code == std.os.EPERM || code == std.os.EACCES {
+        "eperm: requires CAP_SYS_NICE or same-process"
+    } else if code == std.os.ESRCH {
+        "esrch: process exited"
+    } else if code == std.os.ENOSYS {
+        "enosys: kernel lacks syscall"
+    } else if code == std.os.EINVAL {
+        "einval: unsupported advice or iovec"
+    } else {
+        "process_madvise_failed"
+    }
+}
+
+/// Hints the kernel to mark a process's writable anonymous VMAs as cold
+/// (`MADV_COLD` = 20) or page them out (`MADV_PAGEOUT` = 21) via x86_64
+/// `pidfd_open` (434) + `process_madvise` (440), chunked to `IOV_MAX` (1024).
+/// Returns gracefully on `EPERM`/`ESRCH`/`ENOSYS`.
+pub fn advise_pid_memory(pid: u32, pageout: bool) -> MadviseOutcome needs { std.sys.Fs, PressureSys } {
+    if !valid_pid(pid) {
+        return MadviseOutcome {
+            ok: false
+            bytes_advised: 0
+            vma_count: 0
+            err_code: std.os.EINVAL
+            note: "invalid_pid"
+        }
+    }
+
+    let maps_text = match read_proc_file(pid, "maps") {
+        .Ok(t) => move t
+        .Err(code) => {
+            return MadviseOutcome {
+                ok: false
+                bytes_advised: 0
+                vma_count: 0
+                err_code: code
+                note: "maps_unreadable"
+            }
+        }
+    }
+    let info = parse_maps(maps_text)
+    let total_vmas = info.anon_rw.len()
+    if total_vmas == 0 {
+        return MadviseOutcome {
+            ok: true
+            bytes_advised: 0
+            vma_count: 0
+            err_code: 0
+            note: "no_anon_rw_vmas"
+        }
+    }
+
+    let pidfd_raw = PressureSys.pidfd_open(SYS_PIDFD_OPEN, pid.to_i64(), 0) catch {
+        std.os.Errno { code } => {
+            return MadviseOutcome {
+                ok: false
+                bytes_advised: 0
+                vma_count: 0
+                err_code: code
+                note: madvise_error_note(code)
+            }
+        }
+    }
+    let pidfd = pidfd_raw.to_i32()
+    defer close_fd_quiet(pidfd)
+
+    let advice: i64 = if pageout { MADV_PAGEOUT.to_i64() } else { MADV_COLD.to_i64() }
+    let bytes_advised: u64 = 0
+    let vmas_sent: u64 = 0
+    let offset: u64 = 0
+    let chunk: Vec<IoVec> = Vec.with_capacity(if total_vmas < IOV_MAX { total_vmas } else { IOV_MAX })
+
+    while offset < total_vmas {
+        let end = offset + IOV_MAX
+        if end > total_vmas {
+            end = total_vmas
+        }
+        chunk.clear()
+        for i in offset..end {
+            let vma = info.anon_rw[i]
+            chunk.push(IoVec { iov_base: vma.start, iov_len: vma.len })
+        }
+        let chunk_len = chunk.len()
+        let retries: u32 = 0
+        let chunk_done = false
+        while !chunk_done {
+            let res: Result<i64, i32> = try {
+                .Ok(PressureSys.process_madvise(
+                    SYS_PROCESS_MADVISE,
+                    pidfd.to_i64(),
+                    chunk.view_of(),
+                    std.ffi.CSize.from_u64(chunk_len),
+                    advice,
+                    0,
+                )?)
+            } catch {
+                std.os.Errno { code } => .Err(code)
+            }
+            match res {
+                .Ok(ret) => {
+                    if ret > 0 {
+                        bytes_advised += ret.to_u64()
+                    }
+                    vmas_sent += chunk_len
+                    chunk_done = true
+                }
+                .Err(code) => {
+                    if code == std.os.EINTR && retries < EINTR_RETRIES {
+                        retries += 1
+                    } else {
+                        keep_iovecs(chunk)
+                        return MadviseOutcome {
+                            ok: false
+                            bytes_advised: bytes_advised
+                            vma_count: vmas_sent
+                            err_code: code
+                            note: madvise_error_note(code)
+                        }
+                    }
+                }
+            }
+        }
+        offset = end
+    }
+
+    keep_iovecs(chunk)
+    let note = if pageout { "madv_pageout" } else { "madv_cold" }
+    MadviseOutcome {
+        ok: true
+        bytes_advised: bytes_advised
+        vma_count: vmas_sent
+        err_code: 0
+        note: note
+    }
+}

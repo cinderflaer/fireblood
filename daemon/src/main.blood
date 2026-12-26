@@ -1,6 +1,464 @@
-namespace waterblood_daemon
+namespace fireblood_daemon
 
-// Stub for Track 2 (waterblood-d)
+/// Operating mode of `fireblood-d`.
+@derive(Copy, std.Eq, std.Show)
+pub enum RunMode {
+    Status
+    Once
+    Run
+    Help
+}
+
+/// Parsed CLI configuration.
+@derive(std.Eq, std.Show)
+pub struct CliConfig {
+    pub mode: RunMode
+    pub root_pid: Option<u32>
+    pub match_pat: Option<str>
+    pub interval_secs: u64
+    pub idle_secs: u64
+    pub purge_arenas: bool
+    pub madvise_cold: bool
+    pub madvise_pageout: bool
+    pub json: bool
+    pub max_ticks: Option<u64>
+}
+
+/// Rendered telemetry + action row for one process.
+pub struct ReportRow {
+    pub pid: u32
+    pub role: str
+    pub comm: str
+    pub state: str
+    pub pss_kb: u64
+    pub rss_kb: u64
+    pub anon_kb: u64
+    pub swap_pss_kb: u64
+    pub actions: str
+}
+
+/// Aggregate memory totals across reported rows.
+@derive(Copy)
+pub struct ReportSummary {
+    pub total_pss_kb: u64
+    pub total_rss_kb: u64
+    pub total_anon_kb: u64
+    pub total_swap_pss_kb: u64
+    pub reclaimed_kb: u64
+}
+
+pub fn default_config() -> CliConfig {
+    CliConfig {
+        mode: .Status,
+        root_pid: .None,
+        match_pat: .None,
+        interval_secs: 2,
+        idle_secs: 10,
+        purge_arenas: false,
+        madvise_cold: false,
+        madvise_pageout: false,
+        json: false,
+        max_ticks: .None,
+    }
+}
+
+/// Parses CLI arguments (`std.os.args()[0]` is the first user argument in Blood).
+pub fn parse_args(args: [str]) -> Result<CliConfig, str> {
+    let cfg = default_config()
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "-h" || a == "--help" || a == "help") {
+            cfg.mode = .Help
+            return .Ok(move cfg)
+        } else if (a == "status") {
+            cfg.mode = .Status
+        } else if (a == "--once") {
+            cfg.mode = .Once
+        } else if (a == "run") {
+            cfg.mode = .Run
+        } else if (a == "--root-pid") {
+            if (i + 1 >= args.len()) { return .Err("missing value for --root-pid") }
+            i += 1
+            let v = std.num.parse_u64(args[i]) catch { _ => return .Err("invalid --root-pid") }
+            if (v == 0 || v > std.u32.MAX.to_u64()) { return .Err("--root-pid out of range") }
+            cfg.root_pid = .Some(v.to_u32())
+        } else if (a == "--match") {
+            if (i + 1 >= args.len()) { return .Err("missing value for --match") }
+            i += 1
+            cfg.match_pat = .Some(args[i].clone())
+        } else if (a == "--interval") {
+            if (i + 1 >= args.len()) { return .Err("missing value for --interval") }
+            i += 1
+            let v = std.num.parse_u64(args[i]) catch { _ => return .Err("invalid --interval") }
+            if (v == 0) { return .Err("--interval must be >= 1") }
+            cfg.interval_secs = v
+        } else if (a == "--idle-secs") {
+            if (i + 1 >= args.len()) { return .Err("missing value for --idle-secs") }
+            i += 1
+            let v = std.num.parse_u64(args[i]) catch { _ => return .Err("invalid --idle-secs") }
+            cfg.idle_secs = v
+        } else if (a == "--max-ticks") {
+            if (i + 1 >= args.len()) { return .Err("missing value for --max-ticks") }
+            i += 1
+            let v = std.num.parse_u64(args[i]) catch { _ => return .Err("invalid --max-ticks") }
+            cfg.max_ticks = .Some(v)
+        } else if (a == "--purge-arenas") {
+            cfg.purge_arenas = true
+        } else if (a == "--madvise-cold") {
+            cfg.madvise_cold = true
+        } else if (a == "--madvise-pageout") {
+            cfg.madvise_pageout = true
+        } else if (a == "--json") {
+            cfg.json = true
+        } else {
+            return .Err("unknown argument: $a")
+        }
+        i += 1
+    }
+    .Ok(move cfg)
+}
+
+pub fn usage_text() -> str {
+    "fireblood-d — Waterfox memory telemetry and idle-reclamation daemon\n\nUsage:\n  fireblood-d status [--root-pid PID] [--match PAT] [--json]\n  fireblood-d --once [--root-pid PID] [--match PAT] [--purge-arenas] [--madvise-cold] [--madvise-pageout] [--json]\n  fireblood-d run [--interval 2] [--idle-secs 10] [--root-pid PID] [--match PAT] [--purge-arenas] [--madvise-cold] [--madvise-pageout] [--max-ticks N] [--json]\n"
+}
+
+/// Formats KiB as MiB with 1 decimal place (e.g. `1536` -> `"1.5"`).
+pub fn fmt_mib(kb: u64) -> str {
+    let tenths = (kb * 10 + 512) / 1024
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.$frac"
+}
+
+priv fn push_pad_left(mut b: std.bytes.Bytes, s: str, width: u64) {
+    b.push_str(s)
+    let len = s.len()
+    while (len < width) {
+        b.push_byte(' ')
+        len += 1
+    }
+}
+
+priv fn push_pad_right(mut b: std.bytes.Bytes, s: str, width: u64) {
+    let len = s.len()
+    while (len < width) {
+        b.push_byte(' ')
+        len += 1
+    }
+    b.push_str(s)
+}
+
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c == '"') {
+            b.push_str("\\\"")
+        } else if (c == '\\') {
+            b.push_str("\\\\")
+        } else if (c == '\n') {
+            b.push_str("\\n")
+        } else if (c == '\r') {
+            b.push_str("\\r")
+        } else if (c == '\t') {
+            b.push_str("\\t")
+        } else if (c < 32) {
+            b.push_byte('?')
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.push_byte('"')
+}
+
+pub fn summarize_rows(rows: [ReportRow], reclaimed_kb: u64) -> ReportSummary {
+    let pss: u64 = 0
+    let rss: u64 = 0
+    let anon: u64 = 0
+    let swap_pss: u64 = 0
+    for r in rows {
+        pss += r.pss_kb
+        rss += r.rss_kb
+        anon += r.anon_kb
+        swap_pss += r.swap_pss_kb
+    }
+    ReportSummary {
+        total_pss_kb: pss,
+        total_rss_kb: rss,
+        total_anon_kb: anon,
+        total_swap_pss_kb: swap_pss,
+        reclaimed_kb: reclaimed_kb,
+    }
+}
+
+pub fn render_table(rows: [ReportRow], sum: ReportSummary) -> str {
+    let b = std.bytes.Bytes.new()
+    push_pad_right(mut b, "PID", 8)
+    b.push_str("  ")
+    push_pad_left(mut b, "ROLE/COMM", 18)
+    b.push_str("  ")
+    push_pad_left(mut b, "STATE", 6)
+    b.push_str("  ")
+    push_pad_right(mut b, "PSS MiB", 8)
+    b.push_str("  ")
+    push_pad_right(mut b, "RSS MiB", 8)
+    b.push_str("  ")
+    push_pad_right(mut b, "ANON MiB", 8)
+    b.push_str("  ")
+    push_pad_right(mut b, "SWAP MiB", 8)
+    b.push_str("  ACTIONS\n")
+
+    for r in rows {
+        push_pad_right(mut b, "${r.pid}", 8)
+        b.push_str("  ")
+        let label = if (r.role.len() > 18) { r.role[0..18].clone() } else { r.role.clone() }
+        push_pad_left(mut b, label, 18)
+        b.push_str("  ")
+        push_pad_left(mut b, r.state, 6)
+        b.push_str("  ")
+        push_pad_right(mut b, fmt_mib(r.pss_kb), 8)
+        b.push_str("  ")
+        push_pad_right(mut b, fmt_mib(r.rss_kb), 8)
+        b.push_str("  ")
+        push_pad_right(mut b, fmt_mib(r.anon_kb), 8)
+        b.push_str("  ")
+        push_pad_right(mut b, fmt_mib(r.swap_pss_kb), 8)
+        b.push_str("  ")
+        b.push_str(r.actions)
+        b.push_byte('\n')
+    }
+
+    b.push_str("--------------------------------------------------------------------------------------\n")
+    push_pad_right(mut b, "TOTAL", 8)
+    b.push_str("  ")
+    push_pad_left(mut b, "${rows.len()} procs", 18)
+    b.push_str("  ")
+    push_pad_left(mut b, "-", 6)
+    b.push_str("  ")
+    push_pad_right(mut b, fmt_mib(sum.total_pss_kb), 8)
+    b.push_str("  ")
+    push_pad_right(mut b, fmt_mib(sum.total_rss_kb), 8)
+    b.push_str("  ")
+    push_pad_right(mut b, fmt_mib(sum.total_anon_kb), 8)
+    b.push_str("  ")
+    push_pad_right(mut b, fmt_mib(sum.total_swap_pss_kb), 8)
+    b.push_str("  reclaimed=${fmt_mib(sum.reclaimed_kb)} MiB\n")
+    b.to_str() catch { std.Malformed { .. } => "<render-error>\n" }
+}
+
+pub fn render_json(rows: [ReportRow], sum: ReportSummary) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"processes\":[")
+    for i in 0..rows.len() {
+        if (i > 0) {
+            b.push_byte(',')
+        }
+        let r = rows[i]
+        b.push_str("{\"pid\":")
+        b.push_u64(r.pid.to_u64())
+        b.push_str(",\"role\":")
+        push_json_str(mut b, r.role)
+        b.push_str(",\"comm\":")
+        push_json_str(mut b, r.comm)
+        b.push_str(",\"state\":")
+        push_json_str(mut b, r.state)
+        b.push_str(",\"pss_kb\":")
+        b.push_u64(r.pss_kb)
+        b.push_str(",\"rss_kb\":")
+        b.push_u64(r.rss_kb)
+        b.push_str(",\"anon_kb\":")
+        b.push_u64(r.anon_kb)
+        b.push_str(",\"swap_pss_kb\":")
+        b.push_u64(r.swap_pss_kb)
+        b.push_str(",\"actions\":")
+        push_json_str(mut b, r.actions)
+        b.push_byte('}')
+    }
+    b.push_str("],\"total_pss_kb\":")
+    b.push_u64(sum.total_pss_kb)
+    b.push_str(",\"total_rss_kb\":")
+    b.push_u64(sum.total_rss_kb)
+    b.push_str(",\"total_anon_kb\":")
+    b.push_u64(sum.total_anon_kb)
+    b.push_str(",\"total_swap_pss_kb\":")
+    b.push_u64(sum.total_swap_pss_kb)
+    b.push_str(",\"reclaimed_kb\":")
+    b.push_u64(sum.reclaimed_kb)
+    b.push_str("}\n")
+    b.to_str() catch { std.Malformed { .. } => "{}\n" }
+}
+
+priv fn append_action(mut actions: str, tag: str) {
+    if (!actions.is_empty()) {
+        actions.push(",")
+    }
+    actions.push(tag)
+}
+
+/// Runs configured reclamation actions on an eligible target via `pressure.blood`.
+/// Returns `(actions_text, reclaimed_kb)`.
+priv fn apply_actions(
+    entry: ProcEntry,
+    cfg: CliConfig,
+    is_idle: bool,
+    mut st: IdleState,
+) -> (str, u64) needs { std.sys.Fs, PressureSys } {
+    let want_any = cfg.purge_arenas || cfg.madvise_cold || cfg.madvise_pageout
+    if (!want_any) {
+        return ("-", 0)
+    }
+    let target_eligible = if (cfg.match_pat.is_some()) { true } else { !entry.is_root }
+    if (!target_eligible) {
+        return ("-", 0)
+    }
+    if (!is_idle && cfg.mode == .Run) {
+        return ("-", 0)
+    }
+
+    let actions = ""
+    let before_pss = entry.rollup.pss_kb
+
+    if (cfg.purge_arenas && !(cfg.mode == .Run && st.acted_purge)) {
+        let p = trigger_arena_purge(entry.pid)
+        if (p.ok) {
+            append_action(mut actions, "sigusr2:sent")
+            st.acted_purge = true
+        } else if (!p.skipped_reason.is_empty()) {
+            append_action(mut actions, "sigusr2:skip(${p.skipped_reason})")
+        } else {
+            append_action(mut actions, "sigusr2:err(${p.err_code})")
+        }
+    }
+
+    if ((cfg.madvise_cold || cfg.madvise_pageout) && !(cfg.mode == .Run && st.acted_madvise)) {
+        let pageout = cfg.madvise_pageout
+        let label = if (pageout) { "pageout" } else { "cold" }
+        let m = advise_pid_memory(entry.pid, pageout)
+        if (m.ok) {
+            let kb = m.bytes_advised / 1024
+            append_action(mut actions, "$label:${kb}KiB")
+            st.acted_madvise = true
+        } else if (!m.note.is_empty()) {
+            append_action(mut actions, "$label:${m.note}")
+        } else {
+            append_action(mut actions, "$label:err(${m.err_code})")
+        }
+    }
+
+    let after = read_smaps_rollup(entry.pid)
+    let reclaimed_kb = if (before_pss > after.pss_kb) { before_pss - after.pss_kb } else { 0 }
+    if (actions.is_empty()) {
+        ("-", reclaimed_kb)
+    } else {
+        (actions, reclaimed_kb)
+    }
+}
+
+/// Runs one scan/action tick and returns `(rows, total_reclaimed_kb)`.
+pub fn run_tick(
+    cfg: CliConfig,
+    mut tracker: Map<u32, IdleState>,
+    elapsed_ms: u64,
+    total_reclaimed_kb: u64,
+) -> (Vec<ReportRow>, u64) needs { std.sys.Fs, PressureSys } {
+    let entries = discover_processes(cfg.root_pid, cfg.match_pat)
+    let rows: Vec<ReportRow> = Vec.new()
+    let reclaimed = total_reclaimed_kb
+    let idle_thresh_ms = cfg.idle_secs * 1000
+
+    for e in entries {
+        let prev = tracker.lookup(e.pid)
+        let st = advance_idle_state(prev, e.starttime, e.ticks, elapsed_ms)
+        let is_idle = if (cfg.mode == .Once) { true } else { st.idle_ms >= idle_thresh_ms }
+        let state_str = if (is_idle) { "idle" } else { "active" }
+        let (actions, delta_kb): (str, u64) = if (cfg.mode == .Status) {
+            let zero: u64 = 0
+            let tag = if (!e.is_root && can_safely_purge_pid(e.pid)) { "purge-ready" } else { "-" }
+            (tag, zero)
+        } else {
+            apply_actions(e, cfg, is_idle, mut st)
+        }
+        reclaimed += delta_kb
+        tracker.insert(e.pid, st)
+        rows.push(ReportRow {
+            pid: e.pid,
+            role: e.role.clone(),
+            comm: e.comm.clone(),
+            state: state_str,
+            pss_kb: e.rollup.pss_kb,
+            rss_kb: e.rollup.rss_kb,
+            anon_kb: e.rollup.anon_kb,
+            swap_pss_kb: e.rollup.swap_pss_kb,
+            actions: actions,
+        })
+    }
+
+    (rows, reclaimed)
+}
+
+priv fn emit_report(cfg: CliConfig, rows: [ReportRow], reclaimed_kb: u64) needs { std.sys.Stdio } {
+    let sum = summarize_rows(rows, reclaimed_kb)
+    let out = if (cfg.json) {
+        render_json(rows, sum)
+    } else {
+        render_table(rows, sum)
+    }
+    let out_bytes = std.bytes.of_str(out)
+    std.sys.Stdio.write_out(out_bytes.view_of()) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("fireblood-d: stdout write failed")
+    }
+}
+
 pub fn main() -> u8 {
-    0
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cfg = match parse_args(args.view_of()) {
+            .Ok(c) => c
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("fireblood-d: $msg")
+                return 2
+            }
+        }
+        if (cfg.mode == .Help) {
+            let usage_bytes = std.bytes.of_str(usage_text())
+            std.sys.Stdio.write_out(usage_bytes.view_of()) catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("fireblood-d: stdout write failed")
+            }
+            return 0
+        }
+
+        let tracker: Map<u32, IdleState> = Map.new()
+        let reclaimed_kb: u64 = 0
+
+        if (cfg.mode == .Status || cfg.mode == .Once) {
+            provide { PressureSys } {
+                let (rows, rec) = run_tick(cfg, mut tracker, 0, reclaimed_kb)
+                emit_report(cfg, rows.view_of(), rec)
+            }
+            return 0
+        }
+
+        let tick: u64 = 0
+        let interval_ns = cfg.interval_secs.to_i64() * 1_000_000_000
+        let last_ns = std.sys.Clock.now()
+        while (true) {
+            let now_ns = std.sys.Clock.now()
+            let elapsed_ms = if (tick == 0) { 0 } else { (now_ns - last_ns) / 1_000_000 }
+            last_ns = now_ns
+            provide { PressureSys } {
+                let (rows, rec) = run_tick(cfg, mut tracker, elapsed_ms, reclaimed_kb)
+                reclaimed_kb = rec
+                emit_report(cfg, rows.view_of(), reclaimed_kb)
+            }
+            tick += 1
+            if (cfg.max_ticks is .Some(max_t)) {
+                if (tick >= max_t) {
+                    break
+                }
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: interval_ns })
+        }
+        0
+    }
 }
