@@ -59,16 +59,16 @@ export PATH="$HOME/.blood/toolchains/v0.0.24:$PATH"
 | `preload` (`-4`) | `700.10 / 1783.98` | `729.02 / 1817.63` | `595.34 / 1687.27` | **`-22.8%` (`-175.95 MiB`)** |
 | `preload + fireblood-d` (`-4`) | `702.12 / 1781.02` | `713.76 / 1797.45` | `556.00 / 1682.83` | **`-27.9%` (`-215.29 MiB`)** |
 
-### Stage 4C — Real GUI Waterfox (20 muted playing YouTube embeds, VA-API, zero crashes)
-Source: `results/youtube20-20261226-221331/summary.{tsv,json}` (`preload` and `fireblood` both use `FIREBLOOD_MOZ_DIRTY_MODIFIER=-5`; `fireblood` uses `FIREBLOOD_SIGUSR2_ADVISE=smart-pageout`, `--target-mb 900`, `--grace-secs 12`, `--cooldown-secs 12`, `--reap-parent`, and `profiles/fireblood-user.js` + Fireblood red theme).
+### Stage 4C/4D — Real GUI Waterfox (20 muted playing YouTube embeds, VA-API, zero crashes)
+Source: `results/youtube20-20261226-221905/summary.{tsv,json}` (`preload` and `fireblood` both use `FIREBLOOD_MOZ_DIRTY_MODIFIER=-5`; `fireblood` uses `FIREBLOOD_SIGUSR2_ADVISE=smart-pageout`, `--target-mb 900`, `--grace-secs 15`, `--busy-ticks 0`, `--cooldown-secs 12`, `--reap-parent`, `profiles/fireblood-user.js`, and Fireblood red theme).
 
 | Config | Procs | Tab Load (`all` / `span`) | T+20s PSS / Total (MiB) | T+45s PSS / Total (MiB) | T+75s PSS / Total (MiB) | vs Stock @T+75s PSS (RSS) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `stock` | 15 | `1428ms / 261ms` | `2642.29 / 2642.29` | `2783.26 / 2783.26` | `3346.72 / 3346.72` | baseline (`4640.05` RSS) |
-| `preload` (`-5`) | 15 | `1543ms / 268ms` | `2488.96 / 2488.96` | `2885.20 / 2885.20` | `3239.91 / 3239.91` | `-3.2%` (`4533.73` RSS) |
-| `fireblood` (full) | 9 | `1546ms / 261ms` | `1793.20 / 1878.51` | `1851.71 / 2096.54` | **`1736.88 / 2080.31`** | **`-48.1%` (`-1609.84 MiB` PSS / `-2024.61 MiB` RSS)** |
+| `stock` | 15 | `1412ms / 270ms` | `2204.63 / 2204.63` | `2906.87 / 2906.87` | `2385.35 / 2385.35` | baseline (`3681.26` RSS) |
+| `preload` (`-5`) | 15 | `1641ms / 260ms` | `2420.63 / 2420.63` | `3108.18 / 3108.18` | `3169.38 / 3169.38` | `+32.9%` (`4469.95` RSS) |
+| `fireblood` (full) | 9 | `1572ms / 268ms` | `1549.15 / 1773.85` | `1207.46 / 1677.43` | **`1044.38 / 1883.86`** | **`-56.2%` (`-1340.97 MiB` PSS / `-1759.89 MiB` RSS)** |
 
-*`Total` reports `PSS + SwapPss` honestly (`SwapPss=343.44 MiB` at T+75s for `fireblood`, so `Total` is still **`-37.8%` / `-1266.41 MiB`** below stock). At T+75s in `fireblood`, 8 of 9 processes totaled `279.17 MiB` PSS (`parent` `110.38 MiB` + `281.44 MiB` SwapPss); the remaining `1457.71 MiB` (`SwapPss=0.00 MiB`, down from `2702.17 MiB` in stock!) was the single active `tab-isolated` process playing all 20 same-origin `127.0.0.1` YouTube iframe embeds.*
+*`Total` reports `PSS + SwapPss` honestly (`SwapPss=839.48 MiB`, `Anon=906.61 MiB` at T+75s for `fireblood`, so `Total` is **`-21.0%` / `-501.49 MiB`** below stock `2385.35 MiB`). The daemon log observed a trough of **`704.4 MiB` PSS** (`566.6 MiB` Anon, `1189.6 MiB` SwapPss, `1894.0 MiB` Total) between `T+45s` and `T+75s` with zero crashes. At T+75s, the active 20-tab `tab-isolated` process was `737.89 MiB` PSS (`517.08 MiB` SwapPss), `parent` was `138.71 MiB` PSS (`259.90 MiB` SwapPss), and the other 7 processes totaled `167.78 MiB` PSS.*
 
 ## ELF Interposition Transparency
 `waterfox-bin` links `mozjemalloc` statically with `BIND_NOW`, so `libxul.so` keeps its internal heap on `mozjemalloc` (zero cross-allocator frees). `libbloodalloc.so` intercepts dynamic libc allocations in helper binaries/Python/workloads **and** tunes Gecko's static `mozjemalloc` safely via weak symbol `moz_set_max_dirty_page_modifier`.
