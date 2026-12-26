@@ -1,0 +1,429 @@
+namespace fireblood_daemon
+
+/// Embedded asset + POSIX process launcher bindings (backed by `assets_blob.ll` + libc).
+pub shareable extern service LaunchSys {
+    fn alloc_so_ptr() -> u64 = "fb_asset_alloc_so_ptr"
+    fn alloc_so_len() -> u64 = "fb_asset_alloc_so_len"
+    fn user_js_ptr() -> u64 = "fb_asset_user_js_ptr"
+    fn user_js_len() -> u64 = "fb_asset_user_js_len"
+    fn user_chrome_ptr() -> u64 = "fb_asset_user_chrome_ptr"
+    fn user_chrome_len() -> u64 = "fb_asset_user_chrome_len"
+    fn user_content_ptr() -> u64 = "fb_asset_user_content_ptr"
+    fn user_content_len() -> u64 = "fb_asset_user_content_len"
+    fn logo_svg_ptr() -> u64 = "fb_asset_logo_svg_ptr"
+    fn logo_svg_len() -> u64 = "fb_asset_logo_svg_len"
+    fn hash_ptr() -> u64 = "fb_asset_hash_ptr"
+    fn hash_len() -> u64 = "fb_asset_hash_len"
+    fn read_u8(addr: u64) -> u8 = "fb_asset_read_u8"
+
+    fn fork() -> i32 = "fork"
+    fn execvp(prog: std.ffi.CStr, @ptr argv: [u64]) -> i32 = "execvp"
+    fn waitpid(pid: i32, mut status: i32, options: i32) -> i32 = "waitpid"
+    fn setenv(name: std.ffi.CStr, val: std.ffi.CStr, overwrite: i32) -> i32 = "setenv"
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 = "chmod"
+    fn raw_exit(code: i32) = "_exit"
+}
+
+priv const SIGTERM_NUM: i32 = 15
+priv const MODE_0755: u32 = 493
+
+priv fn read_embedded(ptr: u64, len: u64) -> Vec<u8> needs { LaunchSys } {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0
+    while (i < len) {
+        out.push(LaunchSys.read_u8(ptr + i))
+        i += 1
+    }
+    out
+}
+
+pub fn embedded_asset_hash() -> str needs { LaunchSys } {
+    let bytes = read_embedded(LaunchSys.hash_ptr(), LaunchSys.hash_len())
+    std.text.from_utf8(bytes) catch { std.Malformed { .. } => "unknown" }
+}
+
+pub fn write_stdout_line(text: str) needs { std.sys.Stdio } {
+    let out_bytes = std.bytes.of_str(text)
+    std.sys.Stdio.write_out(out_bytes.view_of()) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("fireblood: stdout write failed")
+    }
+}
+
+priv fn fs_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } => fallback
+        std.Overflow { .. } => fallback
+    }
+}
+
+priv fn write_bytes_if_needed(path: str, data: [u8], executable: bool) -> bool needs { std.sys.Fs, LaunchSys } {
+    let need_write = if (fs_exists_quiet(path)) {
+        let cur = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => Vec.new() }
+        cur.len() != data.len()
+    } else {
+        true
+    }
+    if (need_write) {
+        std.sys.Fs.write_atomic(path, data) catch { std.sys.IoError { .. } => return false }
+    }
+    if (executable) {
+        provide { std.mem.Arena } {
+            let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }
+            let _ = LaunchSys.chmod(cs, MODE_0755)
+        }
+    }
+    true
+}
+
+priv fn write_bytes_always(path: str, data: [u8], executable: bool) -> bool needs { std.sys.Fs, LaunchSys } {
+    std.sys.Fs.write_atomic(path, data) catch { std.sys.IoError { .. } => return false }
+    if (executable) {
+        provide { std.mem.Arena } {
+            let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }
+            let _ = LaunchSys.chmod(cs, MODE_0755)
+        }
+    }
+    true
+}
+
+pub fn runtime_so_path() -> str needs { std.sys.Env, std.sys.Fs, LaunchSys } {
+    let hash = embedded_asset_hash()
+    let base_dir = match std.sys.Env.var("XDG_RUNTIME_DIR") {
+        .Some(rd) if !rd.is_empty() => "$rd/fireblood"
+        _ => {
+            let home = std.sys.Env.var("HOME") ?? "/tmp"
+            "$home/.cache/fireblood"
+        }
+    }
+    let _ = std.sys.Fs.make_dir_all(base_dir) catch { std.sys.IoError { .. } => return "$base_dir/libbloodalloc-$hash.so" }
+    "$base_dir/libbloodalloc-$hash.so"
+}
+
+pub fn materialize_alloc_so() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, LaunchSys } {
+    let len = LaunchSys.alloc_so_len()
+    if (len == 0) {
+        return .Err("embedded libbloodalloc.so is empty")
+    }
+    let path = runtime_so_path()
+    let data = read_embedded(LaunchSys.alloc_so_ptr(), len)
+    if (!write_bytes_if_needed(path, data.view_of(), true)) {
+        return .Err("failed to write $path")
+    }
+    .Ok(path)
+}
+
+pub fn default_profile_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("FIREBLOOD_PROFILE_DIR") {
+        .Some(p) if !p.is_empty() => p
+        _ => {
+            let home = std.sys.Env.var("HOME") ?? "/tmp"
+            "$home/.fireblood/default"
+        }
+    }
+}
+
+pub fn resolve_waterfox_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("FIREBLOOD_WATERFOX_BIN") {
+        .Some(p) if !p.is_empty() => return p
+        _ => ()
+    }
+    if (fs_exists_quiet("/run/current-system/sw/bin/waterfox")) {
+        return "/run/current-system/sw/bin/waterfox"
+    }
+    "waterfox"
+}
+
+/// Seeds the isolated Fireblood side-by-side profile (`~/.fireblood/default` by default).
+/// Never touches `~/.waterfox`. Preserves Tor PAC if `~/.config/waterfox-tor.pac` exists.
+pub fn ensure_fireblood_profile(profile_dir: str, apply_theme: bool) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, LaunchSys } {
+    std.sys.Fs.make_dir_all(profile_dir) catch { std.sys.IoError { .. } => return .Err("failed to create profile dir $profile_dir") }
+
+    let base_js = read_embedded(LaunchSys.user_js_ptr(), LaunchSys.user_js_len())
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(base_js.view_of())
+    b.push_str("\n// Fireblood standalone runtime defaults (side-by-side with Waterfox).\n")
+    b.push_str("user_pref(\"layers.acceleration.disabled\", false);\n")
+    b.push_str("user_pref(\"gfx.webrender.all\", true);\n")
+    b.push_str("user_pref(\"gfx.webrender.software\", false);\n")
+    b.push_str("user_pref(\"gfx.canvas.accelerated\", true);\n")
+    b.push_str("user_pref(\"media.ffmpeg.vaapi.enabled\", true);\n")
+    b.push_str("user_pref(\"privacy.exposeContentTitleInWindow\", false);\n")
+    b.push_str("user_pref(\"privacy.exposeContentTitleInWindow.pbm\", false);\n")
+    b.push_str("user_pref(\"browser.theme.content-theme\", 0);\n")
+    b.push_str("user_pref(\"browser.theme.toolbar-theme\", 0);\n")
+
+    let home = std.sys.Env.var("HOME") ?? ""
+    if (!home.is_empty()) {
+        let pac = "$home/.config/waterfox-tor.pac"
+        if (fs_exists_quiet(pac)) {
+            b.push_str("user_pref(\"network.proxy.type\", 2);\n")
+            b.push_str("user_pref(\"network.proxy.autoconfig_url\", \"file://$pac\");\n")
+        }
+    }
+
+    let user_js_path = "$profile_dir/user.js"
+    if (!write_bytes_always(user_js_path, b.view_of(), false)) {
+        return .Err("failed to write $user_js_path")
+    }
+
+    if (apply_theme) {
+        let chrome_dir = "$profile_dir/chrome"
+        std.sys.Fs.make_dir_all(chrome_dir) catch { std.sys.IoError { .. } => return .Err("failed to create $chrome_dir") }
+
+        let uc = read_embedded(LaunchSys.user_chrome_ptr(), LaunchSys.user_chrome_len())
+        if (!write_bytes_always("$chrome_dir/userChrome.css", uc.view_of(), false)) {
+            return .Err("failed to write userChrome.css")
+        }
+        let uct = read_embedded(LaunchSys.user_content_ptr(), LaunchSys.user_content_len())
+        if (!write_bytes_always("$chrome_dir/userContent.css", uct.view_of(), false)) {
+            return .Err("failed to write userContent.css")
+        }
+        let svg = read_embedded(LaunchSys.logo_svg_ptr(), LaunchSys.logo_svg_len())
+        if (!write_bytes_always("$chrome_dir/fireblood-logo.svg", svg.view_of(), false)) {
+            return .Err("failed to write fireblood-logo.svg")
+        }
+    }
+
+    .Ok(())
+}
+
+priv fn set_env_var(name: str, val: str, overwrite: bool) needs { LaunchSys } {
+    provide { std.mem.Arena } {
+        let k = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => return }
+        let v = std.ffi.CStr.from_str(val) catch { std.Malformed { .. } => return }
+        let _ = LaunchSys.setenv(k, v, if (overwrite) { 1 } else { 0 })
+    }
+}
+
+priv fn prepend_ld_preload(so_path: str) needs { std.sys.Env, LaunchSys } {
+    let val = match std.sys.Env.var("LD_PRELOAD") {
+        .Some(cur) if !cur.is_empty() => "$so_path:$cur"
+        _ => so_path.clone()
+    }
+    set_env_var("LD_PRELOAD", val, true)
+}
+
+priv fn exec_prog(prog: str, argv_strs: [str]) -> i32 needs { LaunchSys } {
+    provide { std.mem.Arena } {
+        let ptrs: Vec<u64> = Vec.with_capacity(argv_strs.len() + 2)
+        let prog_c = std.ffi.CStr.from_str(prog) catch { std.Malformed { .. } => return -1 }
+        ptrs.push(std.ffi.CStr.as_ptr(prog_c))
+        for i in 0..argv_strs.len() {
+            let cs = std.ffi.CStr.from_str(argv_strs[i]) catch { std.Malformed { .. } => return -1 }
+            ptrs.push(std.ffi.CStr.as_ptr(cs))
+        }
+        ptrs.push(0)
+        LaunchSys.execvp(prog_c, ptrs.view_of())
+    }
+}
+
+pub fn run_preload_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, LaunchSys } {
+    let start: u64 = if (args.len() > 0 && args[0] == "--") { 1 } else { 0 }
+    if (start >= args.len()) {
+        std.sys.Stdio.eprintln("fireblood preload: usage: fireblood preload [--] <cmd> [args...]")
+        return 2
+    }
+    let so_path = match materialize_alloc_so() {
+        .Ok(p) => p
+        .Err(e) => {
+            std.sys.Stdio.eprintln("fireblood: $e")
+            return 1
+        }
+    }
+    prepend_ld_preload(so_path)
+    let prog = args[start].clone()
+    let rest: Vec<str> = Vec.with_capacity(args.len() - start)
+    let i = start + 1
+    while (i < args.len()) {
+        rest.push(args[i].clone())
+        i += 1
+    }
+    let _ = exec_prog(prog, rest.view_of())
+    std.sys.Stdio.eprintln("fireblood preload: failed to exec $prog")
+    127
+}
+
+pub fn run_extract_so(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, LaunchSys } {
+    if (args.len() != 1) {
+        std.sys.Stdio.eprintln("fireblood extract-so: usage: fireblood extract-so <out-path>")
+        return 2
+    }
+    let len = LaunchSys.alloc_so_len()
+    let data = read_embedded(LaunchSys.alloc_so_ptr(), len)
+    if (!write_bytes_always(args[0], data.view_of(), true)) {
+        std.sys.Stdio.eprintln("fireblood extract-so: failed to write ${args[0]}")
+        return 1
+    }
+    write_stdout_line("${args[0]} ($len bytes)\n")
+    0
+}
+
+pub fn run_launch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, PressureSys, LaunchSys } {
+    let profile_dir = default_profile_dir()
+    let enable_daemon = true
+    let apply_theme = true
+    let target_mb: u64 = 500
+    let grace_secs: u64 = 15
+    let cooldown_secs: u64 = 6
+    let arm_wait_secs: u64 = 2
+    let interval_secs: u64 = 2
+    let wf_args: Vec<str> = Vec.new()
+    let passthrough = false
+    let user_specified_profile = false
+
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (passthrough) {
+            wf_args.push(a.clone())
+        } else if (a == "--") {
+            passthrough = true
+        } else if (a == "--no-daemon") {
+            enable_daemon = false
+        } else if (a == "--no-theme") {
+            apply_theme = false
+        } else if (a == "--profile" && i + 1 < args.len()) {
+            i += 1
+            profile_dir = args[i].clone()
+            user_specified_profile = true
+        } else if (a == "--target-mb" && i + 1 < args.len()) {
+            i += 1
+            target_mb = parse_u64_or(args[i], 500)
+        } else if (a == "--grace-secs" && i + 1 < args.len()) {
+            i += 1
+            grace_secs = parse_u64_or(args[i], 15)
+        } else if (a == "--cooldown-secs" && i + 1 < args.len()) {
+            i += 1
+            cooldown_secs = parse_u64_or(args[i], 6)
+        } else if (a == "--arm-wait-secs" && i + 1 < args.len()) {
+            i += 1
+            arm_wait_secs = parse_u64_or(args[i], 2)
+        } else if (a == "--interval" && i + 1 < args.len()) {
+            i += 1
+            let v = parse_u64_or(args[i], 2)
+            interval_secs = if (v == 0) { 1 } else { v }
+        } else {
+            if (a == "-P" || a == "-profile") {
+                user_specified_profile = true
+            }
+            wf_args.push(a.clone())
+        }
+        i += 1
+    }
+
+    let so_path = match materialize_alloc_so() {
+        .Ok(p) => p
+        .Err(e) => {
+            std.sys.Stdio.eprintln("fireblood: $e")
+            return 1
+        }
+    }
+
+    if (!user_specified_profile || !profile_dir.contains("/.waterfox/")) {
+        match ensure_fireblood_profile(profile_dir, apply_theme) {
+            .Ok(_) => ()
+            .Err(e) => {
+                std.sys.Stdio.eprintln("fireblood: $e")
+                return 1
+            }
+        }
+    }
+
+    let wf_bin = resolve_waterfox_bin()
+    let wf_pid = LaunchSys.fork()
+    if (wf_pid < 0) {
+        std.sys.Stdio.eprintln("fireblood: fork failed")
+        return 1
+    }
+    if (wf_pid == 0) {
+        prepend_ld_preload(so_path)
+        set_env_var("FIREBLOOD_MOZ_DIRTY_MODIFIER", "-6", false)
+        set_env_var("FIREBLOOD_SIGUSR2_ADVISE", "smart-pageout", false)
+        set_env_var("FIREBLOOD_ADVISE_RO_FILE", "1", false)
+        set_env_var("MOZ_APP_REMOTINGNAME", "fireblood", false)
+
+        let exec_args: Vec<str> = Vec.with_capacity(wf_args.len() + 6)
+        exec_args.push("--class")
+        exec_args.push("fireblood")
+        exec_args.push("--name")
+        exec_args.push("fireblood")
+        if (!user_specified_profile) {
+            exec_args.push("--profile")
+            exec_args.push(profile_dir)
+        } else if (!wf_args.contains("-P") && !wf_args.contains("-profile")) {
+            exec_args.push("--profile")
+            exec_args.push(profile_dir)
+        }
+        for k in 0..wf_args.len() {
+            exec_args.push(wf_args[k].clone())
+        }
+        let _ = exec_prog(wf_bin, exec_args.view_of())
+        std.sys.Stdio.eprintln("fireblood: failed to exec $wf_bin")
+        LaunchSys.raw_exit(127)
+    }
+
+    let daemon_pid: i32 = -1
+    if (enable_daemon) {
+        daemon_pid = LaunchSys.fork()
+        if (daemon_pid == 0) {
+            let dcfg = default_config()
+            dcfg.mode = .Run
+            dcfg.root_pid = .Some(wf_pid.to_u32())
+            dcfg.target_mb = target_mb
+            dcfg.grace_secs = grace_secs
+            dcfg.cooldown_secs = cooldown_secs
+            dcfg.arm_wait_secs = arm_wait_secs
+            dcfg.interval_secs = interval_secs
+            dcfg.reap_parent = true
+            dcfg.purge_arenas = true
+            dcfg.madvise_cold = true
+            dcfg.quiet = true
+            let _ = run_daemon_loop(dcfg)
+            LaunchSys.raw_exit(0)
+        }
+    }
+
+    let wstatus: i32 = 0
+    let _ = LaunchSys.waitpid(wf_pid, mut wstatus, 0)
+    if (daemon_pid > 0) {
+        let _ = PressureSys.kill(daemon_pid, SIGTERM_NUM) catch { std.os.Errno { .. } => 0 }
+        let dstatus: i32 = 0
+        let _ = LaunchSys.waitpid(daemon_pid, mut dstatus, 0)
+    }
+
+    // Decode POSIX wait status: WIFEXITED(s) => (s & 0x7f) == 0, exit code = (s >> 8) & 0xff.
+    if ((wstatus & 127) == 0) {
+        ((wstatus >> 8) & 255).to_u8()
+    } else {
+        (128 + (wstatus & 127)).to_u8()
+    }
+}
+
+pub fn unified_usage_text() -> str {
+    "fireblood — Single-binary Pure-Blood Waterfox low-RAM launcher, allocator & daemon\n\nUsage:\n  fireblood [launch] [--profile DIR] [--target-mb 500] [--no-daemon] [--no-theme] [--] [WATERFOX_ARGS...]\n  fireblood status [--root-pid PID] [--match PAT] [--json]\n  fireblood --once [--root-pid PID] [--target-mb N] [--purge-arenas] [--madvise-cold] [--json]\n  fireblood daemon|run [--interval 2] [--idle-secs 8] [--grace-secs 15] [--target-mb 500] [--cooldown-secs 6] [--arm-wait-secs 2] [--reap-parent] [--root-pid PID] [--purge-arenas] [--madvise-cold] [--quiet] [--json]\n  fireblood preload [--] <CMD> [ARGS...]\n  fireblood extract-so <OUT_PATH>\n  fireblood paths | version | --help\n"
+}
+
+pub fn is_daemon_subcommand(arg0: str) -> bool {
+    arg0 == "status" || arg0 == "--once" || arg0 == "run" || arg0 == "daemon"
+}
+
+test "embedded assets non-empty and launcher routing" {
+    provide { LaunchSys } {
+        assert(LaunchSys.alloc_so_len() > 10000)
+        assert(LaunchSys.user_js_len() > 500)
+        assert(LaunchSys.user_chrome_len() > 500)
+        assert(LaunchSys.user_content_len() > 200)
+        assert(LaunchSys.logo_svg_len() > 1000)
+        assert(embedded_asset_hash().len() == 16)
+    }
+    assert(is_daemon_subcommand("status"))
+    assert(is_daemon_subcommand("--once"))
+    assert(is_daemon_subcommand("run"))
+    assert(is_daemon_subcommand("daemon"))
+    assert(!is_daemon_subcommand("https://example.com"))
+    assert(!is_daemon_subcommand("launch"))
+}

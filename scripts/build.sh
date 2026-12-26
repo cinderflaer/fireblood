@@ -41,10 +41,23 @@ build_alloc() {
   ls -lh "$TARGET_DIR/libbloodalloc.so"
 }
 
+gen_embedded_assets() {
+  if [[ ! -f "$TARGET_DIR/libbloodalloc.so" ]]; then
+    build_alloc
+  fi
+  echo "==> Embedding libbloodalloc.so + Fireblood profile/theme/logo -> daemon/assets_blob.ll"
+  python3 "$ROOT/scripts/gen_assets_ll.py"
+}
+
 build_daemon() {
-  echo "==> Building fireblood_daemon -> target/fireblood-d"
-  (cd "$ROOT" && "$BLOOD" build fireblood_daemon.main --release --opt 3 -o "$TARGET_DIR/fireblood-d")
-  ls -lh "$TARGET_DIR/fireblood-d"
+  gen_embedded_assets
+  echo "==> Building single-binary fireblood -> target/fireblood"
+  (cd "$ROOT" && "$BLOOD" build fireblood_daemon.main --release --opt 3 -o "$TARGET_DIR/fireblood")
+  if command -v strip >/dev/null 2>&1; then
+    strip --strip-unneeded "$TARGET_DIR/fireblood" || true
+  fi
+  ln -sf fireblood "$TARGET_DIR/fireblood-d"
+  ls -lh "$TARGET_DIR/fireblood" "$TARGET_DIR/fireblood-d"
 }
 
 build_torture() {
@@ -55,7 +68,7 @@ build_torture() {
 
 case "$MODE" in
   alloc)   build_alloc ;;
-  daemon)  build_daemon ;;
+  daemon|fireblood) build_daemon ;;
   torture) build_torture ;;
   all)
     build_alloc
@@ -63,7 +76,7 @@ case "$MODE" in
     build_torture
     ;;
   *)
-    echo "usage: $0 [all|alloc|daemon|torture]" >&2
+    echo "usage: $0 [all|alloc|fireblood|daemon|torture]" >&2
     exit 2
     ;;
 esac
