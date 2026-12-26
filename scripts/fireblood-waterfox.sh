@@ -12,11 +12,12 @@ DAEMON_BIN="${FIREBLOOD_DAEMON_BIN:-$ROOT_DIR/target/fireblood-d}"
 USER_JS="${FIREBLOOD_USER_JS:-$ROOT_DIR/profiles/fireblood-user.js}"
 CHROME_DIR="${FIREBLOOD_CHROME_DIR:-$ROOT_DIR/profiles/chrome}"
 
-TARGET_MB="${FIREBLOOD_TARGET_MB:-750}"
+TARGET_MB="${FIREBLOOD_TARGET_MB:-500}"
 INTERVAL_SECS="${FIREBLOOD_INTERVAL_SECS:-2}"
 IDLE_SECS="${FIREBLOOD_IDLE_SECS:-8}"
 GRACE_SECS="${FIREBLOOD_GRACE_SECS:-15}"
-COOLDOWN_SECS="${FIREBLOOD_COOLDOWN_SECS:-8}"
+COOLDOWN_SECS="${FIREBLOOD_COOLDOWN_SECS:-6}"
+ARM_WAIT_SECS="${FIREBLOOD_ARM_WAIT_SECS:-2}"
 REAP_PARENT=1
 ENABLE_DAEMON=1
 APPLY_PREFS=0
@@ -33,6 +34,7 @@ while [[ $# -gt 0 ]]; do
     --idle-secs) IDLE_SECS="$2"; shift 2 ;;
     --grace-secs) GRACE_SECS="$2"; shift 2 ;;
     --cooldown-secs) COOLDOWN_SECS="$2"; shift 2 ;;
+    --arm-wait-secs) ARM_WAIT_SECS="$2"; shift 2 ;;
     --apply-prefs) APPLY_PREFS=1; shift ;;
     --apply-theme) APPLY_THEME=1; shift ;;
     --) shift; EXTRA_ARGS+=("$@"); break ;;
@@ -86,7 +88,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-FIREBLOOD_MOZ_DIRTY_MODIFIER="${FIREBLOOD_MOZ_DIRTY_MODIFIER:--5}" \
+FIREBLOOD_MOZ_DIRTY_MODIFIER="${FIREBLOOD_MOZ_DIRTY_MODIFIER:--6}" \
 FIREBLOOD_SIGUSR2_ADVISE="${FIREBLOOD_SIGUSR2_ADVISE:-smart-pageout}" \
 LD_PRELOAD="${ALLOC_SO}${LD_PRELOAD:+:$LD_PRELOAD}" \
   "$WATERFOX_BIN" "${EXTRA_ARGS[@]}" &
@@ -100,6 +102,7 @@ if [[ "$ENABLE_DAEMON" -eq 1 && -x "$DAEMON_BIN" ]]; then
     --idle-secs "$IDLE_SECS"
     --grace-secs "$GRACE_SECS"
     --cooldown-secs "$COOLDOWN_SECS"
+    --arm-wait-secs "$ARM_WAIT_SECS"
     --target-mb "$TARGET_MB"
     --purge-arenas
     --madvise-cold

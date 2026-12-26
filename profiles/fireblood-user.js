@@ -30,8 +30,8 @@ user_pref("nglayout.initialpaint.delay_in_oopif", 0);
 user_pref("content.notify.interval", 100000);
 user_pref("gfx.webrender.precache-shaders", true);
 user_pref("image.mem.decode_bytes_at_a_time", 262144);
-user_pref("image.mem.surfacecache.max_size_kb", 32768);
-user_pref("image.mem.surfacecache.min_expiration_ms", 5000);
+user_pref("image.mem.surfacecache.max_size_kb", 16384);
+user_pref("image.mem.surfacecache.min_expiration_ms", 3000);
 user_pref("image.mem.discardable", true);
 user_pref("image.mem.animated.discardable", true);
 user_pref("gfx.canvas.accelerated.cache-size", 16);
@@ -54,10 +54,10 @@ user_pref("media.memory_cache_max_size", 4096);
 user_pref("media.cache_size", 16384);
 user_pref("media.cache_readahead_limit", 5);
 user_pref("media.cache_resume_threshold", 3);
-user_pref("media.mediasource.eviction_threshold.video", 4194304);
+user_pref("media.mediasource.eviction_threshold.video", 2097152);
 user_pref("media.mediasource.eviction_threshold.audio", 1048576);
 user_pref("media.suspend-background-video.enabled", true);
-user_pref("media.suspend-background-video.delay-ms", 500);
+user_pref("media.suspend-background-video.delay-ms", 2000);
 user_pref("media.video-queue.default-size", 3);
 user_pref("media.video-queue.hw-accel-size", 3);
 
@@ -72,8 +72,10 @@ user_pref("javascript.options.mem.gc_high_frequency_small_heap_growth", 200);
 user_pref("javascript.options.mem.nursery.min_kb", 256);
 user_pref("javascript.options.mem.nursery.max_kb", 16384);
 
-// Throttle background tab timers slightly to reduce wakeups and churn.
+// Keep background tabs unthrottled for 30s so all opening tabs load & start video fast.
 user_pref("dom.min_background_timeout_value", 1000);
+user_pref("dom.timeout.enable_budget_timer_throttling", true);
+user_pref("dom.timeout.throttling_delay", 30000);
 
 // Enable Fireblood red chrome theme (chrome/userChrome.css, chrome/userContent.css).
 user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);
