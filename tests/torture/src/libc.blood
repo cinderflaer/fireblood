@@ -1,0 +1,267 @@
+namespace fireblood_torture
+
+/// Raw C allocator and POSIX process primitives bound via FFI so LD_PRELOAD
+/// interposes directly on these calls without going through Blood's std heap.
+pub shareable extern service Libc {
+    fn malloc(size: u64) -> u64 = "malloc"
+    fn calloc(nmemb: u64, size: u64) -> u64 = "calloc"
+    fn realloc(ptr: u64, size: u64) -> u64 = "realloc"
+    fn free(ptr: u64) = "free"
+    fn posix_memalign(@ptr mut out: [u64], align: u64, size: u64) -> i32 = "posix_memalign"
+    fn aligned_alloc(align: u64, size: u64) -> u64 = "aligned_alloc"
+    fn malloc_usable_size(ptr: u64) -> u64 = "malloc_usable_size"
+    fn fork() -> i32 = "fork"
+    fn waitpid(pid: i32, @ptr mut status: [i32], options: i32) -> i32 = "waitpid"
+    fn c_exit(code: i32) = "_exit"
+    fn memcpy(dst: u64, src: u64, n: u64) -> u64 = "memcpy"
+    fn memcmp(a: u64, b: u64, n: u64) -> i32 = "memcmp"
+}
+
+@overflow(wrap)
+pub fn xorshift64(state: u64) -> u64 {
+    let x0: u64 = if state == 0 { 0x9E37_79B9_7F4A_7C15 } else { state }
+    let x1: u64 = x0 ^ (x0 << 13)
+    let x2: u64 = x1 ^ (x1 >> 7)
+    x2 ^ (x2 << 17)
+}
+
+/// Deterministic byte value at offset `idx` for pattern `seed`.
+@overflow(wrap)
+pub fn pattern_byte(seed: u64, idx: u64) -> u8 {
+    let mixed: u64 = (seed * 0xBF58_476D_1CE4_E5B9) ^ (idx * 0x94D0_49BB_1331_11EB)
+    let h: u64 = mixed ^ (mixed >> 31)
+    let b: u64 = (h ^ (h >> 17)) & 0xFF
+    b.to_u8()
+}
+
+/// Deterministic 64-bit word for fast bulk fill/verify at 8-byte aligned offsets.
+@overflow(wrap)
+pub fn pattern_word(seed: u64, word_idx: u64) -> u64 {
+    let base: u64 = word_idx * 8
+    let b0: u64 = pattern_byte(seed, base).to_u64()
+    let b1: u64 = pattern_byte(seed, base + 1).to_u64() << 8
+    let b2: u64 = pattern_byte(seed, base + 2).to_u64() << 16
+    let b3: u64 = pattern_byte(seed, base + 3).to_u64() << 24
+    let b4: u64 = pattern_byte(seed, base + 4).to_u64() << 32
+    let b5: u64 = pattern_byte(seed, base + 5).to_u64() << 40
+    let b6: u64 = pattern_byte(seed, base + 6).to_u64() << 48
+    let b7: u64 = pattern_byte(seed, base + 7).to_u64() << 56
+    b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+}
+
+/// Fill `[addr, addr + len)` with the deterministic pattern for `seed`.
+/// For buffers up to 256 KiB every byte is written.
+/// For larger buffers every 4 KiB page has head, mid, and tail bytes written
+/// (faulting every page into RSS while keeping multi-MiB loops fast).
+pub fn fill_pattern(addr: u64, len: u64, seed: u64) needs { std.Unsafe } {
+    let p: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw<u8>(addr)
+    if len <= 262_144 {
+        let wp: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw<u64>(addr)
+        let words: u64 = len / 8
+        let wi: u64 = 0
+        while wi < words {
+            wp.write_at(wi, pattern_word(seed, wi))
+            wi += 1
+        }
+        let bi: u64 = words * 8
+        while bi < len {
+            p.write_at(bi, pattern_byte(seed, bi))
+            bi += 1
+        }
+        return
+    }
+    let page: u64 = 4096
+    let off: u64 = 0
+    while off < len {
+        let j: u64 = 0
+        while j < 16 {
+            let idx: u64 = off + j
+            if idx < len {
+                p.write_at(idx, pattern_byte(seed, idx))
+            }
+            j += 1
+        }
+        let mid: u64 = off + 2048
+        if mid + 8 <= len {
+            let mwp: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw<u64>(addr + mid)
+            mwp.write_at(0, pattern_word(seed, mid / 8))
+        }
+        let tail: u64 = off + page - 8
+        if tail + 8 <= len {
+            let twp: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw<u64>(addr + tail)
+            twp.write_at(0, pattern_word(seed, tail / 8))
+        }
+        off += page
+    }
+    let last_start: u64 = if len > 16 { len - 16 } else { 0 }
+    let k: u64 = last_start
+    while k < len {
+        p.write_at(k, pattern_byte(seed, k))
+        k += 1
+    }
+}
+
+/// Verify `[addr, addr + len)` matches the pattern written by `fill_pattern`.
+pub fn verify_pattern(addr: u64, len: u64, seed: u64) -> bool needs { std.Unsafe } {
+    let p: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw<u8>(addr)
+    if len <= 262_144 {
+        let wp: std.ffi.Ptr<u64> = std.ffi.Ptr.from_raw<u64>(addr)
+        let words: u64 = len / 8
+        let wi: u64 = 0
+        while wi < words {
+            if wp.read_at(wi) != pattern_word(seed, wi) {
+                return false
+            }
+            wi += 1
+        }
+        let bi: u64 = words * 8
+        while bi < len {
+            if p.read_at(bi) != pattern_byte(seed, bi) {
+                return false
+            }
+            bi += 1
+        }
+        return true
+    }
+    let page: u64 = 4096
+    let off: u64 = 0
+    while off < len {
+        let j: u64 = 0
+        while j < 16 {
+            let idx: u64 = off + j
+            if idx < len {
+                if p.read_at(idx) != pattern_byte(seed, idx) {
+                    return false
+                }
+            }
+            j += 1
+        }
+        let mid: u64 = off + 2048
+        if mid + 8 <= len {
+            let mwp: std.ffi.Ptr<u64> = std.ffi.Ptr.from_raw<u64>(addr + mid)
+            if mwp.read_at(0) != pattern_word(seed, mid / 8) {
+                return false
+            }
+        }
+        let tail: u64 = off + page - 8
+        if tail + 8 <= len {
+            let twp: std.ffi.Ptr<u64> = std.ffi.Ptr.from_raw<u64>(addr + tail)
+            if twp.read_at(0) != pattern_word(seed, tail / 8) {
+                return false
+            }
+        }
+        off += page
+    }
+    let last_start: u64 = if len > 16 { len - 16 } else { 0 }
+    let k: u64 = last_start
+    while k < len {
+        if p.read_at(k) != pattern_byte(seed, k) {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+/// Verify every single byte of `[addr, addr + len)` is zero.
+pub fn verify_zeroed(addr: u64, len: u64) -> bool needs { std.Unsafe } {
+    let wp: std.ffi.Ptr<u64> = std.ffi.Ptr.from_raw<u64>(addr)
+    let words: u64 = len / 8
+    let wi: u64 = 0
+    while wi < words {
+        if wp.read_at(wi) != 0 {
+            return false
+        }
+        wi += 1
+    }
+    let p: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw<u8>(addr)
+    let bi: u64 = words * 8
+    while bi < len {
+        if p.read_at(bi) != 0 {
+            return false
+        }
+        bi += 1
+    }
+    true
+}
+
+/// Fill strictly every single byte of `[addr, addr + len)` (used for realloc prefix tests).
+pub fn fill_all_bytes(addr: u64, len: u64, seed: u64) needs { std.Unsafe } {
+    let wp: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw<u64>(addr)
+    let words: u64 = len / 8
+    let wi: u64 = 0
+    while wi < words {
+        wp.write_at(wi, pattern_word(seed, wi))
+        wi += 1
+    }
+    let p: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw<u8>(addr)
+    let bi: u64 = words * 8
+    while bi < len {
+        p.write_at(bi, pattern_byte(seed, bi))
+        bi += 1
+    }
+}
+
+/// Verify strictly every single byte of `[addr, addr + len)`.
+pub fn verify_all_bytes(addr: u64, len: u64, seed: u64) -> bool needs { std.Unsafe } {
+    let wp: std.ffi.Ptr<u64> = std.ffi.Ptr.from_raw<u64>(addr)
+    let words: u64 = len / 8
+    let wi: u64 = 0
+    while wi < words {
+        if wp.read_at(wi) != pattern_word(seed, wi) {
+            return false
+        }
+        wi += 1
+    }
+    let p: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw<u8>(addr)
+    let bi: u64 = words * 8
+    while bi < len {
+        if p.read_at(bi) != pattern_byte(seed, bi) {
+            return false
+        }
+        bi += 1
+    }
+    true
+}
+
+/// Copy a deterministic offset-dependent slice from `ref_buf` into `[dst, dst + len)`.
+/// Zero `std.Unsafe` required, so parallel `PoolTasks` workers can call it directly.
+@overflow(wrap)
+pub fn fill_from_ref(dst: u64, len: u64, ref_buf: u64, ref_slack: u64, seed: u64) needs { Libc } {
+    let off: u64 = seed % ref_slack
+    let _ = Libc.memcpy(dst, ref_buf + off, len)
+}
+
+/// Verify every single byte of `[addr, addr + len)` matches the slice written by `fill_from_ref`.
+@overflow(wrap)
+pub fn verify_from_ref(addr: u64, len: u64, ref_buf: u64, ref_slack: u64, seed: u64) -> bool needs { Libc } {
+    let off: u64 = seed % ref_slack
+    Libc.memcmp(addr, ref_buf + off, len) == 0
+}
+
+/// Verify every single byte of `[addr, addr + len)` is zero using a pre-zeroed chunk buffer.
+pub fn verify_zeroed_ref(addr: u64, len: u64, zero_buf: u64, zero_len: u64) -> bool needs { Libc } {
+    let off: u64 = 0
+    while off < len {
+        let rem: u64 = len - off
+        let chunk: u64 = if rem < zero_len { rem } else { zero_len }
+        if Libc.memcmp(addr + off, zero_buf, chunk) != 0 {
+            return false
+        }
+        off += chunk
+    }
+    true
+}
+
+/// Touch one byte per 4 KiB page across `[addr, addr + len)` so the kernel faults pages in.
+pub fn touch_pages(addr: u64, len: u64, tag: u8) needs { std.Unsafe } {
+    let p: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw<u8>(addr)
+    let off: u64 = 0
+    while off < len {
+        p.write_at(off, tag)
+        off += 4096
+    }
+    if len > 0 {
+        p.write_at(len - 1, tag)
+    }
+}
