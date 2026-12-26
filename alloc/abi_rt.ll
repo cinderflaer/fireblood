@@ -138,6 +138,13 @@ define hidden ccc void @fb_cpu_pause() alwaysinline nounwind {
   ret void
 }
 
+; Reads glibc x86_64 TCB self-pointer (%fs:0x10) in 1 cycle — zero syscall, zero PT_TLS.
+define hidden ccc i64 @fb_tls_self() alwaysinline nounwind willreturn mustprogress {
+  %p = inttoptr i64 16 to ptr addrspace(257)
+  %self = load i64, ptr addrspace(257) %p, align 8
+  ret i64 %self
+}
+
 define hidden ccc i64 @fb_sigusr2_handler_addr() nounwind willreturn mustprogress {
   %p = ptrtoint ptr @fb_sigusr2_handler to i64
   ret i64 %p
