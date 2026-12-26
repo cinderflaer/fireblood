@@ -21,7 +21,8 @@ CHROME_DIR="${CHROME_DIR:-$REPO_ROOT/profiles/chrome}"
 CONFIGS="stock,preload,fireblood"
 SAMPLE_TIMES="20,45,75"
 TARGET_MB=900
-GRACE_SECS=12
+GRACE_SECS=15
+BUSY_TICKS=0
 COOLDOWN_SECS=12
 MOZ_DIRTY_MODIFIER="${FIREBLOOD_MOZ_DIRTY_MODIFIER:--5}"
 PRELOAD_MOZ_DIRTY_MODIFIER="${PRELOAD_MOZ_DIRTY_MODIFIER:-$MOZ_DIRTY_MODIFIER}"
@@ -42,7 +43,8 @@ Options:
   --configs LIST        Comma-separated subset of: stock,preload,fireblood (default: all three)
   --sample-times LIST   Comma-separated seconds after launch (default: 20,45,75)
   --target-mb N         fireblood-d closed-loop PSS target in MiB (default: 900)
-  --grace-secs N        fireblood-d boot grace period in seconds (default: 12)
+  --grace-secs N        fireblood-d boot grace period in seconds (default: 15)
+  --busy-ticks N        fireblood-d optional busy-tick cap (default: 0 = disabled)
   --cooldown-secs N     fireblood-d per-PID cooldown in seconds (default: 12)
   --watch               Use youtube.com/watch?v= URLs instead of local iframe host
   --one-tab             Launch only the first video (quick sanity check)
@@ -61,6 +63,7 @@ while [[ $# -gt 0 ]]; do
         --sample-times) SAMPLE_TIMES="$2"; shift 2 ;;
         --target-mb) TARGET_MB="$2"; shift 2 ;;
         --grace-secs) GRACE_SECS="$2"; shift 2 ;;
+        --busy-ticks) BUSY_TICKS="$2"; shift 2 ;;
         --cooldown-secs) COOLDOWN_SECS="$2"; shift 2 ;;
         --watch) WATCH_MODE=1; shift ;;
         --one-tab) ONE_TAB=1; shift ;;
@@ -193,6 +196,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "  samples_s:      ${SAMPLE_LIST[*]}"
     echo "  target_mb:      $TARGET_MB"
     echo "  grace_secs:     $GRACE_SECS"
+    echo "  busy_ticks:     $BUSY_TICKS"
     echo "  cooldown_secs:  $COOLDOWN_SECS"
     echo "  preload_mod:    $PRELOAD_MOZ_DIRTY_MODIFIER"
     echo "  fireblood_mod:  $MOZ_DIRTY_MODIFIER"
@@ -238,13 +242,13 @@ printf "config\ttab\tvid\tepoch_ms\tserve_ms\n" > "$REQUEST_LOG"
 
 python3 - "$OUT_DIR/run-meta.json" \
     "$WATERFOX_BIN" "$ALLOC_SO" "$DAEMON_BIN" "$PROFILE_USER_JS" "$CHROME_DIR" \
-    "$CONFIGS" "$SAMPLE_TIMES" "$TARGET_MB" "$GRACE_SECS" "$COOLDOWN_SECS" \
+    "$CONFIGS" "$SAMPLE_TIMES" "$TARGET_MB" "$GRACE_SECS" "$BUSY_TICKS" "$COOLDOWN_SECS" \
     "$PRELOAD_MOZ_DIRTY_MODIFIER" "$MOZ_DIRTY_MODIFIER" "$SIGUSR2_ADVISE" \
     "$WATCH_MODE" "$ONE_TAB" "$NO_THEME" "$HEADLESS" "${#YOUTUBE_URLS[@]}" <<'PY'
 import json, sys, time
 (
     out_path, waterfox_bin, alloc_so, daemon_bin, profile_user_js, chrome_dir,
-    configs, sample_times, target_mb, grace_secs, cooldown_secs,
+    configs, sample_times, target_mb, grace_secs, busy_ticks, cooldown_secs,
     preload_mod, fireblood_mod, sigusr2_advise,
     watch_mode, one_tab, no_theme, headless, url_count,
 ) = sys.argv[1:]
@@ -259,6 +263,7 @@ meta = {
     "sample_times_s": [int(x) for x in sample_times.split(",")],
     "target_mb": int(target_mb),
     "grace_secs": int(grace_secs),
+    "busy_ticks": int(busy_ticks),
     "cooldown_secs": int(cooldown_secs),
     "preload_env": {
         "FIREBLOOD_MOZ_DIRTY_MODIFIER": preload_mod,
@@ -277,7 +282,7 @@ with open(out_path, "w") as f:
     json.dump(meta, f, indent=2)
 PY
 
-echo "Effective env: preload(MOD=$PRELOAD_MOZ_DIRTY_MODIFIER) fireblood(MOD=$MOZ_DIRTY_MODIFIER, ADVISE=$SIGUSR2_ADVISE, target=${TARGET_MB}MiB, grace=${GRACE_SECS}s, cooldown=${COOLDOWN_SECS}s)"
+echo "Effective env: preload(MOD=$PRELOAD_MOZ_DIRTY_MODIFIER) fireblood(MOD=$MOZ_DIRTY_MODIFIER, ADVISE=$SIGUSR2_ADVISE, target=${TARGET_MB}MiB, grace=${GRACE_SECS}s, busy_ticks=${BUSY_TICKS}, cooldown=${COOLDOWN_SECS}s)"
 
 ACTIVE_WF_PID=""
 ACTIVE_DAEMON_PID=""
@@ -803,6 +808,7 @@ run_config() {
                 --root-pid "$ACTIVE_WF_PID" \
                 --target-mb "$TARGET_MB" \
                 --grace-secs "$GRACE_SECS" \
+                --busy-ticks "$BUSY_TICKS" \
                 --cooldown-secs "$COOLDOWN_SECS" \
                 --purge-arenas \
                 --reap-parent \
@@ -814,7 +820,7 @@ run_config() {
     esac
 
     echo "  launched WF_PID=$ACTIVE_WF_PID profile=$ACTIVE_PROFILE"
-    [[ -n "$ACTIVE_DAEMON_PID" ]] && echo "  launched DAEMON_PID=$ACTIVE_DAEMON_PID (target=${TARGET_MB}MiB, grace=${GRACE_SECS}s, cooldown=${COOLDOWN_SECS}s)"
+    [[ -n "$ACTIVE_DAEMON_PID" ]] && echo "  launched DAEMON_PID=$ACTIVE_DAEMON_PID (target=${TARGET_MB}MiB, grace=${GRACE_SECS}s, busy_ticks=${BUSY_TICKS}, cooldown=${COOLDOWN_SECS}s)"
 
     local timing_printed=0
     for target_s in "${SAMPLE_LIST[@]}"; do
