@@ -1,0 +1,130 @@
+namespace fireblood_alloc
+
+// Fork-safe spin/futex lock and async-signal-safe SIGUSR2 purge coordination.
+// Zero Blood heap allocations, zero TLS, zero mutable globals.
+
+@derive(Copy)
+pub struct ArenaLock {
+    pub addr: u64
+}
+
+pub fn ArenaLock.new(addr: u64) -> ArenaLock {
+    ArenaLock { addr: addr }
+}
+
+// State machine for 32-bit futex lock word:
+//   0 = unlocked
+//   1 = locked, no waiters
+//   2 = locked, possibly waiters
+pub fn ArenaLock.trylock(lock: ArenaLock) -> bool needs { Sys } {
+    Sys.fb_atomic_cas_u32(lock.addr, 0i32, 1i32) == 0i32
+}
+
+pub fn ArenaLock.lock(lock: ArenaLock) needs { Sys } {
+    if Sys.fb_atomic_cas_u32(lock.addr, 0i32, 1i32) == 0i32 {
+        return
+    }
+    loop (spins: u64 = 0u64) {
+        let cur = Sys.fb_atomic_load_u32(lock.addr)
+        if cur == 0i32 {
+            if Sys.fb_atomic_cas_u32(lock.addr, 0i32, 1i32) == 0i32 {
+                break
+            }
+            continue(spins + 1u64)
+        }
+        if spins < 64u64 {
+            Sys.fb_cpu_pause()
+            continue(spins + 1u64)
+        }
+        // Mark waiter bit (2) and park on futex until woken.
+        if cur == 1i32 {
+            let prev = Sys.fb_atomic_cas_u32(lock.addr, 1i32, 2i32)
+            if prev == 0i32 {
+                if Sys.fb_atomic_cas_u32(lock.addr, 0i32, 2i32) == 0i32 {
+                    break
+                }
+            }
+        }
+        if Sys.fb_atomic_load_u32(lock.addr) == 2i32 {
+            let _ = sys_futex_wait(lock.addr, 2i32)
+        }
+        if Sys.fb_atomic_cas_u32(lock.addr, 0i32, 2i32) == 0i32 {
+            break
+        }
+        continue(spins + 1u64)
+    }
+}
+
+pub fn ArenaLock.unlock(lock: ArenaLock) needs { Sys } {
+    let prev = Sys.fb_atomic_add_u32(lock.addr, -1i32)
+    if prev != 1i32 {
+        Sys.fb_atomic_store_u32(lock.addr, 0i32)
+        let _ = sys_futex_wake(lock.addr, 1i32)
+    }
+}
+
+pub fn ArenaLock.reset_after_fork(lock: ArenaLock) needs { Sys } {
+    Sys.fb_atomic_store_u32(lock.addr, 0i32)
+}
+
+pub fn g_purge_epoch() -> u64 needs { Sys } {
+    let base = Sys.fb_state_ptr()
+    Sys.fb_atomic_load_u64(base + ABI_PURGE_EPOCH)
+}
+
+pub fn signal_purge_requested() -> bool needs { Sys } {
+    let base = Sys.fb_state_ptr()
+    let req = Sys.fb_atomic_load_u64(base + ABI_PURGE_EPOCH)
+    let done = Sys.fb_atomic_load_u64(base + ABI_PURGE_HANDLED)
+    req != done
+}
+
+pub fn mark_purge_handled(epoch: u64) needs { Sys } {
+    let base = Sys.fb_state_ptr()
+    Sys.fb_atomic_store_u64(base + ABI_PURGE_HANDLED, epoch)
+}
+
+pub fn fork_generation() -> u64 needs { Sys } {
+    let base = Sys.fb_state_ptr()
+    Sys.fb_atomic_load_u64(base + ABI_FORK_GEN)
+}
+
+pub fn record_fork_child(new_pid: u64) needs { Sys } {
+    let base = Sys.fb_state_ptr()
+    Sys.fb_atomic_store_u64(base + ABI_OWNER_PID, new_pid)
+    let _ = Sys.fb_atomic_add_u64(base + ABI_FORK_GEN, 1u64)
+    Sys.fb_atomic_store_u64(base + ABI_PURGE_IN_FLIGHT, 0u64)
+}
+
+// 100% async-signal-safe SIGUSR2 handler: strictly one atomic increment.
+@c_fn("fb_sigusr2_handler", signal_safe: true)
+pub fn fb_sigusr2_handler(_sig: i32) needs { Sys } {
+    let base = Sys.fb_state_ptr()
+    let _ = Sys.fb_atomic_add_u64(base + ABI_PURGE_EPOCH, 1u64)
+}
+
+@c_fn("fb_atfork_prepare", signal_safe: true)
+pub fn fb_atfork_prepare() needs { Sys } {
+    let base = Sys.fb_state_ptr()
+    if Sys.fb_atomic_load_u64(base + ABI_CORE_READY) != 0u64 {
+        core_lock_all(base + ABI_CORE_STATE_OFF)
+    }
+}
+
+@c_fn("fb_atfork_parent", signal_safe: true)
+pub fn fb_atfork_parent() needs { Sys } {
+    let base = Sys.fb_state_ptr()
+    if Sys.fb_atomic_load_u64(base + ABI_CORE_READY) != 0u64 {
+        core_unlock_all(base + ABI_CORE_STATE_OFF)
+    }
+}
+
+@c_fn("fb_atfork_child", signal_safe: true)
+pub fn fb_atfork_child() needs { Sys } {
+    let base = Sys.fb_state_ptr()
+    let new_pid = Sys.sys_getpid().to_u64()
+    record_fork_child(new_pid)
+    if Sys.fb_atomic_load_u64(base + ABI_CORE_READY) != 0u64 {
+        core_on_fork_child(base + ABI_CORE_STATE_OFF, new_pid)
+    }
+}

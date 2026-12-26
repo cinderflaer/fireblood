@@ -1,0 +1,252 @@
+namespace fireblood_alloc
+
+// Zero-allocation /proc/self/environ reader and raw write(2) exit stats printer.
+// Reads FIREBLOOD_DIRTY_BUDGET_KB (fallback WATERBLOOD_DIRTY_BUDGET_KB, default 256)
+// and FIREBLOOD_STATS_ON_EXIT (fallback WATERBLOOD_STATS_ON_EXIT, default false).
+
+pub const DEFAULT_ENV_BUDGET_KB: u64 = 256u64
+
+fn write_env_path(dst: u64) needs { Sys } {
+    // "/proc/self/environ\0"
+    abi_write_u8(dst + 0u64, 47u8)   // /
+    abi_write_u8(dst + 1u64, 112u8)  // p
+    abi_write_u8(dst + 2u64, 114u8)  // r
+    abi_write_u8(dst + 3u64, 111u8)  // o
+    abi_write_u8(dst + 4u64, 99u8)   // c
+    abi_write_u8(dst + 5u64, 47u8)   // /
+    abi_write_u8(dst + 6u64, 115u8)  // s
+    abi_write_u8(dst + 7u64, 101u8)  // e
+    abi_write_u8(dst + 8u64, 108u8)  // l
+    abi_write_u8(dst + 9u64, 102u8)  // f
+    abi_write_u8(dst + 10u64, 47u8)  // /
+    abi_write_u8(dst + 11u64, 101u8) // e
+    abi_write_u8(dst + 12u64, 110u8) // n
+    abi_write_u8(dst + 13u64, 118u8) // v
+    abi_write_u8(dst + 14u64, 105u8) // i
+    abi_write_u8(dst + 15u64, 114u8) // r
+    abi_write_u8(dst + 16u64, 111u8) // o
+    abi_write_u8(dst + 17u64, 110u8) // n
+    abi_write_u8(dst + 18u64, 0u8)
+}
+
+fn match_key_prefix(buf: u64, off: u64, end: u64, key: str) -> bool needs { Sys } {
+    let klen = key.len()
+    if off + klen >= end {
+        return false
+    }
+    loop (i: u64 = 0u64) {
+        if i >= klen {
+            break true
+        }
+        if abi_read_u8(buf + off + i) != key.byte(i) {
+            break false
+        }
+        continue(i + 1u64)
+    }
+}
+
+fn parse_env_u64(buf: u64, start: u64, end: u64) -> (bool, u64) needs { Sys } {
+    if start >= end {
+        return (false, 0u64)
+    }
+    loop (i: u64 = start, acc: u64 = 0u64, saw: bool = false) {
+        if i >= end {
+            break (saw, acc)
+        }
+        let b = abi_read_u8(buf + i)
+        if b < 48u8 || b > 57u8 {
+            break (saw, acc)
+        }
+        let digit = (b - 48u8).to_u64()
+        let next = acc * 10u64 + digit
+        continue(i + 1u64, next, true)
+    }
+}
+
+fn parse_env_bool(buf: u64, start: u64, end: u64) -> bool needs { Sys } {
+    if start >= end {
+        return false
+    }
+    let b0 = abi_read_u8(buf + start)
+    // "0", "f", "F", "n", "N" => false; "1", "t", "T", "y", "Y", "o"/"O" ("on") => true
+    if b0 == 48u8 || b0 == 102u8 || b0 == 70u8 || b0 == 110u8 || b0 == 78u8 {
+        return false
+    }
+    if b0 == 49u8 || b0 == 116u8 || b0 == 84u8 || b0 == 121u8 || b0 == 89u8 {
+        return true
+    }
+    if (b0 == 111u8 || b0 == 79u8) && start + 1u64 < end {
+        let b1 = abi_read_u8(buf + start + 1u64)
+        return b1 == 110u8 || b1 == 78u8
+    }
+    false
+}
+
+// Reads /proc/self/environ without allocating and stores config into .bss control block.
+pub fn env_load_config() needs { Sys } {
+    let base = Sys.fb_state_ptr()
+    let path = base + ABI_ENV_PATH_OFF
+    let buf = base + ABI_ENV_READ_BUF_OFF
+    write_env_path(path)
+
+    let fd = sys_open_ro(path)
+    if fd < 0i32 {
+        Sys.fb_atomic_store_u64(base + ABI_DIRTY_BUDGET_KB, DEFAULT_ENV_BUDGET_KB)
+        Sys.fb_atomic_store_u64(base + ABI_STATS_ON_EXIT, 0u64)
+        return
+    }
+
+    // Read full /proc/self/environ in chunks; parse each NUL-terminated entry.
+    let fb_budget: u64 = DEFAULT_ENV_BUDGET_KB
+    let has_fb_budget: bool = false
+    let wb_budget: u64 = DEFAULT_ENV_BUDGET_KB
+    let has_wb_budget: bool = false
+    let fb_stats: bool = false
+    let has_fb_stats: bool = false
+    let wb_stats: bool = false
+    let has_wb_stats: bool = false
+
+    loop (carry: u64 = 0u64) {
+        let space = ABI_ENV_READ_BUF_LEN - carry
+        if space == 0u64 {
+            // Single entry exceeded 16 KiB; drop it and keep scanning.
+            continue(0u64)
+        }
+        let n = Sys.sys_read(fd, buf + carry, space)
+        if n <= 0i64 {
+            break
+        }
+        let total = carry + n.to_u64()
+        let next_carry: u64 = loop (pos: u64 = 0u64) {
+            // Find next NUL terminator
+            let nul_at: u64 = loop (j: u64 = pos) {
+                if j >= total {
+                    break total
+                }
+                if abi_read_u8(buf + j) == 0u8 {
+                    break j
+                }
+                continue(j + 1u64)
+            }
+            if nul_at >= total {
+                let rem = total - pos
+                if rem > 0u64 && pos > 0u64 {
+                    abi_copy_bytes(buf, buf + pos, rem)
+                }
+                break rem
+            }
+            if match_key_prefix(buf, pos, nul_at, "FIREBLOOD_DIRTY_BUDGET_KB=") {
+                let (ok, val) = parse_env_u64(buf, pos + 26u64, nul_at)
+                if ok {
+                    fb_budget = val
+                    has_fb_budget = true
+                }
+            } else if match_key_prefix(buf, pos, nul_at, "WATERBLOOD_DIRTY_BUDGET_KB=") {
+                let (ok, val) = parse_env_u64(buf, pos + 27u64, nul_at)
+                if ok {
+                    wb_budget = val
+                    has_wb_budget = true
+                }
+            } else if match_key_prefix(buf, pos, nul_at, "FIREBLOOD_STATS_ON_EXIT=") {
+                fb_stats = parse_env_bool(buf, pos + 24u64, nul_at)
+                has_fb_stats = true
+            } else if match_key_prefix(buf, pos, nul_at, "WATERBLOOD_STATS_ON_EXIT=") {
+                wb_stats = parse_env_bool(buf, pos + 25u64, nul_at)
+                has_wb_stats = true
+            }
+            continue(nul_at + 1u64)
+        }
+        continue(next_carry)
+    }
+
+    let _ = Sys.sys_close(fd)
+
+    let final_budget = if has_fb_budget {
+        fb_budget
+    } else if has_wb_budget {
+        wb_budget
+    } else {
+        DEFAULT_ENV_BUDGET_KB
+    }
+    let final_stats = if has_fb_stats {
+        fb_stats
+    } else if has_wb_stats {
+        wb_stats
+    } else {
+        false
+    }
+
+    Sys.fb_atomic_store_u64(base + ABI_DIRTY_BUDGET_KB, final_budget)
+    Sys.fb_atomic_store_u64(base + ABI_STATS_ON_EXIT, if final_stats { 1u64 } else { 0u64 })
+}
+
+pub fn env_dirty_budget_kb() -> u64 needs { Sys } {
+    let base = Sys.fb_state_ptr()
+    Sys.fb_atomic_load_u64(base + ABI_DIRTY_BUDGET_KB)
+}
+
+pub fn env_stats_on_exit() -> bool needs { Sys } {
+    let base = Sys.fb_state_ptr()
+    Sys.fb_atomic_load_u64(base + ABI_STATS_ON_EXIT) != 0u64
+}
+
+fn buf_push_str(buf: u64, pos: u64, cap: u64, s: str) -> u64 needs { Sys } {
+    let slen = s.len()
+    loop (i: u64 = 0u64, cur: u64 = pos) {
+        if i >= slen || cur >= cap {
+            break cur
+        }
+        abi_write_u8(buf + cur, s.byte(i))
+        continue(i + 1u64, cur + 1u64)
+    }
+}
+
+fn buf_push_u64(buf: u64, pos: u64, cap: u64, val: u64) -> u64 needs { Sys } {
+    if val == 0u64 {
+        if pos < cap {
+            abi_write_u8(buf + pos, 48u8)
+            return pos + 1u64
+        }
+        return pos
+    }
+    // Format digits in reverse into scratch tail [cap..cap+32] — caller passes cap <= 480 in 512B buffer.
+    let n: u64 = loop (v: u64 = val, idx: u64 = 0u64) {
+        if v == 0u64 || idx >= 24u64 {
+            break idx
+        }
+        let digit = (v % 10u64).to_u8() + 48u8
+        abi_write_u8(buf + cap + idx, digit)
+        continue(v / 10u64, idx + 1u64)
+    }
+    loop (k: u64 = n, cur: u64 = pos) {
+        if k == 0u64 || cur >= cap {
+            break cur
+        }
+        let d = abi_read_u8(buf + cap + (k - 1u64))
+        abi_write_u8(buf + cur, d)
+        continue(k - 1u64, cur + 1u64)
+    }
+}
+
+pub fn print_exit_stats(stats: AllocStats) needs { Sys } {
+    let base = Sys.fb_state_ptr()
+    let buf = base + ABI_STATS_BUF_OFF
+    let cap: u64 = 460u64
+    let p: u64 = 0u64
+    p = buf_push_str(buf, p, cap, "[fireblood] peak_rss=")
+    p = buf_push_u64(buf, p, cap, stats.peak_live_bytes)
+    p = buf_push_str(buf, p, cap, " live_bytes=")
+    p = buf_push_u64(buf, p, cap, stats.live_bytes)
+    p = buf_push_str(buf, p, cap, " reclaimed_bytes=")
+    p = buf_push_u64(buf, p, cap, stats.reclaimed_bytes)
+    p = buf_push_str(buf, p, cap, " madvise_calls=")
+    p = buf_push_u64(buf, p, cap, stats.madvise_calls)
+    p = buf_push_str(buf, p, cap, " mmap_calls=")
+    p = buf_push_u64(buf, p, cap, stats.mmap_calls)
+    p = buf_push_str(buf, p, cap, " munmap_calls=")
+    p = buf_push_u64(buf, p, cap, stats.munmap_calls)
+    p = buf_push_str(buf, p, cap, " purge_count=")
+    p = buf_push_u64(buf, p, cap, stats.purge_count)
+    p = buf_push_str(buf, p, cap, "\n")
+    let _ = Sys.sys_write(2i32, buf, p)
+}
