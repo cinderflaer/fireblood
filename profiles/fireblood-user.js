@@ -57,7 +57,7 @@ user_pref("media.cache_resume_threshold", 3);
 user_pref("media.mediasource.eviction_threshold.video", 2097152);
 user_pref("media.mediasource.eviction_threshold.audio", 1048576);
 user_pref("media.suspend-background-video.enabled", true);
-user_pref("media.suspend-background-video.delay-ms", 250);
+user_pref("media.suspend-background-video.delay-ms", 2000);
 user_pref("media.video-queue.default-size", 3);
 user_pref("media.video-queue.hw-accel-size", 3);
 
@@ -72,11 +72,10 @@ user_pref("javascript.options.mem.gc_high_frequency_small_heap_growth", 200);
 user_pref("javascript.options.mem.nursery.min_kb", 256);
 user_pref("javascript.options.mem.nursery.max_kb", 16384);
 
-// Freeze background tab timer wakeups so paged-out tabs stay cold (foreground stays 100% full speed).
-user_pref("dom.min_background_timeout_value", 10000);
-user_pref("dom.min_background_timeout_value_without_budget_throttling", 10000);
+// Keep background tabs unthrottled for 30s so all opening tabs load & start video fast.
+user_pref("dom.min_background_timeout_value", 1000);
 user_pref("dom.timeout.enable_budget_timer_throttling", true);
-user_pref("dom.timeout.throttling_delay", 3000);
+user_pref("dom.timeout.throttling_delay", 30000);
 
 // Enable Fireblood red chrome theme (chrome/userChrome.css, chrome/userContent.css).
 user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);
