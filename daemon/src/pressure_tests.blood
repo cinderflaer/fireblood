@@ -152,3 +152,133 @@ test "live advise_pid_memory handles invalid, nonexistent, and self PID graceful
         }
     }
 }
+
+priv fn read_u64_le(buf: [u8]) -> u64 {
+    let v: u64 = 0
+    for i in 0..8 {
+        v = v | (buf[i].to_u64() << (i * 8))
+    }
+    v
+}
+
+test "arm_soft_dirty_tracking rejects invalid and self PIDs" {
+    provide { std.sys.SystemFs } {
+        provide { PressureSys } {
+            let self_pid = PressureSys.getpid().to_u32()
+            assert(!arm_soft_dirty_tracking(0))
+            assert(!arm_soft_dirty_tracking(self_pid))
+            assert(!arm_soft_dirty_tracking(2147483640))
+        }
+    }
+}
+
+test "arm_soft_dirty_tracking clears soft-dirty bit on live child" {
+    provide { std.sys.Host } {
+        provide { PressureSys } {
+            let cmd = std.sys.command("python3")
+            cmd.args.push("-c")
+            cmd.args.push("import time; b=bytearray(65536); b[0]=1; print('ready', flush=True); time.sleep(5)")
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            let child_pid = child.pid()
+            let out = std.bytes.Bytes.new()
+            let ready_ok = try {
+                let _ = child.read_stdout_within(mut out, 3_000_000_000)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !ready_ok {
+                child.abort()
+                assert(false)
+                return
+            }
+
+            let maps_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_text("/proc/$child_pid/maps")?)
+            } catch {
+                std.sys.IoError { .. } => .None
+                Malformed => .None
+            }
+            let .Some(maps_text) = maps_opt else {
+                child.abort()
+                assert(false)
+                return
+            }
+            let info = parse_maps(maps_text)
+            if info.anon_rw.len() == 0 {
+                child.abort()
+                assert(false)
+                return
+            }
+
+            let pm_path = cstr_proc_bytes(child_pid, "pagemap")
+            let pm_fd_res: Result<i64, i32> = try {
+                .Ok(PressureSys.openat(SYS_OPENAT, AT_FDCWD, pm_path.view_of(), O_RDONLY | O_CLOEXEC, 0)?)
+            } catch {
+                std.os.Errno { code } => .Err(code)
+            }
+            let pm_fd = match pm_fd_res {
+                .Ok(v) => v.to_i32()
+                .Err(_) => {
+                    child.abort()
+                    assert(false)
+                    return
+                }
+            }
+
+            // Locate a resident anonymous page with soft-dirty (bit 55) set before arming.
+            let target_off: i64 = -1
+            let entry_buf: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+            let present_mask: u64 = 1 << 63
+            let sd_mask: u64 = 1 << 55
+            for v_idx in 0..info.anon_rw.len() {
+                let vma = info.anon_rw[v_idx]
+                let pages = vma.len / 4096
+                let scan = if pages < 64 { pages } else { 64 }
+                for p_idx in 0..scan {
+                    let off = ((vma.start / 4096) + p_idx).to_i64() * 8
+                    let r = try {
+                        PressureSys.pread64(SYS_PREAD64, pm_fd.to_i64(), mut entry_buf.view_of_mut(), std.ffi.CSize.from_u64(8), off)?
+                    } catch {
+                        std.os.Errno { .. } => 0
+                    }
+                    if r == 8 {
+                        let ent = read_u64_le(entry_buf.view_of())
+                        if (ent & present_mask) != 0 && (ent & sd_mask) != 0 {
+                            target_off = off
+                            break
+                        }
+                    }
+                }
+                if target_off >= 0 {
+                    break
+                }
+            }
+
+            let armed = if target_off >= 0 {
+                arm_soft_dirty_tracking(child_pid)
+            } else {
+                false
+            }
+
+            let r_after = if armed {
+                try {
+                    PressureSys.pread64(SYS_PREAD64, pm_fd.to_i64(), mut entry_buf.view_of_mut(), std.ffi.CSize.from_u64(8), target_off)?
+                } catch {
+                    std.os.Errno { .. } => 0
+                }
+            } else {
+                0
+            }
+            close_fd_quiet(pm_fd)
+            child.abort()
+
+            assert(target_off >= 0)
+            assert(armed)
+            assert(r_after == 8)
+            let after_ent = read_u64_le(entry_buf.view_of())
+            assert((after_ent & present_mask) != 0)
+            assert((after_ent & sd_mask) == 0)
+        }
+    }
+}
