@@ -9,6 +9,9 @@ pub enum RunMode {
     Help
 }
 
+/// Wait window between Phase 1 `clear_refs` arming and Phase 2 signal-62 `smart-pageout`.
+pub const SOFT_DIRTY_WAIT_MS: u64 = 3000
+
 /// Parsed CLI configuration.
 @derive(std.Eq, std.Show)
 pub struct CliConfig {
@@ -17,8 +20,11 @@ pub struct CliConfig {
     pub match_pat: Option<str>
     pub interval_secs: u64
     pub idle_secs: u64
+    pub grace_secs: u64
+    pub busy_ticks: u64
     pub target_mb: u64
     pub cooldown_secs: u64
+    pub reap_parent: bool
     pub purge_arenas: bool
     pub madvise_cold: bool
     pub madvise_pageout: bool
@@ -57,8 +63,11 @@ pub fn default_config() -> CliConfig {
         match_pat: .None,
         interval_secs: 2,
         idle_secs: 8,
+        grace_secs: 12,
+        busy_ticks: 80,
         target_mb: 0,
-        cooldown_secs: 15,
+        cooldown_secs: 12,
+        reap_parent: false,
         purge_arenas: false,
         madvise_cold: false,
         madvise_pageout: false,
@@ -103,6 +112,18 @@ pub fn parse_args(args: [str]) -> Result<CliConfig, str> {
             i += 1
             let v = std.num.parse_u64(args[i]) catch { _ => return .Err("invalid --idle-secs") }
             cfg.idle_secs = v
+        } else if (a == "--grace-secs") {
+            if (i + 1 >= args.len()) { return .Err("missing value for --grace-secs") }
+            i += 1
+            let v = std.num.parse_u64(args[i]) catch { _ => return .Err("invalid --grace-secs") }
+            cfg.grace_secs = v
+        } else if (a == "--busy-ticks") {
+            if (i + 1 >= args.len()) { return .Err("missing value for --busy-ticks") }
+            i += 1
+            let v = std.num.parse_u64(args[i]) catch { _ => return .Err("invalid --busy-ticks") }
+            cfg.busy_ticks = v
+        } else if (a == "--reap-parent") {
+            cfg.reap_parent = true
         } else if (a == "--target-mb") {
             if (i + 1 >= args.len()) { return .Err("missing value for --target-mb") }
             i += 1
@@ -135,7 +156,7 @@ pub fn parse_args(args: [str]) -> Result<CliConfig, str> {
 }
 
 pub fn usage_text() -> str {
-    "fireblood-d — Waterfox memory telemetry and idle-reclamation daemon\n\nUsage:\n  fireblood-d status [--root-pid PID] [--match PAT] [--json]\n  fireblood-d --once [--root-pid PID] [--match PAT] [--target-mb N] [--cooldown-secs S] [--purge-arenas] [--madvise-cold] [--madvise-pageout] [--json]\n  fireblood-d run [--interval 2] [--idle-secs 8] [--target-mb N] [--cooldown-secs 15] [--root-pid PID] [--match PAT] [--purge-arenas] [--madvise-cold] [--madvise-pageout] [--max-ticks N] [--json]\n"
+    "fireblood-d — Waterfox memory telemetry and idle-reclamation daemon\n\nUsage:\n  fireblood-d status [--root-pid PID] [--match PAT] [--json]\n  fireblood-d --once [--root-pid PID] [--match PAT] [--target-mb N] [--grace-secs S] [--busy-ticks T] [--cooldown-secs S] [--reap-parent] [--purge-arenas] [--madvise-cold] [--madvise-pageout] [--json]\n  fireblood-d run [--interval 2] [--idle-secs 8] [--grace-secs 12] [--busy-ticks 80] [--target-mb N] [--cooldown-secs 12] [--reap-parent] [--root-pid PID] [--match PAT] [--purge-arenas] [--madvise-cold] [--madvise-pageout] [--max-ticks N] [--json]\n"
 }
 
 /// Formats KiB as MiB with 1 decimal place (e.g. `1536` -> `"1.5"`).
@@ -356,12 +377,17 @@ pub fn build_action_order(entries: [ProcEntry], idle_flags: [bool]) -> Vec<u64> 
 }
 
 /// Runs configured reclamation actions on an eligible target via `pressure.blood`.
+/// In `--target-mb` `Run` mode, uses two-phase soft-dirty tracking:
+/// Phase 1 arms `/proc/<pid>/clear_refs` (`4`), Phase 2 fires signal `62` (`smart-pageout`)
+/// after `SOFT_DIRTY_WAIT_MS` — leaving active foreground tab pages hot in RAM.
 /// Returns `(actions_text, reclaimed_kb)`.
 priv fn apply_actions(
     entry: ProcEntry,
     cfg: CliConfig,
     is_idle: bool,
     over_target: bool,
+    age_secs: u64,
+    allow_root: bool,
     now_ms: u64,
     mut st: IdleState,
 ) -> (str, u64) needs { std.sys.Fs, PressureSys } {
@@ -370,18 +396,51 @@ priv fn apply_actions(
     if (!eff_purge && !eff_madvise) {
         return ("-", 0)
     }
-    let target_eligible = if (cfg.match_pat.is_some()) { true } else { !entry.is_root }
+    let target_eligible = if (cfg.match_pat.is_some()) {
+        true
+    } else if (entry.is_root) {
+        allow_root
+    } else {
+        true
+    }
     if (!target_eligible) {
         return ("-", 0)
     }
-    // Never purge or page out actively loading/high-CPU processes, even when over --target-mb.
-    if (cfg.mode == .Run && (!is_idle || st.last_delta_ticks > IDLE_MAX_DELTA_TICKS)) {
-        return ("-", 0)
+
+    // Never disturb young booting processes or active JS load spikes.
+    if (cfg.mode == .Run) {
+        if (age_secs < cfg.grace_secs) {
+            return ("-", 0)
+        }
+        if (st.last_delta_ticks > cfg.busy_ticks) {
+            return ("-", 0)
+        }
+        if (!is_idle && !over_target) {
+            return ("-", 0)
+        }
     }
 
     let cooldown_ms = cfg.cooldown_secs * 1000
     let actions = ""
     let before_pss = entry.rollup.pss_kb
+
+    // Two-phase soft-dirty arming for closed-loop pressure mode (`--target-mb`).
+    if (over_target && cfg.mode == .Run) {
+        let purge_ready = cooldown_ready(st.has_purged, st.last_purge_ms, now_ms, cooldown_ms)
+        if (!st.armed_soft_dirty) {
+            if (!purge_ready) {
+                return ("purge:cooldown", 0)
+            }
+            if (arm_soft_dirty_tracking(entry.pid)) {
+                st.armed_soft_dirty = true
+                st.armed_at_ms = now_ms
+                return ("softdirty:armed", 0)
+            }
+            // Fall through to normal signal-62 if clear_refs is unavailable for this PID.
+        } else if (now_ms < st.armed_at_ms + SOFT_DIRTY_WAIT_MS) {
+            return ("softdirty:wait", 0)
+        }
+    }
 
     let purge_ok = cfg.mode == .Once || cooldown_ready(st.has_purged, st.last_purge_ms, now_ms, cooldown_ms)
     if (eff_purge && purge_ok) {
@@ -391,10 +450,13 @@ priv fn apply_actions(
             append_action(mut actions, if (over_target) { "pressure:$sig_label:ok" } else { "$sig_label:ok" })
             st.has_purged = true
             st.last_purge_ms = now_ms
+            st.armed_soft_dirty = false
         } else if (!p.skipped_reason.is_empty()) {
             append_action(mut actions, "$sig_label:skip(${p.skipped_reason})")
+            st.armed_soft_dirty = false
         } else {
             append_action(mut actions, "$sig_label:err(${p.err_code})")
+            st.armed_soft_dirty = false
         }
     } else if (eff_purge && !purge_ok) {
         append_action(mut actions, "purge:cooldown")
@@ -437,10 +499,12 @@ pub fn run_tick(
     total_reclaimed_kb: u64,
 ) -> (Vec<ReportRow>, u64) needs { std.sys.Fs, PressureSys } {
     let entries = discover_processes(cfg.root_pid, cfg.match_pat)
+    let uptime_secs = read_uptime_secs() ?? 0
     let n = entries.len()
     let idle_thresh_ms = cfg.idle_secs * 1000
     let states: Vec<IdleState> = Vec.with_capacity(n)
     let idle_flags: Vec<bool> = Vec.with_capacity(n)
+    let ages: Vec<u64> = Vec.with_capacity(n)
     let action_tags: Vec<str> = Vec.with_capacity(n)
     let running_pss_kb: u64 = 0
 
@@ -449,9 +513,15 @@ pub fn run_tick(
         let prev = tracker.lookup(e.pid)
         let st = advance_idle_state(prev, e.starttime, e.ticks, elapsed_ms)
         let is_idle = if (cfg.mode == .Once) { true } else { st.idle_ms >= idle_thresh_ms }
+        let age = if (uptime_secs > 0) {
+            process_age_secs(uptime_secs, e.starttime, DEFAULT_CLK_TCK)
+        } else {
+            cfg.grace_secs
+        }
         running_pss_kb += e.rollup.pss_kb
         states.push(st)
         idle_flags.push(is_idle)
+        ages.push(age)
         action_tags.push("-")
     }
 
@@ -459,9 +529,13 @@ pub fn run_tick(
     let target_kb = cfg.target_mb * 1024
     let order = build_action_order(entries.view_of(), idle_flags.view_of())
 
+    // First pass: non-root processes (idle first, then largest PSS).
     for k in 0..order.len() {
         let idx = order[k]
         let e = entries[idx]
+        if (e.is_root && cfg.match_pat.is_none()) {
+            continue
+        }
         let st = states[idx]
         let is_idle = idle_flags[idx]
         let over_target = cfg.target_mb > 0 && running_pss_kb > target_kb && cfg.mode != .Status
@@ -470,7 +544,7 @@ pub fn run_tick(
             let tag = if (!e.is_root && can_safely_purge_pid(e.pid)) { "purge-ready" } else { "-" }
             (tag, zero)
         } else {
-            apply_actions(e, cfg, is_idle, over_target, now_ms, mut st)
+            apply_actions(e, cfg, is_idle, over_target, ages[idx], false, now_ms, mut st)
         }
         states[idx] = st
         action_tags[idx] = actions
@@ -479,6 +553,27 @@ pub fn run_tick(
             running_pss_kb -= delta_kb
         } else {
             running_pss_kb = 0
+        }
+    }
+
+    // Second pass: if still over target and --reap-parent is enabled, arm/reap settled parent.
+    if (cfg.reap_parent && cfg.match_pat.is_none() && cfg.target_mb > 0 && running_pss_kb > target_kb && cfg.mode != .Status) {
+        for idx in 0..n {
+            let e = entries[idx]
+            if (!e.is_root) {
+                continue
+            }
+            let st = states[idx]
+            let is_idle = idle_flags[idx]
+            let (actions, delta_kb) = apply_actions(e, cfg, is_idle, true, ages[idx], true, now_ms, mut st)
+            states[idx] = st
+            action_tags[idx] = actions
+            reclaimed += delta_kb
+            if (running_pss_kb >= delta_kb) {
+                running_pss_kb -= delta_kb
+            } else {
+                running_pss_kb = 0
+            }
         }
     }
 

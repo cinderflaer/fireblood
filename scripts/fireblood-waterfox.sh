@@ -12,10 +12,13 @@ DAEMON_BIN="${FIREBLOOD_DAEMON_BIN:-$ROOT_DIR/target/fireblood-d}"
 USER_JS="${FIREBLOOD_USER_JS:-$ROOT_DIR/profiles/fireblood-user.js}"
 CHROME_DIR="${FIREBLOOD_CHROME_DIR:-$ROOT_DIR/profiles/chrome}"
 
-TARGET_MB="${FIREBLOOD_TARGET_MB:-950}"
+TARGET_MB="${FIREBLOOD_TARGET_MB:-900}"
 INTERVAL_SECS="${FIREBLOOD_INTERVAL_SECS:-2}"
 IDLE_SECS="${FIREBLOOD_IDLE_SECS:-8}"
-COOLDOWN_SECS="${FIREBLOOD_COOLDOWN_SECS:-15}"
+GRACE_SECS="${FIREBLOOD_GRACE_SECS:-12}"
+BUSY_TICKS="${FIREBLOOD_BUSY_TICKS:-80}"
+COOLDOWN_SECS="${FIREBLOOD_COOLDOWN_SECS:-12}"
+REAP_PARENT=1
 ENABLE_DAEMON=1
 APPLY_PREFS=0
 APPLY_THEME=0
@@ -24,9 +27,13 @@ EXTRA_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --no-daemon) ENABLE_DAEMON=0; shift ;;
+    --no-reap-parent) REAP_PARENT=0; shift ;;
+    --reap-parent) REAP_PARENT=1; shift ;;
     --target-mb) TARGET_MB="$2"; shift 2 ;;
     --interval) INTERVAL_SECS="$2"; shift 2 ;;
     --idle-secs) IDLE_SECS="$2"; shift 2 ;;
+    --grace-secs) GRACE_SECS="$2"; shift 2 ;;
+    --busy-ticks) BUSY_TICKS="$2"; shift 2 ;;
     --cooldown-secs) COOLDOWN_SECS="$2"; shift 2 ;;
     --apply-prefs) APPLY_PREFS=1; shift ;;
     --apply-theme) APPLY_THEME=1; shift ;;
@@ -63,15 +70,11 @@ if [[ "$APPLY_PREFS" -eq 1 || "$APPLY_THEME" -eq 1 ]]; then
   fi
   if [[ -d "$CHROME_DIR" ]]; then
     mkdir -p "$PROFILE_DIR/chrome"
-    if [[ -f "$CHROME_DIR/userChrome.css" ]]; then
-      cp -f "$CHROME_DIR/userChrome.css" "$PROFILE_DIR/chrome/userChrome.css"
-    fi
-    if [[ -f "$CHROME_DIR/userContent.css" ]]; then
-      cp -f "$CHROME_DIR/userContent.css" "$PROFILE_DIR/chrome/userContent.css"
-    fi
-    if [[ -f "$CHROME_DIR/fireblood-logo.svg" ]]; then
-      cp -f "$CHROME_DIR/fireblood-logo.svg" "$PROFILE_DIR/chrome/fireblood-logo.svg"
-    fi
+    for asset in userChrome.css userContent.css fireblood-logo.svg; do
+      if [[ -f "$CHROME_DIR/$asset" ]]; then
+        cp -f "$CHROME_DIR/$asset" "$PROFILE_DIR/chrome/$asset"
+      fi
+    done
   fi
 fi
 
@@ -85,21 +88,29 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-FIREBLOOD_MOZ_DIRTY_MODIFIER="${FIREBLOOD_MOZ_DIRTY_MODIFIER:--4}" \
-FIREBLOOD_SIGUSR2_ADVISE="${FIREBLOOD_SIGUSR2_ADVISE:-pageout}" \
+FIREBLOOD_MOZ_DIRTY_MODIFIER="${FIREBLOOD_MOZ_DIRTY_MODIFIER:--5}" \
+FIREBLOOD_SIGUSR2_ADVISE="${FIREBLOOD_SIGUSR2_ADVISE:-smart-pageout}" \
 LD_PRELOAD="${ALLOC_SO}${LD_PRELOAD:+:$LD_PRELOAD}" \
   "$WATERFOX_BIN" "${EXTRA_ARGS[@]}" &
 WF_PID=$!
 
 if [[ "$ENABLE_DAEMON" -eq 1 && -x "$DAEMON_BIN" ]]; then
-  "$DAEMON_BIN" run \
-    --root-pid "$WF_PID" \
-    --interval "$INTERVAL_SECS" \
-    --idle-secs "$IDLE_SECS" \
-    --cooldown-secs "$COOLDOWN_SECS" \
-    --target-mb "$TARGET_MB" \
-    --purge-arenas \
-    --madvise-cold &
+  DAEMON_ARGS=(
+    run
+    --root-pid "$WF_PID"
+    --interval "$INTERVAL_SECS"
+    --idle-secs "$IDLE_SECS"
+    --grace-secs "$GRACE_SECS"
+    --busy-ticks "$BUSY_TICKS"
+    --cooldown-secs "$COOLDOWN_SECS"
+    --target-mb "$TARGET_MB"
+    --purge-arenas
+    --madvise-cold
+  )
+  if [[ "$REAP_PARENT" -eq 1 ]]; then
+    DAEMON_ARGS+=(--reap-parent)
+  fi
+  "$DAEMON_BIN" "${DAEMON_ARGS[@]}" &
   DAEMON_PID=$!
 fi
 
