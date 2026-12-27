@@ -80,7 +80,7 @@ uint64_t fb_surf_create_in(
     const uint8_t *rgba_ptr,
     size_t rgba_len);
 
-const uint8_t *fb_surf_lock_pixels(uint64_t handle, size_t *out_len);
+const uint8_t *fb_surf_lock_pixels(uint64_t handle, uint64_t *out_len);
 
 int32_t fb_surf_unlock(uint64_t handle);
 
@@ -131,8 +131,8 @@ int32_t fb_cache_get(
     size_t key_len,
     uint8_t *out_buf,
     size_t out_cap,
-    size_t *out_len,
-    size_t *out_meta_len);
+    uint64_t *out_len,
+    uint64_t *out_meta_len);
 
 int32_t fb_cache_delete(
     uint64_t handle,

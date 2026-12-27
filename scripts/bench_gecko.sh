@@ -59,7 +59,7 @@ int main(void) {
     memset(px, 0x7f, sizeof(px));
     uint64_t sh = fb_surf_create(4, 4, 16, FB_FMT_RGBA8, px, sizeof(px));
     assert(sh != 0);
-    size_t slen = 0;
+    uint64_t slen = 0;
     const uint8_t *p = fb_surf_lock_pixels(sh, &slen);
     assert(p != NULL && slen == sizeof(px));
     assert(fb_surf_unlock(sh) == FB_OK);
@@ -69,7 +69,8 @@ int main(void) {
     assert(st.total_surfaces >= 1);
     assert(fb_surf_destroy(sh) == FB_OK);
 
-    /* 5. Cache2 slab open -> put -> get -> stats -> delete -> close */
+    /* 5. Cache2 slab open -> put -> get -> stats -> close -> reopen recovery -> delete -> close */
+    remove("/tmp/fb_smoke.slab");
     uint64_t ch = fb_cache_open("/tmp/fb_smoke.slab", 1024 * 1024, 65536, 65536);
     assert(ch != 0);
     const char *k = "https://example.com/a";
@@ -77,7 +78,7 @@ int main(void) {
     const char *body = "hello-slab";
     assert(fb_cache_put(ch, (const uint8_t *)k, strlen(k), (const uint8_t *)meta, strlen(meta), (const uint8_t *)body, strlen(body)) == FB_OK);
     uint8_t out[128];
-    size_t out_len = 0, out_meta_len = 0;
+    uint64_t out_len = 0, out_meta_len = 0;
     assert(fb_cache_get(ch, (const uint8_t *)k, strlen(k), out, sizeof(out), &out_len, &out_meta_len) == FB_OK);
     assert(out_len == strlen(body) && out_meta_len == strlen(meta));
     assert(memcmp(out + out_meta_len, body, strlen(body)) == 0);
@@ -85,8 +86,21 @@ int main(void) {
     memset(&cs, 0, sizeof(cs));
     assert(fb_cache_stats(ch, &cs) == FB_OK);
     assert(cs.live_entries == 1 && cs.hits == 1);
+    assert(fb_cache_close(ch) == FB_OK);
+
+    /* Reopen and verify crash-safe linear recovery */
+    ch = fb_cache_open("/tmp/fb_smoke.slab", 1024 * 1024, 65536, 65536);
+    assert(ch != 0);
+    memset(&cs, 0, sizeof(cs));
+    assert(fb_cache_stats(ch, &cs) == FB_OK);
+    assert(cs.live_entries == 1);
+    out_len = 0;
+    out_meta_len = 0;
+    assert(fb_cache_get(ch, (const uint8_t *)k, strlen(k), out, sizeof(out), &out_len, &out_meta_len) == FB_OK);
+    assert(out_len == strlen(body) && memcmp(out + out_meta_len, body, strlen(body)) == 0);
     assert(fb_cache_delete(ch, (const uint8_t *)k, strlen(k)) == FB_OK);
     assert(fb_cache_close(ch) == FB_OK);
+    remove("/tmp/fb_smoke.slab");
 
     printf("smoke ok\n");
     return 0;

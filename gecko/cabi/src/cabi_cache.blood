@@ -1,6 +1,6 @@
 namespace fireblood_gecko_cabi
 
-// Thread-safe C-ABI exports for the single-mmap LRU ringbuffer HTTP cache (cache2_slab).
+// Thread-safe, crash-safe C-ABI exports for the single-mmap LRU ringbuffer HTTP cache.
 // Reuses fireblood_gecko_cache2_slab's on-disk format, checksums, and SlabOs primitives.
 
 priv const CACHE_OFF_ACTIVE: u64 = 0u64
@@ -21,6 +21,7 @@ priv const CACHE_OFF_HITS: u64 = 112u64
 priv const CACHE_OFF_MISSES: u64 = 120u64
 priv const CACHE_OFF_EVICTIONS: u64 = 128u64
 priv const CACHE_OFF_CORRUPT: u64 = 136u64
+priv const CACHE_OFF_ACTIVE_OPS: u64 = 144u64 // guarded by glock
 
 // Open-addressed index entry in mmap (48 bytes each, matching cache2_slab):
 //   0..8  key_hash
@@ -32,16 +33,31 @@ priv const CACHE_OFF_CORRUPT: u64 = 136u64
 //  44..48 meta_len
 priv const IE_SIZE: u64 = 48u64
 
-priv fn cache_slot_find(handle: u64) -> u64 needs { RtSys } {
+priv fn cache_acquire(handle: u64) -> u64 needs { RtSys } {
     if handle == 0u64 || handle >= MAX_CACHES {
         return 0u64
     }
+    let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+    lock_acquire(glock)
     let addr = cache_slot_addr(handle)
     if RtSys.load_u64(addr + CACHE_OFF_ACTIVE) == 1u64 {
+        RtSys.write_u64(addr + CACHE_OFF_ACTIVE_OPS, RtSys.read_u64(addr + CACHE_OFF_ACTIVE_OPS) + 1u64)
+        lock_release(glock)
         addr
     } else {
+        lock_release(glock)
         0u64
     }
+}
+
+priv fn cache_release(slot: u64) needs { RtSys } {
+    let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+    lock_acquire(glock)
+    let ops = RtSys.read_u64(slot + CACHE_OFF_ACTIVE_OPS)
+    if ops > 0u64 {
+        RtSys.write_u64(slot + CACHE_OFF_ACTIVE_OPS, ops - 1u64)
+    }
+    lock_release(glock)
 }
 
 priv fn c_hash_key(key: [u8]) -> u64 {
@@ -118,6 +134,27 @@ priv fn c_index_insert(idx_addr: u64, idx_cap: u64, kh: u64, off: u64, gen: u64,
     false
 }
 
+priv fn c_evict_overlapping(slot: u64, start: u64, end: u64) needs { RtSys } {
+    let idx_addr = RtSys.read_u64(slot + CACHE_OFF_INDEX_ADDR)
+    let idx_cap = RtSys.read_u64(slot + CACHE_OFF_INDEX_CAP)
+    for i in 0..idx_cap {
+        let e = idx_addr + i * IE_SIZE
+        let off = RtSys.read_u64(e + 8u64)
+        if off >= fireblood_gecko_cache2_slab.SUPERBLOCK_SIZE {
+            let tlen = RtSys.read_u64(e + 24u64)
+            let e_end = off + tlen
+            if off < end && e_end > start {
+                RtSys.write_u64(e + 8u64, 1u64)
+                let live = RtSys.read_u64(slot + CACHE_OFF_LIVE)
+                RtSys.write_u64(slot + CACHE_OFF_LIVE, if live > 0u64 { live - 1u64 } else { 0u64 })
+                let used = RtSys.read_u64(slot + CACHE_OFF_USED)
+                RtSys.write_u64(slot + CACHE_OFF_USED, if used >= tlen { used - tlen } else { 0u64 })
+                RtSys.write_u64(slot + CACHE_OFF_EVICTIONS, RtSys.read_u64(slot + CACHE_OFF_EVICTIONS) + 1u64)
+            }
+        }
+    }
+}
+
 priv fn c_evict_oldest(slot: u64) -> bool needs { RtSys } {
     let idx_addr = RtSys.read_u64(slot + CACHE_OFF_INDEX_ADDR)
     let idx_cap = RtSys.read_u64(slot + CACHE_OFF_INDEX_CAP)
@@ -145,6 +182,70 @@ priv fn c_evict_oldest(slot: u64) -> bool needs { RtSys } {
     RtSys.write_u64(slot + CACHE_OFF_USED, if used >= tlen { used - tlen } else { 0u64 })
     RtSys.write_u64(slot + CACHE_OFF_EVICTIONS, RtSys.read_u64(slot + CACHE_OFF_EVICTIONS) + 1u64)
     true
+}
+
+priv fn c_recover_slab(slot: u64, base: u64, cap: u64) needs { RtSys, std.Unsafe } {
+    let idx_addr = RtSys.read_u64(slot + CACHE_OFF_INDEX_ADDR)
+    let idx_cap = RtSys.read_u64(slot + CACHE_OFF_INDEX_CAP)
+    let max_gen = 0u64
+    let head = fireblood_gecko_cache2_slab.SUPERBLOCK_SIZE
+    let corrupt = 0u64
+    let live = 0u64
+    let used = 0u64
+
+    let sb_opt = fireblood_gecko_cache2_slab.read_superblock(base, cap)
+    if sb_opt is .Some(sb) {
+        max_gen = sb.generation
+        if sb.write_head >= fireblood_gecko_cache2_slab.SUPERBLOCK_SIZE && sb.write_head <= cap {
+            head = sb.write_head
+        }
+    }
+
+    loop (off: u64 = fireblood_gecko_cache2_slab.SUPERBLOCK_SIZE) {
+        if off + fireblood_gecko_cache2_slab.SLOT_HEADER_SIZE > cap {
+            break
+        }
+        let hdr_opt = fireblood_gecko_cache2_slab.read_slot_header(base + off)
+        let .Some(hdr) = hdr_opt else {
+            if fireblood_gecko_cache2_slab.is_all_zero(base + off, fireblood_gecko_cache2_slab.SLOT_HEADER_SIZE) {
+                break
+            }
+            corrupt += 1u64
+            continue(off + fireblood_gecko_cache2_slab.SLOT_ALIGN)
+        }
+        let .Some(tlen) = fireblood_gecko_cache2_slab.slot_total_len(hdr.key_len.to_u64(), hdr.meta_len.to_u64(), hdr.body_len) else {
+            corrupt += 1u64
+            continue(off + fireblood_gecko_cache2_slab.SLOT_ALIGN)
+        }
+        if off + tlen > cap {
+            corrupt += 1u64
+            break
+        }
+        if hdr.state == fireblood_gecko_cache2_slab.SLOT_COMMITTED {
+            let kaddr = base + off + fireblood_gecko_cache2_slab.SLOT_HEADER_SIZE
+            let payload_len = hdr.key_len.to_u64() + hdr.meta_len.to_u64() + hdr.body_len
+            let got_crc = fireblood_gecko_cache2_slab.xxh64_mapped(kaddr, payload_len, fireblood_gecko_cache2_slab.SLAB_CRC_SEED)
+            if got_crc == hdr.payload_crc64 {
+                if hdr.generation > max_gen {
+                    max_gen = hdr.generation
+                    head = off + tlen
+                }
+                if c_index_insert(idx_addr, idx_cap, hdr.key_hash, off, hdr.generation, tlen, hdr.body_len, hdr.key_len, hdr.meta_len) {
+                    live += 1u64
+                    used += tlen
+                }
+            } else {
+                corrupt += 1u64
+            }
+        }
+        continue(off + tlen)
+    }
+
+    RtSys.write_u64(slot + CACHE_OFF_GEN, if max_gen == 0u64 { 1u64 } else { max_gen })
+    RtSys.write_u64(slot + CACHE_OFF_WRITE_HEAD, head)
+    RtSys.write_u64(slot + CACHE_OFF_LIVE, live)
+    RtSys.write_u64(slot + CACHE_OFF_USED, used)
+    RtSys.write_u64(slot + CACHE_OFF_CORRUPT, corrupt)
 }
 
 @export("fb_cache_open")
@@ -175,13 +276,22 @@ pub fn cabi_cache_open(
                 if fd < 0i32 {
                     return 0u64
                 }
-                if fireblood_gecko_cache2_slab.SlabOs.sys_ftruncate(fd, cfg.capacity_bytes.to_i64()) != 0i32 {
-                    let _ = fireblood_gecko_cache2_slab.SlabOs.sys_close(fd)
-                    return 0u64
+                let cur_len = fireblood_gecko_cache2_slab.SlabOs.sys_lseek(fd, 0i64, fireblood_gecko_cache2_slab.SEEK_END)
+                let is_new = cur_len <= 0i64
+                let file_len = if is_new || cur_len.to_u64() < cfg.capacity_bytes {
+                    cfg.capacity_bytes
+                } else {
+                    fireblood_gecko_cache2_slab.align_up_64(cur_len.to_u64())
+                }
+                if is_new || cur_len.to_u64() != file_len {
+                    if fireblood_gecko_cache2_slab.SlabOs.sys_ftruncate(fd, file_len.to_i64()) != 0i32 {
+                        let _ = fireblood_gecko_cache2_slab.SlabOs.sys_close(fd)
+                        return 0u64
+                    }
                 }
                 let base_i = fireblood_gecko_cache2_slab.SlabOs.sys_mmap(
                     0u64,
-                    cfg.capacity_bytes,
+                    file_len,
                     fireblood_gecko_cache2_slab.PROT_RW,
                     fireblood_gecko_cache2_slab.MAP_SHARED,
                     fd,
@@ -195,17 +305,16 @@ pub fn cabi_cache_open(
                     0u64,
                     idx_bytes,
                     fireblood_gecko_cache2_slab.PROT_RW,
-                    34i32, // MAP_PRIVATE | MAP_ANONYMOUS
+                    34i32,
                     -1i32,
                     0i64,
                 )
                 if idx_i == fireblood_gecko_cache2_slab.MAP_FAILED || idx_i == 0i64 {
-                    let _ = fireblood_gecko_cache2_slab.SlabOs.sys_munmap(base_i.to_u64(), cfg.capacity_bytes)
+                    let _ = fireblood_gecko_cache2_slab.SlabOs.sys_munmap(base_i.to_u64(), file_len)
                     let _ = fireblood_gecko_cache2_slab.SlabOs.sys_close(fd)
                     return 0u64
                 }
                 let base = base_i.to_u64()
-                c_write_super(base, cfg.capacity_bytes, fireblood_gecko_cache2_slab.SUPERBLOCK_SIZE, 1u64)
 
                 let glock = RtSys.state_ptr() + BSS_LOCK_OFF
                 lock_acquire(glock)
@@ -218,7 +327,7 @@ pub fn cabi_cache_open(
                         RtSys.write_u64(slot + CACHE_OFF_LOCK, 0u64)
                         RtSys.write_u64(slot + CACHE_OFF_FD, fd.to_u64())
                         RtSys.write_u64(slot + CACHE_OFF_MMAP, base)
-                        RtSys.write_u64(slot + CACHE_OFF_CAP, cfg.capacity_bytes)
+                        RtSys.write_u64(slot + CACHE_OFF_CAP, file_len)
                         RtSys.write_u64(slot + CACHE_OFF_MAX_ENTRY, cfg.max_entry_bytes)
                         RtSys.write_u64(slot + CACHE_OFF_MAX_INDEX, idx_bytes)
                         RtSys.write_u64(slot + CACHE_OFF_WRITE_HEAD, fireblood_gecko_cache2_slab.SUPERBLOCK_SIZE)
@@ -226,6 +335,11 @@ pub fn cabi_cache_open(
                         RtSys.write_u64(slot + CACHE_OFF_INDEX_ADDR, idx_i.to_u64())
                         RtSys.write_u64(slot + CACHE_OFF_INDEX_CAP, idx_cap)
                         RtSys.write_u64(slot + CACHE_OFF_INDEX_MAP, idx_bytes)
+                        if is_new {
+                            c_write_super(base, file_len, fireblood_gecko_cache2_slab.SUPERBLOCK_SIZE, 1u64)
+                        } else {
+                            c_recover_slab(slot, base, file_len)
+                        }
                         chosen = i
                         break
                     }
@@ -233,7 +347,7 @@ pub fn cabi_cache_open(
                 lock_release(glock)
                 if chosen == 0u64 {
                     let _ = fireblood_gecko_cache2_slab.SlabOs.sys_munmap(idx_i.to_u64(), idx_bytes)
-                    let _ = fireblood_gecko_cache2_slab.SlabOs.sys_munmap(base, cfg.capacity_bytes)
+                    let _ = fireblood_gecko_cache2_slab.SlabOs.sys_munmap(base, file_len)
                     let _ = fireblood_gecko_cache2_slab.SlabOs.sys_close(fd)
                 }
                 chosen
@@ -252,20 +366,22 @@ pub fn cabi_cache_put(
     if key.len() == 0u64 {
         return fireblood_gecko_cache2_slab.FB_ERR_INVALID
     }
+    let .Some(total) = fireblood_gecko_cache2_slab.slot_total_len(key.len(), meta.len(), body.len()) else {
+        return fireblood_gecko_cache2_slab.FB_ERR_OVERFLOW
+    }
     provide { RtSys } {
         provide { fireblood_gecko_cache2_slab.SlabOs } {
             provide { std.Unsafe } {
-                let slot = cache_slot_find(handle)
+                let slot = cache_acquire(handle)
                 if slot == 0u64 {
                     return fireblood_gecko_cache2_slab.FB_ERR_INVALID
                 }
+                defer cache_release(slot)
                 let clock = slot + CACHE_OFF_LOCK
                 lock_acquire(clock)
                 let max_e = RtSys.read_u64(slot + CACHE_OFF_MAX_ENTRY)
-                let payload = key.len() + meta.len() + body.len()
-                let total = fireblood_gecko_cache2_slab.align_up_64(fireblood_gecko_cache2_slab.SLOT_HEADER_SIZE + payload)
                 let cap = RtSys.read_u64(slot + CACHE_OFF_CAP)
-                if meta.len() + body.len() > max_e || total > (cap - fireblood_gecko_cache2_slab.SUPERBLOCK_SIZE) {
+                if meta.len() > max_e || body.len() > max_e || (meta.len() + body.len()) > max_e || total > (cap - fireblood_gecko_cache2_slab.SUPERBLOCK_SIZE) {
                     lock_release(clock)
                     return fireblood_gecko_cache2_slab.FB_ERR_OVERFLOW
                 }
@@ -287,6 +403,9 @@ pub fn cabi_cache_put(
                     let used = RtSys.read_u64(slot + CACHE_OFF_USED)
                     RtSys.write_u64(slot + CACHE_OFF_USED, if used >= old_tlen { used - old_tlen } else { 0u64 })
                 }
+                // Evict any live entries physically overlapped by [head, head + total).
+                c_evict_overlapping(slot, head, head + total)
+
                 let data_cap = cap - fireblood_gecko_cache2_slab.SUPERBLOCK_SIZE
                 loop (n: u64 = 0u64) {
                     if n >= idx_cap || RtSys.read_u64(slot + CACHE_OFF_USED) + total <= data_cap {
@@ -299,17 +418,32 @@ pub fn cabi_cache_put(
                 }
 
                 let dst = base + head
-                let hdr_addr = dst
                 let k_addr = dst + fireblood_gecko_cache2_slab.SLOT_HEADER_SIZE
                 let m_addr = k_addr + key.len()
                 let b_addr = m_addr + meta.len()
+                let crc = fireblood_gecko_cache2_slab.hash_payload_parts(key, meta, body)
+                let now_ms = fireblood_gecko_cache2_slab.slab_clock_ms(base + 48u64)
+
+                // Two-phase crash-safe write: SLOT_WRITING -> payload -> fence -> SLOT_COMMITTED.
+                fireblood_gecko_cache2_slab.write_slot_header(
+                    dst,
+                    fireblood_gecko_cache2_slab.SlotHeader {
+                        state: fireblood_gecko_cache2_slab.SLOT_WRITING,
+                        generation: gen,
+                        key_hash: kh,
+                        key_len: key.len().to_u32(),
+                        meta_len: meta.len().to_u32(),
+                        body_len: body.len(),
+                        payload_crc64: crc,
+                        timestamp_ms: now_ms,
+                    },
+                )
                 fireblood_gecko_cache2_slab.copy_from_slice(k_addr, key)
                 fireblood_gecko_cache2_slab.copy_from_slice(m_addr, meta)
                 fireblood_gecko_cache2_slab.copy_from_slice(b_addr, body)
-                let crc = fireblood_gecko_cache2_slab.hash_payload_parts(key, meta, body)
-                let now_ms = fireblood_gecko_cache2_slab.slab_clock_ms(base + 48u64)
+                std.sync.fence(std.sync.Ordering.Release)
                 fireblood_gecko_cache2_slab.write_slot_header(
-                    hdr_addr,
+                    dst,
                     fireblood_gecko_cache2_slab.SlotHeader {
                         state: fireblood_gecko_cache2_slab.SLOT_COMMITTED,
                         generation: gen,
@@ -321,9 +455,14 @@ pub fn cabi_cache_put(
                         timestamp_ms: now_ms,
                     },
                 )
-                if !c_index_insert(idx_addr, idx_cap, kh, head, gen, total, body.len(), key.len().to_u32(), meta.len().to_u32()) {
+                let inserted = c_index_insert(idx_addr, idx_cap, kh, head, gen, total, body.len(), key.len().to_u32(), meta.len().to_u32())
+                if !inserted {
                     let _ = c_evict_oldest(slot)
-                    let _ = c_index_insert(idx_addr, idx_cap, kh, head, gen, total, body.len(), key.len().to_u32(), meta.len().to_u32())
+                    inserted = c_index_insert(idx_addr, idx_cap, kh, head, gen, total, body.len(), key.len().to_u32(), meta.len().to_u32())
+                }
+                if !inserted {
+                    lock_release(clock)
+                    return fireblood_gecko_cache2_slab.FB_ERR_NOMEM
                 }
                 RtSys.write_u64(slot + CACHE_OFF_WRITE_HEAD, head + total)
                 RtSys.write_u64(slot + CACHE_OFF_GEN, gen)
@@ -351,13 +490,15 @@ pub fn cabi_cache_get(
     }
     provide { RtSys } {
         provide { std.Unsafe } {
-            let slot = cache_slot_find(handle)
+            let slot = cache_acquire(handle)
             if slot == 0u64 {
                 return fireblood_gecko_cache2_slab.FB_ERR_INVALID
             }
+            defer cache_release(slot)
             let clock = slot + CACHE_OFF_LOCK
             lock_acquire(clock)
             let base = RtSys.read_u64(slot + CACHE_OFF_MMAP)
+            let cap = RtSys.read_u64(slot + CACHE_OFF_CAP)
             let idx_addr = RtSys.read_u64(slot + CACHE_OFF_INDEX_ADDR)
             let idx_cap = RtSys.read_u64(slot + CACHE_OFF_INDEX_CAP)
             let kh = c_hash_key(key)
@@ -368,9 +509,29 @@ pub fn cabi_cache_get(
                 return fireblood_gecko_cache2_slab.FB_ERR_NOT_FOUND
             }
             let off = RtSys.read_u64(e + 8u64)
+            let gen = RtSys.read_u64(e + 16u64)
+            let total_len = RtSys.read_u64(e + 24u64)
             let body_len = RtSys.read_u64(e + 32u64)
             let klen = RtSys.read_u32(e + 40u64).to_u64()
             let mlen = RtSys.read_u32(e + 44u64).to_u64()
+            if off < fireblood_gecko_cache2_slab.SUPERBLOCK_SIZE || off + total_len > cap {
+                lock_release(clock)
+                return fireblood_gecko_cache2_slab.FB_ERR_CORRUPT
+            }
+            let .Some(hdr) = fireblood_gecko_cache2_slab.read_slot_header(base + off) else {
+                lock_release(clock)
+                return fireblood_gecko_cache2_slab.FB_ERR_CORRUPT
+            }
+            if hdr.state != fireblood_gecko_cache2_slab.SLOT_COMMITTED || hdr.generation != gen || hdr.key_hash != kh {
+                lock_release(clock)
+                return fireblood_gecko_cache2_slab.FB_ERR_CORRUPT
+            }
+            let kaddr = base + off + fireblood_gecko_cache2_slab.SLOT_HEADER_SIZE
+            let got_crc = fireblood_gecko_cache2_slab.xxh64_mapped(kaddr, klen + mlen + body_len, fireblood_gecko_cache2_slab.SLAB_CRC_SEED)
+            if got_crc != hdr.payload_crc64 {
+                lock_release(clock)
+                return fireblood_gecko_cache2_slab.FB_ERR_CORRUPT
+            }
             let needed = mlen + body_len
             if out_len is .Some(lp) {
                 std.ffi.MutPtr.write(lp, body_len)
@@ -383,7 +544,7 @@ pub fn cabi_cache_get(
                     lock_release(clock)
                     return fireblood_gecko_cache2_slab.FB_ERR_NOMEM
                 }
-                let src = base + off + fireblood_gecko_cache2_slab.SLOT_HEADER_SIZE + klen
+                let src = kaddr + klen
                 let dst = std.ffi.MutPtr.raw(dst_ptr)
                 for i in 0..needed {
                     std.ffi.MutPtr.write_at(std.ffi.MutPtr.from_raw<u8>(dst), i, fireblood_gecko_cache2_slab.read_u8(src + i))
@@ -403,10 +564,11 @@ pub fn cabi_cache_delete(handle: u64, key: [u8]) -> i32 {
     }
     provide { RtSys } {
         provide { std.Unsafe } {
-            let slot = cache_slot_find(handle)
+            let slot = cache_acquire(handle)
             if slot == 0u64 {
                 return fireblood_gecko_cache2_slab.FB_ERR_INVALID
             }
+            defer cache_release(slot)
             let clock = slot + CACHE_OFF_LOCK
             lock_acquire(clock)
             let base = RtSys.read_u64(slot + CACHE_OFF_MMAP)
@@ -433,10 +595,11 @@ pub fn cabi_cache_delete(handle: u64, key: [u8]) -> i32 {
 @export("fb_cache_prune")
 pub fn cabi_cache_prune(handle: u64, target_used_bytes: u64) -> u64 {
     provide { RtSys } {
-        let slot = cache_slot_find(handle)
+        let slot = cache_acquire(handle)
         if slot == 0u64 {
             return 0u64
         }
+        defer cache_release(slot)
         let clock = slot + CACHE_OFF_LOCK
         lock_acquire(clock)
         let evicted = 0u64
@@ -464,10 +627,11 @@ pub fn cabi_cache_stats(
         return fireblood_gecko_cache2_slab.FB_ERR_INVALID
     }
     provide { RtSys } {
-        let slot = cache_slot_find(handle)
+        let slot = cache_acquire(handle)
         if slot == 0u64 {
             return fireblood_gecko_cache2_slab.FB_ERR_INVALID
         }
+        defer cache_release(slot)
         let clock = slot + CACHE_OFF_LOCK
         lock_acquire(clock)
         let stats = fireblood_gecko_cache2_slab.FbCacheStats {
@@ -502,6 +666,12 @@ pub fn cabi_cache_close(handle: u64) -> i32 {
                 lock_release(glock)
                 return fireblood_gecko_cache2_slab.FB_ERR_NOT_FOUND
             }
+            if RtSys.read_u64(slot + CACHE_OFF_ACTIVE_OPS) > 0u64 {
+                lock_release(glock)
+                return fireblood_gecko_cache2_slab.FB_ERR_BUSY
+            }
+            let clock = slot + CACHE_OFF_LOCK
+            lock_acquire(clock)
             let base = RtSys.read_u64(slot + CACHE_OFF_MMAP)
             let cap = RtSys.read_u64(slot + CACHE_OFF_CAP)
             let idx_addr = RtSys.read_u64(slot + CACHE_OFF_INDEX_ADDR)
