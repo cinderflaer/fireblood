@@ -1,0 +1,735 @@
+namespace fireblood_gecko_cache2_slab
+
+// Single mmap-backed LRU ringbuffer HTTP cache with crash-safe checksummed
+// slots, fixed <= 4 MiB in-RAM index, zero-copy pinned views, and thread-safe
+// access via std.sync.Mutex.
+
+pub const MAX_ACTIVE_PINS: u64 = 64u64
+pub const SB_OFF_CLOCK_SCRATCH: u64 = 48u64
+
+@derive(Copy)
+pub struct ActivePin {
+    pub token: u64
+    pub start: u64
+    pub end: u64
+    pub generation: u64
+}
+
+pub fn ActivePin.empty() -> ActivePin {
+    ActivePin { token: 0u64, start: 0u64, end: 0u64, generation: 0u64 }
+}
+
+@derive(Copy)
+pub struct SlabView {
+    pub ptr: u64
+    pub key_len: u64
+    pub meta_len: u64
+    pub body_len: u64
+    pub generation: u64
+    pub token: u64
+}
+
+pub fn SlabView.meta_ptr(v: SlabView) -> u64 {
+    v.ptr
+}
+
+pub fn SlabView.body_ptr(v: SlabView) -> u64 {
+    v.ptr + v.meta_len
+}
+
+@derive(Copy)
+pub struct GetResult {
+    pub status: i32
+    pub body_len: u64
+    pub meta_len: u64
+}
+
+pub struct SlabState {
+    pub fd: i32
+    pub mmap_base: u64
+    pub capacity_bytes: u64
+    pub max_entry_bytes: u64
+    pub sync_writes: bool
+    pub write_head: u64
+    pub generation: u64
+    pub used_bytes: u64
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+    pub corrupt_skipped: u64
+    pub next_pin_token: u64
+    pub index: SlabIndex
+    pub pins: Vec<ActivePin>
+    pub closed: bool
+}
+
+pub linear struct SlabCache {
+    pub inner: std.sync.Mutex<SlabState>
+}
+
+pub fn SlabCache.open(path: str, cfg: SlabConfig) -> SlabCache needs { SlabOs, std.Unsafe } fails { std.Malformed } {
+    if cfg.capacity_bytes < MIN_CAPACITY_BYTES {
+        fail std.Malformed { at: 0u64 }
+    }
+    let fd = provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path)?
+        SlabOs.sys_open(cpath, O_RDWR | O_CREAT | O_CLOEXEC, MODE_0600)
+    }
+    if fd < 0i32 {
+        fail std.Malformed { at: 1u64 }
+    }
+    let existing_len_i64 = SlabOs.sys_lseek(fd, 0i64, SEEK_END)
+    let is_new = existing_len_i64 <= 0i64
+    let file_len = if is_new {
+        cfg.capacity_bytes
+    } else if existing_len_i64.to_u64() < cfg.capacity_bytes {
+        cfg.capacity_bytes
+    } else {
+        align_up_64(existing_len_i64.to_u64())
+    }
+    if is_new || existing_len_i64.to_u64() != file_len {
+        let rc = SlabOs.sys_ftruncate(fd, file_len.to_i64())
+        if rc != 0i32 {
+            let _ = SlabOs.sys_close(fd)
+            fail std.Malformed { at: 2u64 }
+        }
+    }
+    let mapped = SlabOs.sys_mmap(0u64, file_len, PROT_RW, MAP_SHARED, fd, 0i64)
+    if mapped == MAP_FAILED || mapped == 0i64 {
+        let _ = SlabOs.sys_close(fd)
+        fail std.Malformed { at: 3u64 }
+    }
+    let base = mapped.to_u64()
+    let state = SlabState {
+        fd: fd,
+        mmap_base: base,
+        capacity_bytes: file_len,
+        max_entry_bytes: cfg.max_entry_bytes,
+        sync_writes: cfg.sync_writes,
+        write_head: SUPERBLOCK_SIZE,
+        generation: 0u64,
+        used_bytes: 0u64,
+        hits: 0u64,
+        misses: 0u64,
+        evictions: 0u64,
+        corrupt_skipped: 0u64,
+        next_pin_token: 1u64,
+        index: SlabIndex.new(cfg.max_index_bytes),
+        pins: Vec.filled<ActivePin>(MAX_ACTIVE_PINS, ActivePin.empty()),
+        closed: false,
+    }
+    if is_new {
+        state.init_fresh_superblock()
+    } else {
+        state.recover_from_disk()
+    }
+    SlabCache { inner: std.sync.Mutex.new(state) }
+}
+
+pub fn SlabCache.open_defaults(path: str) -> SlabCache needs { SlabOs, std.Unsafe } fails { std.Malformed } {
+    SlabCache.open(path, SlabConfig.with_defaults(0u64, 0u64, 0u64))?
+}
+
+fn SlabState.init_fresh_superblock(mut s: SlabState) needs { SlabOs, std.Unsafe } {
+    zero_bytes(s.mmap_base, SUPERBLOCK_SIZE)
+    s.write_head = SUPERBLOCK_SIZE
+    s.generation = 0u64
+    let sb = Superblock {
+        capacity_bytes: s.capacity_bytes,
+        write_head: s.write_head,
+        generation: s.generation,
+    }
+    write_superblock(s.mmap_base, sb)
+    if s.sync_writes {
+        let _ = SlabOs.sys_msync(s.mmap_base, SUPERBLOCK_SIZE, MS_SYNC)
+    }
+}
+
+fn SlabState.persist_superblock(s: SlabState) needs { SlabOs, std.Unsafe } {
+    let sb = Superblock {
+        capacity_bytes: s.capacity_bytes,
+        write_head: s.write_head,
+        generation: s.generation,
+    }
+    write_superblock(s.mmap_base, sb)
+    if s.sync_writes {
+        let _ = SlabOs.sys_msync(s.mmap_base, SUPERBLOCK_SIZE, MS_SYNC)
+        let _ = SlabOs.sys_fdatasync(s.fd)
+    }
+}
+
+fn SlabState.verify_slot_payload(s: SlabState, pos: u64, hdr: SlotHeader) -> Option<u64> needs { std.Unsafe } {
+    if hdr.key_len == 0u32 {
+        return .None
+    }
+    let key_len = hdr.key_len.to_u64()
+    let meta_len = hdr.meta_len.to_u64()
+    let body_len = hdr.body_len
+    let .Some(total_len) = slot_total_len(key_len, meta_len, body_len) else {
+        return .None
+    }
+    if total_len > s.capacity_bytes - SUPERBLOCK_SIZE {
+        return .None
+    }
+    if pos + total_len > s.capacity_bytes {
+        return .None
+    }
+    if meta_len > s.max_entry_bytes || body_len > s.max_entry_bytes || (meta_len + body_len) > s.max_entry_bytes {
+        return .None
+    }
+    let payload_len = key_len + meta_len + body_len
+    let crc = xxh64_mapped(s.mmap_base + pos + SLOT_HEADER_SIZE, payload_len, SLAB_CRC_SEED)
+    if crc != hdr.payload_crc64 {
+        return .None
+    }
+    .Some(total_len)
+}
+
+fn SlabState.scan_range_replay(mut s: SlabState, start: u64, end: u64) needs { std.Unsafe } {
+    let pos = start
+    while pos + SLOT_HEADER_SIZE <= end {
+        let addr = s.mmap_base + pos
+        let magic = read_u32_le(addr + SH_OFF_MAGIC)
+        let state_word = read_u32_le(addr + SH_OFF_STATE)
+        if magic == 0u32 && state_word == 0u32 {
+            pos += SLOT_ALIGN
+            continue
+        }
+        let .Some(hdr) = read_slot_header(addr) else {
+            pos += SLOT_ALIGN
+            continue
+        }
+        if hdr.state != SLOT_COMMITTED && hdr.state != SLOT_DELETED {
+            pos += SLOT_ALIGN
+            continue
+        }
+        let .Some(total_len) = s.verify_slot_payload(pos, hdr) else {
+            pos += SLOT_ALIGN
+            continue
+        }
+        if pos + total_len > end {
+            pos += SLOT_ALIGN
+            continue
+        }
+        let key_len = hdr.key_len.to_u64()
+        let key_buf = Vec.filled<u8>(key_len, 0u8)
+        copy_to_slice(mut key_buf.view_of_mut(), addr + SLOT_HEADER_SIZE, key_len)
+        let key_slice = key_buf.view_of()
+        if hdr.state == SLOT_DELETED {
+            if s.index.find_slot(s.mmap_base, hdr.key_hash, key_slice) is .Some(slot_pos) {
+                let existing = s.index.entries[slot_pos]
+                if hdr.generation > existing.generation {
+                    if s.index.remove_at(slot_pos) is .Some(removed) {
+                        if s.used_bytes >= removed.total_len {
+                            s.used_bytes -= removed.total_len
+                        } else {
+                            s.used_bytes = 0u64
+                        }
+                    }
+                }
+            }
+        } else {
+            let allow = if s.index.lookup(s.mmap_base, hdr.key_hash, key_slice) is .Some(existing) {
+                hdr.generation >= existing.generation
+            } else {
+                true
+            }
+            if allow {
+                let entry = IndexEntry {
+                    key_hash: hdr.key_hash,
+                    offset: pos,
+                    generation: hdr.generation,
+                    total_len: total_len,
+                    body_len: hdr.body_len,
+                    key_len: hdr.key_len,
+                    meta_len: hdr.meta_len,
+                }
+                let (replaced_b, evicted_b, evicted_c) = s.index.upsert(s.mmap_base, entry, key_slice)
+                let deduct = replaced_b + evicted_b
+                if s.used_bytes >= deduct {
+                    s.used_bytes -= deduct
+                } else {
+                    s.used_bytes = 0u64
+                }
+                s.used_bytes += total_len
+                s.evictions += evicted_c
+            }
+        }
+        pos += total_len
+    }
+}
+
+fn SlabState.recover_from_disk(mut s: SlabState) needs { SlabOs, std.Unsafe } {
+    s.index.clear()
+    s.used_bytes = 0u64
+    s.corrupt_skipped = 0u64
+
+    let sb_opt = read_superblock(s.mmap_base, s.capacity_bytes)
+    let sb_valid = sb_opt.is_some()
+    let best_gen: u64 = 0u64
+    let best_end: u64 = SUPERBLOCK_SIZE
+
+    // Pass 1: find highest valid generation slot and count corrupt/torn slots.
+    let pos: u64 = SUPERBLOCK_SIZE
+    while pos + SLOT_HEADER_SIZE <= s.capacity_bytes {
+        let addr = s.mmap_base + pos
+        let magic = read_u32_le(addr + SH_OFF_MAGIC)
+        let state_word = read_u32_le(addr + SH_OFF_STATE)
+        if magic == 0u32 && state_word == 0u32 {
+            if !is_all_zero(addr, SLOT_HEADER_SIZE) {
+                s.corrupt_skipped += 1u64
+            }
+            pos += SLOT_ALIGN
+            continue
+        }
+        let .Some(hdr) = read_slot_header(addr) else {
+            s.corrupt_skipped += 1u64
+            pos += SLOT_ALIGN
+            continue
+        }
+        if hdr.state == SLOT_WRITING {
+            s.corrupt_skipped += 1u64
+            pos += SLOT_ALIGN
+            continue
+        }
+        if hdr.state != SLOT_COMMITTED && hdr.state != SLOT_DELETED {
+            s.corrupt_skipped += 1u64
+            pos += SLOT_ALIGN
+            continue
+        }
+        let .Some(total_len) = s.verify_slot_payload(pos, hdr) else {
+            s.corrupt_skipped += 1u64
+            pos += SLOT_ALIGN
+            continue
+        }
+        if hdr.generation >= best_gen {
+            best_gen = hdr.generation
+            best_end = pos + total_len
+        }
+        pos += total_len
+    }
+
+    // Pass 2: replay in chronological order around the wrap seam.
+    if best_gen > 0u64 {
+        if best_end < s.capacity_bytes {
+            s.scan_range_replay(best_end, s.capacity_bytes)
+        }
+        s.scan_range_replay(SUPERBLOCK_SIZE, best_end)
+        s.generation = best_gen
+        s.write_head = if best_end >= s.capacity_bytes { SUPERBLOCK_SIZE } else { best_end }
+    } else if sb_valid {
+        let .Some(sb) = sb_opt else {
+            s.init_fresh_superblock()
+            return
+        }
+        s.generation = sb.generation
+        s.write_head = sb.write_head
+    } else {
+        s.init_fresh_superblock()
+        return
+    }
+    s.persist_superblock()
+}
+
+fn SlabState.has_overlapping_pin(s: SlabState, start: u64, end: u64) -> bool {
+    for i in 0u64..s.pins.len() {
+        let p = s.pins[i]
+        if p.token != 0u64 && p.start < end && start < p.end {
+            return true
+        }
+    }
+    false
+}
+
+fn SlabState.alloc_pin(mut s: SlabState, start: u64, end: u64, gen: u64) -> Option<u64> {
+    for i in 0u64..s.pins.len() {
+        if s.pins[i].token == 0u64 {
+            let tok = s.next_pin_token
+            s.next_pin_token += 1u64
+            if s.next_pin_token == 0u64 {
+                s.next_pin_token = 1u64
+            }
+            s.pins[i] = ActivePin { token: tok, start: start, end: end, generation: gen }
+            return .Some(tok)
+        }
+    }
+    .None
+}
+
+fn SlabState.release_pin(mut s: SlabState, token: u64) -> bool {
+    if token == 0u64 {
+        return false
+    }
+    for i in 0u64..s.pins.len() {
+        if s.pins[i].token == token {
+            s.pins[i] = ActivePin.empty()
+            return true
+        }
+    }
+    false
+}
+
+fn SlabState.append_slot(
+    mut s: SlabState,
+    state: u32,
+    key_hash: u64,
+    key: [u8],
+    meta: [u8],
+    body: [u8],
+) -> (i32, u64, u64) needs { SlabOs, std.Unsafe } {
+    let key_len = key.len()
+    let meta_len = meta.len()
+    let body_len = body.len()
+    let .Some(total_len) = slot_total_len(key_len, meta_len, body_len) else {
+        return (FB_ERR_OVERFLOW, 0u64, 0u64)
+    }
+    let usable = s.capacity_bytes - SUPERBLOCK_SIZE
+    if total_len > usable {
+        return (FB_ERR_NOMEM, 0u64, 0u64)
+    }
+    let slot_off = s.write_head
+    if slot_off + total_len > s.capacity_bytes {
+        // Zero trailing gap header so linear recovery cleanly wraps.
+        let tail_rem = s.capacity_bytes - slot_off
+        if tail_rem >= SLOT_HEADER_SIZE {
+            zero_bytes(s.mmap_base + slot_off, tail_rem)
+        }
+        slot_off = SUPERBLOCK_SIZE
+    }
+    let slot_end = slot_off + total_len
+    if s.has_overlapping_pin(slot_off, slot_end) {
+        return (FB_ERR_BUSY, 0u64, 0u64)
+    }
+
+    // Evict any live index entries whose on-disk bytes are about to be overwritten.
+    let (ov_bytes, ov_count) = s.index.evict_overlapping(slot_off, slot_end)
+    if s.used_bytes >= ov_bytes {
+        s.used_bytes -= ov_bytes
+    } else {
+        s.used_bytes = 0u64
+    }
+    s.evictions += ov_count
+
+    let next_gen = s.generation + 1u64
+    let ts_ms = slab_clock_ms(s.mmap_base + SB_OFF_CLOCK_SCRATCH)
+    let payload_crc = hash_payload_parts(key, meta, body)
+    let hdr_addr = s.mmap_base + slot_off
+
+    // Phase 1: mark header as WRITING before touching payload.
+    let writing_hdr = SlotHeader {
+        state: SLOT_WRITING,
+        generation: next_gen,
+        key_hash: key_hash,
+        key_len: key_len.to_u32(),
+        meta_len: meta_len.to_u32(),
+        body_len: body_len,
+        payload_crc64: payload_crc,
+        timestamp_ms: ts_ms,
+    }
+    write_slot_header(hdr_addr, writing_hdr)
+
+    // Phase 2: write key + meta + body + zero pad.
+    let p_addr = hdr_addr + SLOT_HEADER_SIZE
+    copy_from_slice(p_addr, key)
+    if meta_len > 0u64 {
+        copy_from_slice(p_addr + key_len, meta)
+    }
+    if body_len > 0u64 {
+        copy_from_slice(p_addr + key_len + meta_len, body)
+    }
+    let written = SLOT_HEADER_SIZE + key_len + meta_len + body_len
+    if total_len > written {
+        zero_bytes(hdr_addr + written, total_len - written)
+    }
+
+    if s.sync_writes {
+        let _ = SlabOs.sys_msync(hdr_addr, total_len, MS_SYNC)
+    }
+
+    // Phase 3: commit header with valid CRC64.
+    let commit_hdr = SlotHeader {
+        state: state,
+        generation: next_gen,
+        key_hash: key_hash,
+        key_len: key_len.to_u32(),
+        meta_len: meta_len.to_u32(),
+        body_len: body_len,
+        payload_crc64: payload_crc,
+        timestamp_ms: ts_ms,
+    }
+    std.sync.fence(std.sync.Ordering.Release)
+    write_slot_header(hdr_addr, commit_hdr)
+
+    s.generation = next_gen
+    s.write_head = if slot_end >= s.capacity_bytes { SUPERBLOCK_SIZE } else { slot_end }
+    s.persist_superblock()
+    (FB_OK, slot_off, total_len)
+}
+
+pub fn SlabState.put_impl(
+    mut s: SlabState,
+    key: [u8],
+    meta: [u8],
+    body: [u8],
+) -> i32 needs { SlabOs, std.Unsafe } {
+    if s.closed {
+        return FB_ERR_INVALID
+    }
+    let key_len = key.len()
+    if key_len == 0u64 || key_len > std.u32.MAX.to_u64() {
+        return FB_ERR_INVALID
+    }
+    if meta.len() > std.u32.MAX.to_u64() {
+        return FB_ERR_OVERFLOW
+    }
+    if meta.len() > s.max_entry_bytes || body.len() > s.max_entry_bytes || (meta.len() + body.len()) > s.max_entry_bytes {
+        return FB_ERR_OVERFLOW
+    }
+    let key_hash = hash_key(key)
+    let (rc, slot_off, total_len) = s.append_slot(SLOT_COMMITTED, key_hash, key, meta, body)
+    if rc != FB_OK {
+        return rc
+    }
+    let entry = IndexEntry {
+        key_hash: key_hash,
+        offset: slot_off,
+        generation: s.generation,
+        total_len: total_len,
+        body_len: body.len(),
+        key_len: key_len.to_u32(),
+        meta_len: meta.len().to_u32(),
+    }
+    let (replaced_b, evicted_b, evicted_c) = s.index.upsert(s.mmap_base, entry, key)
+    let deduct = replaced_b + evicted_b
+    if s.used_bytes >= deduct {
+        s.used_bytes -= deduct
+    } else {
+        s.used_bytes = 0u64
+    }
+    s.used_bytes += total_len
+    s.evictions += evicted_c
+    FB_OK
+}
+
+pub fn SlabCache.put(
+    cache: view SlabCache,
+    key: [u8],
+    meta: [u8],
+    body: [u8],
+) -> i32 needs { SlabOs, std.Unsafe } {
+    cache.inner.with { mut s =>
+        s.put_impl(key, meta, body)
+    }
+}
+
+pub fn SlabState.begin_get_impl(
+    mut s: SlabState,
+    key: [u8],
+    out_cap: u64,
+) -> (i32, u64, u64, u64, u64) needs { std.Unsafe } {
+    if s.closed || key.len() == 0u64 {
+        return (FB_ERR_INVALID, 0u64, 0u64, 0u64, 0u64)
+    }
+    let key_hash = hash_key(key)
+    let .Some(entry) = s.index.lookup(s.mmap_base, key_hash, key) else {
+        s.misses += 1u64
+        return (FB_ERR_NOT_FOUND, 0u64, 0u64, 0u64, 0u64)
+    }
+    let needed = entry.meta_len.to_u64() + entry.body_len
+    if out_cap < needed {
+        return (FB_ERR_NOMEM, 0u64, entry.body_len, entry.meta_len.to_u64(), 0u64)
+    }
+    let .Some(tok) = s.alloc_pin(entry.offset, entry.offset + entry.total_len, entry.generation) else {
+        return (FB_ERR_BUSY, 0u64, entry.body_len, entry.meta_len.to_u64(), 0u64)
+    }
+    let addr = s.mmap_base + entry.offset + SLOT_HEADER_SIZE + entry.key_len.to_u64()
+    s.hits += 1u64
+    (FB_OK, addr, entry.body_len, entry.meta_len.to_u64(), tok)
+}
+
+pub fn SlabCache.get(
+    cache: view SlabCache,
+    key: [u8],
+    mut out_buf: [u8],
+) -> GetResult needs { std.Unsafe } {
+    let out_cap = out_buf.len()
+    let (status, data_addr, body_len, meta_len, pin_tok) = cache.inner.with { mut s =>
+        s.begin_get_impl(key, out_cap)
+    }
+    if status != FB_OK {
+        return GetResult { status: status, body_len: body_len, meta_len: meta_len }
+    }
+    copy_to_slice(mut out_buf, data_addr, meta_len + body_len)
+    let _ = cache.release_view(pin_tok)
+    GetResult { status: FB_OK, body_len: body_len, meta_len: meta_len }
+}
+
+pub fn SlabCache.get_sizes(cache: view SlabCache, key: [u8]) -> GetResult needs { std.Unsafe } {
+    cache.inner.with { mut s =>
+        if s.closed || key.len() == 0u64 {
+            return GetResult { status: FB_ERR_INVALID, body_len: 0u64, meta_len: 0u64 }
+        }
+        let key_hash = hash_key(key)
+        let .Some(entry) = s.index.lookup(s.mmap_base, key_hash, key) else {
+            s.misses += 1u64
+            return GetResult { status: FB_ERR_NOT_FOUND, body_len: 0u64, meta_len: 0u64 }
+        }
+        GetResult { status: FB_OK, body_len: entry.body_len, meta_len: entry.meta_len.to_u64() }
+    }
+}
+
+// Acquires a zero-copy pinned view directly into the mmap slab.
+// Caller MUST call release_view(v.token) when finished.
+pub fn SlabCache.get_view(cache: view SlabCache, key: [u8]) -> Result<SlabView, i32> needs { std.Unsafe } {
+    cache.inner.with { mut s =>
+        if s.closed || key.len() == 0u64 {
+            return .Err(FB_ERR_INVALID)
+        }
+        let key_hash = hash_key(key)
+        let .Some(entry) = s.index.lookup(s.mmap_base, key_hash, key) else {
+            s.misses += 1u64
+            return .Err(FB_ERR_NOT_FOUND)
+        }
+        let .Some(tok) = s.alloc_pin(entry.offset, entry.offset + entry.total_len, entry.generation) else {
+            return .Err(FB_ERR_BUSY)
+        }
+        s.hits += 1u64
+        let ptr = s.mmap_base + entry.offset + SLOT_HEADER_SIZE + entry.key_len.to_u64()
+        .Ok(SlabView {
+            ptr: ptr,
+            key_len: entry.key_len.to_u64(),
+            meta_len: entry.meta_len.to_u64(),
+            body_len: entry.body_len,
+            generation: entry.generation,
+            token: tok,
+        })
+    }
+}
+
+pub fn SlabCache.release_view(cache: view SlabCache, token: u64) -> i32 {
+    cache.inner.with { mut s =>
+        if s.release_pin(token) { FB_OK } else { FB_ERR_NOT_FOUND }
+    }
+}
+
+pub fn SlabCache.delete(cache: view SlabCache, key: [u8]) -> i32 needs { SlabOs, std.Unsafe } {
+    cache.inner.with { mut s =>
+        if s.closed || key.len() == 0u64 {
+            return FB_ERR_INVALID
+        }
+        let key_hash = hash_key(key)
+        let .Some(pos) = s.index.find_slot(s.mmap_base, key_hash, key) else {
+            return FB_ERR_NOT_FOUND
+        }
+        let existing = s.index.entries[pos]
+        if s.has_overlapping_pin(existing.offset, existing.offset + existing.total_len) {
+            return FB_ERR_BUSY
+        }
+        let empty_bytes: [u8; 0] = []
+        let (rc, _off, _len) = s.append_slot(SLOT_DELETED, key_hash, key, empty_bytes, empty_bytes)
+        if rc != FB_OK {
+            return rc
+        }
+        if s.index.find_slot(s.mmap_base, key_hash, key) is .Some(pos_after) {
+            if s.index.remove_at(pos_after) is .Some(removed) {
+                if s.used_bytes >= removed.total_len {
+                    s.used_bytes -= removed.total_len
+                } else {
+                    s.used_bytes = 0u64
+                }
+            }
+        }
+        FB_OK
+    }
+}
+
+pub fn SlabCache.prune(cache: view SlabCache, target_used_bytes: u64) -> u64 {
+    cache.inner.with { mut s =>
+        if s.closed {
+            return 0u64
+        }
+        let evicted: u64 = 0u64
+        while s.used_bytes > target_used_bytes {
+            let .Some(old_pos) = s.index.find_oldest_slot() else {
+                break
+            }
+            let entry = s.index.entries[old_pos]
+            if s.has_overlapping_pin(entry.offset, entry.offset + entry.total_len) {
+                break
+            }
+            if s.index.remove_at(old_pos) is .Some(removed) {
+                if s.used_bytes >= removed.total_len {
+                    s.used_bytes -= removed.total_len
+                } else {
+                    s.used_bytes = 0u64
+                }
+                evicted += 1u64
+                s.evictions += 1u64
+            } else {
+                break
+            }
+        }
+        evicted
+    }
+}
+
+pub fn SlabCache.sync(cache: view SlabCache) -> i32 needs { SlabOs, std.Unsafe } {
+    cache.inner.with { s =>
+        if s.closed {
+            return FB_ERR_INVALID
+        }
+        let _ = SlabOs.sys_msync(s.mmap_base, s.capacity_bytes, MS_SYNC)
+        let _ = SlabOs.sys_fdatasync(s.fd)
+        FB_OK
+    }
+}
+
+pub fn SlabCache.stats(cache: view SlabCache) -> FbCacheStats {
+    cache.inner.with { s =>
+        FbCacheStats {
+            capacity_bytes: s.capacity_bytes,
+            used_bytes: s.used_bytes,
+            live_entries: s.index.live,
+            index_bytes: s.index.bytes(),
+            hits: s.hits,
+            misses: s.misses,
+            evictions: s.evictions,
+            corrupt_skipped: s.corrupt_skipped,
+        }
+    }
+}
+
+pub fn SlabCache.corrupt_range_for_test(cache: view SlabCache, offset: u64, byte_val: u8) -> i32 needs { std.Unsafe } {
+    cache.inner.with { s =>
+        if s.closed || offset >= s.capacity_bytes {
+            return FB_ERR_INVALID
+        }
+        write_u8(s.mmap_base + offset, byte_val)
+        FB_OK
+    }
+}
+
+pub fn SlabCache.write_raw_u32_for_test(cache: view SlabCache, offset: u64, val: u32) -> i32 needs { std.Unsafe } {
+    cache.inner.with { s =>
+        if s.closed || offset + 4u64 > s.capacity_bytes {
+            return FB_ERR_INVALID
+        }
+        write_u32_le(s.mmap_base + offset, val)
+        FB_OK
+    }
+}
+
+pub fn SlabCache.close(move cache: SlabCache) -> i32 needs { SlabOs, std.Unsafe } {
+    let SlabCache { inner } = move cache
+    let s = std.sync.Mutex.into_inner(move inner)
+    if s.closed {
+        return FB_OK
+    }
+    if s.mmap_base != 0u64 {
+        let _ = SlabOs.sys_munmap(s.mmap_base, s.capacity_bytes)
+    }
+    if s.fd >= 0i32 {
+        let _ = SlabOs.sys_close(s.fd)
+    }
+    FB_OK
+}

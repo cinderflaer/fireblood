@@ -1,0 +1,271 @@
+namespace fireblood_gecko_cache2_slab
+
+// Fixed-size open-addressed hash table for the in-RAM slab index.
+// Strictly bounded at <= 4 MiB (each IndexEntry is 48 bytes; <= 65,536 slots = 3 MiB).
+// Zero unbounded heap growth after SlabIndex.new().
+
+pub const INDEX_ENTRY_BYTES: u64 = 48u64
+pub const INDEX_EMPTY_OFF: u64 = 0u64
+pub const INDEX_TOMBSTONE_OFF: u64 = 1u64
+
+@derive(Copy)
+pub struct IndexEntry {
+    pub key_hash: u64
+    pub offset: u64
+    pub generation: u64
+    pub total_len: u64
+    pub body_len: u64
+    pub key_len: u32
+    pub meta_len: u32
+}
+
+pub fn IndexEntry.empty() -> IndexEntry {
+    IndexEntry {
+        key_hash: 0u64,
+        offset: INDEX_EMPTY_OFF,
+        generation: 0u64,
+        total_len: 0u64,
+        body_len: 0u64,
+        key_len: 0u32,
+        meta_len: 0u32,
+    }
+}
+
+pub fn IndexEntry.is_live(e: IndexEntry) -> bool {
+    e.offset >= SUPERBLOCK_SIZE
+}
+
+pub struct SlabIndex {
+    pub entries: Vec<IndexEntry>
+    pub cap: u64
+    pub mask: u64
+    pub live: u64
+    pub tombstones: u64
+    pub max_live: u64
+}
+
+pub fn compute_index_cap(max_index_bytes: u64) -> u64 {
+    let capped = if max_index_bytes > DEFAULT_MAX_INDEX_BYTES {
+        DEFAULT_MAX_INDEX_BYTES
+    } else {
+        max_index_bytes
+    }
+    let raw_slots = capped / INDEX_ENTRY_BYTES
+    let target = if raw_slots > MAX_INDEX_CAP_SLOTS {
+        MAX_INDEX_CAP_SLOTS
+    } else if raw_slots < 64u64 {
+        64u64
+    } else {
+        raw_slots
+    }
+    // Largest power of 2 <= target.
+    loop (p: u64 = 64u64) {
+        let next = p << 1u64
+        if next > target || next == 0u64 {
+            return p
+        }
+        continue(next)
+    }
+}
+
+pub fn SlabIndex.new(max_index_bytes: u64) -> SlabIndex {
+    let cap = compute_index_cap(max_index_bytes)
+    let entries = Vec.filled<IndexEntry>(cap, IndexEntry.empty())
+    SlabIndex {
+        entries: entries,
+        cap: cap,
+        mask: cap - 1u64,
+        live: 0u64,
+        tombstones: 0u64,
+        max_live: (cap * 3u64) / 4u64,
+    }
+}
+
+pub fn SlabIndex.bytes(idx: SlabIndex) -> u64 {
+    idx.cap * INDEX_ENTRY_BYTES
+}
+
+pub fn SlabIndex.clear(mut idx: SlabIndex) {
+    for i in 0u64..idx.cap {
+        idx.entries[i] = IndexEntry.empty()
+    }
+    idx.live = 0u64
+    idx.tombstones = 0u64
+}
+
+pub fn SlabIndex.find_slot(
+    idx: SlabIndex,
+    mmap_base: u64,
+    key_hash: u64,
+    key: [u8],
+) -> Option<u64> needs { std.Unsafe } {
+    let start = key_hash & idx.mask
+    let key_len = key.len().to_u32()
+    for step in 0u64..idx.cap {
+        let pos = (start + step) & idx.mask
+        let e = idx.entries[pos]
+        if e.offset == INDEX_EMPTY_OFF {
+            return .None
+        }
+        if e.offset >= SUPERBLOCK_SIZE && e.key_hash == key_hash && e.key_len == key_len {
+            let key_addr = mmap_base + e.offset + SLOT_HEADER_SIZE
+            if eq_slice_at(key_addr, key) {
+                return .Some(pos)
+            }
+        }
+    }
+    .None
+}
+
+pub fn SlabIndex.lookup(
+    idx: SlabIndex,
+    mmap_base: u64,
+    key_hash: u64,
+    key: [u8],
+) -> Option<IndexEntry> needs { std.Unsafe } {
+    let .Some(pos) = idx.find_slot(mmap_base, key_hash, key) else {
+        return .None
+    }
+    .Some(idx.entries[pos])
+}
+
+pub fn SlabIndex.remove_at(mut idx: SlabIndex, pos: u64) -> Option<IndexEntry> {
+    let old = idx.entries[pos]
+    if old.offset < SUPERBLOCK_SIZE {
+        return .None
+    }
+    idx.entries[pos] = IndexEntry {
+        key_hash: 0u64,
+        offset: INDEX_TOMBSTONE_OFF,
+        generation: 0u64,
+        total_len: 0u64,
+        body_len: 0u64,
+        key_len: 0u32,
+        meta_len: 0u32,
+    }
+    idx.live -= 1u64
+    idx.tombstones += 1u64
+    .Some(old)
+}
+
+// Rebuilds probe chains in-place inside the fixed-size array to purge tombstones.
+pub fn SlabIndex.compact(mut idx: SlabIndex) {
+    let kept = Vec.with_capacity<IndexEntry>(idx.live)
+    for i in 0u64..idx.cap {
+        let e = idx.entries[i]
+        if e.offset >= SUPERBLOCK_SIZE {
+            kept.push(e)
+        }
+        idx.entries[i] = IndexEntry.empty()
+    }
+    idx.live = 0u64
+    idx.tombstones = 0u64
+    for i in 0u64..kept.len() {
+        idx.insert_fresh(kept[i])
+    }
+}
+
+fn SlabIndex.insert_fresh(mut idx: SlabIndex, entry: IndexEntry) {
+    let start = entry.key_hash & idx.mask
+    for step in 0u64..idx.cap {
+        let pos = (start + step) & idx.mask
+        if idx.entries[pos].offset == INDEX_EMPTY_OFF {
+            idx.entries[pos] = entry
+            idx.live += 1u64
+            return
+        }
+    }
+}
+
+// Finds the oldest live entry (lowest generation) for eviction or pruning.
+pub fn SlabIndex.find_oldest_slot(idx: SlabIndex) -> Option<u64> {
+    let best_pos: u64 = 0u64
+    let best_gen: u64 = std.u64.MAX
+    let found = false
+    for i in 0u64..idx.cap {
+        let e = idx.entries[i]
+        if e.offset >= SUPERBLOCK_SIZE && e.generation < best_gen {
+            best_gen = e.generation
+            best_pos = i
+            found = true
+        }
+    }
+    if found { .Some(best_pos) } else { .None }
+}
+
+// Removes all live entries whose byte span overlaps [start, end).
+// Returns total reclaimed bytes.
+pub fn SlabIndex.evict_overlapping(mut idx: SlabIndex, start: u64, end: u64) -> (u64, u64) {
+    let bytes_freed: u64 = 0u64
+    let count_freed: u64 = 0u64
+    for i in 0u64..idx.cap {
+        let e = idx.entries[i]
+        if e.offset >= SUPERBLOCK_SIZE {
+            let e_end = e.offset + e.total_len
+            if e.offset < end && start < e_end {
+                bytes_freed += e.total_len
+                count_freed += 1u64
+                let _ = idx.remove_at(i)
+            }
+        }
+    }
+    (bytes_freed, count_freed)
+}
+
+// Inserts or replaces an entry. Never grows the table beyond fixed `cap`.
+// Returns (replaced_bytes, evicted_bytes, evicted_count).
+pub fn SlabIndex.upsert(
+    mut idx: SlabIndex,
+    mmap_base: u64,
+    entry: IndexEntry,
+    key: [u8],
+) -> (u64, u64, u64) needs { std.Unsafe } {
+    let replaced_bytes: u64 = 0u64
+    let evicted_bytes: u64 = 0u64
+    let evicted_count: u64 = 0u64
+
+    if idx.find_slot(mmap_base, entry.key_hash, key) is .Some(existing_pos) {
+        replaced_bytes = idx.entries[existing_pos].total_len
+        idx.entries[existing_pos] = entry
+        return (replaced_bytes, 0u64, 0u64)
+    }
+
+    if idx.live >= idx.max_live {
+        if idx.find_oldest_slot() is .Some(old_pos) {
+            if idx.remove_at(old_pos) is .Some(old) {
+                evicted_bytes += old.total_len
+                evicted_count += 1u64
+            }
+        }
+    }
+
+    if idx.live + idx.tombstones >= (idx.cap * 7u64) / 8u64 {
+        idx.compact()
+    }
+
+    let start = entry.key_hash & idx.mask
+    let first_tomb: u64 = std.u64.MAX
+    for step in 0u64..idx.cap {
+        let pos = (start + step) & idx.mask
+        let off = idx.entries[pos].offset
+        if off == INDEX_TOMBSTONE_OFF && first_tomb == std.u64.MAX {
+            first_tomb = pos
+        } else if off == INDEX_EMPTY_OFF {
+            if first_tomb != std.u64.MAX {
+                idx.entries[first_tomb] = entry
+                idx.tombstones -= 1u64
+            } else {
+                idx.entries[pos] = entry
+            }
+            idx.live += 1u64
+            return (replaced_bytes, evicted_bytes, evicted_count)
+        }
+    }
+
+    if first_tomb != std.u64.MAX {
+        idx.entries[first_tomb] = entry
+        idx.tombstones -= 1u64
+        idx.live += 1u64
+    }
+    (replaced_bytes, evicted_bytes, evicted_count)
+}
