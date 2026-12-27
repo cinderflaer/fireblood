@@ -1,30 +1,30 @@
 # `fireblood-mcp` Guide (Code-Mode Browser-Use MCP)
 
-`fireblood-mcp` is a standalone **Pure-Blood `v0.0.24`** MCP server (JSON-RPC 2.0 over stdio) that drives Fireblood or Firefox directly over **Gecko Marionette v3 TCP** — zero Node.js, zero Python, zero Playwright, zero FFI.
+`fireblood-mcp` is a standalone **Pure-Blood `v0.0.24`** MCP server (JSON-RPC 2.0 over stdio) that drives Fireblood or Firefox over **Gecko Marionette v3 TCP** with zero Node.js, zero Python, zero Playwright, and zero FFI.
 
-## Why Code Mode Beats 30-Tool Bloat
+## Why Code Mode Replaces 30-Tool Bloat
 
-Traditional browser MCP servers expose 25–40 granular tools (`click`, `type`, `scroll`, `wait`, `get_text`, `get_links`, ...). Every simple workflow (search -> wait -> click result -> extract data) costs 5–10 LLM round-trips and floods the context window with repeated accessibility trees.
+Traditional browser MCP servers expose 25 to 40 granular tools (`click`, `type`, `scroll`, `wait`, `get_text`, `get_links`). One simple workflow (search -> wait -> click result -> extract data) costs 5 to 10 LLM round-trips and fills the context window with repeated accessibility trees.
 
-`fireblood-mcp` exposes **4 surgical tools**. Multi-step workflows run inside a single `browser_run` call using the injected async `fb.*` JavaScript SDK, returning only the JSON data the agent asks for.
+`fireblood-mcp` exposes **4 tools**. Multi-step workflows run inside one `browser_run` call using the injected async `fb.*` JavaScript SDK, returning only the JSON data you ask for.
 
 ## Wire Protocol & Lifecycle
 
 ### Marionette v3 TCP Framing (`mcp/src/marionette.blood`)
 - Allocates an ephemeral loopback port (`127.0.0.1:0`) via `std.sys.Net.listen`.
-- Speaks Marionette v3 length-prefixed JSON: `<byte_len>:<utf8_json>` (64 MiB safety cap per packet).
+- Speaks Marionette v3 length-prefixed JSON: `<byte_len>:<utf8_json>` (64 MiB cap per packet).
 - Command frame: `[0, msgid, "WebDriver:...", params]`; reply frame: `[1, msgid, error, result]`.
-- Uses `pageLoadStrategy: "eager"` and default timeouts `script: 30000`, `pageLoad: 30000`, `implicit: 0`.
+- Sets `pageLoadStrategy: "eager"` and timeouts `script: 30000`, `pageLoad: 30000`, `implicit: 0`.
 
 ### MCP Transport Framing (`mcp/src/main.blood`)
-Supports both **NDJSON** (newline-delimited JSON starting with `{`) and **`Content-Length: N\r\n\r\n`** framing over stdin/stdout automatically. Implements `initialize`, `ping`, `tools/list`, and `tools/call`.
+Accepts both **NDJSON** (newline-delimited JSON starting with `{`) and **`Content-Length: N\r\n\r\n`** framing over stdin/stdout. Implements `initialize`, `ping`, `tools/list`, and `tools/call`.
 
 ### Non-Locking Live Cookie Snapshot (`mcp/src/profile.blood`)
-By default (`use_cookies: true`), `fireblood-mcp` locates your live profile (explicit `profile_dir` -> `$FIREBLOOD_MCP_PROFILE` -> `~/.fireblood/default` -> `~/.mozilla/firefox` default -> `%APPDATA%\Fireblood\Profiles\default` -> `%APPDATA%\Mozilla\Firefox` default) and **clones** auth files into an isolated ephemeral directory (`$XDG_RUNTIME_DIR/fireblood-mcp/sess-<pid>-<seq>`):
+With `use_cookies: true` (default), `fireblood-mcp` finds your live profile (explicit `profile_dir` -> `$FIREBLOOD_MCP_PROFILE` -> `~/.fireblood/default` -> `~/.mozilla/firefox` default -> `%APPDATA%\Fireblood\Profiles\default` -> `%APPDATA%\Mozilla\Firefox` default) and clones auth files into an ephemeral directory (`$XDG_RUNTIME_DIR/fireblood-mcp/sess-<pid>-<seq>`):
 - Auth files copied: `cookies.sqlite` (`-wal`, `-shm`), `permissions.sqlite`, `webappsstore.sqlite` (`-wal`, `-shm`), `cert9.db`, `key4.db`, `logins.json`, `storage.sqlite`.
-- Runs `sqlite3 cookies.sqlite "PRAGMA wal_checkpoint(TRUNCATE);"` on the **copy** (never touching your open browser's profile or lockfile).
-- Optional `storage_domains`: copies matching subdirectories under `storage/default/` (up to depth 6) so `localStorage` and `IndexedDB` state carry over for specific apps.
-- On startup, `sweep_stale_sessions()` removes any orphaned `sess-<pid>-<seq>` directories whose owner PID is no longer alive.
+- Runs `sqlite3 cookies.sqlite "PRAGMA wal_checkpoint(TRUNCATE);"` on the **copy** so your running browser profile and lockfile stay untouched.
+- Optional `storage_domains`: copies matching subdirectories under `storage/default/` (up to depth 6) so `localStorage` and `IndexedDB` state carry over for target apps.
+- On startup, `sweep_stale_sessions()` removes orphaned `sess-<pid>-<seq>` directories whose owner PID exited.
 
 ### Cleaner Low-RAM Headless Mode
 Defaults to `headless: true` (`--headless --no-remote --marionette`). Generated `user.js` disables telemetry, captive-portal checks, SafeBrowsing pings, Pocket, crash restore, disk cache, process prelaunching, and forkserver; caps `dom.ipc.processCount.webIsolated=2` and `browser.sessionhistory.max_total_viewers=0`; and in headless mode sets `media.volume_scale="0.0"`, `ui.prefersReducedMotion=1`, `image.animation_mode="none"`, `media.autoplay.default=5`, and `gfx.webrender.software=true`.
@@ -36,21 +36,21 @@ Start, inspect, manage tabs, or close the browser session.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `action` | `string` (required) | — | `"start"`, `"status"`, `"close"`, `"tabs"`, `"new_tab"`, `"switch_tab"`, `"close_tab"`. |
+| `action` | `string` (required) | none | `"start"`, `"status"`, `"close"`, `"tabs"`, `"new_tab"`, `"switch_tab"`, `"close_tab"`. |
 | `headless` | `boolean` | `true` | `true` = low-RAM headless mode; `false` = visible window. |
-| `use_cookies` | `boolean` | `true` | Clone live Fireblood/Firefox cookies & auth state into the ephemeral profile. |
-| `storage_domains` | `string[]` | `[]` | Optional domain substrings whose `storage/default/` dirs are also cloned. |
+| `use_cookies` | `boolean` | `true` | Clone live Fireblood/Firefox cookies and auth state into the ephemeral profile. |
+| `storage_domains` | `string[]` | `[]` | Optional domain substrings whose `storage/default/` dirs copy into the session. |
 | `profile_dir` | `string` | auto | Explicit source profile path. |
-| `handle` | `string` | — | Tab/window handle for `switch_tab`. |
+| `handle` | `string` | none | Tab/window handle for `switch_tab`. |
 | `width` / `height` | `integer` | `1280` / `800` | Initial window dimensions. |
 
 ### 2. `browser_run`
-Execute an async JavaScript function body in one round-trip with the built-in `fb` SDK. Auto-starts a clean headless session if none is active.
+Execute an async JavaScript function body in one round-trip with the built-in `fb` SDK. Auto-starts a headless session if none is active.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `code` | `string` (required) | — | Async JS body. Return any JSON-serializable value. |
-| `url` | `string` | — | Optional URL to navigate to before executing `code`. |
+| `code` | `string` (required) | none | Async JS body. Return any JSON-serializable value. |
+| `url` | `string` | none | Optional URL to load before running `code`. |
 | `headless` | `boolean` | `true` | Used when auto-starting a session. |
 | `use_cookies` | `boolean` | `true` | Used when auto-starting a session. |
 | `storage_domains` | `string[]` | `[]` | Used when auto-starting a session. |
@@ -62,10 +62,10 @@ Navigate (optional) and return a compact interactive DOM snapshot with clickable
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `url` | `string` | — | Optional URL to navigate to first. |
+| `url` | `string` | none | Optional URL to load first. |
 | `max_elements` | `integer` | `60` | Maximum interactive elements returned. |
 | `max_text_chars` | `integer` | `4000` | Maximum visible body text characters returned. |
-| `screenshot_path` | `string` | — | Optional file path to save a viewport PNG via `WebDriver:TakeScreenshot`. |
+| `screenshot_path` | `string` | none | Optional file path for a viewport PNG via `WebDriver:TakeScreenshot`. |
 | `headless` | `boolean` | `true` | Used when auto-starting a session. |
 | `use_cookies` | `boolean` | `true` | Used when auto-starting a session. |
 
@@ -74,9 +74,9 @@ Inspect or modify cookies in the active session via Marionette (`WebDriver:GetCo
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `action` | `string` (required) | — | `"list"`, `"set"`, or `"clear"`. |
-| `domain` | `string` | — | Domain for `set` (also exposed in schema for `list` filtering). |
-| `name` / `value` | `string` | — | Cookie name and value for `set`. |
+| `action` | `string` (required) | none | `"list"`, `"set"`, or `"clear"`. |
+| `domain` | `string` | none | Domain for `set` (also exposed in schema for `list` filtering). |
+| `name` / `value` | `string` | none | Cookie name and value for `set`. |
 | `path` | `string` | `"/"` | Cookie path for `set`. |
 | `secure` | `boolean` | `true` | Cookie `secure` flag for `set`. |
 
@@ -115,7 +115,7 @@ fireblood-mcp --self-test [URL] [--visible]
 
 | Environment Variable | Purpose |
 | --- | --- |
-| `FIREBLOOD_MCP_BROWSER` | Override browser binary path (otherwise auto-discovers Fireblood, Firefox, or Waterfox). |
+| `FIREBLOOD_MCP_BROWSER` | Override browser binary path (auto-discovers Fireblood, Firefox, or Waterfox when unset). |
 | `FIREBLOOD_MCP_PROFILE` | Override default source profile directory for live cookie cloning. |
 | `FIREBLOOD_ALLOC_SO` | Explicit path to `libbloodalloc.so` (if overriding runtime lookup). |
 
@@ -149,4 +149,4 @@ On Windows:
 }
 ```
 
-Restart the client; it should discover `browser_session`, `browser_run`, `browser_snapshot`, and `browser_cookies`.
+Restart the client to discover `browser_session`, `browser_run`, `browser_snapshot`, and `browser_cookies`.

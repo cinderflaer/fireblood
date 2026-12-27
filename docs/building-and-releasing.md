@@ -1,6 +1,6 @@
 # Building & Releasing
 
-Fireblood uses a **100% Pure-Blood `v0.0.24`** build pipeline (`tools/` — `fireblood-tool`). There are no Python build scripts, no shell build wrappers, and no `.c`/`.h` helper files.
+Fireblood builds through a **Pure-Blood `v0.0.24`** pipeline (`tools/`, `fireblood-tool`) with zero Python build scripts, zero shell wrappers, and zero `.c`/`.h` helper files.
 
 ## Toolchain
 
@@ -14,7 +14,7 @@ blood --version
 
 Required host tools:
 - **Linux `x86_64`:** `blood` (`v0.0.24`), `clang`, `lld`, `llvm` (`llvm-link`, `opt`), `binutils` (`strip`, `nm`), and `patchelf` (for portable release tarballs).
-- **Windows `x64`:** MSVC Build Tools (`x64`), LLVM/Clang 18+, `blood.exe` (`v0.0.24`), `7z`, ImageMagick (`magick`), and Inno Setup 6 (`ISCC.exe`) for building the `.exe` installer.
+- **Windows `x64`:** MSVC Build Tools (`x64`), LLVM/Clang 18+, `blood.exe` (`v0.0.24`), `7z`, ImageMagick (`magick`), and Inno Setup 6 (`ISCC.exe`) for compiling the `.exe` installer.
 
 ## Linux Build
 
@@ -26,12 +26,12 @@ blood build fireblood_tools.main --release --opt 3 -o target/fireblood-tool
 ```
 
 Build targets supported by `fireblood-tool build <mode>`:
-- `all` — builds `libbloodalloc.so`, embeds assets into `daemon/assets_blob.ll`, builds `fireblood` (copied to `fireblood-d`), `fireblood-mcp`, and `fireblood-torture`.
-- `alloc` — runs the IR pipeline (`--emit ir` -> `rewrite-alloc-ir` -> `llvm-link` with `alloc/abi_rt.ll` -> `opt -passes=default<O3> -mcpu=x86-64-v3` -> `clang -shared` -> `strip --strip-unneeded`) and verifies zero forbidden dynamic imports via `nm -D -u`.
-- `daemon` / `fireblood` — runs `gen-assets` and compiles `target/fireblood` + `target/fireblood-d`.
-- `mcp` — compiles `target/fireblood-mcp`.
-- `torture` — compiles `target/fireblood-torture`.
-- `tools` — rebuilds `target/fireblood-tool`.
+- `all`: builds `libbloodalloc.so`, embeds assets into `daemon/assets_blob.ll`, builds `fireblood` (copied to `fireblood-d`), `fireblood-mcp`, and `fireblood-torture`.
+- `alloc`: runs the IR pipeline (`--emit ir` -> `rewrite-alloc-ir` -> `llvm-link` with `alloc/abi_rt.ll` -> `opt -passes=default<O3> -mcpu=x86-64-v3` -> `clang -shared` -> `strip --strip-unneeded`) and verifies zero forbidden dynamic imports via `nm -D -u`.
+- `daemon` / `fireblood`: runs `gen-assets` and compiles `target/fireblood` and `target/fireblood-d`.
+- `mcp`: compiles `target/fireblood-mcp`.
+- `torture`: compiles `target/fireblood-torture`.
+- `tools`: rebuilds `target/fireblood-tool`.
 
 ### Verification Gates
 
@@ -56,7 +56,7 @@ Push-Location mcp;   blood check; blood lint --json; blood test --release; blood
 .\dist\fireblood-tool.exe patch-runtime --out dist\win --cache .\target\win-cache --root .
 ```
 
-`patch-runtime` pins upstream runtime `6.7.5` (`UPSTREAM_SHA256 = ae7806e7a61b668bb0ec7af13714179b794195626794852d0dfbfb5c8421643d`), strips dead updater executables (`updater.exe`, `maintenanceservice_installer.exe`, `default-browser-agent.exe`), injects `FirebloodAltScroll`, `FirebloodCache`, and `FirebloodMemory`, and renames `waterfox.exe` to `fireblood-browser.exe`.
+`patch-runtime` pins upstream runtime `6.7.5` (`UPSTREAM_SHA256 = ae7806e7a61b668bb0ec7af13714179b794195626794852d0dfbfb5c8421643d`), removes dead updater executables (`updater.exe`, `maintenanceservice_installer.exe`, `default-browser-agent.exe`), injects `FirebloodAltScroll`, `FirebloodCache`, and `FirebloodMemory`, and renames `waterfox.exe` to `fireblood-browser.exe`.
 
 ### Inno Setup 6 Installer (`installer/windows/fireblood.iss`)
 
@@ -74,6 +74,18 @@ Produces `dist\release\Fireblood-0.1.7-Setup-x64.exe` with `lzma2/max` solid com
 vsection run -c system.conf --copy ./target -- sh -c 'cd target && LD_PRELOAD=./libbloodalloc.so ./fireblood-torture --quick'
 ```
 
+## Arch Linux (AUR)
+
+Install the prebuilt package [`fireblood-bin`](https://aur.archlinux.org/packages/fireblood-bin) from the Arch User Repository:
+
+```sh
+yay -S fireblood-bin
+# or
+paru -S fireblood-bin
+```
+
+`fireblood-bin` installs `/usr/bin/fireblood`, `/usr/bin/fireblood-d`, `/usr/bin/fireblood-mcp`, the Gecko runtime at `/usr/lib/fireblood/runtime` (linked at `/usr/bin/fireblood-browser`), the desktop entry, and the SVG icon.
+
 ## NixOS Module Integration
 
 Fireblood resolves its runtime binary in order (`daemon/src/launcher.blood`):
@@ -81,16 +93,16 @@ Fireblood resolves its runtime binary in order (`daemon/src/launcher.blood`):
 2. `/run/current-system/sw/lib/fireblood-runtime/bin/fireblood-browser` (NixOS system package path).
 3. `fireblood-browser` on `$PATH`.
 
-For NixOS setups, install the wrapped Gecko runtime at `/run/current-system/sw/lib/fireblood-runtime/bin/fireblood-browser` and place the single `fireblood` binary (plus optional `fireblood-mcp`) on `$PATH`. No wrapper script is required because `fireblood` extracts `libbloodalloc.so` to `$XDG_RUNTIME_DIR/fireblood/<hash>/` and sets `LD_PRELOAD` and `FIREBLOOD_*` env vars automatically.
+For NixOS setups, install the wrapped Gecko runtime at `/run/current-system/sw/lib/fireblood-runtime/bin/fireblood-browser` and place the single `fireblood` binary (plus `fireblood-mcp`) on `$PATH`. You need no wrapper script because `fireblood` extracts `libbloodalloc.so` to `$XDG_RUNTIME_DIR/fireblood/<hash>/` and sets `LD_PRELOAD` and `FIREBLOOD_*` env vars on launch.
 
 ## GitHub Actions Release Pipeline (`.github/workflows/release.yml`)
 
-Triggered on pushes/PRs to `main`, any `v*` tag push, or manual `workflow_dispatch` (inputs: `version`, `publish_release`).
+Runs on pushes or PRs to `main`, any `v*` tag push, or manual `workflow_dispatch` (inputs: `version`, `publish_release`).
 
 1. **`version` (`ubuntu-latest`):** computes `version`, `tag`, and `should_publish` (`true` on `v*` tags or `workflow_dispatch` with `publish_release: true`).
 2. **`build-windows` (`windows-latest`):**
    - Sets up MSVC `x64`, LLVM/Clang, and SHA-256-verified Blood `v0.0.24`.
-   - Runs `check` / `lint --json` / `test --release` / `build --release --opt 3` for `win`, `tools`, and `mcp`.
+   - Runs `check`, `lint --json`, `test --release`, and `build --release --opt 3` for `win`, `tools`, and `mcp`.
    - Runs `fireblood-tool.exe patch-runtime`.
    - Embeds `assets\fireblood.ico` and `VersionInfo` into `fireblood.exe` and `fireblood-browser.exe` using SHA-256-verified `rcedit-x64.exe` v2.0.0.
    - Smoke-tests CLI flags (`version`, `paths`, `import --list`, `fireblood-mcp.exe --version`).
@@ -100,4 +112,4 @@ Triggered on pushes/PRs to `main`, any `v*` tag push, or manual `workflow_dispat
    - Builds `fireblood-tool`, runs `build all`, `blood check`, `blood lint --json`, `blood test --release`, and `fireblood-tool smoke`.
    - Normalizes ELF interpreters with `patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 --remove-rpath` on `fireblood` and `fireblood-mcp`.
    - Packages `fireblood-<ver>-linux-x86_64.tar.gz` and `SHA256SUMS-linux.txt`.
-4. **`publish-release` (`ubuntu-latest`):** merges `SHA256SUMS.txt` and creates/updates the GitHub Release via `gh release create` / `upload --clobber`.
+4. **`publish-release` (`ubuntu-latest`):** merges `SHA256SUMS.txt` and creates or updates the GitHub Release via `gh release create` and `upload --clobber`.

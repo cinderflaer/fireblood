@@ -1,11 +1,11 @@
 # `fb.*` Code-Mode JavaScript SDK Reference & Recipes
 
-Injected automatically into every `browser_run` and `browser_snapshot` call via `WebDriver:ExecuteAsyncScript` (source: `mcp/src/codemode.blood`).
+`fireblood-mcp` injects `fb` into every `browser_run` and `browser_snapshot` call via `WebDriver:ExecuteAsyncScript` (source: `mcp/src/codemode.blood`).
 
 ## Execution Model
 
 - Your `code` runs as the body of an `async () => { ... }` function with `await` allowed.
-- Default timeouts configured on session start: `script: 30000` ms, `pageLoad: 30000` ms (`pageLoadStrategy: "eager"`), `implicit: 0` ms.
+- Session start configures timeouts: `script: 30000` ms, `pageLoad: 30000` ms (`pageLoadStrategy: "eager"`), `implicit: 0` ms.
 - Return value must be JSON-serializable (`undefined` becomes `null`).
 - Response envelope returned to the MCP client:
   - Success: `{ "ok": true, "url": "<location.href>", "title": "<document.title>", "result": <returnValue> }`
@@ -50,7 +50,7 @@ Each entry in `elements` contains:
 
 ### 2. React / Next.js Controlled Form Submission
 
-`fb.type` invokes the native value setter and dispatches bubbling `input` + `change` events so controlled state updates properly.
+`fb.type` invokes the native value setter and dispatches bubbling `input` and `change` events so controlled state updates.
 
 ```json
 {
@@ -94,7 +94,7 @@ Then inspect and extract in one `browser_run`:
 
 ### 4. SPA Infinite-Scroll Pagination
 
-Deduplicate rows by a stable key (`href` or `data-id`) and stop when growth stalls. Keep `script` timeout (30 s) in mind.
+Deduplicate rows by a stable key (`href` or `data-id`) and stop when growth stalls. Keep the 30 s `script` timeout in mind.
 
 ```json
 {
@@ -127,4 +127,4 @@ Use `browser_snapshot` when you need both clickable `@eN` refs and a viewport PN
 }
 ```
 
-Then inspect `/tmp/checkout-debug.png` (confirm the file was created — `browser_snapshot` ignores write errors silently) and use the returned `@eN` refs in the next `browser_run`. Remember that calling `fb.snapshot()` inside `browser_run` resets all `@eN` refs.
+Inspect `/tmp/checkout-debug.png` (confirm the file exists because `browser_snapshot` ignores write errors) and pass the returned `@eN` refs into the next `browser_run`. Calling `fb.snapshot()` inside `browser_run` resets all `@eN` refs.

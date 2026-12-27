@@ -1,16 +1,16 @@
 # Fireblood Agent Skills
 
-Standalone, ready-to-install Agent Skills for **Fireblood**, starting with the **Code-Mode Browser-Use MCP (`fireblood-mcp`)**.
+Standalone Agent Skills for **Fireblood**, starting with the **Code-Mode Browser-Use MCP (`fireblood-mcp`)**.
 
 ## Available Skills
 
-- [`fireblood-mcp/`](./fireblood-mcp/SKILL.md) — Guidance, `fb.*` JavaScript SDK reference, multi-step Code-Mode recipes, and setup configs for the pure-Blood `fireblood-mcp` stdio server (works with both Fireblood and Firefox).
+- [`fireblood-mcp/`](./fireblood-mcp/SKILL.md): Guidance, `fb.*` JavaScript SDK reference, multi-step Code-Mode recipes, and setup configs for the Pure-Blood `fireblood-mcp` stdio server (works with Fireblood and Firefox).
 
 ## Install
 
 Copy or symlink `skills/fireblood-mcp` into your agent client's skills directory.
 
-### Symlink (recommended from a cloned repo)
+### Symlink (from a cloned repo)
 
 ```bash
 # Antigravity / Gemini config

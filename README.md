@@ -1,89 +1,266 @@
-# Fireblood
-
 <p align="center">
-  <img src="assets/fireblood-logo.svg" width="128" alt="Fireblood logo" />
+  <img src="docs/assets/fireblood-header.svg" alt="Fireblood" width="100%">
 </p>
 
-Standalone Linux `x86_64` low-RAM browser runtime, drop-in allocator, and working-set reaper daemon (**Gecko/Fission**) written in **Pure Blood `v0.0.24`** — zero C++ rebuilds, zero `.c`/`.h` helper files.
+<p align="center">
+  <a href="/flake.nix"><img src="https://img.shields.io/badge/Pure%20Blood-v0.0.24-e51e3b?style=flat-square" alt="Pure Blood v0.0.24"></a>
+  <a href="/LICENSE"><img src="https://img.shields.io/badge/License-MIT-3a7ca5?style=flat-square" alt="MIT License"></a>
+  <a href="#build-from-source"><img src="https://img.shields.io/badge/Build-Zero%20Python%20%C2%B7%20Zero%20Shell-2f855a?style=flat-square" alt="Zero Python Zero Shell"></a>
+  <a href="https://aur.archlinux.org/packages/fireblood-bin"><img src="https://img.shields.io/badge/AUR-fireblood--bin-1793d1?style=flat-square" alt="AUR fireblood-bin"></a>
+  <a href="https://github.com/cinderflaer/fireblood/releases"><img src="https://img.shields.io/badge/Platform-Linux%20x86__64%20%7C%20Windows%20x64-4a5568?style=flat-square" alt="Linux x86_64 and Windows x64"></a>
+</p>
 
-## Components
-- `alloc/` (`fireblood_alloc`) — `target/libbloodalloc.so` (`42,816 B` stripped `x86-64-v3` shared library via `--emit ir` + `llvm-link` + `opt -passes='default<O3>' -mcpu=x86-64-v3` + `clang -shared` + `strip --strip-unneeded`):
-  - Exports `malloc`, `calloc`, `realloc`, `free`, `posix_memalign`, `aligned_alloc`, `memalign`, `valloc`, `malloc_usable_size`, `cfree` with **zero** undefined `malloc`/`calloc`/`realloc`/`free`/`pthread`/`__blood_` dynamic imports.
-  - 1-cycle `%fs:0x10` glibc TCB-keyed direct-mapped TCache (`<= 64 KiB`, 32 classes `16..2048 B`, fork-safe cross-thread TCache reset in `fb_atfork_child`, zero `PT_TLS`), tight `<= 12.5%` waste small classes (`16 B .. 16 KiB`), page-granular medium coalescing (`16 KiB .. 2 MiB`), direct `mmap`/`munmap` large (`> 2 MiB`), aggressive `MADV_DONTNEED` reclamation (`FIREBLOOD_DIRTY_BUDGET_KB`, default `256`).
-  - Weak ELF hook `moz_set_max_dirty_page_modifier(mod)` (`FIREBLOOD_MOZ_DIRTY_MODIFIER`, default `-6`, `0` disables) so statically linked `mozjemalloc` inside Gecko slashes dirty pages across every Fission process with zero cross-allocator frees.
-  - Async-signal-safe purge + working-set `smart-pageout` (`FIREBLOOD_SIGUSR2_ADVISE=off|cold|pageout|smart-pageout`) on both `SIGUSR2` (12) and `SIGRTMAX-2` (62, `SigCgt` bit 61), plus zero-swap `MADV_DONTNEED` on pure read-only data files (`FIREBLOOD_ADVISE_RO_FILE=1`, strict allowlist: `.ja`, `.ttf`, `.otf`, `.ttc`, `.pak`, `.dat`, `.woff2`, `locale-archive` — never `.so`/RELRO).
-- `daemon/` (`fireblood_daemon`) — `target/fireblood-d` (`541 KiB`):
-  - Process tree monitor (`--root-pid`), two-phase closed-loop `--target-mb` controller (`arm_soft_dirty_tracking` via `/proc/<pid>/clear_refs=4` -> signal `62` `smart-pageout`, optional `--reap-parent`; defaults `--target-mb 500 --interval 2 --grace-secs 15 --cooldown-secs 6 --arm-wait-secs 2 --busy-ticks 0`).
-  - Fail-closed signal safety: requires `libbloodalloc.so` in `/proc/<pid>/maps` **and** matching `SigCgt` bit (`62` preferred, `12` fallback).
-  - Uses `pidfd_open` + `process_madvise` with graceful `EPERM` reporting without `CAP_SYS_NICE`.
-- `profiles/` — neutral-gray + red-accent Fireblood theme (`chrome/userChrome.css`, `chrome/userContent.css`, `chrome/fireblood-logo.svg`, including Fireblood new-tab wordmark & favicon) and tuned ultra-fast-load + smart-caching prefs (`fireblood-user.js`: 2 GiB NVMe disk cache, 128 MiB hot RAM cache, uncompressed JS bytecode cache, BFCache=4, Gecko Predictor/hover-preconnect, 30 MiB audio / 60 MiB video MSE buffers + 256 MiB media disk cache for instant YouTube Music/Spotify skips, `media.hardware-video-decoding.enabled=true`).
-- `tools/` (`fireblood_tools`) — `target/fireblood-tool` (100% Pure Blood `v0.0.24`, zero Python, zero Shell, zero FFI): full workspace builder (`build` / `build-alloc`), embedded asset LLVM IR generator (`gen-assets`), allocator IR rewriter (`rewrite-alloc-ir`), Windows Gecko runtime + startup-ordered `ZIP_STORED` `omni.ja` patcher with `FirebloodCache` & wrap-around `Alt+scrollwheel` (`patch-runtime`), Stage 3 `LD_PRELOAD` smoke suite (`smoke` / `smoke-spike` / `smoke-stats`), and Pure-Blood loopback HTTP + `/proc` benchmark suite (`bench-browser`, `bench-youtube20`, `bench-server`, `tree-sample`).
-- `mcp/` (`fireblood_mcp`) — `target/fireblood-mcp` (Pure Blood `v0.0.24`, zero Node/Python/Playwright, zero FFI): **Code-Mode Browser-Use MCP server** over JSON-RPC 2.0 stdio talking directly to Gecko Marionette v3 (`browser_session`, `browser_run` with injected async `fb.*` SDK, `browser_snapshot` with `@e1..@eN` refs + PNG screenshots, `browser_cookies`). Safely snapshots live Fireblood/Firefox login cookies (with SQLite WAL checkpoint + optional `storage_domains`) into an isolated ephemeral profile (never locking your open browser) and runs a cleaner low-RAM headless mode by default (`headless: false` for visible).
-- `tests/torture/` (`fireblood_torture`) — 16-thread + concurrent `fork()` allocator torture test with full byte-pattern integrity checks and `/proc/self/smaps_rollup` RSS reclamation check.
-- `win/` (`fireblood_win`) — Pure-Blood `v0.0.24` Windows x64 launcher, Win32 working-set RAM reaper (`CreateToolhelp32Snapshot` + `K32GetProcessMemoryInfo` + `K32EmptyWorkingSet` targeting Windows Memory Compression), and Firefox/Waterfox profile importer (`%APPDATA%\Fireblood\default`).
-- `installer/windows/fireblood.iss` + `tools/` + `.github/workflows/release.yml` — 100% Pure-Blood GitHub Actions builder (zero Python!) that compiles `fireblood.exe`, `fireblood-mcp.exe`, and `fireblood-tool.exe` with Blood `v0.0.24`, patches the Windows Gecko runtime with Fireblood branding, hardcoded wrap-around `Alt + scrollwheel`, and `FirebloodMemory.sys.mjs`, and produces `Fireblood-<version>-Setup-x64.exe` (Inno Setup 6) + portable ZIP + Linux tarball on every `v*` tag or manual `workflow_dispatch`.
-- `system.conf` + `system.lock` — reproducible `vsection 0.0.3` disposable FHS sandbox config (verified `cache.nixos.org-1` Ed25519-signed NARs).
-- `docs/` — extensive technical documentation ([index](docs/README.md), [architecture](docs/architecture.md), [smart caching & anti-pileup](docs/caching.md), [Code-Mode MCP guide](docs/mcp-guide.md), [benchmarks](docs/benchmarks.md), [building & releasing](docs/building-and-releasing.md)).
-- `skills/fireblood-mcp/` — drop-in Agent Skill bundle for `fireblood-mcp` ([SKILL.md](skills/fireblood-mcp/SKILL.md), [`fb.*` SDK cookbook](skills/fireblood-mcp/references/fb-sdk.md), [client setup](skills/fireblood-mcp/references/setup.md), [example MCP config](skills/fireblood-mcp/examples/mcp_config.json)).
+<p align="center">
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#smart-cache--code-mode-mcp">Smart Cache &amp; MCP</a> ·
+  <a href="#documentation--agent-skills">Docs &amp; Skills</a> ·
+  <a href="https://github.com/cinderflaer/fireblood/releases">Releases</a>
+</p>
 
-## Toolchain
-Pinned to Blood `v0.0.24` (leaving `~/.blood/default` on `v0.0.23`):
+<br>
+
+Fireblood is a low-RAM browser runtime, drop-in `LD_PRELOAD` allocator, working-set reaper daemon, bounded preconnect/prebuffer cache engine, and **Code-Mode Browser-Use MCP server** for Gecko/Fission. All six packages (`47` source and test `.blood` files, `54` total `.blood` files) compile with **Pure Blood `v0.0.24`** with zero Gecko C++ rebuilds, zero `.c`/`.h` helpers, zero Python, and zero Shell scripts.
+
+> **Status:** `v0.1.7` ships `50/50` passing Linux workspace tests, `5/5` native Windows tests, and `0` `blood lint` findings across all six packages. Verification runs inside disposable [`vsection v0.0.3`](https://github.com/cinderflaer/Vsection) rootless FHS sandboxes via [`/system.conf`](/system.conf), and [`/.github/workflows/release.yml`](/.github/workflows/release.yml) builds Linux tarballs plus Windows Inno Setup `.exe` installers.
+
+<table width="100%">
+  <tr>
+    <td width="25%" valign="top">
+      <strong>-62.5% Real-Tab PSS</strong><br>
+      Drops 20 playing YouTube tabs from <code>3,113 MiB</code> to <code>1,168 MiB</code> PSS (<code>537 MiB</code> trough) while keeping active playback intact.
+    </td>
+    <td width="25%" valign="top">
+      <strong>42.8 KiB Zero-libc Allocator</strong><br>
+      <code>libbloodalloc.so</code> issues direct Linux syscalls with a <code>%fs:0x10</code> TCache (<code>7.6 ns/op</code>) and async-signal-safe <code>smart-pageout</code>.
+    </td>
+    <td width="25%" valign="top">
+      <strong>Bounded Smart Cache</strong><br>
+      Warms top-12 sites, hover-prefetches links in an 8-slot ring buffer, prebuffers YT Music/Spotify skips, and caps disk cache at <code>1 GiB</code>.
+    </td>
+    <td width="25%" valign="top">
+      <strong>Code-Mode MCP Server</strong><br>
+      <code>fireblood-mcp</code> speaks Marionette v3 over TCP with WAL cookie snapshotting, headless mode, <code>fb.*</code> scripts, and <code>@eN</code> snapshots.
+    </td>
+  </tr>
+</table>
+
+---
+
+## Quick Start
+
+### Install Prebuilt Releases
+
+Download SHA-256-verified releases from [GitHub Releases](https://github.com/cinderflaer/fireblood/releases):
+
+<table>
+  <thead>
+    <tr>
+      <th align="left">Platform</th>
+      <th align="left">Artifact</th>
+      <th align="left">Included</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Arch Linux (AUR)</strong></td>
+      <td><a href="https://aur.archlinux.org/packages/fireblood-bin"><code>fireblood-bin</code></a></td>
+      <td><code>yay -S fireblood-bin</code> or <code>paru -S fireblood-bin</code> (full browser runtime, <code>fireblood</code>, <code>fireblood-d</code>, <code>fireblood-mcp</code>, desktop entry, icon)</td>
+    </tr>
+    <tr>
+      <td><strong>Linux <code>x86_64</code></strong></td>
+      <td><code>fireblood-&lt;ver&gt;-linux-x86_64.tar.gz</code></td>
+      <td>Single-binary <code>fireblood</code> (embedded <code>libbloodalloc.so</code>, theme, and <code>user.js</code>) + <code>fireblood-mcp</code></td>
+    </tr>
+    <tr>
+      <td><strong>Windows <code>x64</code></strong></td>
+      <td><code>Fireblood-&lt;ver&gt;-Setup-x64.exe</code></td>
+      <td>Inno Setup installer with <code>fireblood.exe</code>, <code>fireblood-mcp.exe</code>, patched Gecko runtime, and icons</td>
+    </tr>
+    <tr>
+      <td><strong>Windows Portable</strong></td>
+      <td><code>Fireblood-&lt;ver&gt;-windows-x64-portable.zip</code></td>
+      <td>Self-contained folder build with zero registry edits</td>
+    </tr>
+  </tbody>
+</table>
 
 ```sh
-export BLOOD="$HOME/.blood/toolchains/v0.0.24/blood"
-export PATH="$HOME/.blood/toolchains/v0.0.24:$PATH"
+# Launch Fireblood (extracts embedded libbloodalloc.so, theme, and profile on first run)
+./fireblood
+
+# Show per-process PSS, RSS, and SwapPss telemetry across the browser tree
+./fireblood status
+
+# List and import existing Firefox or Waterfox profiles
+./fireblood import --list
 ```
 
-## Build & Run (100% Pure Blood — Zero Python, Zero Shell Scripts)
+<details>
+<summary><strong>Build from Source &amp; Disposable <code>vsection</code> Verification</strong></summary>
+<br>
+
+Requires Blood `v0.0.24`, `clang`, `lld`, and `llvm` (`nix develop` or [`vsection`](https://github.com/cinderflaer/Vsection)):
+
 ```sh
+git clone https://github.com/cinderflaer/fireblood.git
+cd fireblood
+
+# Build the Pure-Blood build, smoke, and benchmark runner
 blood build fireblood_tools.main --release --opt 3 -o target/fireblood-tool
+
+# Build libbloodalloc.so, embedded assets_blob.ll, fireblood, fireblood-mcp, and fireblood-torture
 ./target/fireblood-tool build all
+
+# Run compiler, lint, unit tests, and Stage 3 LD_PRELOAD smoke checks
+blood check && blood lint --json && blood test --release
 ./target/fireblood-tool smoke
 
-# Launch Fireblood (single binary, embeds libbloodalloc.so + theme + profile)
-./target/fireblood
-
-# Run the Pure-Blood Code-Mode Browser-Use MCP server (stdio JSON-RPC 2.0)
-./target/fireblood-mcp
-
-# Disposable FHS verification via vsection 0.0.3
+# Run torture tests inside a disposable vsection 0.0.3 FHS sandbox
 vsection run -c system.conf --copy ./target -- sh -c 'cd target && LD_PRELOAD=./libbloodalloc.so ./fireblood-torture --quick'
 ```
 
-## Verified Benchmarks (Linux `x86_64`, Gecko 153)
+</details>
 
-### Stage 1–3 — Tests, Throughput, Torture & `smart-pageout`
-- **Workspace Blood `v0.0.24` gates:** `blood check` OK, `blood lint` `0` findings, `blood test --release` **`33/33` passed (`refused=0`)**.
-- **Microbenchmarks (`feat/alloc` `%fs:0x10` TCache):** `fixed_64B` `132.07 Mops/s` (`7.6 ns/op`, glibc `212.82 Mops/s`); `small_mix` `115.28 Mops/s` (`8.7 ns/op`, glibc `198.32 Mops/s`).
-- **Torture (`LD_PRELOAD=./target/libbloodalloc.so ./target/fireblood-torture`):** 16 threads, 64,235 ops (`16 B .. 8 MiB`), 32 concurrent `fork()`s + 4 churn threads -> **`failures=0`**, RSS `4852 -> 107252 -> 4852 KiB` (**`100.0%` dropped**).
-- **Python 100 MiB spike (`scripts/smoke_preload.sh`):** `13.08 -> 113.80 -> 14.33 MiB` (**`99.47 MiB` RSS / `99.85 MiB` PSS reclaimed**).
-- **Python 64 MiB `smart-pageout` (`results/smoke_smart_pageout.json`, `clear_refs=4`, 16 MiB hot / 48 MiB cold, `kill -62`):** `integrity_ok=true`, `Pss: 71956 -> 19312 KiB` (`Rss: 78828 -> 26184 KiB`, `SwapPss: 0 -> 52564 KiB`).
-- **Disposable `vsection 0.0.3` sandbox:** `LD_PRELOAD=./libbloodalloc.so ./fireblood-torture --quick` -> `PASS` (`failures=0`, `65536 KiB` = `100.0%` dropped, `0` leaked sessions).
+<details>
+<summary><strong>Connect <code>fireblood-mcp</code> &amp; Install the Agent Skill</strong></summary>
+<br>
 
-### Stage 4A — Multi-Process Python (4 workers × 32 MiB large + 16 MiB small)
+Add `fireblood-mcp` to Antigravity (`~/.gemini/antigravity/mcp_config.json`), Claude Desktop, Cursor, or Windsurf:
+
+```json
+{
+  "mcpServers": {
+    "fireblood": {
+      "command": "/run/current-system/sw/bin/fireblood-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+Link the bundled Agent Skill from [`/skills/fireblood-mcp/`](/skills/fireblood-mcp/):
+
+```sh
+ln -sfn "$PWD/skills/fireblood-mcp" "$HOME/.gemini/config/skills/fireblood-mcp"
+```
+
+</details>
+
+---
+
+## Benchmarks
+
+<p align="center">
+  <img src="docs/assets/fireblood-benchmarks.svg" alt="Fireblood verified memory benchmarks on Linux x86_64" width="100%">
+</p>
+
+All memory figures come from `/proc/<pid>/smaps_rollup` on Linux `x86_64`. `Total` reports `PSS + SwapPss` side by side with `PSS`. Gecko links `mozjemalloc` statically with `BIND_NOW`, so `libxul.so` stays on `mozjemalloc` (zero cross-allocator frees) while `libbloodalloc.so` tunes Gecko through the weak symbol `moz_set_max_dirty_page_modifier` and intercepts dynamic allocations in helper workloads.
+
+<details>
+<summary><strong>Full Measured Tables (Stages 1–4F)</strong></summary>
+<br>
+
+#### Stage 1–3: Unit, Throughput, Torture, and `smart-pageout`
+
+| Check | Measured Output |
+| :--- | :--- |
+| Blood `v0.0.24` workspace gates | `blood check` OK · `blood lint --json` **`0` findings** · `blood test --release` **`50/50` passed** |
+| Microbenchmarks (`%fs:0x10` TCache) | `fixed_64B` `132.07 Mops/s` (`7.6 ns/op`) · `small_mix` `115.28 Mops/s` (`8.7 ns/op`) |
+| Multithread + fork torture (`fireblood-torture`) | 16 threads, 64,235 ops (`16 B .. 8 MiB`), 32 concurrent `fork()`s -> **`failures=0`**, RSS `4820 -> 107220 -> 4820 KiB` (**`100.0%` dropped**) |
+| `100 MiB` spike (`fireblood-tool smoke`) | `2.72 -> 103.10 -> 3.18 MiB` (**`99.93 MiB` RSS / `99.99 MiB` PSS reclaimed**) |
+| `64 MiB` `smart-pageout` (`clear_refs=4`, `kill -62`) | `integrity_ok=true`, `Pss: 71956 -> 19312 KiB`, `Rss: 78828 -> 26184 KiB`, `SwapPss: 0 -> 52564 KiB` |
+| Disposable `vsection 0.0.3` sandbox | `fireblood-torture --quick` -> `PASS` (`failures=0`, `65536 KiB` = `100.0%` dropped, `0` leaked sessions) |
+
+#### Stage 4A: 4-Worker Multi-Process Workload (`4 × 32 MiB` large + `16 MiB` small)
+
 | Mode | Loaded PSS / RSS (MiB) | After-Free PSS / RSS (MiB) | vs glibc PSS |
-| --- | ---: | ---: | ---: |
+| :--- | ---: | ---: | ---: |
 | `stock_glibc` | `216.31 / 245.09` | `155.55 / 184.34` | baseline |
 | `libbloodalloc` | `228.49 / 257.93` | `104.25 / 133.45` | **`-33.0%` (`-51.30 MiB`)** |
 | `libbloodalloc + fireblood-d` | `228.71 / 257.99` | `104.22 / 133.51` | **`-33.0%` (`-51.33 MiB`)** |
 
-### Stage 4A — Isolated Gecko Browser (10 deterministic tabs; tabs 5–9 close at T+50s, 14 procs, `FIREBLOOD_MOZ_DIRTY_MODIFIER=-4`)
+#### Stage 4A: Isolated Gecko Browser (`10` tabs; tabs `5–9` close at `T+50s`, `14` procs)
+
 | Mode | T+15s PSS / RSS (MiB) | T+45s PSS / RSS (MiB) | T+65s PSS / RSS (MiB) | vs Stock @T+65s |
-| --- | ---: | ---: | ---: | ---: |
+| :--- | ---: | ---: | ---: | ---: |
 | `stock` | `720.91 / 1799.95` | `908.92 / 1993.48` | `771.29 / 1859.11` | baseline |
 | `preload` (`-4`) | `700.10 / 1783.98` | `729.02 / 1817.63` | `595.34 / 1687.27` | **`-22.8%` (`-175.95 MiB`)** |
 | `preload + fireblood-d` (`-4`) | `702.12 / 1781.02` | `713.76 / 1797.45` | `556.00 / 1682.83` | **`-27.9%` (`-215.29 MiB`)** |
 
-### Stage 4F — Real GUI Browser (`20/20` `YT.Player` Playing Muted YouTube Embeds, VA-API, Zero Crashes)
-Source: `results/youtube20-20261226-223240/summary.{tsv,json}` (`preload` and `fireblood` both use `FIREBLOOD_MOZ_DIRTY_MODIFIER=-6`; `fireblood` uses `FIREBLOOD_SIGUSR2_ADVISE=smart-pageout`, `--target-mb 500`, `--grace-secs 15`, `--busy-ticks 0`, `--cooldown-secs 6`, `--arm-wait-secs 2`, `--reap-parent`, `profiles/fireblood-user.js`, and Fireblood red theme).
+#### Stage 4F: Real GUI Browser (`20/20` `YT.Player` Muted YouTube Embeds, VA-API)
 
-| Config | Procs | Ready / Playing (T+20s -> T+45s -> T+75s) | Playing Med / p95 (T+75s) | T+20s PSS / Total (MiB) | T+45s PSS / Total (MiB) | T+75s PSS / Total (MiB) | vs Stock @T+75s PSS (RSS) |
-| --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| Config | Procs | Ready / Playing (T+20s -> T+45s -> T+75s) | Playing Med / p95 | T+20s PSS / Total (MiB) | T+45s PSS / Total (MiB) | T+75s PSS / Total (MiB) | vs Stock @T+75s PSS (RSS) |
+| :--- | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
 | `stock` | 15 | `18/1 -> 20/19 -> 20/20` | `33.4s / 45.9s` | `2413.32 / 2413.32` | `2459.66 / 2459.66` | `3113.02 / 3113.02` | baseline (`4427.94` RSS) |
 | `preload` (`-6`) | 15 | `20/3 -> 20/20 -> 20/20` | `26.8s / 39.4s` | `2264.55 / 2264.55` | `3186.30 / 3186.30` | `3468.56 / 3468.56` | `+11.4%` (`4784.94` RSS) |
 | **`fireblood`** (full) | 12 | **`20/4 -> 20/20 -> 20/20`** | **`30.8s / 43.0s`** | **`1424.96 / 1775.84`** | **`1197.42 / 2087.18`** | **`1167.90 / 2156.61`** | **`-62.5%` (`-1945.12 MiB` PSS / `-2183.50 MiB` RSS)** |
 
-*`Total` reports `PSS + SwapPss` honestly (`SwapPss=988.70 MiB`, `Anon=1058.70 MiB` at T+75s for `fireblood`, so `Total` is **`-30.7%` / `-956.41 MiB`** below stock `3113.02 MiB`). The post-peak daemon trough (tick 27/35, `raw_min_pss_mib=506.3`) reached **`537.0 MiB` PSS** (`434.7 MiB` Anon, `1620.1 MiB` RSS, `1593.1 MiB` SwapPss, `2130.1 MiB` Total) with zero crashes and `0` player errors. At T+75s, `parent` was `93.21 MiB` PSS (`242.89 MiB` SwapPss), the 20-tab `tab-isolated` process was `841.70 MiB` PSS (`651.84 MiB` SwapPss, down from `2458.51 MiB` stock), and the other 10 processes totaled `232.99 MiB` PSS.*
+At `T+75s`, `PSS + SwapPss` sits at `2,156.61 MiB` (`-30.7%` / `-956.41 MiB` below stock `3,113.02 MiB`). Post-peak daemon reaping reached `537.0 MiB` PSS with `0` crashes and `0` player errors.
 
-## ELF Interposition Transparency
-Gecko links `mozjemalloc` statically with `BIND_NOW`, so `libxul.so` keeps its internal heap on `mozjemalloc` (zero cross-allocator frees). `libbloodalloc.so` intercepts dynamic libc allocations in helper binaries/Python/workloads **and** tunes Gecko's static `mozjemalloc` safely via weak symbol `moz_set_max_dirty_page_modifier`.
+</details>
+
+---
+
+## Architecture
+
+<p align="center">
+  <img src="docs/assets/fireblood-architecture.svg" alt="Fireblood six-package Pure Blood architecture" width="100%">
+</p>
+
+| Package | Output | Responsibilities |
+| :--- | :--- | :--- |
+| [`alloc/`](/alloc) (`fireblood_alloc`) | `target/libbloodalloc.so` (`42.8 KiB`) | `x86-64-v3` `LD_PRELOAD` allocator with zero libc/pthread/`__blood_` imports, `%fs:0x10` TCache (`<= 64 KiB`), weak `moz_set_max_dirty_page_modifier` hook, and signal `62` `smart-pageout`. |
+| [`daemon/`](/daemon) (`fireblood_daemon`) | `target/fireblood` (`778 KiB`) | Single-binary launcher, profile importer, and `--target-mb` reaper (`clear_refs=4` -> `SIGRTMAX-2`). Skips real-time `rdd`/`utility`/`socket` processes and playing tabs (`busy_ticks=10`). |
+| [`win/`](/win) (`fireblood_win`) | `fireblood.exe` | Win64 launcher, `K32EmptyWorkingSet` working-set trimmer, and Windows Firefox/Waterfox profile importer. |
+| [`tools/`](/tools) (`fireblood_tools`) | `target/fireblood-tool` | Pure-Blood build orchestrator (`build`, `build-alloc`, `gen-assets`, `rewrite-alloc-ir`), startup-ordered `ZIP_STORED` `omni.ja` patcher (`patch-runtime`), smoke suite (`smoke`), and loopback HTTP + `/proc` benchmarks (`bench-browser`, `bench-youtube20`). |
+| [`mcp/`](/mcp) (`fireblood_mcp`) | `target/fireblood-mcp` (`802 KiB`) | Zero-FFI JSON-RPC 2.0 stdio MCP server speaking Marionette v3 TCP (`browser_session`, `browser_run`, `browser_snapshot`, `browser_cookies`) with WAL cookie snapshotting and dead-PID session sweeping. |
+| [`tests/torture/`](/tests/torture) (`fireblood_torture`) | `target/fireblood-torture` | 16-thread + 32-fork allocator torture binary with byte-pattern verification and `/proc/self/smaps_rollup` RSS drop assertions. |
+| [`profiles/`](/profiles) | Embedded in `fireblood` | Neutral-gray + red-accent theme (`userChrome.css`, `userContent.css`, `fireblood-logo.svg`) and bounded smart-caching + media prefs (`fireblood-user.js`). |
+
+---
+
+## Smart Cache & Code-Mode MCP
+
+<p align="center">
+  <img src="docs/assets/fireblood-cache-mcp.svg" alt="Fireblood bounded smart cache and Code-Mode MCP pipeline" width="100%">
+</p>
+
+Fireblood pairs native zero-extension `FirebloodCache` modules with strict memory/disk limits (details in [`/docs/caching.md`](/docs/caching.md)) and ships a standalone Pure-Blood MCP server (`fireblood-mcp`, details in [`/docs/mcp-guide.md`](/docs/mcp-guide.md)) that automates authenticated sessions without Node, Python, or Playwright.
+
+---
+
+## Documentation & Agent Skills
+
+<table width="100%">
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Technical Docs (<code>/docs</code>)</strong>
+      <ul>
+        <li><a href="/docs/README.md"><code>docs/README.md</code></a>: Documentation index</li>
+        <li><a href="/docs/architecture.md"><code>docs/architecture.md</code></a>: Allocator, reaper, Win64, and <code>omni.ja</code> internals</li>
+        <li><a href="/docs/caching.md"><code>docs/caching.md</code></a>: Preconnect, instant-skip buffering, and hard ceilings</li>
+        <li><a href="/docs/mcp-guide.md"><code>docs/mcp-guide.md</code></a>: Marionette v3 MCP, cookies, and headless config</li>
+        <li><a href="/docs/benchmarks.md"><code>docs/benchmarks.md</code></a>: Reproducible commands and <code>smaps_rollup</code> methodology</li>
+        <li><a href="/docs/building-and-releasing.md"><code>docs/building-and-releasing.md</code></a>: Linux, Windows, NixOS, and <code>vsection</code> builds</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <strong>Agent Skill Bundle (<code>/skills/fireblood-mcp</code>)</strong>
+      <ul>
+        <li><a href="/skills/README.md"><code>skills/README.md</code></a>: Skill install instructions</li>
+        <li><a href="/skills/fireblood-mcp/SKILL.md"><code>SKILL.md</code></a>: Core Code-Mode browser automation workflow</li>
+        <li><a href="/skills/fireblood-mcp/references/fb-sdk.md"><code>references/fb-sdk.md</code></a>: Full <code>fb.*</code> JavaScript SDK cookbook</li>
+        <li><a href="/skills/fireblood-mcp/references/setup.md"><code>references/setup.md</code></a>: Client setup and troubleshooting</li>
+        <li><a href="/skills/fireblood-mcp/examples/mcp_config.json"><code>examples/mcp_config.json</code></a>: Drop-in MCP config</li>
+      </ul>
+    </td>
+  </tr>
+</table>
+
+---
+
+<p align="center">
+  <a href="/LICENSE">MIT License</a> · Copyright (c) 2026 Cinder
+</p>

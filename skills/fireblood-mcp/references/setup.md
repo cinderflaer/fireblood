@@ -1,16 +1,16 @@
 # `fireblood-mcp` Installation & Client Configuration
 
-`fireblood-mcp` is a standalone, zero-FFI binary that speaks JSON-RPC 2.0 over stdio (supports both single-line NDJSON and `Content-Length` framing). It works with either **Fireblood** (`fireblood-browser`) or **Firefox**.
+`fireblood-mcp` is a standalone, zero-FFI binary speaking JSON-RPC 2.0 over stdio (both single-line NDJSON and `Content-Length` framing). It works with **Fireblood** (`fireblood-browser`) and **Firefox**.
 
 ## 1. Install or Build `fireblood-mcp`
 
 ### Linux (Release Tarball)
 
-Download the Linux release tarball from the repository's GitHub Releases page, extract `fireblood-mcp`, and place it on your `PATH` (for example `/usr/local/bin/fireblood-mcp` or `~/.local/bin/fireblood-mcp`) with executable permissions (`chmod +x`).
+Download the Linux release tarball from GitHub Releases, extract `fireblood-mcp`, and place it on `PATH` (for example `/usr/local/bin/fireblood-mcp` or `~/.local/bin/fireblood-mcp`) with executable permissions (`chmod +x`).
 
 ### Linux / NixOS
 
-Ensure `fireblood-browser` (system path `/run/current-system/sw/lib/fireblood-runtime/bin/fireblood-browser`) or `firefox` is installed. If using the Nix flake devShell/package, put `fireblood-mcp` on `PATH` or reference its store path directly in your MCP config.
+Install `fireblood-browser` (system path `/run/current-system/sw/lib/fireblood-runtime/bin/fireblood-browser`) or `firefox`. If you use the Nix flake devShell or package, put `fireblood-mcp` on `PATH` or reference its store path in your MCP config.
 
 ### Windows
 
@@ -40,7 +40,7 @@ fireblood-mcp --self-test https://example.com
 fireblood-mcp --self-test https://example.com --visible
 ```
 
-`--self-test` starts an ephemeral session, prints the session status JSON to stderr, executes `fb.snapshot({ max_elements: 15, max_text_chars: 400 })` to stdout, prints `cookies_json_len=<N>` to stderr, and cleanly closes the browser and temp profile.
+`--self-test` starts an ephemeral session, prints the session status JSON to stderr, executes `fb.snapshot({ max_elements: 15, max_text_chars: 400 })` to stdout, prints `cookies_json_len=<N>` to stderr, and closes the browser and temp profile.
 
 ## 3. Environment Variables
 
@@ -48,7 +48,7 @@ fireblood-mcp --self-test https://example.com --visible
 |---|---|---|
 | `FIREBLOOD_MCP_BROWSER` | Explicit path to `fireblood-browser` or `firefox` binary | 1. `/run/current-system/sw/lib/fireblood-runtime/bin/fireblood-browser`<br>2. `/usr/local/lib/fireblood-runtime/bin/fireblood-browser`<br>3. `/usr/bin/firefox`<br>4. `C:\Program Files\Fireblood\runtime\fireblood-browser.exe`<br>5. `C:\Program Files\Mozilla Firefox\firefox.exe`<br>6. `%LOCALAPPDATA%\Programs\Fireblood\runtime\fireblood-browser.exe`<br>7. `PATH`: `fireblood-browser`, `firefox`, `waterfox` |
 | `FIREBLOOD_MCP_PROFILE` | Explicit source profile dir for cookie/auth cloning (overridden by `browser_session`'s `profile_dir` arg) | 1. `$HOME/.fireblood/default`<br>2. `$HOME/.mozilla/firefox` (via `profiles.ini`)<br>3. `%APPDATA%\Fireblood\Profiles\default`<br>4. `%APPDATA%\Mozilla\Firefox` (via `profiles.ini`) |
-| `FIREBLOOD_ALLOC_SO` | Explicit path to `libbloodalloc.so` (fallback lookup: `$XDG_RUNTIME_DIR/fireblood/*/libbloodalloc.so`) | Optional; currently resolved by `profile.blood` helper (child browser process inherits the parent environment as-is) |
+| `FIREBLOOD_ALLOC_SO` | Explicit path to `libbloodalloc.so` (fallback lookup: `$XDG_RUNTIME_DIR/fireblood/*/libbloodalloc.so`) | Optional; resolved by `profile.blood` helper (child browser process inherits parent environment) |
 
 ## 4. MCP Client Configuration
 
@@ -129,7 +129,7 @@ fireblood-mcp --self-test https://example.com --visible
 ## 5. Troubleshooting
 
 - **`no Fireblood/Firefox binary found (set FIREBLOOD_MCP_BROWSER)`:** Set `FIREBLOOD_MCP_BROWSER` in the MCP server's `env` block to the full path of `fireblood-browser` or `firefox`.
-- **`timed out waiting for Gecko Marionette on 127.0.0.1:<port>`:** Wait timeout is 15 s. Verify the browser binary starts cleanly with `--headless --no-remote --marionette`.
-- **Missing login session on an SPA:** Pass `storage_domains: ["your-domain.com"]` on `browser_session(action: "start", ...)` so `localStorage`/`IndexedDB` under `storage/default` are cloned alongside cookies.
+- **`timed out waiting for Gecko Marionette on 127.0.0.1:<port>`:** Wait timeout is 15 s. Verify the browser binary starts with `--headless --no-remote --marionette`.
+- **Missing login session on an SPA:** Pass `storage_domains: ["your-domain.com"]` on `browser_session(action: "start", ...)` so `localStorage` and `IndexedDB` under `storage/default` copy alongside cookies.
 - **SQLite WAL cookies look stale:** Ensure `sqlite3` is on `PATH` so `fireblood-mcp` can run `PRAGMA wal_checkpoint(TRUNCATE);` on the copied `cookies.sqlite`.
-- **Temp profile location:** Ephemeral profiles live under `$XDG_RUNTIME_DIR/fireblood-mcp/sess-<pid>-<seq>` (or `$TEMP`, or `/tmp`). Stale directories from dead PIDs are swept automatically on the next session start.
+- **Temp profile location:** Ephemeral profiles live under `$XDG_RUNTIME_DIR/fireblood-mcp/sess-<pid>-<seq>` (or `$TEMP`, or `/tmp`). `fireblood-mcp` sweeps stale directories from dead PIDs on the next session start.
