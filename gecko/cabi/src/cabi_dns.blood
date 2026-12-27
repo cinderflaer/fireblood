@@ -1,0 +1,342 @@
+namespace fireblood_gecko_cabi
+
+// 16-shard fixed-cap (4,096 entries) C-ABI DNS cache with TTL+grace period,
+// O(1) wake/network-change epoch invalidation, negative caching, and stall detector.
+// Header metadata lives in @fb_rt_bss at offset 0x8200 (33,280); entries live in an
+// lazily-mmapped 1.5 MiB anonymous region (4096 * 384 B).
+
+priv const BSS_DNS_OFF: u64 = 33280u64
+priv const DNS_OFF_INIT: u64 = 0u64           // u64: 0=uninit, 1=ready
+priv const DNS_OFF_TABLE: u64 = 8u64          // u64: mmap base of 4096 entries
+priv const DNS_OFF_EPOCH: u64 = 16u64         // u64: atomic wake/network epoch
+priv const DNS_OFF_STALL_CONSEC: u64 = 24u64  // u64: atomic consecutive stalls
+priv const DNS_OFF_STALL_ALERTS: u64 = 32u64  // u64: atomic total wedge alerts
+priv const DNS_OFF_SHARD_LOCKS: u64 = 64u64   // 16 * 8 = 128 B
+priv const DNS_OFF_STATS: u64 = 192u64        // 7 * 8 = 56 B (live, fresh, grace, neg, miss, exp, evict)
+
+priv const DNS_ENTRY_SIZE: u64 = 384u64
+priv const DNS_TABLE_BYTES: u64 = 1572864u64  // 4096 * 384 B = 1.5 MiB
+
+// Entry layout (384 bytes):
+//   0..8   host_hash
+//   8..16  expires_at_ms
+//  16..24  grace_until_ms
+//  24..32  epoch
+//  32..40  lru_seq
+//  40..48  addr_lo
+//  48..56  addr_hi
+//  56..58  host_len (u16) -> stored as u32 at 56..60
+//  60..61  is_ipv6 (u8)
+//  61..62  is_negative (u8)
+//  62..63  addr_len (u8)
+//  64..317 host bytes (up to 253 bytes)
+priv const DE_HASH: u64 = 0u64
+priv const DE_EXP: u64 = 8u64
+priv const DE_GRACE: u64 = 16u64
+priv const DE_EPOCH: u64 = 24u64
+priv const DE_LRU: u64 = 32u64
+priv const DE_ADDR_LO: u64 = 40u64
+priv const DE_ADDR_HI: u64 = 48u64
+priv const DE_HLEN: u64 = 56u64
+priv const DE_FLAGS: u64 = 60u64 // byte0=is_ipv6, byte1=is_neg, byte2=addr_len
+priv const DE_HOST: u64 = 64u64
+
+priv fn dns_base() -> u64 needs { RtSys } {
+    RtSys.state_ptr() + BSS_DNS_OFF
+}
+
+priv fn ensure_dns_table() -> u64 needs { RtSys, fireblood_gecko_surface_cache.MmapSys } {
+    let b = dns_base()
+    if RtSys.load_u64(b + DNS_OFF_INIT) == 1u64 {
+        return RtSys.read_u64(b + DNS_OFF_TABLE)
+    }
+    let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+    lock_acquire(glock)
+    if RtSys.load_u64(b + DNS_OFF_INIT) == 0u64 {
+        let addr_i = fireblood_gecko_surface_cache.MmapSys.sys_mmap(
+            0u64,
+            DNS_TABLE_BYTES,
+            fireblood_gecko_surface_cache.PROT_READ_WRITE,
+            fireblood_gecko_surface_cache.MAP_PRIVATE_ANON,
+            -1i32,
+            0i64,
+        )
+        if addr_i != fireblood_gecko_surface_cache.MAP_FAILED_ADDR && addr_i != 0i64 {
+            RtSys.zero_mem(b, 256u64)
+            RtSys.write_u64(b + DNS_OFF_TABLE, addr_i.to_u64())
+            RtSys.store_u64(b + DNS_OFF_EPOCH, 1u64)
+            RtSys.store_u64(b + DNS_OFF_INIT, 1u64)
+        }
+    }
+    lock_release(glock)
+    if RtSys.load_u64(b + DNS_OFF_INIT) == 1u64 {
+        RtSys.read_u64(b + DNS_OFF_TABLE)
+    } else {
+        0u64
+    }
+}
+
+priv fn dns_host_eq(entry_addr: u64, host: [u8]) -> bool needs { std.Unsafe } {
+    let n = host.len()
+    for i in 0..n {
+        let a = fireblood_gecko_cache2_slab.read_u8(entry_addr + DE_HOST + i)
+        let c = host[i]
+        let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let lc = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        if la != lc {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dns_write_flags(entry_addr: u64, is_ipv6: u8, is_neg: u8, addr_len: u8) needs { RtSys } {
+    let v = is_ipv6.to_u32() | (is_neg.to_u32() << 8u32) | (addr_len.to_u32() << 16u32)
+    RtSys.write_u32(entry_addr + DE_FLAGS, v)
+}
+
+@export("fb_dns_put")
+pub fn cabi_dns_put(
+    host: [u8],
+    is_ipv6: u8,
+    addr: [u8],
+    is_negative: u8,
+    now_ms: u64,
+    ttl_ms: u64,
+    grace_ms: u64,
+) -> i32 {
+    if host.len() == 0u64 || host.len() > fireblood_gecko_dns_cache.MAX_HOST_LEN {
+        return fireblood_gecko_dns_cache.FB_ERR_INVALID
+    }
+    if is_negative == 0u8 && addr.len() > fireblood_gecko_dns_cache.MAX_ADDR_LEN {
+        return fireblood_gecko_dns_cache.FB_ERR_INVALID
+    }
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            provide { std.Unsafe } {
+                let table = ensure_dns_table()
+                if table == 0u64 {
+                    return fireblood_gecko_dns_cache.FB_ERR_INVALID
+                }
+                let b = dns_base()
+                let h = fireblood_gecko_dns_cache.hash_host_ci(host)
+                let shard = h & fireblood_gecko_dns_cache.SHARD_MASK
+                let slock = b + DNS_OFF_SHARD_LOCKS + shard * 8u64
+                lock_acquire(slock)
+
+                let epoch = RtSys.load_u64(b + DNS_OFF_EPOCH)
+                let (lo, hi) = fireblood_gecko_dns_cache.pack_addr_bytes(addr)
+                let alen = if is_negative != 0u8 { 0u8 } else { addr.len().to_u8() }
+                let s_base = table + shard * fireblood_gecko_dns_cache.MAX_ENTRIES_PER_SHARD * DNS_ENTRY_SIZE
+                let exp = now_ms + ttl_ms
+                let grace = exp + grace_ms
+
+                let dst = 0u64
+                let victim = s_base
+                let best_lru = std.u64.MAX
+                let is_new = false
+
+                for i in 0..fireblood_gecko_dns_cache.MAX_ENTRIES_PER_SHARD {
+                    let e = s_base + i * DNS_ENTRY_SIZE
+                    let elen = RtSys.read_u32(e + DE_HLEN).to_u64()
+                    if elen == 0u64 {
+                        if dst == 0u64 {
+                            dst = e
+                            is_new = true
+                        }
+                    } else if elen == host.len() && RtSys.read_u64(e + DE_HASH) == h && dns_host_eq(e, host) {
+                        dst = e
+                        is_new = false
+                        break
+                    } else {
+                        let e_epoch = RtSys.read_u64(e + DE_EPOCH)
+                        let e_lru = RtSys.read_u64(e + DE_LRU)
+                        if e_epoch != epoch {
+                            victim = e
+                            best_lru = 0u64
+                        } else if e_lru < best_lru {
+                            best_lru = e_lru
+                            victim = e
+                        }
+                    }
+                }
+                if dst == 0u64 {
+                    dst = victim
+                    let _ = RtSys.xadd_u64(b + DNS_OFF_STATS + 48u64, 1u64) // evictions
+                }
+                let lru = RtSys.xadd_u64(b + DNS_OFF_STATS + 8u64, 0u64) + now_ms + 1u64
+                RtSys.write_u64(dst + DE_HASH, h)
+                RtSys.write_u64(dst + DE_EXP, exp)
+                RtSys.write_u64(dst + DE_GRACE, grace)
+                RtSys.write_u64(dst + DE_EPOCH, epoch)
+                RtSys.write_u64(dst + DE_LRU, lru)
+                RtSys.write_u64(dst + DE_ADDR_LO, lo)
+                RtSys.write_u64(dst + DE_ADDR_HI, hi)
+                RtSys.write_u32(dst + DE_HLEN, host.len().to_u32())
+                dns_write_flags(dst, is_ipv6, is_negative, alen)
+                for j in 0..host.len() {
+                    fireblood_gecko_cache2_slab.write_u8(dst + DE_HOST + j, host[j])
+                }
+                if is_new {
+                    let _ = RtSys.xadd_u64(b + DNS_OFF_STATS, 1u64)
+                }
+                lock_release(slock)
+                fireblood_gecko_dns_cache.FB_OK
+            }
+        }
+    }
+}
+
+@export("fb_dns_lookup")
+pub fn cabi_dns_lookup(
+    host: [u8],
+    now_ms: u64,
+    out: Option<std.ffi.MutPtr<fireblood_gecko_dns_cache.FbDnsResult>>,
+) -> i32 {
+    if host.len() == 0u64 || host.len() > fireblood_gecko_dns_cache.MAX_HOST_LEN {
+        return fireblood_gecko_dns_cache.FB_DNS_MISS
+    }
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            provide { std.Unsafe } {
+                let table = ensure_dns_table()
+                if table == 0u64 {
+                    return fireblood_gecko_dns_cache.FB_DNS_MISS
+                }
+                let b = dns_base()
+                let h = fireblood_gecko_dns_cache.hash_host_ci(host)
+                let shard = h & fireblood_gecko_dns_cache.SHARD_MASK
+                let slock = b + DNS_OFF_SHARD_LOCKS + shard * 8u64
+                lock_acquire(slock)
+
+                let epoch = RtSys.load_u64(b + DNS_OFF_EPOCH)
+                let s_base = table + shard * fireblood_gecko_dns_cache.MAX_ENTRIES_PER_SHARD * DNS_ENTRY_SIZE
+                let res = fireblood_gecko_dns_cache.FbDnsResult.miss(epoch)
+
+                for i in 0..fireblood_gecko_dns_cache.MAX_ENTRIES_PER_SHARD {
+                    let e = s_base + i * DNS_ENTRY_SIZE
+                    let elen = RtSys.read_u32(e + DE_HLEN).to_u64()
+                    if elen == host.len() && RtSys.read_u64(e + DE_HASH) == h && dns_host_eq(e, host) {
+                        let e_epoch = RtSys.read_u64(e + DE_EPOCH)
+                        let exp = RtSys.read_u64(e + DE_EXP)
+                        let grace = RtSys.read_u64(e + DE_GRACE)
+                        let flags = RtSys.read_u32(e + DE_FLAGS)
+                        let is_v6 = (flags & 0xffu32).to_u8()
+                        let is_neg = ((flags >> 8u32) & 0xffu32).to_u8()
+                        let alen = ((flags >> 16u32) & 0xffu32).to_u8()
+                        let st = fireblood_gecko_dns_cache.classify_ttl(e_epoch, epoch, now_ms, exp, grace, is_neg != 0u8)
+                        if st == fireblood_gecko_dns_cache.FB_DNS_FRESH {
+                            let _ = RtSys.xadd_u64(b + DNS_OFF_STATS + 8u64, 1u64)
+                        } else if st == fireblood_gecko_dns_cache.FB_DNS_STALE_GRACE {
+                            let _ = RtSys.xadd_u64(b + DNS_OFF_STATS + 16u64, 1u64)
+                        } else if st == fireblood_gecko_dns_cache.FB_DNS_NEGATIVE {
+                            let _ = RtSys.xadd_u64(b + DNS_OFF_STATS + 24u64, 1u64)
+                        } else if st == fireblood_gecko_dns_cache.FB_DNS_EXPIRED {
+                            let _ = RtSys.xadd_u64(b + DNS_OFF_STATS + 40u64, 1u64)
+                        }
+                        if st != fireblood_gecko_dns_cache.FB_DNS_MISS {
+                            let rem = if now_ms < exp { exp - now_ms } else { 0u64 }
+                            res = fireblood_gecko_dns_cache.FbDnsResult {
+                                status: st,
+                                is_ipv6: is_v6,
+                                is_negative: is_neg,
+                                addr_len: alen,
+                                reserved: 0u8,
+                                addr_lo: RtSys.read_u64(e + DE_ADDR_LO),
+                                addr_hi: RtSys.read_u64(e + DE_ADDR_HI),
+                                ttl_remaining_ms: rem,
+                                epoch: e_epoch,
+                            }
+                        }
+                        break
+                    }
+                }
+                if res.status == fireblood_gecko_dns_cache.FB_DNS_MISS {
+                    let _ = RtSys.xadd_u64(b + DNS_OFF_STATS + 32u64, 1u64)
+                }
+                lock_release(slock)
+                if out is .Some(op) {
+                    std.ffi.MutPtr.write(op, res)
+                }
+                res.status
+            }
+        }
+    }
+}
+
+@export("fb_dns_bump_epoch")
+pub fn cabi_dns_bump_epoch() -> u64 {
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            let _ = ensure_dns_table()
+            let b = dns_base()
+            let prev = RtSys.xadd_u64(b + DNS_OFF_EPOCH, 1u64)
+            prev + 1u64
+        }
+    }
+}
+
+@export("fb_dns_record_probe")
+pub fn cabi_dns_record_probe(latency_ms: u64, threshold_ms: u64) -> i32 {
+    provide { RtSys } {
+        let b = dns_base()
+        let eff_thresh = if threshold_ms == 0u64 { 2500u64 } else { threshold_ms }
+        if latency_ms >= eff_thresh {
+            let count = RtSys.xadd_u64(b + DNS_OFF_STALL_CONSEC, 1u64) + 1u64
+            if count >= fireblood_gecko_dns_cache.DEFAULT_STALL_LIMIT {
+                let _ = RtSys.xadd_u64(b + DNS_OFF_STALL_ALERTS, 1u64)
+                return 1i32
+            }
+            0i32
+        } else {
+            RtSys.store_u64(b + DNS_OFF_STALL_CONSEC, 0u64)
+            0i32
+        }
+    }
+}
+
+@export("fb_dns_stats")
+pub fn cabi_dns_stats(out: Option<std.ffi.MutPtr<fireblood_gecko_dns_cache.FbDnsStats>>) -> i32 {
+    let .Some(op) = out else {
+        return fireblood_gecko_dns_cache.FB_ERR_INVALID
+    }
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            let _ = ensure_dns_table()
+            let b = dns_base()
+            let p_raw = std.ffi.MutPtr.raw(op)
+            RtSys.write_u64(p_raw + 0u64, RtSys.load_u64(b + DNS_OFF_STATS))
+            RtSys.write_u64(p_raw + 8u64, RtSys.load_u64(b + DNS_OFF_STATS + 8u64))
+            RtSys.write_u64(p_raw + 16u64, RtSys.load_u64(b + DNS_OFF_STATS + 16u64))
+            RtSys.write_u64(p_raw + 24u64, RtSys.load_u64(b + DNS_OFF_STATS + 24u64))
+            RtSys.write_u64(p_raw + 32u64, RtSys.load_u64(b + DNS_OFF_STATS + 32u64))
+            RtSys.write_u64(p_raw + 40u64, RtSys.load_u64(b + DNS_OFF_STATS + 40u64))
+            RtSys.write_u64(p_raw + 48u64, RtSys.load_u64(b + DNS_OFF_STATS + 48u64))
+            RtSys.write_u64(p_raw + 56u64, RtSys.load_u64(b + DNS_OFF_EPOCH))
+            RtSys.write_u64(p_raw + 64u64, RtSys.load_u64(b + DNS_OFF_STALL_CONSEC))
+            RtSys.write_u64(p_raw + 72u64, RtSys.load_u64(b + DNS_OFF_STALL_ALERTS))
+            fireblood_gecko_dns_cache.FB_OK
+        }
+    }
+}
+
+@export("fb_dns_clear")
+pub fn cabi_dns_clear() {
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            let table = ensure_dns_table()
+            if table == 0u64 {
+                return
+            }
+            let b = dns_base()
+            for s in 0..fireblood_gecko_dns_cache.NUM_SHARDS {
+                let slock = b + DNS_OFF_SHARD_LOCKS + s * 8u64
+                lock_acquire(slock)
+                let s_base = table + s * fireblood_gecko_dns_cache.MAX_ENTRIES_PER_SHARD * DNS_ENTRY_SIZE
+                RtSys.zero_mem(s_base, fireblood_gecko_dns_cache.MAX_ENTRIES_PER_SHARD * DNS_ENTRY_SIZE)
+                lock_release(slock)
+            }
+            RtSys.store_u64(b + DNS_OFF_STATS, 0u64)
+        }
+    }
+}

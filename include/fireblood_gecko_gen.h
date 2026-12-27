@@ -40,6 +40,45 @@ _Static_assert(sizeof(fireblood_gecko_cache2_slab_FbCacheStats) == 64, "firebloo
 _Static_assert(_Alignof(fireblood_gecko_cache2_slab_FbCacheStats) == 8, "fireblood_gecko_cache2_slab_FbCacheStats alignment mismatch");
 #endif
 
+typedef struct fireblood_gecko_dns_cache_FbDnsResult {
+    int32_t status;
+    uint8_t is_ipv6;
+    uint8_t is_negative;
+    uint8_t addr_len;
+    uint8_t reserved;
+    uint64_t addr_lo;
+    uint64_t addr_hi;
+    uint64_t ttl_remaining_ms;
+    uint64_t epoch;
+} fireblood_gecko_dns_cache_FbDnsResult;
+#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
+static_assert(sizeof(fireblood_gecko_dns_cache_FbDnsResult) == 40, "fireblood_gecko_dns_cache_FbDnsResult size mismatch");
+static_assert(alignof(fireblood_gecko_dns_cache_FbDnsResult) == 8, "fireblood_gecko_dns_cache_FbDnsResult alignment mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(fireblood_gecko_dns_cache_FbDnsResult) == 40, "fireblood_gecko_dns_cache_FbDnsResult size mismatch");
+_Static_assert(_Alignof(fireblood_gecko_dns_cache_FbDnsResult) == 8, "fireblood_gecko_dns_cache_FbDnsResult alignment mismatch");
+#endif
+
+typedef struct fireblood_gecko_dns_cache_FbDnsStats {
+    uint64_t live_entries;
+    uint64_t hits_fresh;
+    uint64_t hits_grace;
+    uint64_t hits_negative;
+    uint64_t misses;
+    uint64_t expired;
+    uint64_t evictions;
+    uint64_t epoch;
+    uint64_t consecutive_stalls;
+    uint64_t stall_alerts;
+} fireblood_gecko_dns_cache_FbDnsStats;
+#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
+static_assert(sizeof(fireblood_gecko_dns_cache_FbDnsStats) == 80, "fireblood_gecko_dns_cache_FbDnsStats size mismatch");
+static_assert(alignof(fireblood_gecko_dns_cache_FbDnsStats) == 8, "fireblood_gecko_dns_cache_FbDnsStats alignment mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(fireblood_gecko_dns_cache_FbDnsStats) == 80, "fireblood_gecko_dns_cache_FbDnsStats size mismatch");
+_Static_assert(_Alignof(fireblood_gecko_dns_cache_FbDnsStats) == 8, "fireblood_gecko_dns_cache_FbDnsStats alignment mismatch");
+#endif
+
 typedef struct fireblood_gecko_http_url_FbSpan {
     uint32_t off;
     uint32_t len;
@@ -143,6 +182,12 @@ extern uint64_t fb_cache_open(const char *path, uint64_t capacity_bytes, uint64_
 extern uint64_t fb_cache_prune(uint64_t handle, uint64_t target_used_bytes);
 extern int32_t fb_cache_put(uint64_t handle, const uint8_t *key_ptr, size_t key_len, const uint8_t *meta_ptr, size_t meta_len, const uint8_t *body_ptr, size_t body_len);
 extern int32_t fb_cache_stats(uint64_t handle, fireblood_gecko_cache2_slab_FbCacheStats *out);
+extern uint64_t fb_dns_bump_epoch(void);
+extern void fb_dns_clear(void);
+extern int32_t fb_dns_lookup(const uint8_t *host_ptr, size_t host_len, uint64_t now_ms, fireblood_gecko_dns_cache_FbDnsResult *out);
+extern int32_t fb_dns_put(const uint8_t *host_ptr, size_t host_len, uint8_t is_ipv6, const uint8_t *addr_ptr, size_t addr_len, uint8_t is_negative, uint64_t now_ms, uint64_t ttl_ms, uint64_t grace_ms);
+extern int32_t fb_dns_record_probe(uint64_t latency_ms, uint64_t threshold_ms);
+extern int32_t fb_dns_stats(fireblood_gecko_dns_cache_FbDnsStats *out);
 extern int32_t fb_parse_http_response_head(const uint8_t *input_ptr, size_t input_len, fireblood_gecko_http_url_FbHttpResponseHead *out_head, fireblood_gecko_http_url_FbHttpHeader *out_headers_ptr, size_t out_headers_len);
 extern int32_t fb_parse_mime(const uint8_t *input_ptr, size_t input_len, fireblood_gecko_http_url_FbParsedMime *out);
 extern int32_t fb_parse_url(const uint8_t *input_ptr, size_t input_len, fireblood_gecko_http_url_FbParsedUrl *out);

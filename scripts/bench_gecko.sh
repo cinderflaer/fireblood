@@ -111,6 +111,28 @@ int main(void) {
     assert(fb_cache_close(ch) == FB_OK);
     remove("/tmp/fb_smoke.slab");
 
+    /* 6. DNS cache put -> fresh -> grace -> expired -> O(1) wake epoch -> stall detector */
+    const char *host = "Example.COM";
+    const uint8_t ip4[4] = {93, 184, 216, 34};
+    assert(fb_dns_put((const uint8_t *)host, strlen(host), 0, ip4, 4, 0, 1000, 5000, 3000) == FB_OK);
+    FbDnsResult dr;
+    memset(&dr, 0, sizeof(dr));
+    assert(fb_dns_lookup((const uint8_t *)"example.com", 11, 2000, &dr) == FB_DNS_FRESH);
+    assert(dr.addr_len == 4 && dr.ttl_remaining_ms == 4000);
+    assert(fb_dns_lookup((const uint8_t *)"example.com", 11, 7000, &dr) == FB_DNS_STALE_GRACE);
+    assert(fb_dns_lookup((const uint8_t *)"example.com", 11, 10000, &dr) == FB_DNS_EXPIRED);
+    uint64_t ep = fb_dns_bump_epoch();
+    assert(ep >= 2);
+    assert(fb_dns_lookup((const uint8_t *)"example.com", 11, 2000, &dr) == FB_DNS_MISS);
+    assert(fb_dns_record_probe(3000, 2500) == 0);
+    assert(fb_dns_record_probe(3000, 2500) == 0);
+    assert(fb_dns_record_probe(3000, 2500) == 1);
+    assert(fb_dns_record_probe(50, 2500) == 0);
+    FbDnsStats ds;
+    memset(&ds, 0, sizeof(ds));
+    assert(fb_dns_stats(&ds) == FB_OK && ds.stall_alerts >= 1);
+    fb_dns_clear();
+
     printf("smoke ok\n");
     return 0;
 }

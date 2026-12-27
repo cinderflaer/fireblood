@@ -1,0 +1,332 @@
+namespace fireblood_gecko_dns_cache
+
+// Pure-Blood 16-shard fixed-cap DNS cache with TTL + grace period,
+// O(1) wake/network-change epoch invalidation, negative caching, and
+// consecutive-probe resolver stall detection.
+
+pub const NUM_SHARDS: u64 = 16u64
+pub const SHARD_MASK: u64 = 15u64
+pub const MAX_ENTRIES_PER_SHARD: u64 = 256u64
+pub const MAX_TOTAL_ENTRIES: u64 = 4096u64
+pub const MAX_HOST_LEN: u64 = 253u64
+pub const MAX_ADDR_LEN: u64 = 16u64
+pub const DEFAULT_STALL_LIMIT: u64 = 3u64
+
+pub const FB_OK: i32 = 0i32
+pub const FB_ERR_INVALID: i32 = -1i32
+
+// Lookup status codes
+pub const FB_DNS_MISS: i32 = 0i32
+pub const FB_DNS_FRESH: i32 = 1i32
+pub const FB_DNS_STALE_GRACE: i32 = 2i32
+pub const FB_DNS_EXPIRED: i32 = 3i32
+pub const FB_DNS_NEGATIVE: i32 = 4i32
+
+@repr(C) @derive(Eq)
+pub struct FbDnsStats {
+    pub live_entries: u64
+    pub hits_fresh: u64
+    pub hits_grace: u64
+    pub hits_negative: u64
+    pub misses: u64
+    pub expired: u64
+    pub evictions: u64
+    pub epoch: u64
+    pub consecutive_stalls: u64
+    pub stall_alerts: u64
+}
+
+pub fn FbDnsStats.empty() -> FbDnsStats {
+    FbDnsStats {
+        live_entries: 0u64,
+        hits_fresh: 0u64,
+        hits_grace: 0u64,
+        hits_negative: 0u64,
+        misses: 0u64,
+        expired: 0u64,
+        evictions: 0u64,
+        epoch: 1u64,
+        consecutive_stalls: 0u64,
+        stall_alerts: 0u64,
+    }
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct FbDnsResult {
+    pub status: i32
+    pub is_ipv6: u8
+    pub is_negative: u8
+    pub addr_len: u8
+    pub reserved: u8
+    pub addr_lo: u64
+    pub addr_hi: u64
+    pub ttl_remaining_ms: u64
+    pub epoch: u64
+}
+
+pub fn FbDnsResult.miss(epoch: u64) -> FbDnsResult {
+    FbDnsResult {
+        status: FB_DNS_MISS,
+        is_ipv6: 0u8,
+        is_negative: 0u8,
+        addr_len: 0u8,
+        reserved: 0u8,
+        addr_lo: 0u64,
+        addr_hi: 0u64,
+        ttl_remaining_ms: 0u64,
+        epoch: epoch,
+    }
+}
+
+// Packs up to 16 address bytes (IPv4 uses low 4 bytes, IPv6 uses all 16) into (lo, hi).
+@overflow(wrap)
+pub fn pack_addr_bytes(addr: [u8]) -> (u64, u64) {
+    let lo = 0u64
+    let hi = 0u64
+    let n = if addr.len() > MAX_ADDR_LEN { MAX_ADDR_LEN } else { addr.len() }
+    for i in 0..n {
+        let b = addr[i].to_u64()
+        if i < 8u64 {
+            lo |= b << (i * 8u64)
+        } else {
+            hi |= b << ((i - 8u64) * 8u64)
+        }
+    }
+    (lo, hi)
+}
+
+@overflow(wrap)
+pub fn hash_host_ci(host: [u8]) -> u64 {
+    // ASCII case-insensitive FNV-1a 64-bit hash.
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0..host.len() {
+        let c = host[i]
+        let lc = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        h = (h ^ lc.to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+pub fn host_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let ca = a[i]
+        let cb = b[i]
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+pub fn classify_ttl(
+    entry_epoch: u64,
+    current_epoch: u64,
+    now_ms: u64,
+    expires_at_ms: u64,
+    grace_until_ms: u64,
+    is_negative: bool,
+) -> i32 {
+    if entry_epoch != current_epoch {
+        return FB_DNS_MISS
+    }
+    if now_ms < expires_at_ms {
+        return if is_negative { FB_DNS_NEGATIVE } else { FB_DNS_FRESH }
+    }
+    if !is_negative && now_ms < grace_until_ms {
+        return FB_DNS_STALE_GRACE
+    }
+    FB_DNS_EXPIRED
+}
+
+pub struct DnsEntry {
+    pub host: Vec<u8>
+    pub host_hash: u64
+    pub is_ipv6: u8
+    pub is_negative: u8
+    pub addr_len: u8
+    pub addr_lo: u64
+    pub addr_hi: u64
+    pub expires_at_ms: u64
+    pub grace_until_ms: u64
+    pub epoch: u64
+    pub lru_seq: u64
+}
+
+pub struct DnsShard {
+    pub entries: Vec<DnsEntry>
+    pub next_lru: u64
+    pub hits_fresh: u64
+    pub hits_grace: u64
+    pub hits_negative: u64
+    pub misses: u64
+    pub expired: u64
+    pub evictions: u64
+}
+
+pub fn DnsShard.new() -> DnsShard {
+    DnsShard {
+        entries: [],
+        next_lru: 1u64,
+        hits_fresh: 0u64,
+        hits_grace: 0u64,
+        hits_negative: 0u64,
+        misses: 0u64,
+        expired: 0u64,
+        evictions: 0u64,
+    }
+}
+
+pub fn DnsShard.put(
+    mut s: DnsShard,
+    host: [u8],
+    h_hash: u64,
+    is_ipv6: u8,
+    addr: [u8],
+    is_negative: u8,
+    now_ms: u64,
+    ttl_ms: u64,
+    grace_ms: u64,
+    epoch: u64,
+) {
+    let (lo, hi) = pack_addr_bytes(addr)
+    let alen = if is_negative != 0u8 { 0u8 } else { addr.len().to_u8() }
+    let lru = s.next_lru
+    s.next_lru += 1u64
+    let expires = now_ms + ttl_ms
+    let grace = expires + grace_ms
+
+    for i in 0..s.entries.len() {
+        if s.entries[i].host_hash == h_hash && host_eq_ci(s.entries[i].host.view_of(), host) {
+            s.entries[i].is_ipv6 = is_ipv6
+            s.entries[i].is_negative = is_negative
+            s.entries[i].addr_len = alen
+            s.entries[i].addr_lo = lo
+            s.entries[i].addr_hi = hi
+            s.entries[i].expires_at_ms = expires
+            s.entries[i].grace_until_ms = grace
+            s.entries[i].epoch = epoch
+            s.entries[i].lru_seq = lru
+            return
+        }
+    }
+
+    if s.entries.len() >= MAX_ENTRIES_PER_SHARD {
+        // Evict oldest LRU (prefer stale epoch entries first).
+        let victim = 0u64
+        let best_lru = std.u64.MAX
+        for i in 0..s.entries.len() {
+            if s.entries[i].epoch != epoch {
+                victim = i
+                break
+            }
+            if s.entries[i].lru_seq < best_lru {
+                best_lru = s.entries[i].lru_seq
+                victim = i
+            }
+        }
+        s.entries[victim] = DnsEntry {
+            host: host.to_vec(),
+            host_hash: h_hash,
+            is_ipv6: is_ipv6,
+            is_negative: is_negative,
+            addr_len: alen,
+            addr_lo: lo,
+            addr_hi: hi,
+            expires_at_ms: expires,
+            grace_until_ms: grace,
+            epoch: epoch,
+            lru_seq: lru,
+        }
+        s.evictions += 1u64
+        return
+    }
+
+    s.entries.push(DnsEntry {
+        host: host.to_vec(),
+        host_hash: h_hash,
+        is_ipv6: is_ipv6,
+        is_negative: is_negative,
+        addr_len: alen,
+        addr_lo: lo,
+        addr_hi: hi,
+        expires_at_ms: expires,
+        grace_until_ms: grace,
+        epoch: epoch,
+        lru_seq: lru,
+    })
+}
+
+pub fn DnsShard.lookup(
+    mut s: DnsShard,
+    host: [u8],
+    h_hash: u64,
+    now_ms: u64,
+    epoch: u64,
+) -> FbDnsResult {
+    for i in 0..s.entries.len() {
+        if s.entries[i].host_hash == h_hash && host_eq_ci(s.entries[i].host.view_of(), host) {
+            let st = classify_ttl(
+                s.entries[i].epoch,
+                epoch,
+                now_ms,
+                s.entries[i].expires_at_ms,
+                s.entries[i].grace_until_ms,
+                s.entries[i].is_negative != 0u8,
+            )
+            if st == FB_DNS_MISS {
+                s.misses += 1u64
+                return FbDnsResult.miss(epoch)
+            }
+            if st == FB_DNS_EXPIRED {
+                s.expired += 1u64
+                return FbDnsResult {
+                    status: FB_DNS_EXPIRED,
+                    is_ipv6: s.entries[i].is_ipv6,
+                    is_negative: s.entries[i].is_negative,
+                    addr_len: s.entries[i].addr_len,
+                    reserved: 0u8,
+                    addr_lo: s.entries[i].addr_lo,
+                    addr_hi: s.entries[i].addr_hi,
+                    ttl_remaining_ms: 0u64,
+                    epoch: s.entries[i].epoch,
+                }
+            }
+            if st == FB_DNS_FRESH {
+                s.hits_fresh += 1u64
+            } else if st == FB_DNS_STALE_GRACE {
+                s.hits_grace += 1u64
+            } else {
+                s.hits_negative += 1u64
+            }
+            s.entries[i].lru_seq = s.next_lru
+            s.next_lru += 1u64
+            let rem = if now_ms < s.entries[i].expires_at_ms {
+                s.entries[i].expires_at_ms - now_ms
+            } else {
+                0u64
+            }
+            return FbDnsResult {
+                status: st,
+                is_ipv6: s.entries[i].is_ipv6,
+                is_negative: s.entries[i].is_negative,
+                addr_len: s.entries[i].addr_len,
+                reserved: 0u8,
+                addr_lo: s.entries[i].addr_lo,
+                addr_hi: s.entries[i].addr_hi,
+                ttl_remaining_ms: rem,
+                epoch: s.entries[i].epoch,
+            }
+        }
+    }
+    s.misses += 1u64
+    FbDnsResult.miss(epoch)
+}
+
+pub fn DnsShard.clear(mut s: DnsShard) {
+    s.entries.clear()
+}
