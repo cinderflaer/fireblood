@@ -115,6 +115,48 @@ _Static_assert(sizeof(fireblood_gecko_url_filter_FbFilterStats) == 64, "firebloo
 _Static_assert(_Alignof(fireblood_gecko_url_filter_FbFilterStats) == 8, "fireblood_gecko_url_filter_FbFilterStats alignment mismatch");
 #endif
 
+typedef struct fireblood_gecko_hpack_FbSpan {
+    uint32_t off;
+    uint32_t len;
+} fireblood_gecko_hpack_FbSpan;
+#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
+static_assert(sizeof(fireblood_gecko_hpack_FbSpan) == 8, "fireblood_gecko_hpack_FbSpan size mismatch");
+static_assert(alignof(fireblood_gecko_hpack_FbSpan) == 4, "fireblood_gecko_hpack_FbSpan alignment mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(fireblood_gecko_hpack_FbSpan) == 8, "fireblood_gecko_hpack_FbSpan size mismatch");
+_Static_assert(_Alignof(fireblood_gecko_hpack_FbSpan) == 4, "fireblood_gecko_hpack_FbSpan alignment mismatch");
+#endif
+
+typedef struct fireblood_gecko_hpack_FbHpackHeader {
+    fireblood_gecko_hpack_FbSpan name;
+    fireblood_gecko_hpack_FbSpan value;
+} fireblood_gecko_hpack_FbHpackHeader;
+#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
+static_assert(sizeof(fireblood_gecko_hpack_FbHpackHeader) == 16, "fireblood_gecko_hpack_FbHpackHeader size mismatch");
+static_assert(alignof(fireblood_gecko_hpack_FbHpackHeader) == 4, "fireblood_gecko_hpack_FbHpackHeader alignment mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(fireblood_gecko_hpack_FbHpackHeader) == 16, "fireblood_gecko_hpack_FbHpackHeader size mismatch");
+_Static_assert(_Alignof(fireblood_gecko_hpack_FbHpackHeader) == 4, "fireblood_gecko_hpack_FbHpackHeader alignment mismatch");
+#endif
+
+typedef struct fireblood_gecko_hpack_FbHpackStats {
+    uint64_t dyn_entries;
+    uint64_t dyn_bytes;
+    uint64_t max_table_bytes;
+    uint64_t blocks_decoded;
+    uint64_t headers_decoded;
+    uint64_t headers_encoded;
+    uint64_t evictions;
+    uint64_t decode_errors;
+} fireblood_gecko_hpack_FbHpackStats;
+#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
+static_assert(sizeof(fireblood_gecko_hpack_FbHpackStats) == 64, "fireblood_gecko_hpack_FbHpackStats size mismatch");
+static_assert(alignof(fireblood_gecko_hpack_FbHpackStats) == 8, "fireblood_gecko_hpack_FbHpackStats alignment mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(fireblood_gecko_hpack_FbHpackStats) == 64, "fireblood_gecko_hpack_FbHpackStats size mismatch");
+_Static_assert(_Alignof(fireblood_gecko_hpack_FbHpackStats) == 8, "fireblood_gecko_hpack_FbHpackStats alignment mismatch");
+#endif
+
 typedef struct fireblood_gecko_http_url_FbSpan {
     uint32_t off;
     uint32_t len;
@@ -238,6 +280,12 @@ extern int32_t fb_filter_close(uint64_t handle);
 extern int32_t fb_filter_match(uint64_t handle, const uint8_t *host_raw_ptr, size_t host_raw_len, const uint8_t *url_ptr, size_t url_len, uint32_t resource_type, uint32_t req_flags);
 extern uint64_t fb_filter_open(uint64_t max_rules);
 extern int32_t fb_filter_stats(uint64_t handle, fireblood_gecko_url_filter_FbFilterStats *out);
+extern int32_t fb_hpack_close(uint64_t handle);
+extern int32_t fb_hpack_decode_block(uint64_t handle, const uint8_t *block_ptr, size_t block_len, uint8_t *out_text_ptr, size_t out_text_len, uint64_t *out_text_len_3, fireblood_gecko_hpack_FbHpackHeader *out_headers_ptr, size_t out_headers_len, uint64_t *out_header_count);
+extern int32_t fb_hpack_encode_header(uint64_t handle, const uint8_t *name_ptr, size_t name_len, const uint8_t *val_ptr, size_t val_len, uint32_t flags, uint8_t *out_buf_ptr, size_t out_buf_len, uint64_t *out_len);
+extern uint64_t fb_hpack_open(uint32_t max_table_bytes);
+extern int32_t fb_hpack_set_max_size(uint64_t handle, uint32_t max_table_bytes);
+extern int32_t fb_hpack_stats(uint64_t handle, fireblood_gecko_hpack_FbHpackStats *out);
 extern int32_t fb_parse_http_response_head(const uint8_t *input_ptr, size_t input_len, fireblood_gecko_http_url_FbHttpResponseHead *out_head, fireblood_gecko_http_url_FbHttpHeader *out_headers_ptr, size_t out_headers_len);
 extern int32_t fb_parse_mime(const uint8_t *input_ptr, size_t input_len, fireblood_gecko_http_url_FbParsedMime *out);
 extern int32_t fb_parse_url(const uint8_t *input_ptr, size_t input_len, fireblood_gecko_http_url_FbParsedUrl *out);

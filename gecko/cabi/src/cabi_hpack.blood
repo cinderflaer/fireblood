@@ -1,0 +1,554 @@
+namespace fireblood_gecko_cabi
+
+// Lock-safe C-ABI RFC 7541 HPACK decoder & encoder.
+// Codec headers live in @fb_rt_bss at offset 0x10000 (65,536): 64 slots * 256 B (ends 81,920 <= 131,072).
+// Dynamic table entries live in a demand-paged anonymous mmap region per handle (256 * 512 B = 128 KiB).
+// All ops take glock-guarded active_ops refcounts; fb_hpack_close returns FB_ERR_BUSY if active.
+
+priv const BSS_HPACK_OFF: u64 = 65536u64
+priv const MAX_HPACK_CODECS: u64 = 64u64
+priv const HPACK_SLOT_SIZE: u64 = 256u64
+
+priv const HS_ACTIVE: u64 = 0u64           // u64: 0=free, 1=open
+priv const HS_ACTIVE_OPS: u64 = 8u64       // u64: guarded by glock
+priv const HS_LOCK: u64 = 16u64            // u64: codec mutex
+priv const HS_DYN_ADDR: u64 = 24u64        // u64: mmap base (256 * 512 B)
+priv const HS_DYN_BYTES_USED: u64 = 32u64  // u64: RFC 7541 §4.1 accounted bytes
+priv const HS_DYN_COUNT: u64 = 40u64       // u64: live entries (<= 256)
+priv const HS_MAX_TABLE: u64 = 48u64       // u64: current dynamic max size
+priv const HS_ALLOWED_MAX: u64 = 56u64     // u64: configured hard ceiling
+priv const HS_BLOCKS_DEC: u64 = 64u64      // u64: atomic
+priv const HS_HDRS_DEC: u64 = 72u64        // u64: atomic
+priv const HS_HDRS_ENC: u64 = 80u64        // u64: atomic
+priv const HS_EVICTIONS: u64 = 88u64       // u64: atomic
+priv const HS_DEC_ERRS: u64 = 96u64        // u64: atomic
+
+// Dynamic entry slot (512 bytes):
+//   0..4   name_len (u32)
+//   4..8   val_len (u32)
+//   8..512 name bytes followed by val bytes (max 504 combined)
+priv const HD_CAP: u64 = 256u64
+priv const HD_SIZE: u64 = 512u64
+priv const HD_BYTES: u64 = 131072u64 // 256 * 512 B
+priv const HD_MAX_DATA: u64 = 504u64
+
+priv fn hpack_slot_addr(handle: u64) -> u64 needs { RtSys } {
+    RtSys.state_ptr() + BSS_HPACK_OFF + handle * HPACK_SLOT_SIZE
+}
+
+priv fn hpack_acquire(handle: u64) -> u64 needs { RtSys } {
+    if handle == 0u64 || handle >= MAX_HPACK_CODECS {
+        return 0u64
+    }
+    let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+    lock_acquire(glock)
+    let addr = hpack_slot_addr(handle)
+    if RtSys.load_u64(addr + HS_ACTIVE) == 1u64 {
+        RtSys.write_u64(addr + HS_ACTIVE_OPS, RtSys.read_u64(addr + HS_ACTIVE_OPS) + 1u64)
+        lock_release(glock)
+        addr
+    } else {
+        lock_release(glock)
+        0u64
+    }
+}
+
+priv fn hpack_release(slot: u64) needs { RtSys } {
+    let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+    lock_acquire(glock)
+    let ops = RtSys.read_u64(slot + HS_ACTIVE_OPS)
+    if ops > 0u64 {
+        RtSys.write_u64(slot + HS_ACTIVE_OPS, ops - 1u64)
+    }
+    lock_release(glock)
+}
+
+priv fn hd_evict_oldest(slot: u64) needs { RtSys, std.Unsafe } {
+    let count = RtSys.read_u64(slot + HS_DYN_COUNT)
+    if count == 0u64 {
+        return
+    }
+    let base = RtSys.read_u64(slot + HS_DYN_ADDR)
+    let n0 = RtSys.read_u32(base).to_u64()
+    let v0 = RtSys.read_u32(base + 4u64).to_u64()
+    let sz0 = n0 + v0 + fireblood_gecko_hpack.ENTRY_OVERHEAD
+    for i in 0..count - 1u64 {
+        let dst = base + i * HD_SIZE
+        let src = base + (i + 1u64) * HD_SIZE
+        for b in 0..HD_SIZE {
+            fireblood_gecko_cache2_slab.write_u8(dst + b, fireblood_gecko_cache2_slab.read_u8(src + b))
+        }
+    }
+    RtSys.write_u64(slot + HS_DYN_COUNT, count - 1u64)
+    let used = RtSys.read_u64(slot + HS_DYN_BYTES_USED)
+    RtSys.write_u64(slot + HS_DYN_BYTES_USED, if used >= sz0 { used - sz0 } else { 0u64 })
+    let _ = RtSys.xadd_u64(slot + HS_EVICTIONS, 1u64)
+}
+
+priv fn hd_insert(slot: u64, name: [u8], val: [u8]) needs { RtSys, std.Unsafe } {
+    let nlen = name.len()
+    let vlen = val.len()
+    let entry_sz = nlen + vlen + fireblood_gecko_hpack.ENTRY_OVERHEAD
+    let max_tbl = RtSys.read_u64(slot + HS_MAX_TABLE)
+    if entry_sz > max_tbl || (nlen + vlen) > HD_MAX_DATA {
+        loop (k: u64 = 0u64) {
+            if RtSys.read_u64(slot + HS_DYN_COUNT) == 0u64 || k >= HD_CAP {
+                break
+            }
+            hd_evict_oldest(slot)
+            continue(k + 1u64)
+        }
+        return
+    }
+    loop (k: u64 = 0u64) {
+        let used = RtSys.read_u64(slot + HS_DYN_BYTES_USED)
+        let cnt = RtSys.read_u64(slot + HS_DYN_COUNT)
+        if (used + entry_sz <= max_tbl && cnt < HD_CAP) || cnt == 0u64 || k >= HD_CAP {
+            break
+        }
+        hd_evict_oldest(slot)
+        continue(k + 1u64)
+    }
+    let cnt = RtSys.read_u64(slot + HS_DYN_COUNT)
+    if cnt >= HD_CAP {
+        return
+    }
+    let e = RtSys.read_u64(slot + HS_DYN_ADDR) + cnt * HD_SIZE
+    RtSys.write_u32(e, nlen.to_u32())
+    RtSys.write_u32(e + 4u64, vlen.to_u32())
+    for i in 0..nlen {
+        fireblood_gecko_cache2_slab.write_u8(e + 8u64 + i, name[i])
+    }
+    for i in 0..vlen {
+        fireblood_gecko_cache2_slab.write_u8(e + 8u64 + nlen + i, val[i])
+    }
+    RtSys.write_u64(slot + HS_DYN_COUNT, cnt + 1u64)
+    RtSys.write_u64(slot + HS_DYN_BYTES_USED, RtSys.read_u64(slot + HS_DYN_BYTES_USED) + entry_sz)
+}
+
+priv fn hd_copy_pair(slot: u64, idx: u64, mut out_text: [u8], tpos: u64) -> (i32, u64, u64) needs { RtSys, std.Unsafe } {
+    if idx == 0u64 {
+        return (fireblood_gecko_hpack.FB_ERR_CORRUPT, 0u64, 0u64)
+    }
+    if idx <= fireblood_gecko_hpack.STATIC_TABLE_LEN {
+        let (sn, sv) = fireblood_gecko_hpack.static_get(idx)
+        let nlen = sn.len()
+        let vlen = sv.len()
+        if tpos + nlen + vlen > out_text.len() {
+            return (fireblood_gecko_hpack.FB_ERR_OVERFLOW, 0u64, 0u64)
+        }
+        for i in 0..nlen {
+            out_text[tpos + i] = sn.byte(i)
+        }
+        for i in 0..vlen {
+            out_text[tpos + nlen + i] = sv.byte(i)
+        }
+        return (fireblood_gecko_hpack.FB_OK, nlen, vlen)
+    }
+    let dyn_idx = idx - fireblood_gecko_hpack.STATIC_TABLE_LEN - 1u64
+    let cnt = RtSys.read_u64(slot + HS_DYN_COUNT)
+    if dyn_idx >= cnt {
+        return (fireblood_gecko_hpack.FB_ERR_CORRUPT, 0u64, 0u64)
+    }
+    let e = RtSys.read_u64(slot + HS_DYN_ADDR) + (cnt - 1u64 - dyn_idx) * HD_SIZE
+    let nlen = RtSys.read_u32(e).to_u64()
+    let vlen = RtSys.read_u32(e + 4u64).to_u64()
+    if tpos + nlen + vlen > out_text.len() {
+        return (fireblood_gecko_hpack.FB_ERR_OVERFLOW, 0u64, 0u64)
+    }
+    for i in 0..nlen {
+        out_text[tpos + i] = fireblood_gecko_cache2_slab.read_u8(e + 8u64 + i)
+    }
+    for i in 0..vlen {
+        out_text[tpos + nlen + i] = fireblood_gecko_cache2_slab.read_u8(e + 8u64 + nlen + i)
+    }
+    (fireblood_gecko_hpack.FB_OK, nlen, vlen)
+}
+
+priv fn hd_copy_name(slot: u64, idx: u64, mut out_text: [u8], tpos: u64) -> (i32, u64) needs { RtSys, std.Unsafe } {
+    if idx == 0u64 {
+        return (fireblood_gecko_hpack.FB_ERR_CORRUPT, 0u64)
+    }
+    if idx <= fireblood_gecko_hpack.STATIC_TABLE_LEN {
+        let sn = fireblood_gecko_hpack.static_name(idx)
+        let nlen = sn.len()
+        if tpos + nlen > out_text.len() {
+            return (fireblood_gecko_hpack.FB_ERR_OVERFLOW, 0u64)
+        }
+        for i in 0..nlen {
+            out_text[tpos + i] = sn.byte(i)
+        }
+        return (fireblood_gecko_hpack.FB_OK, nlen)
+    }
+    let dyn_idx = idx - fireblood_gecko_hpack.STATIC_TABLE_LEN - 1u64
+    let cnt = RtSys.read_u64(slot + HS_DYN_COUNT)
+    if dyn_idx >= cnt {
+        return (fireblood_gecko_hpack.FB_ERR_CORRUPT, 0u64)
+    }
+    let e = RtSys.read_u64(slot + HS_DYN_ADDR) + (cnt - 1u64 - dyn_idx) * HD_SIZE
+    let nlen = RtSys.read_u32(e).to_u64()
+    if tpos + nlen > out_text.len() {
+        return (fireblood_gecko_hpack.FB_ERR_OVERFLOW, 0u64)
+    }
+    for i in 0..nlen {
+        out_text[tpos + i] = fireblood_gecko_cache2_slab.read_u8(e + 8u64 + i)
+    }
+    (fireblood_gecko_hpack.FB_OK, nlen)
+}
+
+@export("fb_hpack_open")
+pub fn cabi_hpack_open(max_table_bytes: u32) -> u64 {
+    let eff = if max_table_bytes == 0u32 {
+        fireblood_gecko_hpack.DEFAULT_MAX_TABLE_BYTES.to_u64()
+    } else if max_table_bytes > fireblood_gecko_hpack.MAX_ALLOWED_TABLE_BYTES {
+        fireblood_gecko_hpack.MAX_ALLOWED_TABLE_BYTES.to_u64()
+    } else {
+        max_table_bytes.to_u64()
+    }
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            let dyn_i = fireblood_gecko_surface_cache.MmapSys.sys_mmap(
+                0u64,
+                HD_BYTES,
+                fireblood_gecko_surface_cache.PROT_READ_WRITE,
+                fireblood_gecko_surface_cache.MAP_PRIVATE_ANON,
+                -1i32,
+                0i64,
+            )
+            if dyn_i == fireblood_gecko_surface_cache.MAP_FAILED_ADDR || dyn_i == 0i64 {
+                return 0u64
+            }
+            let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+            lock_acquire(glock)
+            let chosen = 0u64
+            for i in 1..MAX_HPACK_CODECS {
+                let slot = hpack_slot_addr(i)
+                if RtSys.load_u64(slot + HS_ACTIVE) == 0u64 {
+                    RtSys.zero_mem(slot, HPACK_SLOT_SIZE)
+                    RtSys.write_u64(slot + HS_ACTIVE, 1u64)
+                    RtSys.write_u64(slot + HS_DYN_ADDR, dyn_i.to_u64())
+                    RtSys.write_u64(slot + HS_MAX_TABLE, eff)
+                    RtSys.write_u64(slot + HS_ALLOWED_MAX, eff)
+                    chosen = i
+                    break
+                }
+            }
+            lock_release(glock)
+            if chosen == 0u64 {
+                let _ = fireblood_gecko_surface_cache.MmapSys.sys_munmap(dyn_i.to_u64(), HD_BYTES)
+            }
+            chosen
+        }
+    }
+}
+
+@export("fb_hpack_set_max_size")
+pub fn cabi_hpack_set_max_size(handle: u64, max_table_bytes: u32) -> i32 {
+    provide { RtSys } {
+        provide { std.Unsafe } {
+            let slot = hpack_acquire(handle)
+            if slot == 0u64 {
+                return fireblood_gecko_hpack.FB_ERR_INVALID
+            }
+            defer hpack_release(slot)
+            let lock = slot + HS_LOCK
+            lock_acquire(lock)
+            if max_table_bytes.to_u64() > RtSys.read_u64(slot + HS_ALLOWED_MAX) {
+                let _ = RtSys.xadd_u64(slot + HS_DEC_ERRS, 1u64)
+                lock_release(lock)
+                return fireblood_gecko_hpack.FB_ERR_INVALID
+            }
+            RtSys.write_u64(slot + HS_MAX_TABLE, max_table_bytes.to_u64())
+            loop (k: u64 = 0u64) {
+                if RtSys.read_u64(slot + HS_DYN_BYTES_USED) <= max_table_bytes.to_u64() || RtSys.read_u64(slot + HS_DYN_COUNT) == 0u64 || k >= HD_CAP {
+                    break
+                }
+                hd_evict_oldest(slot)
+                continue(k + 1u64)
+            }
+            lock_release(lock)
+            fireblood_gecko_hpack.FB_OK
+        }
+    }
+}
+
+@export("fb_hpack_decode_block")
+pub fn cabi_hpack_decode_block(
+    handle: u64,
+    block: [u8],
+    mut out_text: [u8],
+    out_text_len: Option<std.ffi.MutPtr<u64>>,
+    mut out_headers: [fireblood_gecko_hpack.FbHpackHeader],
+    out_header_count: Option<std.ffi.MutPtr<u64>>,
+) -> i32 {
+    provide { RtSys } {
+        provide { std.Unsafe } {
+            let slot = hpack_acquire(handle)
+            if slot == 0u64 {
+                return fireblood_gecko_hpack.FB_ERR_INVALID
+            }
+            defer hpack_release(slot)
+            let lock = slot + HS_LOCK
+            lock_acquire(lock)
+
+            let pos: u64 = 0u64
+            let tpos: u64 = 0u64
+            let hcount: u64 = 0u64
+            let blen = block.len()
+            let max_h = out_headers.len()
+
+            loop (iter: u64 = 0u64) {
+                if pos >= blen {
+                    break
+                }
+                if iter >= 4096u64 {
+                    let _ = RtSys.xadd_u64(slot + HS_DEC_ERRS, 1u64)
+                    lock_release(lock)
+                    return fireblood_gecko_hpack.FB_ERR_OVERFLOW
+                }
+                let b = block[pos]
+                if (b & 0x80u8) != 0u8 {
+                    let (st, idx, np) = fireblood_gecko_hpack.decode_int(block, pos, 7u8)
+                    if st != fireblood_gecko_hpack.FB_OK || hcount >= max_h {
+                        let _ = RtSys.xadd_u64(slot + HS_DEC_ERRS, 1u64)
+                        lock_release(lock)
+                        return if st != fireblood_gecko_hpack.FB_OK { st } else { fireblood_gecko_hpack.FB_ERR_OVERFLOW }
+                    }
+                    let (cst, nlen, vlen) = hd_copy_pair(slot, idx, mut out_text, tpos)
+                    if cst != fireblood_gecko_hpack.FB_OK {
+                        let _ = RtSys.xadd_u64(slot + HS_DEC_ERRS, 1u64)
+                        lock_release(lock)
+                        return cst
+                    }
+                    out_headers[hcount] = fireblood_gecko_hpack.FbHpackHeader {
+                        name: fireblood_gecko_hpack.FbSpan { off: tpos.to_u32(), len: nlen.to_u32() },
+                        value: fireblood_gecko_hpack.FbSpan { off: (tpos + nlen).to_u32(), len: vlen.to_u32() },
+                    }
+                    tpos += nlen + vlen
+                    hcount += 1u64
+                    pos = np
+                    continue(iter + 1u64)
+                }
+                if (b & 0xe0u8) == 0x20u8 {
+                    let (st, new_sz, np) = fireblood_gecko_hpack.decode_int(block, pos, 5u8)
+                    if st != fireblood_gecko_hpack.FB_OK || new_sz > RtSys.read_u64(slot + HS_ALLOWED_MAX) {
+                        let _ = RtSys.xadd_u64(slot + HS_DEC_ERRS, 1u64)
+                        lock_release(lock)
+                        return if st != fireblood_gecko_hpack.FB_OK { st } else { fireblood_gecko_hpack.FB_ERR_INVALID }
+                    }
+                    RtSys.write_u64(slot + HS_MAX_TABLE, new_sz)
+                    loop (k: u64 = 0u64) {
+                        if RtSys.read_u64(slot + HS_DYN_BYTES_USED) <= new_sz || RtSys.read_u64(slot + HS_DYN_COUNT) == 0u64 || k >= HD_CAP {
+                            break
+                        }
+                        hd_evict_oldest(slot)
+                        continue(k + 1u64)
+                    }
+                    pos = np
+                    continue(iter + 1u64)
+                }
+                let should_index = (b & 0xc0u8) == 0x40u8
+                let pbits = if should_index { 6u8 } else { 4u8 }
+                let (st, name_idx, np0) = fireblood_gecko_hpack.decode_int(block, pos, pbits)
+                if st != fireblood_gecko_hpack.FB_OK || hcount >= max_h {
+                    let _ = RtSys.xadd_u64(slot + HS_DEC_ERRS, 1u64)
+                    lock_release(lock)
+                    return if st != fireblood_gecko_hpack.FB_OK { st } else { fireblood_gecko_hpack.FB_ERR_OVERFLOW }
+                }
+                let name_off = tpos
+                let nlen: u64 = 0u64
+                let np1 = np0
+                if name_idx > 0u64 {
+                    let (nst, l) = hd_copy_name(slot, name_idx, mut out_text, tpos)
+                    if nst != fireblood_gecko_hpack.FB_OK {
+                        let _ = RtSys.xadd_u64(slot + HS_DEC_ERRS, 1u64)
+                        lock_release(lock)
+                        return nst
+                    }
+                    nlen = l
+                    tpos += nlen
+                } else {
+                    let (sst, l, np_next) = fireblood_gecko_hpack.decode_str(block, np0, mut out_text, tpos)
+                    if sst != fireblood_gecko_hpack.FB_OK {
+                        let _ = RtSys.xadd_u64(slot + HS_DEC_ERRS, 1u64)
+                        lock_release(lock)
+                        return sst
+                    }
+                    nlen = l
+                    tpos += nlen
+                    np1 = np_next
+                }
+                let val_off = tpos
+                let (vst, vlen, np2) = fireblood_gecko_hpack.decode_str(block, np1, mut out_text, tpos)
+                if vst != fireblood_gecko_hpack.FB_OK {
+                    let _ = RtSys.xadd_u64(slot + HS_DEC_ERRS, 1u64)
+                    lock_release(lock)
+                    return vst
+                }
+                tpos += vlen
+                if should_index {
+                    hd_insert(slot, out_text[name_off..name_off + nlen], out_text[val_off..val_off + vlen])
+                }
+                out_headers[hcount] = fireblood_gecko_hpack.FbHpackHeader {
+                    name: fireblood_gecko_hpack.FbSpan { off: name_off.to_u32(), len: nlen.to_u32() },
+                    value: fireblood_gecko_hpack.FbSpan { off: val_off.to_u32(), len: vlen.to_u32() },
+                }
+                hcount += 1u64
+                pos = np2
+                continue(iter + 1u64)
+            }
+
+            let _ = RtSys.xadd_u64(slot + HS_BLOCKS_DEC, 1u64)
+            let _ = RtSys.xadd_u64(slot + HS_HDRS_DEC, hcount)
+            lock_release(lock)
+            if out_text_len is .Some(tp) {
+                std.ffi.MutPtr.write(tp, tpos)
+            }
+            if out_header_count is .Some(hp) {
+                std.ffi.MutPtr.write(hp, hcount)
+            }
+            fireblood_gecko_hpack.FB_OK
+        }
+    }
+}
+
+@export("fb_hpack_encode_header")
+pub fn cabi_hpack_encode_header(
+    handle: u64,
+    name: [u8],
+    val: [u8],
+    flags: u32,
+    mut out_buf: [u8],
+    out_len: Option<std.ffi.MutPtr<u64>>,
+) -> i32 {
+    provide { RtSys } {
+        provide { std.Unsafe } {
+            let slot = hpack_acquire(handle)
+            if slot == 0u64 {
+                return fireblood_gecko_hpack.FB_ERR_INVALID
+            }
+            defer hpack_release(slot)
+            let lock = slot + HS_LOCK
+            lock_acquire(lock)
+
+            let (sidx, exact) = fireblood_gecko_hpack.static_find(name, val)
+            if exact && sidx > 0u64 {
+                let (st, n) = fireblood_gecko_hpack.encode_int(sidx, 7u8, 0x80u8, mut out_buf, 0u64)
+                if st == fireblood_gecko_hpack.FB_OK {
+                    let _ = RtSys.xadd_u64(slot + HS_HDRS_ENC, 1u64)
+                    if out_len is .Some(lp) {
+                        std.ffi.MutPtr.write(lp, n)
+                    }
+                }
+                lock_release(lock)
+                return st
+            }
+            let should_index = (flags & fireblood_gecko_hpack.HPACK_FLAG_INDEX) != 0u32 && (flags & fireblood_gecko_hpack.HPACK_FLAG_NEVER_INDEX) == 0u32
+            let pbits = if should_index { 6u8 } else { 4u8 }
+            let pmask = if should_index {
+                0x40u8
+            } else if (flags & fireblood_gecko_hpack.HPACK_FLAG_NEVER_INDEX) != 0u32 {
+                0x10u8
+            } else {
+                0x00u8
+            }
+            let (st0, p0) = fireblood_gecko_hpack.encode_int(sidx, pbits, pmask, mut out_buf, 0u64)
+            if st0 != fireblood_gecko_hpack.FB_OK {
+                lock_release(lock)
+                return st0
+            }
+            let pos = p0
+            if sidx == 0u64 {
+                let (sn, p1) = fireblood_gecko_hpack.encode_int(name.len(), 7u8, 0x00u8, mut out_buf, pos)
+                if sn != fireblood_gecko_hpack.FB_OK || p1 + name.len() > out_buf.len() {
+                    lock_release(lock)
+                    return fireblood_gecko_hpack.FB_ERR_OVERFLOW
+                }
+                for i in 0..name.len() {
+                    out_buf[p1 + i] = name[i]
+                }
+                pos = p1 + name.len()
+            }
+            let (sv, p2) = fireblood_gecko_hpack.encode_int(val.len(), 7u8, 0x00u8, mut out_buf, pos)
+            if sv != fireblood_gecko_hpack.FB_OK || p2 + val.len() > out_buf.len() {
+                lock_release(lock)
+                return fireblood_gecko_hpack.FB_ERR_OVERFLOW
+            }
+            for i in 0..val.len() {
+                out_buf[p2 + i] = val[i]
+            }
+            if should_index {
+                hd_insert(slot, name, val)
+            }
+            let total = p2 + val.len()
+            let _ = RtSys.xadd_u64(slot + HS_HDRS_ENC, 1u64)
+            lock_release(lock)
+            if out_len is .Some(lp) {
+                std.ffi.MutPtr.write(lp, total)
+            }
+            fireblood_gecko_hpack.FB_OK
+        }
+    }
+}
+
+@export("fb_hpack_stats")
+pub fn cabi_hpack_stats(
+    handle: u64,
+    out: Option<std.ffi.MutPtr<fireblood_gecko_hpack.FbHpackStats>>,
+) -> i32 {
+    let .Some(op) = out else {
+        return fireblood_gecko_hpack.FB_ERR_INVALID
+    }
+    provide { RtSys } {
+        let slot = hpack_acquire(handle)
+        if slot == 0u64 {
+            return fireblood_gecko_hpack.FB_ERR_INVALID
+        }
+        defer hpack_release(slot)
+        let lock = slot + HS_LOCK
+        lock_acquire(lock)
+        let st = fireblood_gecko_hpack.FbHpackStats {
+            dyn_entries: RtSys.read_u64(slot + HS_DYN_COUNT),
+            dyn_bytes: RtSys.read_u64(slot + HS_DYN_BYTES_USED),
+            max_table_bytes: RtSys.read_u64(slot + HS_MAX_TABLE),
+            blocks_decoded: RtSys.load_u64(slot + HS_BLOCKS_DEC),
+            headers_decoded: RtSys.load_u64(slot + HS_HDRS_DEC),
+            headers_encoded: RtSys.load_u64(slot + HS_HDRS_ENC),
+            evictions: RtSys.load_u64(slot + HS_EVICTIONS),
+            decode_errors: RtSys.load_u64(slot + HS_DEC_ERRS),
+        }
+        lock_release(lock)
+        provide { std.Unsafe } {
+            std.ffi.MutPtr.write(op, st)
+        }
+        fireblood_gecko_hpack.FB_OK
+    }
+}
+
+@export("fb_hpack_close")
+pub fn cabi_hpack_close(handle: u64) -> i32 {
+    if handle == 0u64 || handle >= MAX_HPACK_CODECS {
+        return fireblood_gecko_hpack.FB_ERR_INVALID
+    }
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+            lock_acquire(glock)
+            let slot = hpack_slot_addr(handle)
+            if RtSys.load_u64(slot + HS_ACTIVE) == 0u64 {
+                lock_release(glock)
+                return fireblood_gecko_hpack.FB_ERR_INVALID
+            }
+            if RtSys.read_u64(slot + HS_ACTIVE_OPS) > 0u64 {
+                lock_release(glock)
+                return fireblood_gecko_hpack.FB_ERR_BUSY
+            }
+            let d_addr = RtSys.read_u64(slot + HS_DYN_ADDR)
+            let _ = fireblood_gecko_surface_cache.MmapSys.sys_madvise(d_addr, HD_BYTES, fireblood_gecko_surface_cache.MADV_DONTNEED)
+            let _ = fireblood_gecko_surface_cache.MmapSys.sys_munmap(d_addr, HD_BYTES)
+            RtSys.zero_mem(slot, HPACK_SLOT_SIZE)
+            lock_release(glock)
+            fireblood_gecko_hpack.FB_OK
+        }
+    }
+}
