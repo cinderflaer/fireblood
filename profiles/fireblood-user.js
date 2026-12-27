@@ -56,19 +56,21 @@ user_pref("browser.cache.memory.max_entry_size", 4096);
 user_pref("browser.sessionhistory.max_total_viewers", 0);
 user_pref("browser.sessionstore.max_tabs_undo", 5);
 
-// Low-RAM media cache & buffer bounds (massive win on multi-tab video).
-user_pref("media.memory_caches_combined_limit_pc_sysmem", 1);
-user_pref("media.memory_caches_combined_limit_kb", 16384);
-user_pref("media.memory_cache_max_size", 4096);
-user_pref("media.cache_size", 16384);
-user_pref("media.cache_readahead_limit", 5);
-user_pref("media.cache_resume_threshold", 3);
-user_pref("media.mediasource.eviction_threshold.video", 2097152);
-user_pref("media.mediasource.eviction_threshold.audio", 1048576);
+// Balanced media cache & MSE buffer bounds: smooth 4K60/Shorts/YT Music playback
+// without evicting the active playhead, while suspending background video after 10s.
+user_pref("media.hardware-video-decoding.enabled", true);
+user_pref("media.memory_caches_combined_limit_pc_sysmem", 5);
+user_pref("media.memory_caches_combined_limit_kb", 65536);
+user_pref("media.memory_cache_max_size", 32768);
+user_pref("media.cache_size", 131072);
+user_pref("media.cache_readahead_limit", 60);
+user_pref("media.cache_resume_threshold", 30);
+user_pref("media.mediasource.eviction_threshold.video", 62914560);
+user_pref("media.mediasource.eviction_threshold.audio", 15728640);
 user_pref("media.suspend-background-video.enabled", true);
-user_pref("media.suspend-background-video.delay-ms", 2000);
-user_pref("media.video-queue.default-size", 3);
-user_pref("media.video-queue.hw-accel-size", 3);
+user_pref("media.suspend-background-video.delay-ms", 10000);
+user_pref("media.video-queue.default-size", 10);
+user_pref("media.video-queue.hw-accel-size", 6);
 
 // Fast SpiderMonkey GC settings so loads never stutter, while compacting idle heaps.
 user_pref("javascript.options.mem.gc_balanced_heap_limits", true);

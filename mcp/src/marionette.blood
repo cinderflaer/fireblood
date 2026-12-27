@@ -1,0 +1,187 @@
+namespace fireblood_mcp
+
+// Pure-Blood Gecko Marionette v3 TCP client over std.sys.Net (zero FFI, Linux + Windows).
+// Framing: `<byte_len>:<utf8_json>` where command=[0, msgid, cmd, params] and reply=[1, msgid, err, res].
+
+pub fn pick_free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32, v6_only: .None }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+    defer { std.sys.Net.close_quiet(move listener) }
+    std.sys.Net.local_port(listener)?
+}
+
+pub fn format_marionette_frame(payload_json: str) -> std.bytes.Bytes {
+    let raw = std.bytes.of_str(payload_json)
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    out.push_u64(raw.len())
+    out.push_byte(58u8)
+    out.push_bytes(raw.view_of())
+    out
+}
+
+priv fn find_byte(data: [u8], needle: u8) -> Option<u64> {
+    for i in 0..data.len() {
+        if data[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_ascii_u64(data: [u8]) -> Option<u64> {
+    if data.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0..data.len() {
+        let b = data[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn consume_prefix(mut buf: std.bytes.Bytes, count: u64) {
+    let rem = std.bytes.Bytes.with_capacity(if buf.len() > count { buf.len() - count } else { 0u64 })
+    let v = buf.view_of()
+    if count < v.len() {
+        rem.push_bytes(v[count..v.len()])
+    }
+    buf.clear()
+    buf.push_bytes(rem.view_of())
+}
+
+pub fn marionette_recv_packet(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Result<str, str> needs { std.sys.Net } {
+    // 1. Read until ':' delimiter for byte length
+    let colon_pos: u64 = 0u64
+    let found_colon = false
+    while !found_colon {
+        if find_byte(rx.view_of(), 58u8) is .Some(pos) {
+            colon_pos = pos
+            found_colon = true
+            break
+        }
+        if rx.len() > 32u64 {
+            return .Err("malformed marionette length header")
+        }
+        let n = std.sys.Net.recv_upto(fd, mut rx, 4096u64) catch {
+            std.sys.IoError { .. } => return .Err("marionette socket read failed")
+        }
+        if n == 0u64 {
+            return .Err("marionette EOF waiting for header")
+        }
+    }
+
+    let .Some(payload_len) = parse_ascii_u64(rx.view_of()[0..colon_pos]) else {
+        return .Err("invalid marionette length integer")
+    }
+    if payload_len > 67108864u64 {
+        return .Err("marionette packet exceeds 64 MiB limit")
+    }
+    let total_needed = colon_pos + 1u64 + payload_len
+
+    while rx.len() < total_needed {
+        let want = total_needed - rx.len()
+        let chunk = if want > 65536u64 { 65536u64 } else { want }
+        let n = std.sys.Net.recv_upto(fd, mut rx, chunk) catch {
+            std.sys.IoError { .. } => return .Err("marionette socket read failed during payload")
+        }
+        if n == 0u64 {
+            return .Err("marionette EOF during payload")
+        }
+    }
+
+    let payload_slice = rx.view_of()[colon_pos + 1u64..total_needed]
+    let payload_str = std.text.from_utf8_slice(payload_slice) catch {
+        std.Malformed { .. } => return .Err("marionette payload invalid UTF-8")
+    }
+    consume_prefix(mut rx, total_needed)
+    .Ok(payload_str)
+}
+
+pub struct MarionetteReply {
+    pub ok: bool,
+    pub error_text: str,
+    pub result_json: str,
+}
+
+pub fn marionette_call(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    msgid: u64,
+    cmd: str,
+    params_json: str,
+) -> Result<MarionetteReply, str> needs { std.sys.Net } {
+    let req = std.bytes.Bytes.with_capacity(params_json.len() + cmd.len() + 32u64)
+    req.push_str("[0,")
+    req.push_u64(msgid)
+    req.push_byte(44u8)
+    push_json_str(mut req, cmd)
+    req.push_byte(44u8)
+    req.push_str(params_json)
+    req.push_byte(93u8)
+
+    let frame = format_marionette_frame(bytes_to_str_safe(req))
+    std.sys.Net.send(fd, frame.view_of()) catch {
+        std.sys.IoError { .. } => return .Err("marionette send failed")
+    }
+
+    // Loop until we receive response matching msgid
+    let tries: u64 = 0u64
+    while tries < 16u64 {
+        tries += 1u64
+        let raw = marionette_recv_packet(fd, mut rx)?
+        let raw_bytes = std.bytes.of_str(raw)
+        let cur = std.json.Cursor.new(raw_bytes.view_of())
+        let msg_type = cur.index(0u64) catch { std.json.Bad { .. } => continue }
+        let tnum = msg_type.as_u64() catch { std.json.Bad { .. } => continue }
+        if tnum != 1u64 {
+            continue
+        }
+        let id_cur = cur.index(1u64) catch { std.json.Bad { .. } => continue }
+        let rid = id_cur.as_u64() catch { std.json.Bad { .. } => continue }
+        if rid != msgid {
+            continue
+        }
+        let err_cur = cur.index(2u64) catch { std.json.Bad { .. } => return .Err("missing error field in marionette reply") }
+        let err_raw = err_cur.raw() catch { std.json.Bad { .. } => return .Err("unreadable error field") }
+        let err_s = std.text.from_utf8_slice(err_raw) catch { std.Malformed { .. } => "null" }
+        if err_s != "null" {
+            let msg_opt = cursor_field_str(err_cur, "message")
+            let err_msg = msg_opt ?? err_s
+            return .Ok(MarionetteReply { ok: false, error_text: err_msg, result_json: "null" })
+        }
+        let res_cur = cur.index(3u64) catch { std.json.Bad { .. } => return .Err("missing result field in marionette reply") }
+        let res_raw = res_cur.raw() catch { std.json.Bad { .. } => return .Err("unreadable result field") }
+        let res_s = std.text.from_utf8_slice(res_raw) catch { std.Malformed { .. } => "null" }
+        return .Ok(MarionetteReply { ok: true, error_text: "", result_json: res_s })
+    }
+    .Err("marionette did not return matching response")
+}
+
+pub fn connect_marionette_with_retry(port: u16, timeout_ms: u64, mut rx: std.bytes.Bytes) -> Result<std.os.Fd, str> needs { std.sys.Net, std.sys.Clock } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let waited: u64 = 0u64
+    while waited < timeout_ms {
+        let conn: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        match move conn {
+            .Some(fd) => {
+                let greet = marionette_recv_packet(fd, mut rx)
+                if greet is .Ok(_) {
+                    return .Ok(move fd)
+                }
+                std.sys.Net.close_quiet(move fd)
+            }
+            .None => ()
+        }
+        std.sys.Clock.sleep(std.time.millis(150i64))
+        waited += 150u64
+    }
+    .Err("timed out waiting for Gecko Marionette on 127.0.0.1:${port}")
+}

@@ -2,18 +2,24 @@
 set -euo pipefail
 
 # Builds libbloodalloc.so from pure Blood v0.0.24 LLVM IR + alloc/abi_rt.ll.
-# Zero .c/.h files, zero Blood runtime (rt.ll), zero TLS, zero libc malloc imports.
+# Zero .c/.h files, zero Python, zero Blood runtime (rt.ll), zero TLS, zero libc malloc imports.
 
 ALLOC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$ALLOC_DIR/.." && pwd)"
 BLOOD="${BLOOD:-/home/cinder/.blood/toolchains/v0.0.24/blood}"
 OUT="${1:-${OUT:-$REPO_ROOT/target/libbloodalloc.so}}"
+TOOL="${FIREBLOOD_TOOL:-$REPO_ROOT/target/fireblood-tool}"
 LLVM_LINK="${LLVM_LINK:-llvm-link}"
 OPT="${OPT:-opt}"
 CC="${BLOOD_CC:-clang}"
 STRIP="${STRIP:-strip}"
 
-mkdir -p "$(dirname "$OUT")"
+mkdir -p "$(dirname "$OUT")" "$REPO_ROOT/target"
+
+if [[ ! -x "$TOOL" ]]; then
+  echo "==> Building Pure-Blood fireblood-tool -> $TOOL"
+  (cd "$REPO_ROOT" && "$BLOOD" build fireblood_tools.main --release --opt 3 -o "$TOOL")
+fi
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/fireblood-alloc-build-XXXXXX")"
 cleanup() { rm -rf "$TMP"; }
@@ -60,76 +66,7 @@ if [[ -z "$SHARD" ]]; then
   exit 1
 fi
 
-python3 - "$SHARD" "$TMP/shard_clean.ll" "$TMP/const_stub.ll" <<'PY'
-import re, sys
-
-src = open(sys.argv[1]).read()
-exports = {
-    "fb_malloc": "malloc",
-    "fb_calloc": "calloc",
-    "fb_realloc": "realloc",
-    "fb_free": "free",
-    "fb_posix_memalign": "posix_memalign",
-    "fb_aligned_alloc": "aligned_alloc",
-    "fb_memalign": "memalign",
-    "fb_valloc": "valloc",
-    "fb_malloc_usable_size": "malloc_usable_size",
-    "fb_cfree": "cfree",
-}
-
-for old, new in exports.items():
-    src, count = re.subn(rf'(define )hidden (ccc [^@]+ )@{old}\b', rf'\1\2@{new}', src)
-    if count != 1:
-        raise SystemExit(f"error: expected 1 definition of @{old}, found {count}")
-
-traps = sorted(set(re.findall(r'@(__blood_trap_[A-Za-z0-9_]+)\b', src)))
-drops = sorted(set(re.findall(r'@(__blood_drop_t_Str_[A-Za-z0-9_]+)\b', src)))
-
-lines = []
-for line in src.splitlines():
-    m = re.match(r'^declare .* @([A-Za-z0-9_.$]+)\(', line)
-    if m and m.group(1) in exports.values():
-        continue
-    if re.match(r'^@\.fn_[0-9a-f]+ = external hidden constant i8$', line):
-        continue
-    if re.match(r'^@\.site_\.fn_[0-9a-f_]+ = ', line):
-        continue
-    line = re.sub(
-        r'call void @__blood_trap_([A-Za-z0-9_]+)\(ptr @\.site_[^)]*\)',
-        r'call void @__blood_trap_\1(ptr null)',
-        line,
-    )
-    line = re.sub(
-        r'call void @__blood_trap_overflow_among\(ptr @\.site_[^,]*,',
-        r'call void @__blood_trap_overflow_among(ptr null,',
-        line,
-    )
-    lines.append(line)
-
-open(sys.argv[2], "w").write("\n".join(lines) + "\n")
-
-stub = [
-    'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"',
-    'target triple = "x86_64-unknown-linux-gnu"',
-    'declare void @llvm.trap() cold noreturn nounwind',
-]
-for t in traps:
-    if t.endswith("overflow_among"):
-        stub.append(
-            f'define hidden void @{t}(ptr %p, i32 %k) cold noreturn nounwind '
-            '{ call void @llvm.trap() unreachable }'
-        )
-    else:
-        stub.append(
-            f'define hidden void @{t}(ptr %p) cold noreturn nounwind '
-            '{ call void @llvm.trap() unreachable }'
-        )
-for d in drops:
-    # Static/inline string literals only; never call libc free().
-    stub.append(f'define hidden void @{d}(ptr %p) alwaysinline nounwind {{ ret void }}')
-
-open(sys.argv[3], "w").write("\n".join(stub) + "\n")
-PY
+"$TOOL" rewrite-alloc-ir "$SHARD" "$TMP/shard_clean.ll" "$TMP/const_stub.ll"
 
 "$LLVM_LINK" "$TMP/shard_clean.ll" "$ALLOC_DIR/abi_rt.ll" "$TMP/const_stub.ll" -o "$TMP/linked.bc"
 "$OPT" -passes='default<O3>' -mcpu=x86-64-v3 "$TMP/linked.bc" -o "$TMP/opt.bc"

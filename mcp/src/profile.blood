@@ -1,0 +1,345 @@
+namespace fireblood_mcp
+
+// Browser binary discovery, non-locking live cookie/auth profile snapshotter,
+// and cleaner headless user.js generator (works on both Fireblood and Firefox).
+
+pub struct SessionOpts {
+    pub headless: bool,
+    pub use_cookies: bool,
+    pub profile_dir: str,
+    pub storage_domains: Vec<str>,
+    pub width: u64,
+    pub height: u64,
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return false }
+    let st = std.sys.Fs.stat(real) catch { std.sys.IoError { .. } => return false }
+    st.kind is .File
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return false }
+    let st = std.sys.Fs.stat(real) catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+priv fn write_text_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.of_str(content)
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.write_all(fd, b.view_of())?
+}
+
+priv fn cmd_in_path(prog: str) -> bool needs { std.sys.Process } {
+    let c = std.sys.command(prog)
+    c.args.push("--version")
+    c.stdout = std.sys.Stream.Null
+    c.stderr = std.sys.Stream.Null
+    let _ = std.sys.Process.run_status(c) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn resolve_browser_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("FIREBLOOD_MCP_BROWSER") is .Some(env_bin) {
+        if !env_bin.is_empty() && is_file(env_bin) {
+            return .Some(env_bin)
+        }
+    }
+    let fixed: Vec<str> = [
+        "/run/current-system/sw/lib/fireblood-runtime/bin/fireblood-browser",
+        "/usr/local/lib/fireblood-runtime/bin/fireblood-browser",
+        "/usr/bin/firefox",
+        "C:\\Program Files\\Fireblood\\runtime\\fireblood-browser.exe",
+        "C:\\Program Files\\Mozilla Firefox\\firefox.exe",
+    ]
+    for i in 0..fixed.len() {
+        if is_file(fixed[i]) {
+            return .Some(fixed[i].clone())
+        }
+    }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
+        let win_user_bin = std.path.join(la, "Programs\\Fireblood\\runtime\\fireblood-browser.exe")
+        if is_file(win_user_bin) {
+            return .Some(win_user_bin)
+        }
+    }
+    let names: Vec<str> = ["fireblood-browser", "firefox", "waterfox"]
+    for i in 0..names.len() {
+        if cmd_in_path(names[i]) {
+            return .Some(names[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn resolve_alloc_so() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("FIREBLOOD_ALLOC_SO") is .Some(p) {
+        if !p.is_empty() && is_file(p) {
+            return .Some(p)
+        }
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(rt) {
+        let fb_dir = std.path.join(rt, "fireblood")
+        if is_dir(fb_dir) {
+            let entries = std.sys.Fs.list(fb_dir) catch { std.sys.IoError { .. } => return .None }
+            for i in 0..entries.len() {
+                if entries[i].kind is .Dir {
+                    let cand = std.path.join(std.path.join(fb_dir, entries[i].name), "libbloodalloc.so")
+                    if is_file(cand) {
+                        return .Some(cand)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_firefox_default_profile(mozilla_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let ini_path = std.path.join(mozilla_dir, "profiles.ini")
+    if !is_file(ini_path) {
+        return .None
+    }
+    let text = std.sys.Fs.read_text(ini_path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let lines = text.lines()
+    let cur_path = ""
+    let cur_is_rel = true
+    let fallback_path = ""
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("[") {
+            cur_path = ""
+            cur_is_rel = true
+        } else if line.starts_with("Default=") && !line.starts_with("Default=1") && !line.starts_with("Default=0") {
+            let rel = line[8u64..line.len()].trim()
+            let full = std.path.join(mozilla_dir, rel)
+            if is_dir(full) {
+                return .Some(full)
+            }
+        } else if line.starts_with("Path=") {
+            cur_path = line[5u64..line.len()].trim()
+            if fallback_path.is_empty() {
+                fallback_path = cur_path.clone()
+            }
+        } else if line == "IsRelative=0" {
+            cur_is_rel = false
+        } else if line == "Default=1" && !cur_path.is_empty() {
+            let full = if cur_is_rel { std.path.join(mozilla_dir, cur_path) } else { cur_path.clone() }
+            if is_dir(full) {
+                return .Some(full)
+            }
+        }
+    }
+    if !fallback_path.is_empty() {
+        let full = std.path.join(mozilla_dir, fallback_path)
+        if is_dir(full) {
+            return .Some(full)
+        }
+    }
+    .None
+}
+
+pub fn resolve_source_profile(explicit: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !explicit.is_empty() && is_dir(explicit) {
+        return .Some(explicit.clone())
+    }
+    if std.sys.Env.var("FIREBLOOD_MCP_PROFILE") is .Some(env_p) {
+        if !env_p.is_empty() && is_dir(env_p) {
+            return .Some(env_p)
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let fb_def = std.path.join(home, ".fireblood/default")
+        if is_dir(fb_def) {
+            return .Some(fb_def)
+        }
+        let ff_dir = std.path.join(home, ".mozilla/firefox")
+        if find_firefox_default_profile(ff_dir) is .Some(p) {
+            return .Some(p)
+        }
+    }
+    if std.sys.Env.var("APPDATA") is .Some(appdata) {
+        let win_fb = std.path.join(appdata, "Fireblood\\Profiles\\default")
+        if is_dir(win_fb) {
+            return .Some(win_fb)
+        }
+        let win_ff = std.path.join(appdata, "Mozilla\\Firefox")
+        if find_firefox_default_profile(win_ff) is .Some(p) {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+priv fn copy_if_file(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    if !is_file(src) {
+        return false
+    }
+    let _ = std.sys.Fs.copy_file(src, dst) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn copy_tree_limited(src: str, dst: str, depth: u64) needs { std.sys.Fs } {
+    if depth > 6u64 {
+        return
+    }
+    std.sys.Fs.make_dir_all(dst) catch { std.sys.IoError { .. } => return }
+    let entries = std.sys.Fs.list(src) catch { std.sys.IoError { .. } => return }
+    for i in 0..entries.len() {
+        let s = std.path.join(src, entries[i].name)
+        let d = std.path.join(dst, entries[i].name)
+        if entries[i].kind is .Dir {
+            copy_tree_limited(s, d, depth + 1u64)
+        } else if entries[i].kind is .File {
+            let _ = std.sys.Fs.copy_file(s, d) catch { std.sys.IoError { .. } => 0u64 }
+        }
+    }
+}
+
+priv fn checkpoint_sqlite_copy(db_path: str) needs { std.sys.Process } {
+    let c = std.sys.command("sqlite3")
+    c.args = [db_path.clone(), "PRAGMA wal_checkpoint(TRUNCATE);"]
+    c.stdout = std.sys.Stream.Null
+    c.stderr = std.sys.Stream.Null
+    let _ = std.sys.Process.run_status(c) catch { std.sys.IoError { .. } => return }
+}
+
+pub fn render_clean_user_js(port: u16, headless: bool) -> str {
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("// Fireblood Code-Mode MCP clean ephemeral profile (auto-generated).\n")
+    b.push_str("user_pref(\"marionette.port\", ")
+    b.push_u64(port.to_u64())
+    b.push_str(");\n")
+    b.push_str("user_pref(\"marionette.enabled\", true);\n")
+    b.push_str("user_pref(\"marionette.log.level\", \"Fatal\");\n")
+    b.push_str("user_pref(\"browser.aboutwelcome.enabled\", false);\n")
+    b.push_str("user_pref(\"browser.startup.homepage_override.mstone\", \"ignore\");\n")
+    b.push_str("user_pref(\"startup.homepage_welcome_url\", \"\");\n")
+    b.push_str("user_pref(\"startup.homepage_override_url\", \"\");\n")
+    b.push_str("user_pref(\"browser.shell.checkDefaultBrowser\", false);\n")
+    b.push_str("user_pref(\"app.update.enabled\", false);\n")
+    b.push_str("user_pref(\"app.update.auto\", false);\n")
+    b.push_str("user_pref(\"datareporting.healthreport.uploadEnabled\", false);\n")
+    b.push_str("user_pref(\"toolkit.telemetry.enabled\", false);\n")
+    b.push_str("user_pref(\"toolkit.telemetry.unified\", false);\n")
+    b.push_str("user_pref(\"network.captive-portal-service.enabled\", false);\n")
+    b.push_str("user_pref(\"network.connectivity-service.enabled\", false);\n")
+    b.push_str("user_pref(\"browser.safebrowsing.malware.enabled\", false);\n")
+    b.push_str("user_pref(\"browser.safebrowsing.phishing.enabled\", false);\n")
+    b.push_str("user_pref(\"extensions.pocket.enabled\", false);\n")
+    b.push_str("user_pref(\"browser.newtabpage.activity-stream.feeds.telemetry\", false);\n")
+    b.push_str("user_pref(\"permissions.default.desktop-notification\", 2);\n")
+    b.push_str("user_pref(\"permissions.default.geo\", 2);\n")
+    b.push_str("user_pref(\"browser.sessionstore.resume_from_crash\", false);\n")
+    b.push_str("user_pref(\"browser.sessionstore.interval\", 600000);\n")
+    b.push_str("user_pref(\"browser.sessionhistory.max_total_viewers\", 0);\n")
+    b.push_str("user_pref(\"browser.cache.disk.enable\", false);\n")
+    b.push_str("user_pref(\"dom.ipc.processCount.webIsolated\", 2);\n")
+    b.push_str("user_pref(\"dom.ipc.processPrelaunch.enabled\", false);\n")
+    b.push_str("user_pref(\"dom.ipc.forkserver.enable\", false);\n")
+    b.push_str("user_pref(\"browser.tabs.warnOnClose\", false);\n")
+    b.push_str("user_pref(\"browser.theme.enableWaterfoxCustomizations\", false);\n")
+    if headless {
+        b.push_str("user_pref(\"media.volume_scale\", \"0.0\");\n")
+        b.push_str("user_pref(\"ui.prefersReducedMotion\", 1);\n")
+        b.push_str("user_pref(\"image.animation_mode\", \"none\");\n")
+        b.push_str("user_pref(\"media.autoplay.default\", 5);\n")
+        b.push_str("user_pref(\"gfx.webrender.software\", true);\n")
+    }
+    bytes_to_str_safe(b)
+}
+
+pub struct PreparedProfile {
+    pub temp_dir: str,
+    pub source_profile: str,
+    pub cookies_copied: bool,
+    pub storage_copied: u64,
+}
+
+priv fn remove_tree_best_effort(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn prepare_ephemeral_profile(
+    opts: SessionOpts,
+    port: u16,
+    seq: u64,
+) -> Result<PreparedProfile, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let base = std.sys.Env.var("XDG_RUNTIME_DIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+    let pid = std.sys.Process.pid()
+    let temp_dir = std.path.join(std.path.join(base, "fireblood-mcp"), "sess-${pid}-${seq}")
+    remove_tree_best_effort(temp_dir)
+    std.sys.Fs.make_dir_all(temp_dir) catch {
+        std.sys.IoError { path, .. } => return .Err("failed to create temp profile ${path}")
+    }
+
+    let source_profile = ""
+    let cookies_copied = false
+    let storage_copied: u64 = 0u64
+
+    if opts.use_cookies {
+        if resolve_source_profile(opts.profile_dir) is .Some(src) {
+            source_profile = src.clone()
+            let auth_files: Vec<str> = [
+                "cookies.sqlite",
+                "cookies.sqlite-wal",
+                "cookies.sqlite-shm",
+                "permissions.sqlite",
+                "webappsstore.sqlite",
+                "webappsstore.sqlite-wal",
+                "webappsstore.sqlite-shm",
+                "cert9.db",
+                "key4.db",
+                "logins.json",
+                "storage.sqlite",
+            ]
+            for i in 0..auth_files.len() {
+                let s = std.path.join(src, auth_files[i])
+                let d = std.path.join(temp_dir, auth_files[i])
+                if copy_if_file(s, d) && auth_files[i] == "cookies.sqlite" {
+                    cookies_copied = true
+                }
+            }
+            if cookies_copied {
+                checkpoint_sqlite_copy(std.path.join(temp_dir, "cookies.sqlite"))
+            }
+            if !opts.storage_domains.is_empty() {
+                let src_stor = std.path.join(src, "storage/default")
+                let dst_stor = std.path.join(temp_dir, "storage/default")
+                if is_dir(src_stor) {
+                    let dirs = std.sys.Fs.list(src_stor) catch { std.sys.IoError { .. } => Vec.new() }
+                    for i in 0..dirs.len() {
+                        if dirs[i].kind is .Dir {
+                            let matched = for j in 0..opts.storage_domains.len() {
+                                if dirs[i].name.contains(opts.storage_domains[j]) {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                            if matched {
+                                copy_tree_limited(
+                                    std.path.join(src_stor, dirs[i].name),
+                                    std.path.join(dst_stor, dirs[i].name),
+                                    0u64,
+                                )
+                                storage_copied += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let user_js = render_clean_user_js(port, opts.headless)
+    write_text_file(std.path.join(temp_dir, "user.js"), user_js) catch {
+        std.sys.IoError { path, .. } => return .Err("failed to write user.js at ${path}")
+    }
+
+    .Ok(PreparedProfile { temp_dir, source_profile, cookies_copied, storage_copied })
+}

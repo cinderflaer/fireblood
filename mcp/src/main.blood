@@ -1,0 +1,650 @@
+namespace fireblood_mcp
+
+// Pure-Blood Fireblood Code-Mode Browser-Use MCP Server (JSON-RPC 2.0 stdio).
+// 4 surgical tools: browser_session, browser_run (Code Mode), browser_snapshot, browser_cookies.
+
+pub const MCP_VERSION: str = "0.1.5"
+
+priv linear struct ActiveBrowser {
+    fd: std.os.Fd,
+    child: std.sys.IoChild,
+    rx: std.bytes.Bytes,
+    msgid: u64,
+    port: u16,
+    headless: bool,
+    temp_dir: str,
+    source_profile: str,
+    cookies_copied: bool,
+    storage_copied: u64,
+}
+
+priv fn cleanup_dir(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn close_active_browser(move b: ActiveBrowser) needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    let ActiveBrowser { fd, child, rx, msgid, temp_dir, .. } = move b
+    let _ = marionette_call(fd, mut rx, msgid + 1u64, "WebDriver:DeleteSession", "{}")
+    std.sys.Net.close_quiet(move fd)
+    child.abort()
+    cleanup_dir(temp_dir)
+}
+
+priv fn start_browser_session(opts: SessionOpts, seq: u64) -> Result<ActiveBrowser, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let .Some(browser_bin) = resolve_browser_binary() else {
+        return .Err("no Fireblood/Firefox binary found (set FIREBLOOD_MCP_BROWSER)")
+    }
+    let port = pick_free_port() catch {
+        std.sys.IoError { .. } => return .Err("failed to allocate free loopback port")
+    }
+    let prep = prepare_ephemeral_profile(opts, port, seq)?
+
+    let cmd = std.sys.command(browser_bin)
+    if opts.headless {
+        cmd.args.push("--headless")
+    }
+    cmd.args.push("--no-remote")
+    cmd.args.push("--profile")
+    cmd.args.push(prep.temp_dir.clone())
+    cmd.args.push("--marionette")
+
+    // Inherit environment cleanly; add LD_PRELOAD=libbloodalloc.so on Linux if present?
+    // Keep cmd.env = .None so DISPLAY/WAYLAND_DISPLAY/XDG_RUNTIME_DIR/PATH all inherit intact.
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, spawn_opts) catch {
+        std.sys.IoError { path, .. } => {
+            cleanup_dir(prep.temp_dir)
+            return .Err("failed to spawn browser ${path}")
+        }
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(65536u64)
+    let fd_res = connect_marionette_with_retry(port, 15000u64, mut rx)
+    let fd = match fd_res {
+        .Ok(f) => move f
+        .Err(e) => {
+            child.abort()
+            cleanup_dir(prep.temp_dir)
+            return .Err(e)
+        }
+    }
+
+    let init_reply = marionette_call(fd, mut rx, 1u64, "WebDriver:NewSession", "{\"capabilities\":{\"pageLoadStrategy\":\"eager\"}}")
+    match init_reply {
+        .Ok(rep) => {
+            if !rep.ok {
+                std.sys.Net.close_quiet(move fd)
+                child.abort()
+                cleanup_dir(prep.temp_dir)
+                return .Err("WebDriver:NewSession failed: ${rep.error_text}")
+            }
+        }
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            child.abort()
+            cleanup_dir(prep.temp_dir)
+            return .Err(e)
+        }
+    }
+
+    let w = if opts.width > 0u64 { opts.width } else { 1280u64 }
+    let h = if opts.height > 0u64 { opts.height } else { 800u64 }
+    let _ = marionette_call(fd, mut rx, 2u64, "WebDriver:SetWindowRect", "{\"width\":${w},\"height\":${h}}")
+    let _ = marionette_call(fd, mut rx, 3u64, "WebDriver:SetTimeouts", "{\"script\":30000,\"pageLoad\":30000,\"implicit\":0}")
+
+    .Ok(ActiveBrowser {
+        fd: move fd,
+        child: move child,
+        rx,
+        msgid: 3u64,
+        port,
+        headless: opts.headless,
+        temp_dir: prep.temp_dir,
+        source_profile: prep.source_profile,
+        cookies_copied: prep.cookies_copied,
+        storage_copied: prep.storage_copied,
+    })
+}
+
+priv fn default_session_opts() -> SessionOpts {
+    SessionOpts {
+        headless: true,
+        use_cookies: true,
+        profile_dir: "",
+        storage_domains: Vec.new(),
+        width: 1280u64,
+        height: 800u64,
+    }
+}
+
+priv fn parse_session_opts(args_cur: std.json.Cursor) -> SessionOpts {
+    SessionOpts {
+        headless: cursor_field_bool(args_cur, "headless") ?? true,
+        use_cookies: cursor_field_bool(args_cur, "use_cookies") ?? true,
+        profile_dir: cursor_field_str(args_cur, "profile_dir") ?? "",
+        storage_domains: cursor_field_str_list(args_cur, "storage_domains"),
+        width: cursor_field_u64(args_cur, "width") ?? 1280u64,
+        height: cursor_field_u64(args_cur, "height") ?? 800u64,
+    }
+}
+
+priv fn call_m(mut b: ActiveBrowser, cmd: str, params_json: str) -> Result<MarionetteReply, str> needs { std.sys.Net } {
+    b.msgid += 1u64
+    marionette_call(b.fd, mut b.rx, b.msgid, cmd, params_json)
+}
+
+priv fn execute_codemode_on(mut b: ActiveBrowser, url_opt: Option<str>, user_code: str) -> Result<str, str> needs { std.sys.Net } {
+    if url_opt is .Some(url) {
+        if !url.is_empty() {
+            let nav_params = "{\"url\":${json_quote(url)}}"
+            let nav_rep = call_m(mut b, "WebDriver:Navigate", nav_params)?
+            if !nav_rep.ok {
+                return .Err("navigate failed: ${nav_rep.error_text}")
+            }
+        }
+    }
+    let script = build_codemode_script(user_code)
+    let params = std.bytes.Bytes.with_capacity(script.len() + 48u64)
+    params.push_str("{\"script\":")
+    push_json_str(mut params, script)
+    params.push_str(",\"args\":[]}")
+    let rep = call_m(mut b, "WebDriver:ExecuteAsyncScript", bytes_to_str_safe(params))?
+    if !rep.ok {
+        return .Err("script execution failed: ${rep.error_text}")
+    }
+    // Marionette returns {"value":"<json string>"} — unwrap the inner JSON string cleanly.
+    let rep_bytes = std.bytes.of_str(rep.result_json)
+    let cur = std.json.Cursor.new(rep_bytes.view_of())
+    if cursor_field_str(cur, "value") is .Some(inner) {
+        return .Ok(inner)
+    }
+    .Ok(rep.result_json)
+}
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(10u8)
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(b.view_of())?
+}
+
+priv fn format_tool_result(id_raw: str, text: str, is_error: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 128u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_raw)
+    out.push_str(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")
+    push_json_str(mut out, text)
+    out.push_str("}],\"isError\":")
+    out.push_str(if is_error { "true" } else { "false" })
+    out.push_str("}}")
+    bytes_to_str_safe(out)
+}
+
+pub fn tools_list_json(id_raw: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_raw)
+    b.push_str(",\"result\":{\"tools\":[")
+    b.push_str("{\"name\":\"browser_session\",\"description\":\"Start, configure, inspect, manage tabs, or close the Fireblood/Firefox session. Defaults to cleaner headless mode with your live login cookies safely snapshotted (never locks your open browser).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"start\",\"status\",\"close\",\"tabs\",\"new_tab\",\"switch_tab\",\"close_tab\"]},\"headless\":{\"type\":\"boolean\",\"default\":true,\"description\":\"true = cleaner low-RAM headless mode; false = visible window.\"},\"use_cookies\":{\"type\":\"boolean\",\"default\":true,\"description\":\"Safely clone live Fireblood/Firefox login cookies & auth state.\"},\"storage_domains\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional domains whose localStorage/IndexedDB should also be cloned.\"},\"profile_dir\":{\"type\":\"string\",\"description\":\"Optional explicit source profile path.\"},\"handle\":{\"type\":\"string\",\"description\":\"Window/tab handle for switch_tab.\"},\"width\":{\"type\":\"integer\",\"default\":1280},\"height\":{\"type\":\"integer\",\"default\":800}},\"required\":[\"action\"]}},")
+    b.push_str("{\"name\":\"browser_run\",\"description\":\"Code-Mode Browser-Use: run multi-step async JavaScript in one round-trip with the built-in `fb` SDK (fb.snapshot, fb.click, fb.type, fb.select, fb.scroll, fb.scrollTo, fb.waitFor, fb.sleep, fb.text, fb.links, fb.resolve). Auto-starts a clean headless session with your login cookies if needed.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"Optional URL to navigate to before running code.\"},\"code\":{\"type\":\"string\",\"description\":\"Async JS function body; return any JSON-serializable value (e.g. `await fb.waitFor('input'); fb.type('@e1', 'hi', {enter:true}); return fb.snapshot();`).\"},\"headless\":{\"type\":\"boolean\",\"default\":true},\"use_cookies\":{\"type\":\"boolean\",\"default\":true},\"storage_domains\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"code\"]}},")
+    b.push_str("{\"name\":\"browser_snapshot\",\"description\":\"Navigate (optional) and return a clean, compact accessibility/DOM snapshot with clickable @e1..@eN element refs, visible text, and optional PNG screenshot file.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"max_elements\":{\"type\":\"integer\",\"default\":60},\"max_text_chars\":{\"type\":\"integer\",\"default\":4000},\"screenshot_path\":{\"type\":\"string\",\"description\":\"Optional path to write a PNG screenshot.\"},\"headless\":{\"type\":\"boolean\",\"default\":true},\"use_cookies\":{\"type\":\"boolean\",\"default\":true}},\"required\":[]}},")
+    b.push_str("{\"name\":\"browser_cookies\",\"description\":\"Inspect or modify cookies in the active Fireblood/Firefox session.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"set\",\"clear\"]},\"domain\":{\"type\":\"string\",\"description\":\"Filter substring for list, or domain for set.\"},\"name\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"path\":{\"type\":\"string\",\"default\":\"/\"},\"secure\":{\"type\":\"boolean\",\"default\":true}},\"required\":[\"action\"]}}")
+    b.push_str("]}}")
+    bytes_to_str_safe(b)
+}
+
+pub fn initialize_reply_json(id_raw: str, client_ver: str) -> str {
+    let ver = if client_ver.is_empty() { "2024-11-05" } else { client_ver }
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_raw)
+    b.push_str(",\"result\":{\"protocolVersion\":")
+    push_json_str(mut b, ver)
+    b.push_str(",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fireblood-mcp\",\"version\":")
+    push_json_str(mut b, MCP_VERSION)
+    b.push_str("}}}")
+    bytes_to_str_safe(b)
+}
+
+priv fn read_stdin_message(mut in_buf: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } {
+    while true {
+        // Check if we already have a complete line or Content-Length message in in_buf.
+        let v = in_buf.view_of()
+        if !v.is_empty() {
+            // Skip leading CR/LF whitespace
+            let start: u64 = 0u64
+            while start < v.len() && (v[start] == 10u8 || v[start] == 13u8 || v[start] == 32u8 || v[start] == 9u8) {
+                start += 1u64
+            }
+            if start > 0u64 {
+                let rest = std.bytes.Bytes.with_capacity(v.len() - start)
+                if start < v.len() {
+                    rest.push_bytes(v[start..v.len()])
+                }
+                in_buf.clear()
+                in_buf.push_bytes(rest.view_of())
+                continue
+            }
+            // NDJSON line starting with '{'
+            if v[0u64] == 123u8 {
+                let nl: Option<u64> = .None
+                for i in 0..v.len() {
+                    if v[i] == 10u8 {
+                        nl = .Some(i)
+                        break
+                    }
+                }
+                if nl is .Some(pos) {
+                    let msg = std.text.from_utf8_slice(v[0..pos]) catch { std.Malformed { .. } => "{}" }
+                    let rem = std.bytes.Bytes.with_capacity(v.len() - pos - 1u64)
+                    if pos + 1u64 < v.len() {
+                        rem.push_bytes(v[pos + 1u64..v.len()])
+                    }
+                    in_buf.clear()
+                    in_buf.push_bytes(rem.view_of())
+                    return .Some(msg.trim())
+                }
+            } else {
+                // Content-Length: N\r\n\r\n framing
+                let s_opt: Option<str> = try {
+                    .Some(std.text.from_utf8_slice(v)?)
+                } catch {
+                    std.Malformed { .. } => .None
+                }
+                if s_opt is .Some(s) {
+                    let sep = s.find("\r\n\r\n") catch { NotFound { .. } => s.len() }
+                    if sep < s.len() {
+                        let hdr = s[0..sep]
+                        let cl_pos = hdr.find("Content-Length:") catch { NotFound { .. } => hdr.len() }
+                        if cl_pos < hdr.len() {
+                            let rest_hdr = hdr[cl_pos + 15u64..hdr.len()].trim()
+                            let end_num = rest_hdr.find("\r") catch { NotFound { .. } => rest_hdr.len() }
+                            let body_len = std.num.parse_u64(rest_hdr[0..end_num].trim()) catch {
+                                std.Malformed { .. } => 0u64
+                                std.Overflow { .. } => 0u64
+                            }
+                            let total = sep + 4u64 + body_len
+                            if v.len() >= total {
+                                let body = std.text.from_utf8_slice(v[sep + 4u64..total]) catch { std.Malformed { .. } => "{}" }
+                                let rem = std.bytes.Bytes.with_capacity(v.len() - total)
+                                if total < v.len() {
+                                    rem.push_bytes(v[total..v.len()])
+                                }
+                                in_buf.clear()
+                                in_buf.push_bytes(rem.view_of())
+                                return .Some(body)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let n = std.sys.Stdio.read_in(mut in_buf) catch { std.sys.IoError { .. } => return .None }
+        if n == 0u64 {
+            if !in_buf.is_empty() {
+                let taken_buf = std.mem.take(mut in_buf)
+                let tail = bytes_to_str_safe(taken_buf).trim()
+                if tail.starts_with("{") {
+                    return .Some(tail)
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn browser_status_json(b: ActiveBrowser) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"running\":true,\"headless\":${b.headless},\"port\":${b.port},\"cookies_copied\":${b.cookies_copied},\"storage_domains_copied\":${b.storage_copied},\"source_profile\":")
+    push_json_str(mut out, b.source_profile)
+    out.push_str(",\"temp_profile\":")
+    push_json_str(mut out, b.temp_dir)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+priv fn put_session(mut session: Option<ActiveBrowser>, move next: Option<ActiveBrowser>) needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    let prev = std.mem.replace(mut session, move next)
+    match move prev {
+        .Some(old) => close_active_browser(move old)
+        .None => ()
+    }
+}
+
+priv fn handle_session_tool(
+    mut session: Option<ActiveBrowser>,
+    mut seq: u64,
+    args_cur: std.json.Cursor,
+) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let action = cursor_field_str(args_cur, "action") ?? "status"
+    if action == "start" {
+        put_session(mut session, .None)
+        seq += 1u64
+        let opts = parse_session_opts(args_cur)
+        match start_browser_session(opts, seq) {
+            .Ok(b) => {
+                let js = browser_status_json(b)
+                put_session(mut session, .Some(move b))
+                return (js, false)
+            }
+            .Err(e) => return (e, true)
+        }
+    }
+    if action == "close" {
+        let had = session.is_some()
+        put_session(mut session, .None)
+        if had {
+            return ("{\"closed\":true}", false)
+        }
+        return ("{\"closed\":false,\"note\":\"no active session\"}", false)
+    }
+    if action == "status" {
+        let taken = std.mem.replace(mut session, .None)
+        match move taken {
+            .Some(b) => {
+                let js = browser_status_json(b)
+                put_session(mut session, .Some(move b))
+                return (js, false)
+            }
+            .None => return ("{\"running\":false}", false)
+        }
+    }
+    let taken = std.mem.replace(mut session, .None)
+    let b = match move taken {
+        .Some(v) => move v
+        .None => return ("no active session (call browser_session action=start first)", true)
+    }
+    let res: (str, bool) = if action == "tabs" {
+        match call_m(mut b, "WebDriver:GetWindowHandles", "{}") {
+            .Ok(r) => (r.result_json, !r.ok)
+            .Err(e) => (e, true)
+        }
+    } else if action == "new_tab" {
+        match call_m(mut b, "WebDriver:NewWindow", "{\"type\":\"tab\"}") {
+            .Ok(r) => (r.result_json, !r.ok)
+            .Err(e) => (e, true)
+        }
+    } else if action == "switch_tab" {
+        let h = cursor_field_str(args_cur, "handle") ?? ""
+        match call_m(mut b, "WebDriver:SwitchToWindow", "{\"handle\":${json_quote(h)}}") {
+            .Ok(r) => (r.result_json, !r.ok)
+            .Err(e) => (e, true)
+        }
+    } else if action == "close_tab" {
+        match call_m(mut b, "WebDriver:CloseWindow", "{}") {
+            .Ok(r) => (r.result_json, !r.ok)
+            .Err(e) => (e, true)
+        }
+    } else {
+        ("unknown action: ${action}", true)
+    }
+    put_session(mut session, .Some(move b))
+    res
+}
+
+priv fn ensure_session_started(
+    mut session: Option<ActiveBrowser>,
+    mut seq: u64,
+    args_cur: std.json.Cursor,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    if session.is_some() {
+        return .Ok(())
+    }
+    seq += 1u64
+    let opts = parse_session_opts(args_cur)
+    let b = start_browser_session(opts, seq)?
+    put_session(mut session, .Some(move b))
+    .Ok(())
+}
+
+priv fn handle_run_tool(
+    mut session: Option<ActiveBrowser>,
+    mut seq: u64,
+    args_cur: std.json.Cursor,
+) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let .Some(code) = cursor_field_str(args_cur, "code") else {
+        return ("missing required argument: code", true)
+    }
+    let url_opt = cursor_field_str(args_cur, "url")
+    if ensure_session_started(mut session, mut seq, args_cur) is .Err(e) {
+        return (e, true)
+    }
+    let taken = std.mem.replace(mut session, .None)
+    let b = match move taken {
+        .Some(v) => move v
+        .None => return ("session unavailable", true)
+    }
+    let out: (str, bool) = match execute_codemode_on(mut b, url_opt, code) {
+        .Ok(s) => (s, false)
+        .Err(e) => (e, true)
+    }
+    put_session(mut session, .Some(move b))
+    out
+}
+
+priv fn handle_snapshot_tool(
+    mut session: Option<ActiveBrowser>,
+    mut seq: u64,
+    args_cur: std.json.Cursor,
+) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let url_opt = cursor_field_str(args_cur, "url")
+    let max_el = cursor_field_u64(args_cur, "max_elements") ?? 60u64
+    let max_txt = cursor_field_u64(args_cur, "max_text_chars") ?? 4000u64
+    let shot_path = cursor_field_str(args_cur, "screenshot_path") ?? ""
+    if ensure_session_started(mut session, mut seq, args_cur) is .Err(e) {
+        return (e, true)
+    }
+    let taken = std.mem.replace(mut session, .None)
+    let b = match move taken {
+        .Some(v) => move v
+        .None => return ("session unavailable", true)
+    }
+    let code = "return fb.snapshot({ max_elements: ${max_el}, max_text_chars: ${max_txt} });"
+    let snap_res = execute_codemode_on(mut b, url_opt, code)
+    let out: (str, bool) = match snap_res {
+        .Ok(snap_json) => {
+            if !shot_path.is_empty() {
+                if call_m(mut b, "WebDriver:TakeScreenshot", "{\"full\":false}") is .Ok(sr) {
+                    if sr.ok {
+                        let sb = std.bytes.of_str(sr.result_json)
+                        let scur = std.json.Cursor.new(sb.view_of())
+                        if cursor_field_str(scur, "value") is .Some(b64) {
+                            let png = decode_base64(b64)
+                            let _ = try { std.sys.Fs.write_atomic(shot_path, png.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                        }
+                    }
+                }
+            }
+            (snap_json, false)
+        }
+        .Err(e) => (e, true)
+    }
+    put_session(mut session, .Some(move b))
+    out
+}
+
+priv fn handle_cookies_tool(
+    mut session: Option<ActiveBrowser>,
+    mut seq: u64,
+    args_cur: std.json.Cursor,
+) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let action = cursor_field_str(args_cur, "action") ?? "list"
+    if ensure_session_started(mut session, mut seq, args_cur) is .Err(e) {
+        return (e, true)
+    }
+    let taken = std.mem.replace(mut session, .None)
+    let b = match move taken {
+        .Some(v) => move v
+        .None => return ("session unavailable", true)
+    }
+    let out: (str, bool) = if action == "list" {
+        match call_m(mut b, "WebDriver:GetCookies", "{}") {
+            .Ok(r) => (r.result_json, !r.ok)
+            .Err(e) => (e, true)
+        }
+    } else if action == "clear" {
+        match call_m(mut b, "WebDriver:DeleteAllCookies", "{}") {
+            .Ok(r) => (r.result_json, !r.ok)
+            .Err(e) => (e, true)
+        }
+    } else if action == "set" {
+        let name = cursor_field_str(args_cur, "name") ?? ""
+        let val = cursor_field_str(args_cur, "value") ?? ""
+        let path = cursor_field_str(args_cur, "path") ?? "/"
+        let secure = cursor_field_bool(args_cur, "secure") ?? true
+        let dom = cursor_field_str(args_cur, "domain") ?? ""
+        let cb = std.bytes.Bytes.with_capacity(256u64)
+        cb.push_str("{\"cookie\":{\"name\":")
+        push_json_str(mut cb, name)
+        cb.push_str(",\"value\":")
+        push_json_str(mut cb, val)
+        cb.push_str(",\"path\":")
+        push_json_str(mut cb, path)
+        cb.push_str(",\"secure\":${secure}")
+        if !dom.is_empty() {
+            cb.push_str(",\"domain\":")
+            push_json_str(mut cb, dom)
+        }
+        cb.push_str("}}")
+        match call_m(mut b, "WebDriver:AddCookie", bytes_to_str_safe(cb)) {
+            .Ok(r) => (r.result_json, !r.ok)
+            .Err(e) => (e, true)
+        }
+    } else {
+        ("unknown cookies action: ${action}", true)
+    }
+    put_session(mut session, .Some(move b))
+    out
+}
+
+priv fn run_mcp_server() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let session: Option<ActiveBrowser> = .None
+    let seq: u64 = 0u64
+    let in_buf = std.bytes.Bytes.with_capacity(65536u64)
+
+    while read_stdin_message(mut in_buf) is .Some(msg) {
+        if msg.is_empty() {
+            continue
+        }
+        let msg_bytes = std.bytes.of_str(msg)
+        let root = std.json.Cursor.new(msg_bytes.view_of())
+        let .Some(method) = cursor_field_str(root, "method") else {
+            continue
+        }
+        let id_opt = cursor_field_raw(root, "id")
+        if method == "notifications/initialized" || method == "notifications/cancelled" {
+            continue
+        }
+        let .Some(id_raw) = id_opt else {
+            continue
+        }
+
+        let reply = if method == "initialize" {
+            let pver = try {
+                let p = root.field("params")?
+                cursor_field_str(p, "protocolVersion") ?? "2024-11-05"
+            } catch {
+                std.json.Bad { .. } => "2024-11-05"
+            }
+            initialize_reply_json(id_raw, pver)
+        } else if method == "ping" {
+            "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{}}"
+        } else if method == "tools/list" {
+            tools_list_json(id_raw)
+        } else if method == "tools/call" {
+            let params_opt: Option<std.json.Cursor> = try {
+                .Some(root.field("params")?)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            if params_opt is .Some(params) {
+                let tool_name = cursor_field_str(params, "name") ?? ""
+                let empty_obj = std.bytes.of_str("{}")
+                let args_cur = params.field("arguments") catch { std.json.Bad { .. } => std.json.Cursor.new(empty_obj.view_of()) }
+                let (txt, is_err): (str, bool) = if tool_name == "browser_session" {
+                    handle_session_tool(mut session, mut seq, args_cur)
+                } else if tool_name == "browser_run" {
+                    handle_run_tool(mut session, mut seq, args_cur)
+                } else if tool_name == "browser_snapshot" {
+                    handle_snapshot_tool(mut session, mut seq, args_cur)
+                } else if tool_name == "browser_cookies" {
+                    handle_cookies_tool(mut session, mut seq, args_cur)
+                } else {
+                    ("unknown tool: ${tool_name}", true)
+                }
+                format_tool_result(id_raw, txt, is_err)
+            } else {
+                format_tool_result(id_raw, "missing params", true)
+            }
+        } else {
+            "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":-32601,\"message\":\"method not found\"}}"
+        }
+
+        write_stdout_line(reply) catch { std.sys.IoError { .. } => break }
+    }
+
+    match move session {
+        .Some(old) => close_active_browser(move old)
+        .None => ()
+    }
+    0u8
+}
+
+priv fn run_cli_self_test(url: str, headless: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let opts = default_session_opts()
+    opts.headless = headless
+    let sess = start_browser_session(opts, 1u64)
+    match sess {
+        .Ok(b) => {
+            let status = browser_status_json(b)
+            std.sys.Stdio.eprintln("session: ${status}")
+            let out = execute_codemode_on(mut b, .Some(url.clone()), "return fb.snapshot({ max_elements: 15, max_text_chars: 400 });")
+            let cookies_rep = call_m(mut b, "WebDriver:GetCookies", "{}")
+            close_active_browser(move b)
+            match out {
+                .Ok(res_json) => {
+                    let wrote = try { write_stdout_line(res_json)?; true } catch { std.sys.IoError { .. } => false }
+                    let _ = wrote
+                    if cookies_rep is .Ok(cr) {
+                        std.sys.Stdio.eprintln("cookies_json_len=${cr.result_json.len()}")
+                    }
+                    0u8
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("self-test error: ${e}")
+                    1u8
+                }
+            }
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("self-test start failed: ${e}")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if !args.is_empty() {
+            if args[0u64] == "--version" || args[0u64] == "version" {
+                let wrote = try { write_stdout_line("fireblood-mcp ${MCP_VERSION}")?; true } catch { std.sys.IoError { .. } => false }
+                return if wrote { 0u8 } else { 1u8 }
+            }
+            if args[0u64] == "--self-test" {
+                let url = if args.len() >= 2u64 { args[1u64].clone() } else { "https://example.com" }
+                let headless = !(args.len() >= 3u64 && args[2u64] == "--visible")
+                return run_cli_self_test(url, headless)
+            }
+        }
+        run_mcp_server()
+    }
+}

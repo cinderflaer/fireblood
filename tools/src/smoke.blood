@@ -1,0 +1,198 @@
+namespace fireblood_tools
+
+// Pure-Blood Stage 3 LD_PRELOAD allocator spike & RSS reclamation verifier.
+
+@derive(Copy)
+priv struct SmapsSample {
+    rss_kb: u64,
+    pss_kb: u64,
+    anon_kb: u64,
+    swap_pss_kb: u64,
+}
+
+priv fn parse_kb_value(line: str) -> u64 {
+    let colon = line.find(":") catch { NotFound { .. } => return 0u64 }
+    let rest = line[colon + 1u64..line.len()].trim()
+    let sp = rest.find(" ") catch { NotFound { .. } => rest.len() }
+    std.num.parse_u64(rest[0..sp].trim()) catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
+    }
+}
+
+priv fn read_self_smaps() -> SmapsSample needs { std.sys.Fs } {
+    let out = SmapsSample { rss_kb: 0u64, pss_kb: 0u64, anon_kb: 0u64, swap_pss_kb: 0u64 }
+    let text = std.sys.Fs.read_text("/proc/self/smaps_rollup") catch {
+        std.sys.IoError { .. } => return out
+        std.Malformed { .. } => return out
+    }
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        if lines[i].starts_with("Rss:") {
+            out.rss_kb = parse_kb_value(lines[i])
+        } else if lines[i].starts_with("Pss:") {
+            out.pss_kb = parse_kb_value(lines[i])
+        } else if lines[i].starts_with("Anonymous:") {
+            out.anon_kb = parse_kb_value(lines[i])
+        } else if lines[i].starts_with("SwapPss:") {
+            out.swap_pss_kb = parse_kb_value(lines[i])
+        }
+    }
+    out
+}
+
+priv fn parse_hex_u64(s: str) -> u64 {
+    let acc: u64 = 0u64
+    let trimmed = s.trim()
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else {
+            break
+        }
+        acc = (acc << 4u64) | d
+    }
+    acc
+}
+
+priv fn has_libbloodalloc_mapped() -> bool needs { std.sys.Fs } {
+    let maps = std.sys.Fs.read_text("/proc/self/maps") catch {
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    maps.contains("libbloodalloc")
+}
+
+priv fn read_sigcgt_mask() -> u64 needs { std.sys.Fs } {
+    let status = std.sys.Fs.read_text("/proc/self/status") catch {
+        std.sys.IoError { .. } => return 0u64
+        std.Malformed { .. } => return 0u64
+    }
+    let lines = status.lines()
+    for i in 0..lines.len() {
+        if lines[i].starts_with("SigCgt:") {
+            return parse_hex_u64(lines[i][7u64..lines[i].len()])
+        }
+    }
+    0u64
+}
+
+priv fn format_mib_2dec(kb_signed: i64) -> str {
+    let neg = kb_signed < 0i64
+    let abs_kb: u64 = if neg { (-kb_signed).to_u64() } else { kb_signed.to_u64() }
+    let hundredths = (abs_kb * 100u64 + 512u64) / 1024u64
+    let whole = hundredths / 100u64
+    let frac = hundredths % 100u64
+    let sign = if neg { "-" } else { "" }
+    let frac_s = if frac < 10u64 { "0${frac}" } else { "${frac}" }
+    "${sign}${whole}.${frac_s}"
+}
+
+priv fn allocate_and_measure_peak(chunks_mib: u64) -> SmapsSample needs { std.sys.Fs } {
+    let bufs: Vec<Vec<u8>> = Vec.with_capacity(chunks_mib)
+    for i in 0..chunks_mib {
+        let v = Vec.filled(1048576u64, 0u8)
+        let page: u64 = 0u64
+        while page < 1048576u64 {
+            v[page] = ((i + page) & 255u64).to_u8()
+            page += 4096u64
+        }
+        bufs.push(move v)
+    }
+    let peak = read_self_smaps()
+    let checksum: u64 = 0u64
+    for i in 0..bufs.len() {
+        checksum += bufs[i][0u64].to_u64()
+    }
+    if checksum == 0xFFFFFFFFFFFFFFFFu64 {
+        return SmapsSample { rss_kb: 0u64, pss_kb: 0u64, anon_kb: 0u64, swap_pss_kb: 0u64 }
+    }
+    peak
+}
+
+pub fn run_smoke_spike(chunks_mib: u64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let base = read_self_smaps()
+    let peak = allocate_and_measure_peak(chunks_mib)
+
+    let has_lib = has_libbloodalloc_mapped()
+    let sigcgt = read_sigcgt_mask()
+    let catches_usr2 = (sigcgt & 0x800u64) != 0u64
+    let usr2_sent = false
+    if has_lib && catches_usr2 {
+        let pid = std.sys.Process.pid().to_u64()
+        let sent = try {
+            std.sys.Process.kill(pid, 12i32)?
+            true
+        } catch {
+            std.os.Errno { .. } => false
+        }
+        usr2_sent = sent
+    }
+
+    let probe = Vec.filled(4096u64, 7u8)
+    let _ = probe[0u64]
+    std.sys.Clock.sleep(std.time.millis(100i64))
+    let after = read_self_smaps()
+
+    let spike_kb = peak.rss_kb.to_i64() - base.rss_kb.to_i64()
+    let drop_kb = peak.rss_kb.to_i64() - after.rss_kb.to_i64()
+    let pss_drop_kb = peak.pss_kb.to_i64() - after.pss_kb.to_i64()
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\n")
+    out.push_str("  \"lib_mapped\": ${has_lib},\n")
+    out.push_str("  \"sigcgt\": \"0x")
+    let hex_buf = std.bytes.Bytes.with_capacity(16u64)
+    if sigcgt == 0u64 {
+        hex_buf.push_byte(48u8)
+    } else {
+        let started = false
+        for shift_idx in 0..16u64 {
+            let shift = (15u64 - shift_idx) * 4u64
+            let nib = ((sigcgt >> shift) & 15u64).to_u8()
+            if nib != 0u8 || started {
+                started = true
+                hex_buf.push_byte(hex_nibble_lower(nib))
+            }
+        }
+    }
+    out.push_bytes(hex_buf.view_of())
+    out.push_str("\",\n")
+    out.push_str("  \"sigusr2_caught\": ${catches_usr2},\n")
+    out.push_str("  \"sigusr2_sent\": ${usr2_sent},\n")
+    out.push_str("  \"base_rss_mib\": ${format_mib_2dec(base.rss_kb.to_i64())},\n")
+    out.push_str("  \"peak_rss_mib\": ${format_mib_2dec(peak.rss_kb.to_i64())},\n")
+    out.push_str("  \"after_rss_mib\": ${format_mib_2dec(after.rss_kb.to_i64())},\n")
+    out.push_str("  \"spike_rss_mib\": ${format_mib_2dec(spike_kb)},\n")
+    out.push_str("  \"reclaimed_rss_mib\": ${format_mib_2dec(drop_kb)},\n")
+    out.push_str("  \"reclaimed_pss_mib\": ${format_mib_2dec(pss_drop_kb)}\n")
+    out.push_str("}\n")
+    write_stdout(bytes_to_str_safe(out))?
+
+    if !has_lib {
+        std.sys.Stdio.eprintln("FAIL: libbloodalloc.so not mapped in fireblood-tool")
+        return 1u8
+    }
+    let min_spike_kb = (chunks_mib * 80u64 / 100u64) * 1024u64
+    let min_drop_kb = (chunks_mib * 60u64 / 100u64) * 1024u64
+    if spike_kb < min_spike_kb.to_i64() {
+        std.sys.Stdio.eprintln("FAIL: RSS spike too small (${format_mib_2dec(spike_kb)} MiB)")
+        return 1u8
+    }
+    if drop_kb < min_drop_kb.to_i64() {
+        std.sys.Stdio.eprintln("FAIL: RSS drop too small (${format_mib_2dec(drop_kb)} MiB)")
+        return 1u8
+    }
+    0u8
+}
+
+pub fn run_smoke_stats(chunks_mib: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = allocate_and_measure_peak(chunks_mib)
+    writeln_stdout("ok")?
+    0u8
+}

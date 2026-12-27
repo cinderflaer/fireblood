@@ -1,8 +1,8 @@
 ; Fireblood Windows x64 Installer (Inno Setup 6)
-; Compile with: iscc /DAppVersion=0.1.4 /DStageDir=..\..\dist\win /DOutDir=..\..\dist\release fireblood.iss
+; Compile with: iscc /DAppVersion=0.1.5 /DStageDir=..\..\dist\win /DOutDir=..\..\dist\release fireblood.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.1.4"
+  #define AppVersion "0.1.5"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\dist\win"
@@ -47,6 +47,7 @@ Name: "defaultbrowser"; Description: "Register Fireblood as a Windows web browse
 
 [Files]
 Source: "{#StageDir}\fireblood.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\fireblood-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\runtime\*"; DestDir: "{app}\runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
 

@@ -21,10 +21,19 @@ fi
 export PATH="$(dirname "$BLOOD"):$PATH"
 mkdir -p "$TARGET_DIR"
 
+build_tools() {
+  echo "==> Building Pure-Blood fireblood_tools -> target/fireblood-tool"
+  (cd "$ROOT" && "$BLOOD" build fireblood_tools.main --release --opt 3 -o "$TARGET_DIR/fireblood-tool")
+  ls -lh "$TARGET_DIR/fireblood-tool"
+}
+
 build_alloc() {
+  if [[ ! -x "$TARGET_DIR/fireblood-tool" ]]; then
+    build_tools
+  fi
   echo "==> Building fireblood_alloc -> target/libbloodalloc.so"
   if [[ -x "$ROOT/alloc/build.sh" ]]; then
-    BLOOD="$BLOOD" OUT="$TARGET_DIR/libbloodalloc.so" "$ROOT/alloc/build.sh"
+    BLOOD="$BLOOD" FIREBLOOD_TOOL="$TARGET_DIR/fireblood-tool" OUT="$TARGET_DIR/libbloodalloc.so" "$ROOT/alloc/build.sh"
   else
     (cd "$ROOT" && "$BLOOD" build fireblood_alloc --release --opt 3 --emit cdylib -o "$TARGET_DIR/libbloodalloc.so")
   fi
@@ -42,11 +51,14 @@ build_alloc() {
 }
 
 gen_embedded_assets() {
+  if [[ ! -x "$TARGET_DIR/fireblood-tool" ]]; then
+    build_tools
+  fi
   if [[ ! -f "$TARGET_DIR/libbloodalloc.so" ]]; then
     build_alloc
   fi
-  echo "==> Embedding libbloodalloc.so + Fireblood profile/theme/logo -> daemon/assets_blob.ll"
-  python3 "$ROOT/scripts/gen_assets_ll.py"
+  echo "==> Embedding libbloodalloc.so + Fireblood profile/theme/logo -> daemon/assets_blob.ll (Pure Blood)"
+  "$TARGET_DIR/fireblood-tool" gen-assets --root "$ROOT"
 }
 
 build_daemon() {
@@ -60,6 +72,15 @@ build_daemon() {
   ls -lh "$TARGET_DIR/fireblood" "$TARGET_DIR/fireblood-d"
 }
 
+build_mcp() {
+  echo "==> Building Pure-Blood Code-Mode MCP -> target/fireblood-mcp"
+  (cd "$ROOT" && "$BLOOD" build fireblood_mcp.main --release --opt 3 -o "$TARGET_DIR/fireblood-mcp")
+  if command -v strip >/dev/null 2>&1; then
+    strip --strip-unneeded "$TARGET_DIR/fireblood-mcp" || true
+  fi
+  ls -lh "$TARGET_DIR/fireblood-mcp"
+}
+
 build_torture() {
   echo "==> Building fireblood_torture -> target/fireblood-torture"
   (cd "$ROOT" && "$BLOOD" build fireblood_torture.main --release --opt 3 -o "$TARGET_DIR/fireblood-torture")
@@ -67,16 +88,20 @@ build_torture() {
 }
 
 case "$MODE" in
-  alloc)   build_alloc ;;
+  tools) build_tools ;;
+  alloc) build_alloc ;;
   daemon|fireblood) build_daemon ;;
+  mcp) build_mcp ;;
   torture) build_torture ;;
   all)
+    build_tools
     build_alloc
     build_daemon
+    build_mcp
     build_torture
     ;;
   *)
-    echo "usage: $0 [all|alloc|fireblood|daemon|torture]" >&2
+    echo "usage: $0 [all|tools|alloc|fireblood|daemon|mcp|torture]" >&2
     exit 2
     ;;
 esac
