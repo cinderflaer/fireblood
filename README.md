@@ -23,6 +23,8 @@ Standalone Linux `x86_64` low-RAM browser runtime, drop-in allocator, and workin
 - `win/` (`fireblood_win`) — Pure-Blood `v0.0.24` Windows x64 launcher, Win32 working-set RAM reaper (`CreateToolhelp32Snapshot` + `K32GetProcessMemoryInfo` + `K32EmptyWorkingSet` targeting Windows Memory Compression), and Firefox/Waterfox profile importer (`%APPDATA%\Fireblood\default`).
 - `installer/windows/fireblood.iss` + `tools/` + `.github/workflows/release.yml` — 100% Pure-Blood GitHub Actions builder (zero Python!) that compiles `fireblood.exe`, `fireblood-mcp.exe`, and `fireblood-tool.exe` with Blood `v0.0.24`, patches the Windows Gecko runtime with Fireblood branding, hardcoded wrap-around `Alt + scrollwheel`, and `FirebloodMemory.sys.mjs`, and produces `Fireblood-<version>-Setup-x64.exe` (Inno Setup 6) + portable ZIP + Linux tarball on every `v*` tag or manual `workflow_dispatch`.
 - `system.conf` + `system.lock` — reproducible `vsection 0.0.3` disposable FHS sandbox config (verified `cache.nixos.org-1` Ed25519-signed NARs).
+- `docs/` — extensive technical documentation ([index](docs/README.md), [architecture](docs/architecture.md), [smart caching & anti-pileup](docs/caching.md), [Code-Mode MCP guide](docs/mcp-guide.md), [benchmarks](docs/benchmarks.md), [building & releasing](docs/building-and-releasing.md)).
+- `skills/fireblood-mcp/` — drop-in Agent Skill bundle for `fireblood-mcp` ([SKILL.md](skills/fireblood-mcp/SKILL.md), [`fb.*` SDK cookbook](skills/fireblood-mcp/references/fb-sdk.md), [client setup](skills/fireblood-mcp/references/setup.md), [example MCP config](skills/fireblood-mcp/examples/mcp_config.json)).
 
 ## Toolchain
 Pinned to Blood `v0.0.24` (leaving `~/.blood/default` on `v0.0.23`):
