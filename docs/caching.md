@@ -9,11 +9,11 @@ flowchart LR
     UI["User Hover / Startup / Music Queue"] --> Child["FirebloodCacheChild.sys.mjs<br/>ring buffer <= 8 &lt;link&gt;, 15s TTL"]
     Child -->|Fireblood:Preconnect| Parent["FirebloodCache.sys.mjs<br/>speculativeConnect + 30m prune"]
     Parent --> Net["HTTP/3 + 0-RTT + Early Hints<br/>RCWN + 8192 DNS entries"]
-    Net --> RAM["Hot RAM Cache<br/>96 MiB (16 MiB max entry)"]
+    Net --> RAM["Hot RAM Cache<br/>256 MiB (32 MiB max entry)"]
     Net --> JSBC["JS Bytecode Cache<br/>compression_level = 0"]
     Net --> Disk["NVMe Disk Cache<br/>1 GiB hard LRU cap (50 MiB max entry)"]
-    Net --> Media["Media Disk Cache + MSE<br/>128 MiB disk / 30 MiB audio / 60 MiB video"]
-    Child --> BF["BFCache<br/>max_total_viewers = 4"]
+    Net --> Media["Media Disk Cache + MSE + Audio LRU<br/>128 MiB disk / 32 MiB audio-skip LRU / 30 MiB MSE"]
+    Child --> BF["BFCache<br/>max_total_viewers = 16"]
 ```
 
 ## Verified Preference Ceilings (`profiles/fireblood-user.js`)
@@ -30,14 +30,14 @@ We verified every preference below against Gecko 153 `libxul.so` and `omni.ja`.
 | `browser.cache.disk.max_entry_size` | `51200` | **50 MiB** max single disk entry. |
 | `browser.cache.disk.metadata_memory_limit` | `4096` | **4 MiB** max in-RAM disk-cache index metadata. |
 | `browser.cache.memory.enable` | `true` | Keep hot subresources in RAM. |
-| `browser.cache.memory.capacity` | `98304` | **96 MiB** hot RAM cache ceiling (in KiB). |
-| `browser.cache.memory.max_entry_size` | `16384` | **16 MiB** max single RAM cache entry. |
+| `browser.cache.memory.capacity` | `262144` | **256 MiB** hot RAM cache ceiling (in KiB). |
+| `browser.cache.memory.max_entry_size` | `32768` | **32 MiB** max single RAM cache entry. |
 | `browser.cache.check_doc_frequency` | `3` | Check document staleness once per session. |
 | `browser.cache.offline.enable` | `true` | Keep offline cache enabled. |
 | `dom.script_loader.bytecode_cache.enabled` | `true` | Persist compiled SpiderMonkey bytecode. |
 | `dom.script_loader.bytecode_cache.strategy` | `-1` | Cache bytecode on first run for repeat navigations. |
 | `browser.cache.jsbc_compression_level` | `0` | Store JS bytecode **uncompressed** for zero-CPU parse hits. |
-| `browser.sessionhistory.max_total_viewers` | `4` | BFCache retains up to 4 instant Back/Forward pages. |
+| `browser.sessionhistory.max_total_viewers` | `16` | BFCache retains up to 16 instant Back/Forward pages. |
 | `browser.sessionstore.max_tabs_undo` | `5` | Cap closed-tab undo history. |
 
 ### Media Cache & MSE Instant-Skip Buffers
@@ -65,7 +65,7 @@ We verified every preference below against Gecko 153 `libxul.so` and `omni.ja`.
 - **DNS cache:** `dnsCacheEntries=8192`, `dnsCacheExpiration=7200`, `dnsCacheExpirationGracePeriod=3600`.
   - *Note:* We omit `network.dns.disablePrefetch=false` because it triggers a startup `SIGSEGV` in Gecko 153.
 - **Gecko Network Predictor:** `network.predictor.enabled=true`, `enable-hover-on-ssl=true`, `enable-prefetch=true`, `max-resources-per-entry=200`, `network.prefetch-next=true`.
-- **Paint & images:** `nglayout.initialpaint.delay=0`, `nglayout.initialpaint.delay_in_oopif=0`, `gfx.webrender.precache-shaders=true`, `image.mem.surfacecache.max_size_kb=32768`, `image.mem.discardable=true`, `image.mem.animated.discardable=true`.
+- **Paint & images:** `nglayout.initialpaint.delay=0`, `nglayout.initialpaint.delay_in_oopif=0`, `gfx.webrender.precache-shaders=true`, `image.mem.surfacecache.max_size_kb=262144` (256 MiB, `min_expiration_ms=180000`), `gfx.canvas.accelerated.cache-size=256`, `image.mem.discardable=true`, `image.mem.animated.discardable=true`.
 - **SpiderMonkey GC:** `gc_compacting=true`, `gc_balanced_heap_limits=true`, `gc_incremental_slice_ms=5`, `gc_min_empty_chunk_count=1`, nursery `256 KiB .. 16 MiB`.
 
 ## Native Modules (`tools/src/gecko_modules.blood`)
@@ -77,10 +77,11 @@ We verified every preference below against Gecko 153 `libxul.so` and `omni.ja`.
   - **8 pinned origins:** `www.google.com`, `music.youtube.com`, `www.youtube.com`, `open.spotify.com`, `i.ytimg.com`, `i.scdn.co`, `spclient.wg.spotify.com`, `lh3.googleusercontent.com`.
   - **Top 12 Places frecency origins:** queried from `moz_origins` (`WHERE frecency > 0 AND prefix = 'https://' ORDER BY frecency DESC LIMIT 12`).
 - **Periodic refresh (`REFRESH_WARM_MS = 300000`):** re-warms origins every 5 minutes using one `nsITimer` (cancelled on `quit-application`).
-- **30-minute cache hygiene (`PRUNE_INTERVAL_MS = 1800000`):** every 30 minutes calls `Services.cache2?.purgeFromMemory?.(Ci.nsICacheStorageService.PURGE_EVERYTHING)` to shed stale in-memory cache objects without clearing the hot NVMe disk cache.
 
 ### `FirebloodCacheChild.sys.mjs` (Content Process)
-Keeps long-lived tabs (YouTube Music, Spotify, web apps) from accumulating `<link rel="prefetch">` DOM nodes or unbounded JS `Set`s.
+Keeps long-lived tabs (YouTube Music, Spotify, web apps) fast on track skips while capping DOM nodes, JS `Set`s, and audio chunks:
+
+- **Bounded audio-skip LRU cache (`DOMWindowCreated` hook on `music.youtube.com` and `open.spotify.com`):** wraps `fetch` and `XMLHttpRequest` via `Cu.exportFunction` and content-compartment `Response`/`Uint8Array` constructors (zero CSP violations). Caches `POST /youtubei/v1/player` responses (max `16` tracks, `512 KiB` cap, 10-min TTL) and initial audio segments from `googlevideo.com/videoplayback` and Spotify audio CDNs (hard ceiling **`32 MiB`** / `48` chunks / `2 MiB` max chunk / 15-min TTL), plus background pre-warming of the next queued track on YouTube Music. Clears all maps on `pagehide` and `didDestroy`.
 
 | Bound | Constant | Behavior |
 | --- | --- | --- |

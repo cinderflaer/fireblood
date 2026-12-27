@@ -31,7 +31,7 @@ blood build fireblood_mcp.main --release --opt 3
 
 ```bash
 fireblood-mcp --version
-# Expected: fireblood-mcp 0.1.7
+# Expected: fireblood-mcp 0.1.8
 
 # Optional headless smoke test against a URL (defaults to https://example.com)
 fireblood-mcp --self-test https://example.com

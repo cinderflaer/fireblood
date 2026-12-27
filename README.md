@@ -23,7 +23,7 @@
 
 Fireblood is a low-RAM browser runtime, drop-in `LD_PRELOAD` allocator, working-set reaper daemon, bounded preconnect/prebuffer cache engine, and **Code-Mode Browser-Use MCP server** for Gecko/Fission. All six packages (`47` source and test `.blood` files, `54` total `.blood` files) compile with **Pure Blood `v0.0.24`** with zero Gecko C++ rebuilds, zero `.c`/`.h` helpers, zero Python, and zero Shell scripts.
 
-> **Status:** `v0.1.7` ships `50/50` passing Linux workspace tests, `5/5` native Windows tests, and `0` `blood lint` findings across all six packages. Verification runs inside disposable [`vsection v0.0.3`](https://github.com/cinderflaer/Vsection) rootless FHS sandboxes via [`/system.conf`](/system.conf), and [`/.github/workflows/release.yml`](/.github/workflows/release.yml) builds Linux tarballs plus Windows Inno Setup `.exe` installers.
+> **Status:** `v0.1.8` ships `50/50` passing Linux workspace tests, `5/5` native Windows tests, and `0` `blood lint` findings across all six packages. Verification runs inside disposable [`vsection v0.0.3`](https://github.com/cinderflaer/Vsection) rootless FHS sandboxes via [`/system.conf`](/system.conf), and [`/.github/workflows/release.yml`](/.github/workflows/release.yml) builds Linux tarballs plus Windows Inno Setup `.exe` installers.
 
 <table width="100%">
   <tr>

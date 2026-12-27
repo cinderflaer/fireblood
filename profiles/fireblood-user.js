@@ -8,8 +8,8 @@ user_pref("dom.ipc.processPrelaunch.enabled", true);
 user_pref("dom.ipc.processPrelaunch.fission.number", 3);
 user_pref("dom.ipc.forkserver.enable", false);
 user_pref("browser.tabs.remote.warmup.enabled", true);
-user_pref("browser.tabs.remote.warmup.maxTabs", 5);
-user_pref("browser.tabs.remote.warmup.unloadDelayMs", 4000);
+user_pref("browser.tabs.remote.warmup.maxTabs", 8);
+user_pref("browser.tabs.remote.warmup.unloadDelayMs", 10000);
 
 // Fast networking: HTTP/3 + 0-RTT + TLS 1.3 0-RTT + Early Hints + RCWN + unpaced requests.
 user_pref("network.http.max-connections", 1800);
@@ -42,15 +42,15 @@ user_pref("nglayout.initialpaint.delay_in_oopif", 0);
 user_pref("content.notify.interval", 50000);
 user_pref("gfx.webrender.precache-shaders", true);
 user_pref("image.mem.decode_bytes_at_a_time", 262144);
-user_pref("image.mem.surfacecache.max_size_kb", 32768);
-user_pref("image.mem.surfacecache.min_expiration_ms", 30000);
+user_pref("image.mem.surfacecache.max_size_kb", 262144);
+user_pref("image.mem.surfacecache.min_expiration_ms", 180000);
 user_pref("image.mem.discardable", true);
 user_pref("image.mem.animated.discardable", true);
-user_pref("gfx.canvas.accelerated.cache-size", 32);
-user_pref("gfx.content.skia-font-cache-size", 32);
+user_pref("gfx.canvas.accelerated.cache-size", 256);
+user_pref("gfx.content.skia-font-cache-size", 80);
 
 // Bounded hot caches: uncompressed JS bytecode cache + 1 GiB hard-capped NVMe disk cache
-// (strict LRU eviction, never piles up) + 96 MiB hot RAM cache + BFCache=4.
+// (strict LRU eviction, never piles up) + 256 MiB hot RAM cache + BFCache=16.
 user_pref("dom.script_loader.bytecode_cache.enabled", true);
 user_pref("dom.script_loader.bytecode_cache.strategy", -1);
 user_pref("browser.cache.jsbc_compression_level", 0);
@@ -60,11 +60,11 @@ user_pref("browser.cache.disk.capacity", 1048576);
 user_pref("browser.cache.disk.max_entry_size", 51200);
 user_pref("browser.cache.disk.metadata_memory_limit", 4096);
 user_pref("browser.cache.memory.enable", true);
-user_pref("browser.cache.memory.capacity", 98304);
-user_pref("browser.cache.memory.max_entry_size", 16384);
+user_pref("browser.cache.memory.capacity", 262144);
+user_pref("browser.cache.memory.max_entry_size", 32768);
 user_pref("browser.cache.check_doc_frequency", 3);
 user_pref("browser.cache.offline.enable", true);
-user_pref("browser.sessionhistory.max_total_viewers", 4);
+user_pref("browser.sessionhistory.max_total_viewers", 16);
 user_pref("browser.sessionstore.max_tabs_undo", 5);
 
 // Hard-capped media cache & MSE buffer bounds: smooth 4K60/Shorts + instant YT Music/Spotify skips
