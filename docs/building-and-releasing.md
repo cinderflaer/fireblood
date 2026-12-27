@@ -58,10 +58,11 @@ Push-Location mcp;   blood check; blood lint --json; blood test --release; blood
 
 `patch-runtime` pins upstream runtime `6.7.5` (`UPSTREAM_SHA256 = ae7806e7a61b668bb0ec7af13714179b794195626794852d0dfbfb5c8421643d`), removes dead updater executables (`updater.exe`, `maintenanceservice_installer.exe`, `default-browser-agent.exe`), injects `FirebloodAltScroll`, `FirebloodCache`, and `FirebloodMemory`, and renames `waterfox.exe` to `fireblood-browser.exe`.
 
-### Inno Setup 6 Installer (`installer/windows/fireblood.iss`)
+### Inno Setup 6 Installer (`tools/src/win_installer.blood`)
 
 ```powershell
-iscc /DAppVersion=0.1.7 /DStageDir=dist\win /DOutDir=dist\release installer\windows\fireblood.iss
+.\dist\fireblood-tool.exe gen-iss --version 0.1.8 --out dist\fireblood.iss
+iscc /DAppVersion=0.1.8 /DStageDir=dist\win /DOutDir=dist\release /DRepoRoot=. dist\fireblood.iss
 ```
 
 Produces `dist\release\Fireblood-0.1.7-Setup-x64.exe` with `lzma2/max` solid compression, optional desktop shortcut, and optional per-user (`HKA`) default browser registration (`http`, `https`, `.htm`, `.html`, `.xhtml`). Bundles `fireblood.exe`, `fireblood-mcp.exe`, `assets\*`, and `runtime\*`.

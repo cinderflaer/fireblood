@@ -61,8 +61,8 @@ Gecko links `mozjemalloc` with `BIND_NOW`, so `libxul.so` keeps its heap on `moz
 1. Intercepts dynamic libc allocations in helper binaries, workers, and non-`libxul` libraries.
 2. Declares `moz_set_max_dirty_page_modifier(i32)` as `extern_weak` in `alloc/abi_rt.ll`. During `fb_init()`, if Gecko exposes that symbol, `fb_try_moz_dirty_modifier` invokes it with `FIREBLOOD_MOZ_DIRTY_MODIFIER` (default `-6`, clamped to `[-16, 0]`, `0` disables). That trims retained dirty pages inside every Fission process's `mozjemalloc` without touching C++ source.
 
-### Async-Signal-Safe `smart-pageout` & Read-Only Data Trimming
-`fb_init()` registers `fb_sigusr2_handler` on `SIGUSR2` (`12`) and `SIGRTMAX-2` (`62`, `SigCgt` bit `61`). The handler uses raw Linux `x86_64` syscalls (`openat`, `read`, `pread64`, `madvise`, `close`) and `<= 1 KiB` of stack buffers (`512 B` maps line buffer and `512 B` pagemap chunk buffer):
+### Async-Signal-Safe `smart-pageout` & Read-Only Data Trimming (`alloc/src/self_advise.blood`)
+`fb_init()` registers `fb_sigusr2_handler` on `SIGUSR2` (`12`) and `SIGRTMAX-2` (`62`, `SigCgt` bit `61`). The Pure-Blood `self_advise_run` routine uses raw Linux `x86_64` syscalls (`openat`, `read`, `pread64`, `madvise`, `close`) from the minimal `abi_rt.ll` shim and static `.bss` scratch buffers (`512 B` maps line buffer and `512 B` pagemap chunk buffer) protected by a non-blocking CAS lock:
 - **Mode (`FIREBLOOD_SIGUSR2_ADVISE`):** `off` (`0`), `cold` (`20`, `MADV_COLD`), `pageout` (`21`, `MADV_PAGEOUT`), or `smart-pageout` (`22`).
 - **`smart-pageout` (`22`):** scans `/proc/self/pagemap` in 64-entry chunks for anonymous `rw-p` `00:00 0` VMAs `>= 16 KiB` (skipping `[stack]`, `[vdso]`, `[vvar]`, `[rsp - 2 MiB, rsp + 2 MiB]`, and `fb_state_bss`). It calls `MADV_PAGEOUT (21)` on contiguous runs where `PRESENT (bit 63) == 1 && SOFT_DIRTY (bit 55) == 0`, leaving touched pages resident in RAM.
 - **Zero-swap read-only file trim (`FIREBLOOD_ADVISE_RO_FILE`):** defaults to `1` in `env_stats.blood`, and the standalone launcher (`daemon/src/launcher.blood`) overrides it to `0`. When enabled under `smart-pageout`, the handler calls `MADV_DONTNEED (4)` on `r--p` file-backed VMAs `>= 256 KiB` matching a fixed allowlist (`.ja`, `.ttf`, `.otf`, `.ttc`, `.pak`, `.dat`, `.woff2`, `locale-archive`), skipping `.so` binaries and `PT_GNU_RELRO` mappings.
@@ -79,7 +79,7 @@ Gecko links `mozjemalloc` with `BIND_NOW`, so `libxul.so` keeps its heap on `moz
 
 ## 2. Unified Launcher & Closed-Loop Reaper (`daemon/`, `fireblood_daemon`)
 
-The `fireblood` binary (copied to `fireblood-d`) embeds `libbloodalloc.so`, `profiles/fireblood-user.js`, `userChrome.css`, `userContent.css`, and `fireblood-logo.svg` via `daemon/assets_blob.ll`. On launch it extracts `libbloodalloc.so` content-addressed by 16-char hash into `$XDG_RUNTIME_DIR/fireblood/<hash>/` (fallback `$HOME/.cache/fireblood/<hash>/`), seeds `~/.fireblood/default` (preserving `~/.config/fireblood-tor.pac` if present), sets `dom.ipc.forkserver.enable=false` via `user.js`, spawns Gecko with `LD_PRELOAD`, and forks an attached `fireblood-d` monitor.
+The `fireblood` binary (copied to `fireblood-d`) embeds `libbloodalloc.so`, the Pure-Blood profile assets (`tools/src/profile_assets.blood`: `fireblood-user.js`, `userChrome.css`, `userContent.css`), and `assets/fireblood-logo.svg` via `daemon/assets_blob.ll`. On launch it extracts `libbloodalloc.so` content-addressed by 16-char hash into `$XDG_RUNTIME_DIR/fireblood/<hash>/` (fallback `$HOME/.cache/fireblood/<hash>/`), seeds `~/.fireblood/default` (preserving `~/.config/fireblood-tor.pac` if present), sets `dom.ipc.forkserver.enable=false` via `user.js`, spawns Gecko with `LD_PRELOAD`, and forks an attached `fireblood-d` monitor.
 
 ### Two-Phase Soft-Dirty State Machine
 
@@ -131,7 +131,8 @@ Windows lacks Linux `LD_PRELOAD` and `/proc/<pid>/clear_refs`, so `win/` calls n
 
 `fireblood-tool` replaces every Python and shell script:
 - **`build` / `build-alloc`:** orchestrates `blood build`, `rewrite-alloc-ir`, `llvm-link`, `opt`, `clang`, `strip`, and `nm -D -u` import auditing.
-- **`gen-assets`:** embeds `target/libbloodalloc.so` and `profiles/` assets into `daemon/assets_blob.ll` with a 16-char hash.
+- **`gen-assets`:** embeds `target/libbloodalloc.so`, `tools/src/profile_assets.blood`, and `assets/fireblood-logo.svg` into `daemon/assets_blob.ll` with a 16-char hash.
+- **`gen-iss` / `emit-profiles`:** generates the Windows Inno Setup 6 installer script (`tools/src/win_installer.blood`) and emits profile files on demand.
 - **`patch-runtime`:** downloads the pinned upstream Windows Gecko installer (`6.7.5`, SHA-256 verified), extracts it via `7z`, patches `application.ini`, icons (via ImageMagick `magick -strip`), branding strings, `defaults/pref/autoconfig.js`, `mozilla.cfg`, and injects 5 ES modules into `browser/omni.ja`:
   - `FirebloodAltScrollParent.sys.mjs` / `FirebloodAltScrollChild.sys.mjs` (wrap-around `Alt + scrollwheel` tab cycling)
   - `FirebloodCache.sys.mjs` / `FirebloodCacheChild.sys.mjs` (bounded warmup, hover preconnect/prefetch, music queue warming, 30-min cache hygiene)

@@ -5,8 +5,8 @@
 <p align="center">
   <a href="/flake.nix"><img src="https://img.shields.io/badge/Pure%20Blood-v0.0.24-e51e3b?style=flat-square" alt="Pure Blood v0.0.24"></a>
   <!-- BLOOD-STATS:START -->
-  <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood-87.1%25-e51e3b?style=flat-square" alt="Pure Blood 87.1%"></a>
-  <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood%20LOC-14,966-b8142c?style=flat-square" alt="14,966 lines of Pure Blood"></a>
+  <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood-96.6%25-e51e3b?style=flat-square" alt="Pure Blood 96.6%"></a>
+  <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood%20LOC-16,306-b8142c?style=flat-square" alt="16,306 lines of Pure Blood"></a>
   <!-- BLOOD-STATS:END -->
   <a href="/LICENSE"><img src="https://img.shields.io/badge/License-MIT-3a7ca5?style=flat-square" alt="MIT License"></a>
   <a href="#build-from-source"><img src="https://img.shields.io/badge/Build-Zero%20Python%20%C2%B7%20Zero%20Shell-2f855a?style=flat-square" alt="Zero Python Zero Shell"></a>
@@ -218,10 +218,9 @@ At `T+75s`, `PSS + SwapPss` sits at `2,156.61 MiB` (`-30.7%` / `-956.41 MiB` bel
 | [`alloc/`](/alloc) (`fireblood_alloc`) | `target/libbloodalloc.so` (`42.8 KiB`) | `x86-64-v3` `LD_PRELOAD` allocator with zero libc/pthread/`__blood_` imports, `%fs:0x10` TCache (`<= 64 KiB`), weak `moz_set_max_dirty_page_modifier` hook, and signal `62` `smart-pageout`. |
 | [`daemon/`](/daemon) (`fireblood_daemon`) | `target/fireblood` (`778 KiB`) | Single-binary launcher, profile importer, and `--target-mb` reaper (`clear_refs=4` -> `SIGRTMAX-2`). Skips real-time `rdd`/`utility`/`socket` processes and playing tabs (`busy_ticks=10`). |
 | [`win/`](/win) (`fireblood_win`) | `fireblood.exe` | Win64 launcher, `K32EmptyWorkingSet` working-set trimmer, and Windows Firefox/Waterfox profile importer. |
-| [`tools/`](/tools) (`fireblood_tools`) | `target/fireblood-tool` | Pure-Blood build orchestrator (`build`, `build-alloc`, `gen-assets`, `rewrite-alloc-ir`), startup-ordered `ZIP_STORED` `omni.ja` patcher (`patch-runtime`), smoke suite (`smoke`), and loopback HTTP + `/proc` benchmarks (`bench-browser`, `bench-youtube20`). |
+| [`tools/`](/tools) (`fireblood_tools`) | `target/fireblood-tool` | Pure-Blood build orchestrator (`build`, `build-alloc`, `gen-assets`, `rewrite-alloc-ir`), embedded Pure-Blood profile prefs & red theme (`profile_assets.blood`), Windows Inno Setup generator (`gen-iss`), startup-ordered `ZIP_STORED` `omni.ja` patcher (`patch-runtime`, `patch-linux-runtime`), smoke suite (`smoke`), AUR `PKGBUILD` generator (`gen-aur`), README Blood stats updater (`repo-stats`), and loopback HTTP + `/proc` benchmarks (`bench-browser`, `bench-youtube20`). |
 | [`mcp/`](/mcp) (`fireblood_mcp`) | `target/fireblood-mcp` (`802 KiB`) | Zero-FFI JSON-RPC 2.0 stdio MCP server speaking Marionette v3 TCP (`browser_session`, `browser_run`, `browser_snapshot`, `browser_cookies`) with WAL cookie snapshotting and dead-PID session sweeping. |
 | [`tests/torture/`](/tests/torture) (`fireblood_torture`) | `target/fireblood-torture` | 16-thread + 32-fork allocator torture binary with byte-pattern verification and `/proc/self/smaps_rollup` RSS drop assertions. |
-| [`profiles/`](/profiles) | Embedded in `fireblood` | Neutral-gray + red-accent theme (`userChrome.css`, `userContent.css`, `fireblood-logo.svg`) and bounded smart-caching + media prefs (`fireblood-user.js`). |
 
 ---
 

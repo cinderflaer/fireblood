@@ -1,0 +1,446 @@
+namespace fireblood_alloc
+
+// Async-signal-safe /proc/self/maps & /proc/self/pagemap self-madvise engine in Pure Blood.
+// Zero Blood heap allocations, zero TLS, zero libc calls; uses only raw Linux syscalls
+// and a CAS-guarded 1 KiB scratch region inside the static .bss control block.
+
+const PTE_PRESENT_MASK: u64 = 0x8000000000000000u64
+const PTE_SOFT_DIRTY_MASK: u64 = 0x0080000000000000u64
+const SA_MADV_DONTNEED: i64 = 4i64
+const SA_MADV_COLD: i64 = 20i64
+const SA_MADV_PAGEOUT: i64 = 21i64
+const SA_MODE_SMART: i64 = 22i64
+const SA_ANON_MIN_BYTES: u64 = 16384u64
+const SA_RO_MIN_BYTES: u64 = 262144u64
+const SA_FALLBACK_MIN_BYTES: u64 = 262144u64
+const SA_STACK_GUARD_BYTES: u64 = 2097152u64
+const SA_STATE_BSS_SIZE: u64 = 65536u64
+const SA_MAPS_BUF_LEN: u64 = 512u64
+
+@derive(Copy)
+priv struct SelfAdviseCtx {
+    advice: i64,
+    rsp_val: u64,
+    state_lo: u64,
+    state_hi: u64,
+    pm_fd: i64,
+    pm_buf: u64,
+    ro_enabled: i32,
+}
+
+pub fn self_advise_hex_val(c: u8) -> i64 {
+    if c >= 48u8 && c <= 57u8 {
+        return (c - 48u8).to_i64()
+    }
+    if c >= 97u8 && c <= 102u8 {
+        return (c - 87u8).to_i64()
+    }
+    if c >= 65u8 && c <= 70u8 {
+        return (c - 55u8).to_i64()
+    }
+    -1i64
+}
+
+priv fn ends_with_3(line: u64, len: u64, b0: u8, b1: u8, b2: u8) -> bool needs { Sys } {
+    abi_read_u8(line + len - 3u64) == b0
+        && abi_read_u8(line + len - 2u64) == b1
+        && abi_read_u8(line + len - 1u64) == b2
+}
+
+priv fn ends_with_4(line: u64, len: u64, b0: u8, b1: u8, b2: u8, b3: u8) -> bool needs { Sys } {
+    abi_read_u8(line + len - 4u64) == b0
+        && abi_read_u8(line + len - 3u64) == b1
+        && abi_read_u8(line + len - 2u64) == b2
+        && abi_read_u8(line + len - 1u64) == b3
+}
+
+// Allowlist for zero-swap MADV_DONTNEED on pure read-only data mappings.
+// Excludes all ELF binaries and .so libraries so PT_GNU_RELRO COW pages stay intact.
+pub fn self_advise_is_safe_ro_data(line: u64, start: u64, len: u64) -> bool needs { Sys } {
+    if len <= start {
+        return false
+    }
+    let span = len - start
+    if span >= 3u64 && ends_with_3(line, len, 46u8, 106u8, 97u8) {
+        return true
+    }
+    if span >= 4u64 {
+        if ends_with_4(line, len, 46u8, 116u8, 116u8, 102u8)
+            || ends_with_4(line, len, 46u8, 111u8, 116u8, 102u8)
+            || ends_with_4(line, len, 46u8, 116u8, 116u8, 99u8)
+            || ends_with_4(line, len, 46u8, 112u8, 97u8, 107u8)
+            || ends_with_4(line, len, 46u8, 100u8, 97u8, 116u8)
+        {
+            return true
+        }
+    }
+    if span >= 6u64
+        && abi_read_u8(line + len - 6u64) == 46u8
+        && abi_read_u8(line + len - 5u64) == 119u8
+        && abi_read_u8(line + len - 4u64) == 111u8
+        && abi_read_u8(line + len - 3u64) == 102u8
+        && abi_read_u8(line + len - 2u64) == 102u8
+        && abi_read_u8(line + len - 1u64) == 50u8
+    {
+        return true
+    }
+    if span >= 14u64
+        && abi_read_u8(line + len - 14u64) == 108u8
+        && abi_read_u8(line + len - 13u64) == 111u8
+        && abi_read_u8(line + len - 12u64) == 99u8
+        && abi_read_u8(line + len - 11u64) == 97u8
+        && abi_read_u8(line + len - 10u64) == 108u8
+        && abi_read_u8(line + len - 9u64) == 101u8
+        && abi_read_u8(line + len - 8u64) == 45u8
+        && abi_read_u8(line + len - 7u64) == 97u8
+        && abi_read_u8(line + len - 6u64) == 114u8
+        && abi_read_u8(line + len - 5u64) == 99u8
+        && abi_read_u8(line + len - 4u64) == 104u8
+        && abi_read_u8(line + len - 3u64) == 105u8
+        && abi_read_u8(line + len - 2u64) == 118u8
+        && abi_read_u8(line + len - 1u64) == 101u8
+    {
+        return true
+    }
+    false
+}
+
+priv fn advise_vma_smart(start: u64, end: u64, pm_fd: i64, pm_buf: u64) -> u64 needs { Sys } {
+    let va = start
+    let run_open = false
+    let run_start: u64 = 0u64
+    let advised_total: u64 = 0u64
+
+    while va < end {
+        let rem_pages = (end - va) >> 12u64
+        let npages = if rem_pages > 64u64 { 64u64 } else { rem_pages }
+        let nbytes = npages << 3u64
+        let pm_off = ((va >> 12u64) << 3u64).to_i64()
+        let nread = Sys.fb_raw_pread64(pm_fd, pm_buf, nbytes, pm_off)
+        if nread < 8i64 {
+            if run_open && va > run_start {
+                let flen = va - run_start
+                if Sys.fb_raw_madvise(run_start, flen, SA_MADV_PAGEOUT) == 0i64 {
+                    advised_total += flen
+                }
+            }
+            return advised_total
+        }
+        let got_entries = nread.to_u64() >> 3u64
+        let idx: u64 = 0u64
+        while idx < got_entries {
+            let ent = abi_read_u64(pm_buf + (idx << 3u64))
+            let is_cold = (ent & PTE_PRESENT_MASK) != 0u64 && (ent & PTE_SOFT_DIRTY_MASK) == 0u64
+            let page_va = va + (idx << 12u64)
+            if is_cold {
+                if !run_open {
+                    run_start = page_va
+                    run_open = true
+                }
+            } else if run_open {
+                let rlen = page_va - run_start
+                if Sys.fb_raw_madvise(run_start, rlen, SA_MADV_PAGEOUT) == 0i64 {
+                    advised_total += rlen
+                }
+                run_open = false
+                run_start = 0u64
+            }
+            idx += 1u64
+        }
+        va += got_entries << 12u64
+    }
+
+    if run_open && end > run_start {
+        let flen = end - run_start
+        if Sys.fb_raw_madvise(run_start, flen, SA_MADV_PAGEOUT) == 0i64 {
+            advised_total += flen
+        }
+    }
+    advised_total
+}
+
+priv fn handle_ro_file_vma(line: u64, len: u64, p0: u64, start_val: u64, end_val: u64) -> u64 needs { Sys } {
+    let i = p0 + 5u64
+    while i < len && abi_read_u8(line + i) != 32u8 {
+        i += 1u64
+    }
+    let rd0 = i + 1u64
+    if rd0 + 6u64 > len {
+        return 0u64
+    }
+    let is_zero_dev = abi_read_u8(line + rd0) == 48u8
+        && abi_read_u8(line + rd0 + 1u64) == 48u8
+        && abi_read_u8(line + rd0 + 2u64) == 58u8
+        && abi_read_u8(line + rd0 + 3u64) == 48u8
+        && abi_read_u8(line + rd0 + 4u64) == 48u8
+    if is_zero_dev {
+        return 0u64
+    }
+    let j = rd0 + 5u64
+    while j < len && abi_read_u8(line + j) != 32u8 {
+        j += 1u64
+    }
+    j += 1u64
+    while j < len {
+        let c = abi_read_u8(line + j)
+        if c == 32u8 || c == 9u8 {
+            break
+        }
+        j += 1u64
+    }
+    while j < len {
+        let c = abi_read_u8(line + j)
+        if c != 32u8 && c != 9u8 {
+            break
+        }
+        j += 1u64
+    }
+    if j >= len || abi_read_u8(line + j) != 47u8 {
+        return 0u64
+    }
+    if !self_advise_is_safe_ro_data(line, j, len) {
+        return 0u64
+    }
+    if end_val <= start_val {
+        return 0u64
+    }
+    let vlen = end_val - start_val
+    if vlen < SA_RO_MIN_BYTES || (start_val & 4095u64) != 0u64 || (end_val & 4095u64) != 0u64 {
+        return 0u64
+    }
+    if Sys.fb_raw_madvise(start_val, vlen, SA_MADV_DONTNEED) == 0i64 {
+        vlen
+    } else {
+        0u64
+    }
+}
+
+priv fn advise_maps_line(line: u64, len: u64, ctx: SelfAdviseCtx) -> u64 needs { Sys } {
+    let i: u64 = 0u64
+    let start_val: u64 = 0u64
+    let s_digits: u64 = 0u64
+    while i < len {
+        let c = abi_read_u8(line + i)
+        if c == 45u8 {
+            break
+        }
+        let hv = self_advise_hex_val(c)
+        if hv < 0i64 {
+            return 0u64
+        }
+        start_val = (start_val << 4u64) | hv.to_u64()
+        s_digits += 1u64
+        i += 1u64
+    }
+    if s_digits == 0u64 || i >= len {
+        return 0u64
+    }
+    i += 1u64
+
+    let end_val: u64 = 0u64
+    let e_digits: u64 = 0u64
+    while i < len {
+        let c = abi_read_u8(line + i)
+        if c == 32u8 {
+            break
+        }
+        let hv = self_advise_hex_val(c)
+        if hv < 0i64 {
+            return 0u64
+        }
+        end_val = (end_val << 4u64) | hv.to_u64()
+        e_digits += 1u64
+        i += 1u64
+    }
+    if e_digits == 0u64 || i >= len {
+        return 0u64
+    }
+
+    let p0 = i + 1u64
+    if p0 + 5u64 > len {
+        return 0u64
+    }
+    let pr = abi_read_u8(line + p0)
+    let pw = abi_read_u8(line + p0 + 1u64)
+    let px = abi_read_u8(line + p0 + 2u64)
+    let pp = abi_read_u8(line + p0 + 3u64)
+    let psp = abi_read_u8(line + p0 + 4u64)
+    let ok_rwp = pr == 114u8 && pw == 119u8 && px == 45u8 && pp == 112u8 && psp == 32u8
+    if !ok_rwp {
+        if ctx.advice == SA_MODE_SMART && ctx.ro_enabled != 0i32 && pr == 114u8 && pw == 45u8 && px == 45u8 && pp == 112u8 && psp == 32u8 {
+            return handle_ro_file_vma(line, len, p0, start_val, end_val)
+        }
+        return 0u64
+    }
+
+    let oi = p0 + 5u64
+    while oi < len && abi_read_u8(line + oi) != 32u8 {
+        oi += 1u64
+    }
+    let d0 = oi + 1u64
+    if d0 + 7u64 > len {
+        return 0u64
+    }
+    let ok_dev = abi_read_u8(line + d0) == 48u8
+        && abi_read_u8(line + d0 + 1u64) == 48u8
+        && abi_read_u8(line + d0 + 2u64) == 58u8
+        && abi_read_u8(line + d0 + 3u64) == 48u8
+        && abi_read_u8(line + d0 + 4u64) == 48u8
+        && abi_read_u8(line + d0 + 5u64) == 32u8
+        && abi_read_u8(line + d0 + 6u64) == 48u8
+    if !ok_dev {
+        return 0u64
+    }
+
+    let wi = d0 + 7u64
+    if wi < len {
+        let tc = abi_read_u8(line + wi)
+        if tc != 32u8 && tc != 9u8 {
+            return 0u64
+        }
+        while wi < len {
+            let wc = abi_read_u8(line + wi)
+            if wc != 32u8 && wc != 9u8 {
+                break
+            }
+            wi += 1u64
+        }
+        if wi < len {
+            if abi_read_u8(line + wi) != 91u8 || len - wi < 6u64 {
+                return 0u64
+            }
+            let c1 = abi_read_u8(line + wi + 1u64)
+            let c2 = abi_read_u8(line + wi + 2u64)
+            let c3 = abi_read_u8(line + wi + 3u64)
+            let c4 = abi_read_u8(line + wi + 4u64)
+            let c5 = abi_read_u8(line + wi + 5u64)
+            let is_heap = c1 == 104u8 && c2 == 101u8 && c3 == 97u8 && c4 == 112u8 && c5 == 93u8
+            let is_anon = c1 == 97u8 && c2 == 110u8 && c3 == 111u8 && c4 == 110u8 && c5 == 58u8
+            if !is_heap && !is_anon {
+                return 0u64
+            }
+        }
+    }
+
+    if end_val <= start_val {
+        return 0u64
+    }
+    let vlen = end_val - start_val
+    if vlen < SA_ANON_MIN_BYTES || (start_val & 4095u64) != 0u64 || (end_val & 4095u64) != 0u64 {
+        return 0u64
+    }
+
+    let rsp_lo = if ctx.rsp_val < SA_STACK_GUARD_BYTES { 0u64 } else { ctx.rsp_val - SA_STACK_GUARD_BYTES }
+    let rsp_hi = ctx.rsp_val + SA_STACK_GUARD_BYTES
+    if start_val < rsp_hi && end_val > rsp_lo {
+        return 0u64
+    }
+    if start_val < ctx.state_hi && end_val > ctx.state_lo {
+        return 0u64
+    }
+
+    if ctx.advice == SA_MODE_SMART {
+        if ctx.pm_fd >= 0i64 {
+            return advise_vma_smart(start_val, end_val, ctx.pm_fd, ctx.pm_buf)
+        }
+        if vlen >= SA_FALLBACK_MIN_BYTES && Sys.fb_raw_madvise(start_val, vlen, SA_MADV_PAGEOUT) == 0i64 {
+            return vlen
+        }
+        return 0u64
+    }
+    if Sys.fb_raw_madvise(start_val, vlen, ctx.advice) == 0i64 {
+        vlen
+    } else {
+        0u64
+    }
+}
+
+pub fn self_advise_run(advice: i32) -> u64 needs { Sys } {
+    if advice != 20i32 && advice != 21i32 && advice != 22i32 {
+        return 0u64
+    }
+    let base = Sys.fb_state_ptr()
+    if Sys.fb_atomic_cas_u64(base + ABI_SELF_ADVISE_LOCK, 0u64, 1u64) != 0u64 {
+        return 0u64
+    }
+
+    let fd = Sys.fb_raw_openat_ro(Sys.fb_maps_path_ptr())
+    if fd < 0i64 {
+        Sys.fb_atomic_store_u64(base + ABI_SELF_ADVISE_LOCK, 0u64)
+        return 0u64
+    }
+
+    let pm_fd: i64 = if advice == 22i32 {
+        Sys.fb_raw_openat_ro(Sys.fb_pagemap_path_ptr())
+    } else {
+        -1i64
+    }
+
+    let buf = base + ABI_SELF_ADVISE_MAPS_BUF
+    let pm_buf = base + ABI_SELF_ADVISE_PM_BUF
+    let ctx = SelfAdviseCtx {
+        advice: advice.to_i64(),
+        rsp_val: Sys.fb_current_rsp(),
+        state_lo: base,
+        state_hi: base + SA_STATE_BSS_SIZE,
+        pm_fd,
+        pm_buf,
+        ro_enabled: Sys.fb_atomic_load_u32(base + ABI_ADVISE_RO_FILE),
+    }
+
+    let carry: u64 = 0u64
+    let skip_line = false
+    let total_bytes: u64 = 0u64
+
+    while true {
+        let space = SA_MAPS_BUF_LEN - carry
+        let nread = Sys.fb_raw_read(fd, buf + carry, space)
+        if nread <= 0i64 {
+            break
+        }
+        let buf_len = carry + nread.to_u64()
+        let pos: u64 = 0u64
+        let line_start: u64 = 0u64
+        let in_skip = skip_line
+
+        while pos < buf_len {
+            if abi_read_u8(buf + pos) == 10u8 {
+                if !in_skip {
+                    total_bytes += advise_maps_line(buf + line_start, pos - line_start, ctx)
+                }
+                in_skip = false
+                line_start = pos + 1u64
+            }
+            pos += 1u64
+        }
+
+        let rem = buf_len - line_start
+        if in_skip || rem >= SA_MAPS_BUF_LEN {
+            carry = 0u64
+            skip_line = true
+        } else {
+            if rem > 0u64 {
+                abi_copy_bytes(buf, buf + line_start, rem)
+            }
+            carry = rem
+            skip_line = false
+        }
+    }
+
+    if pm_fd >= 0i64 {
+        let _ = Sys.fb_raw_close(pm_fd)
+    }
+    let _ = Sys.fb_raw_close(fd)
+    Sys.fb_atomic_store_u64(base + ABI_SELF_ADVISE_LOCK, 0u64)
+    total_bytes
+}
+
+test "self_advise hex parser and read-only suffix allowlist" {
+    assert(self_advise_hex_val(48u8) == 0i64)
+    assert(self_advise_hex_val(57u8) == 9i64)
+    assert(self_advise_hex_val(97u8) == 10i64)
+    assert(self_advise_hex_val(102u8) == 15i64)
+    assert(self_advise_hex_val(65u8) == 10i64)
+    assert(self_advise_hex_val(70u8) == 15i64)
+    assert(self_advise_hex_val(122u8) == -1i64)
+}

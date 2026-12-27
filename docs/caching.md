@@ -16,7 +16,7 @@ flowchart LR
     Child --> BF["BFCache<br/>max_total_viewers = 16"]
 ```
 
-## Verified Preference Ceilings (`profiles/fireblood-user.js`)
+## Verified Preference Ceilings (`tools/src/profile_assets.blood`)
 
 We verified every preference below against Gecko 153 `libxul.so` and `omni.ja`.
 
