@@ -97,6 +97,36 @@ _Static_assert(sizeof(fireblood_gecko_dns_cache_FbDnsStats) == 80, "fireblood_ge
 _Static_assert(_Alignof(fireblood_gecko_dns_cache_FbDnsStats) == 8, "fireblood_gecko_dns_cache_FbDnsStats alignment mismatch");
 #endif
 
+typedef struct fireblood_gecko_etld_FbSpan {
+    uint32_t off;
+    uint32_t len;
+} fireblood_gecko_etld_FbSpan;
+#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
+static_assert(sizeof(fireblood_gecko_etld_FbSpan) == 8, "fireblood_gecko_etld_FbSpan size mismatch");
+static_assert(alignof(fireblood_gecko_etld_FbSpan) == 4, "fireblood_gecko_etld_FbSpan alignment mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(fireblood_gecko_etld_FbSpan) == 8, "fireblood_gecko_etld_FbSpan size mismatch");
+_Static_assert(_Alignof(fireblood_gecko_etld_FbSpan) == 4, "fireblood_gecko_etld_FbSpan alignment mismatch");
+#endif
+
+typedef struct fireblood_gecko_etld_FbEtldStats {
+    uint64_t exact_rules;
+    uint64_t wildcard_rules;
+    uint64_t exception_rules;
+    uint64_t lookups;
+    uint64_t hits;
+    uint64_t ip_rejected;
+    uint64_t same_site_checks;
+    uint64_t cap_rules;
+} fireblood_gecko_etld_FbEtldStats;
+#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
+static_assert(sizeof(fireblood_gecko_etld_FbEtldStats) == 64, "fireblood_gecko_etld_FbEtldStats size mismatch");
+static_assert(alignof(fireblood_gecko_etld_FbEtldStats) == 8, "fireblood_gecko_etld_FbEtldStats alignment mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(fireblood_gecko_etld_FbEtldStats) == 64, "fireblood_gecko_etld_FbEtldStats size mismatch");
+_Static_assert(_Alignof(fireblood_gecko_etld_FbEtldStats) == 8, "fireblood_gecko_etld_FbEtldStats alignment mismatch");
+#endif
+
 typedef struct fireblood_gecko_url_filter_FbFilterStats {
     uint64_t domain_block_rules;
     uint64_t domain_allow_rules;
@@ -273,6 +303,13 @@ extern int32_t fb_dns_lookup(const uint8_t *host_ptr, size_t host_len, uint64_t 
 extern int32_t fb_dns_put(const uint8_t *host_ptr, size_t host_len, uint8_t is_ipv6, const uint8_t *addr_ptr, size_t addr_len, uint8_t is_negative, uint64_t now_ms, uint64_t ttl_ms, uint64_t grace_ms);
 extern int32_t fb_dns_record_probe(uint64_t latency_ms, uint64_t threshold_ms);
 extern int32_t fb_dns_stats(fireblood_gecko_dns_cache_FbDnsStats *out);
+extern int32_t fb_etld_add_rule(uint64_t handle, const uint8_t *rule_ptr, size_t rule_len, uint32_t kind);
+extern int32_t fb_etld_base_domain(uint64_t handle, const uint8_t *host_ptr, size_t host_len, uint32_t additional_parts, fireblood_gecko_etld_FbSpan *out_span);
+extern int32_t fb_etld_close(uint64_t handle);
+extern uint64_t fb_etld_open(uint64_t max_rules);
+extern int32_t fb_etld_public_suffix(uint64_t handle, const uint8_t *host_ptr, size_t host_len, fireblood_gecko_etld_FbSpan *out_span);
+extern int32_t fb_etld_same_site(uint64_t handle, const uint8_t *host_a_ptr, size_t host_a_len, const uint8_t *host_b_ptr, size_t host_b_len);
+extern int32_t fb_etld_stats(uint64_t handle, fireblood_gecko_etld_FbEtldStats *out);
 extern int32_t fb_filter_add_domain(uint64_t handle, const uint8_t *domain_raw_ptr, size_t domain_raw_len, uint32_t resource_mask, uint32_t rule_flags);
 extern int32_t fb_filter_add_pattern(uint64_t handle, const uint8_t *pat_ptr, size_t pat_len, uint32_t resource_mask, uint32_t rule_flags);
 extern int32_t fb_filter_clear(uint64_t handle);

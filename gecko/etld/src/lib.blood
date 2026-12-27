@@ -1,0 +1,396 @@
+namespace fireblood_gecko_etld
+
+// Pure-Blood zero-alloc-lookup Public Suffix List (PSL) / eTLD+1 & SameSite engine.
+// Supports exact suffix rules, wildcard rules (`*.ck`), and exception rules (`!www.ck`).
+// Rejects empty/malformed hosts and IPv4/IPv6 literals (matching nsEffectiveTLDService).
+
+pub const DEFAULT_MAX_RULES: u64 = 16384u64
+pub const MAX_HOST_LEN: u64 = 253u64
+
+pub const FB_OK: i32 = 0i32
+pub const FB_ERR_INVALID: i32 = -1i32
+pub const FB_ERR_NOT_FOUND: i32 = -2i32
+pub const FB_ERR_NOMEM: i32 = -3i32
+pub const FB_ERR_BUSY: i32 = -4i32
+
+// Rule kinds
+pub const ETLD_RULE_EXACT: u32 = 0u32
+pub const ETLD_RULE_WILDCARD: u32 = 1u32
+pub const ETLD_RULE_EXCEPTION: u32 = 2u32
+
+@repr(C) @derive(Copy, Eq)
+pub struct FbSpan {
+    pub off: u32
+    pub len: u32
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct FbEtldStats {
+    pub exact_rules: u64
+    pub wildcard_rules: u64
+    pub exception_rules: u64
+    pub lookups: u64
+    pub hits: u64
+    pub ip_rejected: u64
+    pub same_site_checks: u64
+    pub cap_rules: u64
+}
+
+pub fn FbEtldStats.empty(cap_rules: u64) -> FbEtldStats {
+    FbEtldStats {
+        exact_rules: 0u64,
+        wildcard_rules: 0u64,
+        exception_rules: 0u64,
+        lookups: 0u64,
+        hits: 0u64,
+        ip_rejected: 0u64,
+        same_site_checks: 0u64,
+        cap_rules: cap_rules,
+    }
+}
+
+pub fn lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+@overflow(wrap)
+pub fn hash_ci(s: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0..s.len() {
+        h = (h ^ lower_ascii(s[i]).to_u64()) * 0x100000001b3u64
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+pub fn eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if lower_ascii(a[i]) != lower_ascii(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// Strips a single trailing '.' if present.
+pub fn strip_trailing_dot(host: [u8]) -> [u8] {
+    if host.len() > 0u64 && host[host.len() - 1u64] == 46u8 {
+        host[0..host.len() - 1u64]
+    } else {
+        host
+    }
+}
+
+// Returns `(is_valid, is_ip_literal)` for an already trailing-dot-stripped host.
+pub fn validate_host(h: [u8]) -> (bool, bool) {
+    let n = h.len()
+    if n == 0u64 || n > MAX_HOST_LEN {
+        return (false, false)
+    }
+    // Bracketed IPv6 literal
+    if h[0] == 91u8 && h[n - 1u64] == 93u8 {
+        return (true, true)
+    }
+    if h[0] == 46u8 {
+        return (false, false)
+    }
+    let has_colon = false
+    let all_ipv4_chars = true
+    let has_digit = false
+    let prev_dot = false
+    for i in 0..n {
+        let c = h[i]
+        if c <= 32u8 || c == 127u8 {
+            return (false, false)
+        }
+        if c == 58u8 {
+            has_colon = true
+            all_ipv4_chars = false
+            prev_dot = false
+        } else if c == 46u8 {
+            if prev_dot {
+                return (false, false)
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+            if c >= 48u8 && c <= 57u8 {
+                has_digit = true
+            } else {
+                all_ipv4_chars = false
+            }
+        }
+    }
+    if has_colon || (all_ipv4_chars && has_digit) {
+        return (true, true)
+    }
+    (true, false)
+}
+
+// Normalizes rule text according to kind (`*.` stripped for wildcard, `!` stripped for exception).
+pub fn normalize_rule(raw: [u8], kind: u32) -> [u8] {
+    let r = strip_trailing_dot(raw)
+    if kind == ETLD_RULE_WILDCARD && r.len() >= 2u64 && r[0] == 42u8 && r[1] == 46u8 {
+        return r[2..r.len()]
+    }
+    if kind == ETLD_RULE_EXCEPTION && r.len() >= 1u64 && r[0] == 33u8 {
+        return r[1..r.len()]
+    }
+    r
+}
+
+// Computes the start byte offset of `additional_parts` labels left of `ps_start`.
+// Returns `(status, base_start)`.
+pub fn compute_base_start(host: [u8], ps_start: u64, additional_parts: u32) -> (i32, u64) {
+    if ps_start == 0u64 {
+        return (FB_ERR_INVALID, 0u64)
+    }
+    let need = 1u32 + additional_parts
+    let found: u32 = 0u32
+    let idx = ps_start - 1u64 // points to '.' immediately before public suffix
+    loop (step: u64 = 0u64) {
+        if step >= 128u64 {
+            return (FB_ERR_INVALID, 0u64)
+        }
+        let scan = idx
+        let hit_start = false
+        let dot_pos = 0u64
+        loop (p: u64 = scan) {
+            if p == 0u64 {
+                hit_start = true
+                break
+            }
+            let prev = p - 1u64
+            if host[prev] == 46u8 {
+                dot_pos = prev
+                break
+            }
+            continue(prev)
+        }
+        found += 1u32
+        if found == need {
+            return if hit_start { (FB_OK, 0u64) } else { (FB_OK, dot_pos + 1u64) }
+        }
+        if hit_start {
+            return (FB_ERR_INVALID, 0u64)
+        }
+        idx = dot_pos
+        continue(step + 1u64)
+    }
+}
+
+pub struct PslRule {
+    pub rule: Vec<u8>
+    pub hash: u64
+    pub kind: u32
+}
+
+pub struct EtldTable {
+    pub rules: Vec<PslRule>
+    pub idx: Map<u64, Vec<u64>>
+    pub exact_rules: u64
+    pub wildcard_rules: u64
+    pub exception_rules: u64
+    pub lookups: u64
+    pub hits: u64
+    pub ip_rejected: u64
+    pub same_site_checks: u64
+}
+
+pub fn builtin_exact_rules() -> Vec<str> {
+    [
+        "com", "net", "org", "io", "dev", "app", "edu", "gov", "mil", "int",
+        "info", "biz", "xyz", "ai", "co", "me", "tv", "cc",
+        "uk", "co.uk", "org.uk", "gov.uk", "ac.uk",
+        "de", "fr", "jp", "co.jp", "ne.jp", "or.jp",
+        "cn", "com.cn", "au", "com.au", "net.au",
+        "ca", "br", "com.br", "in", "co.in", "ru", "nl", "se", "ch",
+        "github.io", "gitlab.io", "pages.dev", "workers.dev",
+        "vercel.app", "netlify.app", "cloudfront.net", "amazonaws.com",
+        "googleusercontent.com", "azurewebsites.net",
+    ]
+}
+
+pub fn builtin_wildcard_rules() -> Vec<str> {
+    ["ck", "kawasaki.jp"]
+}
+
+pub fn builtin_exception_rules() -> Vec<str> {
+    ["www.ck", "city.kawasaki.jp"]
+}
+
+pub fn EtldTable.new() -> EtldTable {
+    let t = EtldTable {
+        rules: [],
+        idx: Map.new(),
+        exact_rules: 0u64,
+        wildcard_rules: 0u64,
+        exception_rules: 0u64,
+        lookups: 0u64,
+        hits: 0u64,
+        ip_rejected: 0u64,
+        same_site_checks: 0u64,
+    }
+    let ex = builtin_exact_rules()
+    for i in 0..ex.len() {
+        let _ = t.add_rule(std.bytes.of_str(ex[i]).view_of(), ETLD_RULE_EXACT)
+    }
+    let wc = builtin_wildcard_rules()
+    for i in 0..wc.len() {
+        let _ = t.add_rule(std.bytes.of_str(wc[i]).view_of(), ETLD_RULE_WILDCARD)
+    }
+    let exc = builtin_exception_rules()
+    for i in 0..exc.len() {
+        let _ = t.add_rule(std.bytes.of_str(exc[i]).view_of(), ETLD_RULE_EXCEPTION)
+    }
+    t
+}
+
+pub fn EtldTable.add_rule(mut t: EtldTable, raw: [u8], kind: u32) -> i32 {
+    if kind > ETLD_RULE_EXCEPTION {
+        return FB_ERR_INVALID
+    }
+    let r = normalize_rule(raw, kind)
+    if r.len() == 0u64 || r.len() > MAX_HOST_LEN {
+        return FB_ERR_INVALID
+    }
+    let h = hash_ci(r)
+    let id = t.rules.len()
+    t.rules.push(PslRule { rule: r.to_vec(), hash: h, kind: kind })
+    let bucket = match t.idx.remove(h) {
+        .Some(v) => v,
+        .None => [],
+    }
+    bucket.push(id)
+    t.idx.insert(h, move bucket)
+    if kind == ETLD_RULE_EXACT {
+        t.exact_rules += 1u64
+    } else if kind == ETLD_RULE_WILDCARD {
+        t.wildcard_rules += 1u64
+    } else {
+        t.exception_rules += 1u64
+    }
+    FB_OK
+}
+
+priv fn has_rule(t: EtldTable, sub: [u8], kind: u32) -> bool {
+    let h = hash_ci(sub)
+    if t.idx.get_view(h) is .Some(bucket) {
+        for i in 0..bucket.len() {
+            let id = bucket[i]
+            if t.rules[id].kind == kind && eq_ci(t.rules[id].rule.view_of(), sub) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Returns `(status, ps_start_offset)` for a validated non-IP trailing-dot-stripped host.
+pub fn EtldTable.find_ps_start(mut t: EtldTable, host: [u8]) -> u64 {
+    let n = host.len()
+    let best_exact = n
+    let last_label_start = 0u64
+    loop (start: u64 = 0u64) {
+        if start >= n {
+            break
+        }
+        last_label_start = start
+        let sub = host[start..n]
+        // Exception rule (`!www.ck`) wins immediately: public suffix is after first '.'
+        if has_rule(t, sub, ETLD_RULE_EXCEPTION) {
+            for p in start..n {
+                if host[p] == 46u8 {
+                    t.hits += 1u64
+                    return p + 1u64
+                }
+            }
+        }
+        if best_exact == n && has_rule(t, sub, ETLD_RULE_EXACT) {
+            best_exact = start
+        }
+        // Check wildcard rule against suffix after first '.' in `sub`
+        for p in start..n {
+            if host[p] == 46u8 {
+                if has_rule(t, host[p + 1u64..n], ETLD_RULE_WILDCARD) {
+                    t.hits += 1u64
+                    return start
+                }
+                break
+            }
+        }
+        let next_start = n
+        for p in start..n {
+            if host[p] == 46u8 {
+                next_start = p + 1u64
+                break
+            }
+        }
+        continue(next_start)
+    }
+    if best_exact < n {
+        t.hits += 1u64
+        best_exact
+    } else {
+        last_label_start
+    }
+}
+
+pub fn EtldTable.public_suffix(mut t: EtldTable, raw_host: [u8]) -> (i32, FbSpan) {
+    t.lookups += 1u64
+    let h = strip_trailing_dot(raw_host)
+    let (valid, is_ip) = validate_host(h)
+    if !valid {
+        return (FB_ERR_INVALID, FbSpan { off: 0u32, len: 0u32 })
+    }
+    if is_ip {
+        t.ip_rejected += 1u64
+        return (FB_ERR_NOT_FOUND, FbSpan { off: 0u32, len: 0u32 })
+    }
+    let ps = t.find_ps_start(h)
+    (FB_OK, FbSpan { off: ps.to_u32(), len: (h.len() - ps).to_u32() })
+}
+
+pub fn EtldTable.base_domain(mut t: EtldTable, raw_host: [u8], additional_parts: u32) -> (i32, FbSpan) {
+    t.lookups += 1u64
+    let h = strip_trailing_dot(raw_host)
+    let (valid, is_ip) = validate_host(h)
+    if !valid {
+        return (FB_ERR_INVALID, FbSpan { off: 0u32, len: 0u32 })
+    }
+    if is_ip {
+        t.ip_rejected += 1u64
+        return (FB_ERR_NOT_FOUND, FbSpan { off: 0u32, len: 0u32 })
+    }
+    let ps = t.find_ps_start(h)
+    let (st, base_start) = compute_base_start(h, ps, additional_parts)
+    if st != FB_OK {
+        return (st, FbSpan { off: 0u32, len: 0u32 })
+    }
+    (FB_OK, FbSpan { off: base_start.to_u32(), len: (h.len() - base_start).to_u32() })
+}
+
+pub fn EtldTable.same_site(mut t: EtldTable, host_a: [u8], host_b: [u8]) -> i32 {
+    t.same_site_checks += 1u64
+    let ha = strip_trailing_dot(host_a)
+    let hb = strip_trailing_dot(host_b)
+    let (sa, ba) = t.base_domain(ha, 0u32)
+    let (sb, bb) = t.base_domain(hb, 0u32)
+    if sa == FB_OK && sb == FB_OK {
+        let a_sub = ha[ba.off.to_u64()..ba.off.to_u64() + ba.len.to_u64()]
+        let b_sub = hb[bb.off.to_u64()..bb.off.to_u64() + bb.len.to_u64()]
+        return if eq_ci(a_sub, b_sub) { 1i32 } else { 0i32 }
+    }
+    if sa == FB_ERR_NOT_FOUND && sb == FB_ERR_NOT_FOUND {
+        return if eq_ci(ha, hb) { 1i32 } else { 0i32 }
+    }
+    if sa != FB_OK && sa != FB_ERR_NOT_FOUND {
+        return sa
+    }
+    if sb != FB_OK && sb != FB_ERR_NOT_FOUND {
+        return sb
+    }
+    0i32
+}
