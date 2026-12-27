@@ -100,6 +100,15 @@ int main(void) {
     assert(out_len == strlen(body) && memcmp(out + out_meta_len, body, strlen(body)) == 0);
     assert(fb_cache_delete(ch, (const uint8_t *)k, strlen(k)) == FB_OK);
     assert(fb_cache_close(ch) == FB_OK);
+
+    /* Reopen after delete and verify tombstone persisted */
+    ch = fb_cache_open("/tmp/fb_smoke.slab", 1024 * 1024, 65536, 65536);
+    assert(ch != 0);
+    memset(&cs, 0, sizeof(cs));
+    assert(fb_cache_stats(ch, &cs) == FB_OK);
+    assert(cs.live_entries == 0);
+    assert(fb_cache_get(ch, (const uint8_t *)k, strlen(k), out, sizeof(out), &out_len, &out_meta_len) == FB_ERR_NOT_FOUND);
+    assert(fb_cache_close(ch) == FB_OK);
     remove("/tmp/fb_smoke.slab");
 
     printf("smoke ok\n");
