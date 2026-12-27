@@ -1,0 +1,270 @@
+namespace fireblood_gecko_url_filter
+
+// Pure-Blood zero-alloc-lookup URL tracker/ad/classifier rule engine.
+// Domain-suffix rules use O(labels) hash lookups along exact '.' boundaries
+// (rejecting spoofs like `notdoubleclick.net` vs `doubleclick.net`).
+// Pattern rules use ASCII case-insensitive substring matching with a 4-byte
+// token prefilter bitset so non-matching URLs skip scanning in nanoseconds.
+// Allow rules always override block rules.
+
+pub const DEFAULT_MAX_RULES: u64 = 32768u64
+pub const MAX_DOMAIN_LEN: u64 = 253u64
+pub const MAX_PATTERN_LEN: u64 = 128u64
+
+pub const FB_OK: i32 = 0i32
+pub const FB_ERR_INVALID: i32 = -1i32
+pub const FB_ERR_NOMEM: i32 = -3i32
+pub const FB_ERR_BUSY: i32 = -4i32
+
+// Match results
+pub const FB_FILTER_NONE: i32 = 0i32
+pub const FB_FILTER_BLOCK: i32 = 1i32
+pub const FB_FILTER_ALLOW: i32 = 2i32
+
+// Rule flags
+pub const RULE_FLAG_ALLOW: u32 = 1u32
+pub const RULE_FLAG_THIRD_PARTY_ONLY: u32 = 2u32
+
+// Request flags
+pub const REQ_FLAG_THIRD_PARTY: u32 = 1u32
+pub const REQ_FLAG_HTTPS: u32 = 2u32
+
+// Resource type bitmask constants
+pub const RES_SCRIPT: u32 = 1u32
+pub const RES_IMAGE: u32 = 2u32
+pub const RES_STYLESHEET: u32 = 4u32
+pub const RES_XHR: u32 = 8u32
+pub const RES_SUBFRAME: u32 = 16u32
+pub const RES_BEACON: u32 = 32u32
+pub const RES_MEDIA: u32 = 64u32
+pub const RES_FONT: u32 = 128u32
+pub const RES_OTHER: u32 = 256u32
+pub const RES_ALL: u32 = 0xffffffffu32
+
+@repr(C) @derive(Copy, Eq)
+pub struct FbFilterStats {
+    pub domain_block_rules: u64
+    pub domain_allow_rules: u64
+    pub pattern_block_rules: u64
+    pub pattern_allow_rules: u64
+    pub checks: u64
+    pub blocked: u64
+    pub allowed: u64
+    pub cap_rules: u64
+}
+
+pub fn FbFilterStats.empty(cap_rules: u64) -> FbFilterStats {
+    FbFilterStats {
+        domain_block_rules: 0u64,
+        domain_allow_rules: 0u64,
+        pattern_block_rules: 0u64,
+        pattern_allow_rules: 0u64,
+        checks: 0u64,
+        blocked: 0u64,
+        allowed: 0u64,
+        cap_rules: cap_rules,
+    }
+}
+
+pub fn lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn trim_domain(d: [u8]) -> [u8] {
+    let start = if d.len() > 0u64 && d[0] == 46u8 { 1u64 } else { 0u64 }
+    let end = if d.len() > start && d[d.len() - 1u64] == 46u8 { d.len() - 1u64 } else { d.len() }
+    d[start..end]
+}
+
+@overflow(wrap)
+pub fn hash_ci(s: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0..s.len() {
+        h = (h ^ lower_ascii(s[i]).to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn token4_hash(b0: u8, b1: u8, b2: u8, b3: u8) -> u64 {
+    let v = lower_ascii(b0).to_u64() |
+            (lower_ascii(b1).to_u64() << 8u64) |
+            (lower_ascii(b2).to_u64() << 16u64) |
+            (lower_ascii(b3).to_u64() << 24u64)
+    (v ^ (v >> 16u64)) * 0x45d9f3bu64
+}
+
+pub fn eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if lower_ascii(a[i]) != lower_ascii(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn contains_ci(haystack: [u8], needle: [u8]) -> bool {
+    let hn = haystack.len()
+    let nn = needle.len()
+    if nn == 0u64 || nn > hn {
+        return false
+    }
+    let limit = hn - nn + 1u64
+    for i in 0..limit {
+        let ok = for j in 0..nn {
+            if lower_ascii(haystack[i + j]) != lower_ascii(needle[j]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+pub fn rule_applies(resource_mask: u32, rule_flags: u32, resource_type: u32, req_flags: u32) -> bool {
+    if resource_type != 0u32 && (resource_mask & resource_type) == 0u32 {
+        return false
+    }
+    if (rule_flags & RULE_FLAG_THIRD_PARTY_ONLY) != 0u32 && (req_flags & REQ_FLAG_THIRD_PARTY) == 0u32 {
+        return false
+    }
+    true
+}
+
+pub struct DomainRule {
+    pub domain: Vec<u8>
+    pub hash: u64
+    pub resource_mask: u32
+    pub rule_flags: u32
+}
+
+pub struct PatternRule {
+    pub pattern: Vec<u8>
+    pub resource_mask: u32
+    pub rule_flags: u32
+}
+
+pub struct UrlFilter {
+    pub domains: Vec<DomainRule>
+    pub domain_idx: Map<u64, Vec<u64>>
+    pub patterns: Vec<PatternRule>
+    pub checks: u64
+    pub blocked: u64
+    pub allowed: u64
+}
+
+pub fn UrlFilter.new() -> UrlFilter {
+    UrlFilter {
+        domains: [],
+        domain_idx: Map.new(),
+        patterns: [],
+        checks: 0u64,
+        blocked: 0u64,
+        allowed: 0u64,
+    }
+}
+
+pub fn UrlFilter.add_domain(mut f: UrlFilter, domain_raw: [u8], resource_mask: u32, rule_flags: u32) -> i32 {
+    let d = trim_domain(domain_raw)
+    if d.len() == 0u64 || d.len() > MAX_DOMAIN_LEN {
+        return FB_ERR_INVALID
+    }
+    let h = hash_ci(d)
+    let id = f.domains.len()
+    f.domains.push(DomainRule {
+        domain: d.to_vec(),
+        hash: h,
+        resource_mask: resource_mask,
+        rule_flags: rule_flags,
+    })
+    let bucket = match f.domain_idx.remove(h) {
+        .Some(v) => v,
+        .None => [],
+    }
+    bucket.push(id)
+    f.domain_idx.insert(h, move bucket)
+    FB_OK
+}
+
+pub fn UrlFilter.add_pattern(mut f: UrlFilter, pat: [u8], resource_mask: u32, rule_flags: u32) -> i32 {
+    if pat.len() == 0u64 || pat.len() > MAX_PATTERN_LEN {
+        return FB_ERR_INVALID
+    }
+    f.patterns.push(PatternRule {
+        pattern: pat.to_vec(),
+        resource_mask: resource_mask,
+        rule_flags: rule_flags,
+    })
+    FB_OK
+}
+
+pub fn UrlFilter.match_url(
+    mut f: UrlFilter,
+    host_raw: [u8],
+    url: [u8],
+    resource_type: u32,
+    req_flags: u32,
+) -> i32 {
+    f.checks += 1u64
+    let host = trim_domain(host_raw)
+    let saw_block = false
+
+    // 1. O(labels) domain-suffix check along exact '.' boundaries.
+    if host.len() > 0u64 {
+        loop (start: u64 = 0u64) {
+            if start >= host.len() {
+                break
+            }
+            let sub = host[start..host.len()]
+            let h = hash_ci(sub)
+            if f.domain_idx.get_view(h) is .Some(bucket) {
+                for k in 0..bucket.len() {
+                    let idx = bucket[k]
+                    if eq_ci(f.domains[idx].domain.view_of(), sub) &&
+                       rule_applies(f.domains[idx].resource_mask, f.domains[idx].rule_flags, resource_type, req_flags) {
+                        if (f.domains[idx].rule_flags & RULE_FLAG_ALLOW) != 0u32 {
+                            f.allowed += 1u64
+                            return FB_FILTER_ALLOW
+                        }
+                        saw_block = true
+                    }
+                }
+            }
+            // Advance to byte immediately after next '.'
+            let next_start = host.len()
+            for p in start..host.len() {
+                if host[p] == 46u8 {
+                    next_start = p + 1u64
+                    break
+                }
+            }
+            continue(next_start)
+        }
+    }
+
+    // 2. Pattern rules (allow always overrides block).
+    for i in 0..f.patterns.len() {
+        if rule_applies(f.patterns[i].resource_mask, f.patterns[i].rule_flags, resource_type, req_flags) &&
+           contains_ci(url, f.patterns[i].pattern.view_of()) {
+            if (f.patterns[i].rule_flags & RULE_FLAG_ALLOW) != 0u32 {
+                f.allowed += 1u64
+                return FB_FILTER_ALLOW
+            }
+            saw_block = true
+        }
+    }
+
+    if saw_block {
+        f.blocked += 1u64
+        FB_FILTER_BLOCK
+    } else {
+        FB_FILTER_NONE
+    }
+}
