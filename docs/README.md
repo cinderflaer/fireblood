@@ -12,7 +12,7 @@ The repository compiles with zero C++ browser rebuilds, zero `.c`/`.h` helper fi
 | [Caching & Prebuffering](caching.md) | Multi-tier caching pipeline (NVMe disk cache, hot RAM cache, uncompressed JSBC, BFCache, Gecko Predictor, `FirebloodCache` parent/child modules), YouTube Music and Spotify instant-skip prebuffering, and v0.1.7 anti-pileup ceilings. |
 | [MCP Guide (`fireblood-mcp`)](mcp-guide.md) | Pure-Blood Code-Mode Browser-Use MCP server: why Code Mode replaces 30-tool bloat, Marionette v3 TCP framing, non-locking live cookie cloning with SQLite WAL checkpoint, stale session sweeping, reference for all 4 tools and the `fb.*` JavaScript SDK, and client configs (Antigravity, Claude Desktop, Cursor, Windsurf). |
 | [Benchmarks & Verification](benchmarks.md) | Reproducible benchmarking methodology (`fireblood-tool smoke`, `bench-browser`, `bench-youtube20`, `fireblood-torture`), PSS vs RSS vs SwapPss accounting, and verified measurement tables. |
-| [Building & Releasing](building-and-releasing.md) | Pure-Blood builds on Linux and Windows, `vsection 0.0.3` disposable sandbox workflow, NixOS integration, Inno Setup `.exe` installer, and the GitHub Actions release pipeline. |
+| [Building & Releasing](building-and-releasing.md) | Pure-Blood builds on Linux and Windows, `vsection 0.0.4` disposable sandbox workflow, NixOS integration, Inno Setup `.exe` installer, and the GitHub Actions release pipeline. |
 
 ## Quick Start
 

@@ -67,7 +67,7 @@ iscc /DAppVersion=0.1.8 /DStageDir=dist\win /DOutDir=dist\release /DRepoRoot=. d
 
 Produces `dist\release\Fireblood-0.1.7-Setup-x64.exe` with `lzma2/max` solid compression, optional desktop shortcut, and optional per-user (`HKA`) default browser registration (`http`, `https`, `.htm`, `.html`, `.xhtml`). Bundles `fireblood.exe`, `fireblood-mcp.exe`, `assets\*`, and `runtime\*`.
 
-## Disposable FHS Sandbox (`vsection 0.0.3`)
+## Disposable FHS Sandbox (`vsection 0.0.4`)
 
 `system.conf` defines a reproducible zero-Nix disposable FHS sandbox (`channel = "26.05"`, apps: `git`, `clang`, `lld`, `python`, `ripgrep`, `jq`) pinned by `system.lock` with Ed25519-verified NARs:
 

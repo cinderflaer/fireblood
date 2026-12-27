@@ -27,7 +27,7 @@
 
 Fireblood is a low-RAM browser runtime, drop-in `LD_PRELOAD` allocator, working-set reaper daemon, universal bounded preconnect/hover-preload/audio-skip cache engine, and **Code-Mode Browser-Use MCP server** for Gecko/Fission. All six packages (`50` source and test `.blood` files, `57` total `.blood` files) compile with **Pure Blood `v0.0.25`** with zero Gecko C++ rebuilds, zero `.c`/`.h` helpers, zero Python, and zero Shell scripts.
 
-> **Status:** `v0.1.9` ships `51/51` passing Linux workspace tests, `5/5` native Windows tests, and `0` `blood lint` findings across all six packages. Verification runs inside disposable [`vsection v0.0.3`](https://github.com/cinderflaer/Vsection) rootless FHS sandboxes via [`/system.conf`](/system.conf), and [`/.github/workflows/release.yml`](/.github/workflows/release.yml) builds Linux tarballs plus Windows Inno Setup `.exe` installers.
+> **Status:** `v0.1.9` ships `51/51` passing Linux workspace tests, `5/5` native Windows tests, and `0` `blood lint` findings across all six packages. Verification runs inside disposable [`vsection v0.0.4`](https://github.com/cinderflaer/Vsection) rootless FHS sandboxes via [`/system.conf`](/system.conf), and [`/.github/workflows/release.yml`](/.github/workflows/release.yml) builds Linux tarballs plus Windows Inno Setup `.exe` installers.
 
 <table width="100%">
   <tr>
@@ -121,7 +121,7 @@ blood build fireblood_tools.main --release --opt 3 -o target/fireblood-tool
 blood check && blood lint --json && blood test --release
 ./target/fireblood-tool smoke
 
-# Run torture tests inside a disposable vsection 0.0.3 FHS sandbox
+# Run torture tests inside a disposable vsection 0.0.4 FHS sandbox
 vsection run -c system.conf --copy ./target -- sh -c 'cd target && LD_PRELOAD=./libbloodalloc.so ./fireblood-torture --quick'
 ```
 
