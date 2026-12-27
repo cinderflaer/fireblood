@@ -1,0 +1,357 @@
+namespace fireblood_tools
+
+// Pure-Blood Linux Gecko runtime & omni.ja patcher.
+// Replaces NixOS patch-fireblood-runtime.py (zero Python).
+
+priv struct LinuxPngSpec {
+    name: str,
+    w: u64,
+    h: u64,
+}
+
+priv fn lx_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => path.clone() }
+    let st = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return false }
+    st.kind is .File
+}
+
+priv fn lx_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => path.clone() }
+    let st = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+priv fn lx_write_text(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.of_str(content)
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.write_all(fd, b.view_of())?
+}
+
+priv fn lx_read_lossy(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let decoded: Option<str> = try {
+        .Some(std.text.from_utf8_slice(raw.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if decoded is .Some(s) {
+        return s
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c < 128u8 {
+            out.push_byte(c)
+        } else {
+            out.push_byte(0xEFu8)
+            out.push_byte(0xBFu8)
+            out.push_byte(0xBDu8)
+        }
+    }
+    bytes_to_str_safe(out)
+}
+
+priv fn lx_render_png(logo_svg: str, out_path: str, w: u64, h: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(out_path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => return false }
+        }
+    }
+    let c = std.sys.command("rsvg-convert")
+    c.args = ["-w", "${w}", "-h", "${h}", logo_svg.clone(), "-o", out_path.clone()]
+    let r = std.sys.Process.run_status(c) catch {
+        std.sys.IoError { .. } => {
+            let m = std.sys.command("magick")
+            m.args = ["-background", "none", logo_svg.clone(), "-resize", "${w}x${h}!", "-strip", out_path.clone()]
+            let mr = std.sys.Process.run_status(m) catch {
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("error: neither rsvg-convert nor magick available: ${path}")
+                    return false
+                }
+            }
+            if mr.status is .Code { code } {
+                return code == 0u8
+            }
+            return false
+        }
+    }
+    if r.status is .Code { code } {
+        return code == 0u8
+    }
+    false
+}
+
+priv fn lx_unpack_omni(ja_path: str, dest: str) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dest)?
+    let order: Vec<str> = Vec.new()
+    let ls_cmd = std.sys.command("unzip")
+    ls_cmd.args = ["-Z1", ja_path.clone()]
+    let ls_out = std.sys.Process.run_status(ls_cmd) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("error: failed to run unzip: ${path}")
+            return .None
+        }
+    }
+    let lines = ls_out.stdout.lines()
+    for i in 0..lines.len() {
+        let rel = lines[i].trim()
+        if !rel.is_empty() && !rel.ends_with("/") {
+            order.push(rel.clone())
+        }
+    }
+
+    let ex_cmd = std.sys.command("unzip")
+    ex_cmd.args = ["-q", ja_path.clone(), "-d", dest.clone()]
+    let _ = std.sys.Process.run_status(ex_cmd) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("error: failed to extract ${ja_path}: ${path}")
+            return .None
+        }
+    }
+    if !lx_is_file(std.path.join(dest, "chrome.manifest")) {
+        std.sys.Stdio.eprintln("error: chrome.manifest missing after unpacking ${ja_path}")
+        return .None
+    }
+    .Some(order)
+}
+
+priv fn lx_collect_files(base_dir: str, rel_prefix: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cur = if rel_prefix.is_empty() { base_dir.clone() } else { std.path.join(base_dir, rel_prefix) }
+    let entries = std.sys.Fs.list(cur)?
+    for i in 0..entries.len() {
+        let next_rel = if rel_prefix.is_empty() { entries[i].name.clone() } else { "${rel_prefix}/${entries[i].name}" }
+        if entries[i].kind is .Dir {
+            lx_collect_files(base_dir, next_rel, mut out)?
+        } else if entries[i].kind is .File {
+            out.push(next_rel)
+        }
+    }
+}
+
+priv fn lx_repack_omni(src_dir: str, ja_path: str, orig_order: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp_ja = "${ja_path}.new"
+    let exists = std.sys.Fs.exists(tmp_ja)?
+    if exists {
+        std.sys.Fs.remove(tmp_ja)?
+    }
+    let seen: Set<str> = Set.new()
+    let specs: Vec<ZipEntrySpec> = Vec.with_capacity(orig_order.len() + 64u64)
+
+    for i in 0..orig_order.len() {
+        let disk = std.path.join(src_dir, orig_order[i])
+        if lx_is_file(disk) && !seen.contains(orig_order[i]) {
+            let _ = seen.insert(orig_order[i].clone())
+            specs.push(ZipEntrySpec { arc_name: orig_order[i].clone(), disk_path: disk })
+        }
+    }
+
+    let all_files: Vec<str> = Vec.new()
+    lx_collect_files(src_dir, "", mut all_files)?
+    all_files.sort()
+    for i in 0..all_files.len() {
+        if !seen.contains(all_files[i]) {
+            let _ = seen.insert(all_files[i].clone())
+            let disk = std.path.join(src_dir, all_files[i])
+            specs.push(ZipEntrySpec { arc_name: all_files[i].clone(), disk_path: disk })
+        }
+    }
+    write_zip_stored_from_files(tmp_ja, specs.view_of())?
+    std.sys.Fs.rename(tmp_ja, ja_path)?
+}
+
+priv fn lx_patch_brand_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let txt = lx_read_lossy(path)?
+    let patched = replace_brand_text(txt)
+    if patched != txt {
+        lx_write_text(path, patched)?
+    }
+}
+
+pub fn run_patch_linux_runtime(runtime_dir: str, logo_svg: str, work_base_arg: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if !lx_is_dir(runtime_dir) {
+        std.sys.Stdio.eprintln("error: runtime dir not found: ${runtime_dir}")
+        return 1u8
+    }
+    if !lx_is_file(logo_svg) {
+        std.sys.Stdio.eprintln("error: logo SVG not found: ${logo_svg}")
+        return 1u8
+    }
+
+    let own_work = work_base_arg.is_empty()
+    let work_base = if own_work {
+        let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        std.path.join(tmp, "fireblood-linux-patch")
+    } else {
+        work_base_arg.clone()
+    }
+    if own_work {
+        let _ = try { std.sys.Fs.remove_tree(work_base)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    std.sys.Fs.make_dir_all(work_base)?
+
+    let app_ini = std.path.join(runtime_dir, "application.ini")
+    if lx_is_file(app_ini) {
+        let ini = lx_read_lossy(app_ini)?
+        lx_write_text(app_ini, patch_application_ini_text(ini))?
+    }
+
+    let icon_dir = std.path.join(runtime_dir, "browser/chrome/icons/default")
+    if lx_is_dir(icon_dir) {
+        let sizes: Vec<u64> = [16u64, 22u64, 24u64, 32u64, 48u64, 64u64, 128u64, 256u64]
+        for i in 0..sizes.len() {
+            let sz = sizes[i]
+            let p = std.path.join(icon_dir, "default${sz}.png")
+            if lx_is_file(p) {
+                if !lx_render_png(logo_svg, p, sz, sz) {
+                    return 1u8
+                }
+            }
+        }
+    }
+
+    let browser_ja = std.path.join(runtime_dir, "browser/omni.ja")
+    let bwork = std.path.join(work_base, "browser-omni")
+    let .Some(b_order) = lx_unpack_omni(browser_ja, bwork)? else {
+        return 1u8
+    }
+
+    let branding_dir = std.path.join(bwork, "chrome/browser/content/branding")
+    if lx_is_dir(branding_dir) {
+        let _ = std.sys.Fs.copy_file(logo_svg, std.path.join(branding_dir, "about-logo.svg"))?
+        let wms: Vec<str> = ["about-wordmark.svg", "firefox-wordmark.svg"]
+        for i in 0..wms.len() {
+            let wp = std.path.join(branding_dir, wms[i])
+            if lx_is_file(wp) {
+                lx_write_text(wp, wordmark_svg())?
+            }
+        }
+        let b_pngs: Vec<LinuxPngSpec> = [
+            LinuxPngSpec { name: "about-logo.png", w: 192u64, h: 192u64 },
+            LinuxPngSpec { name: "about-logo@2x.png", w: 384u64, h: 384u64 },
+            LinuxPngSpec { name: "about-logo-private.png", w: 192u64, h: 192u64 },
+            LinuxPngSpec { name: "about-logo-private@2x.png", w: 384u64, h: 384u64 },
+            LinuxPngSpec { name: "about.png", w: 236u64, h: 236u64 },
+            LinuxPngSpec { name: "icon16.png", w: 16u64, h: 16u64 },
+            LinuxPngSpec { name: "icon32.png", w: 32u64, h: 32u64 },
+            LinuxPngSpec { name: "icon48.png", w: 48u64, h: 48u64 },
+            LinuxPngSpec { name: "icon64.png", w: 64u64, h: 64u64 },
+            LinuxPngSpec { name: "icon128.png", w: 128u64, h: 128u64 },
+        ]
+        for i in 0..b_pngs.len() {
+            let p = std.path.join(branding_dir, b_pngs[i].name)
+            if lx_is_file(p) {
+                if !lx_render_png(logo_svg, p, b_pngs[i].w, b_pngs[i].h) {
+                    return 1u8
+                }
+            }
+        }
+    }
+
+    let extra_svgs: Vec<str> = [
+        "chrome/browser/skin/classic/browser/lepton/identity-icons-brand.svg",
+        "chrome/devtools/skin/images/aboutdebugging-firefox-logo.svg",
+    ]
+    for i in 0..extra_svgs.len() {
+        let sp = std.path.join(bwork, extra_svgs[i])
+        if lx_is_file(sp) {
+            let _ = std.sys.Fs.copy_file(logo_svg, sp)?
+        }
+    }
+
+    let loc_dir = std.path.join(bwork, "localization")
+    if lx_is_dir(loc_dir) {
+        let locales = std.sys.Fs.list(loc_dir)?
+        for i in 0..locales.len() {
+            if !(locales[i].kind is .Dir) {
+                continue
+            }
+            let lroot = std.path.join(loc_dir, locales[i].name)
+            let b_ftl = std.path.join(lroot, "branding/brand.ftl")
+            if lx_is_file(b_ftl) {
+                lx_patch_brand_file(b_ftl)?
+            }
+            let wf_dir = std.path.join(lroot, "browser/waterfox")
+            if lx_is_dir(wf_dir) {
+                let ftls = std.sys.Fs.list(wf_dir)?
+                for j in 0..ftls.len() {
+                    if ftls[j].name.ends_with(".ftl") {
+                        lx_patch_brand_file(std.path.join(wf_dir, ftls[j].name))?
+                    }
+                }
+            }
+        }
+    }
+
+    let chrome_dir = std.path.join(bwork, "chrome")
+    if lx_is_dir(chrome_dir) {
+        let cdirs = std.sys.Fs.list(chrome_dir)?
+        for i in 0..cdirs.len() {
+            if !(cdirs[i].kind is .Dir) {
+                continue
+            }
+            let bp = std.path.join(chrome_dir, "${cdirs[i].name}/locale/branding/brand.properties")
+            if lx_is_file(bp) {
+                lx_patch_brand_file(bp)?
+            }
+        }
+    }
+
+    let fb_js = std.path.join(bwork, "defaults/preferences/firefox-branding.js")
+    if lx_is_file(fb_js) {
+        lx_write_text(fb_js, firefox_branding_js())?
+    }
+
+    let modules_dir = std.path.join(bwork, "modules")
+    lx_write_text(std.path.join(modules_dir, "FirebloodAltScrollParent.sys.mjs"), alt_scroll_parent_js())?
+    lx_write_text(std.path.join(modules_dir, "FirebloodAltScrollChild.sys.mjs"), alt_scroll_child_js())?
+    lx_write_text(std.path.join(modules_dir, "FirebloodMemory.sys.mjs"), memory_js())?
+    lx_write_text(std.path.join(modules_dir, "FirebloodCache.sys.mjs"), fireblood_cache_parent_js())?
+    lx_write_text(std.path.join(modules_dir, "FirebloodCacheChild.sys.mjs"), fireblood_cache_child_js())?
+
+    let glue_path = std.path.join(modules_dir, "WaterfoxGlue.sys.mjs")
+    if !lx_is_file(glue_path) {
+        std.sys.Stdio.eprintln("error: WaterfoxGlue.sys.mjs not found in browser/omni.ja")
+        return 1u8
+    }
+    let glue_src = lx_read_lossy(glue_path)?
+    let .Some(patched_glue) = patch_waterfox_glue_text(glue_src) else {
+        std.sys.Stdio.eprintln("error: expected anchors missing in WaterfoxGlue.sys.mjs")
+        return 1u8
+    }
+    lx_write_text(glue_path, patched_glue)?
+    lx_repack_omni(bwork, browser_ja, b_order.view_of())?
+
+    let root_ja = std.path.join(runtime_dir, "omni.ja")
+    if lx_is_file(root_ja) {
+        let rwork = std.path.join(work_base, "root-omni")
+        let .Some(r_order) = lx_unpack_omni(root_ja, rwork)? else {
+            return 1u8
+        }
+        let rloc = std.path.join(rwork, "localization")
+        if lx_is_dir(rloc) {
+            let locales = std.sys.Fs.list(rloc)?
+            for i in 0..locales.len() {
+                if !(locales[i].kind is .Dir) {
+                    continue
+                }
+                let bf = std.path.join(rloc, "${locales[i].name}/toolkit/branding/brandings.ftl")
+                if lx_is_file(bf) {
+                    lx_patch_brand_file(bf)?
+                }
+            }
+        }
+        lx_repack_omni(rwork, root_ja, r_order.view_of())?
+    }
+
+    if own_work {
+        let _ = try { std.sys.Fs.remove_tree(work_base)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    writeln_stdout("OK: patched Linux Fireblood runtime at ${runtime_dir}")?
+    0u8
+}
