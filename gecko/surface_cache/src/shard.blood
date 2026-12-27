@@ -1,0 +1,377 @@
+namespace fireblood_gecko_surface_cache
+
+// Per-shard storage engine for the 16-shard surface cache.
+// One shard lock guards all entries, zstd scratch buffers, and bounce buffers
+// for its shard. We never acquire two shard locks simultaneously.
+
+pub const STATE_HOT: u8 = 0u8
+pub const STATE_COLD: u8 = 1u8
+
+pub struct SurfaceEntry {
+    pub handle: u64
+    pub width: u32
+    pub height: u32
+    pub stride: u32
+    pub format: u32
+    pub raw_len: u64
+    pub pin_count: u64
+    pub last_access_ms: u64
+    pub lru_seq: u64
+    pub state: u8
+    pub hot: MmapBuf
+    pub cold: Vec<u8>
+}
+
+@derive(Copy)
+pub struct EvictCandidate {
+    pub found: bool
+    pub handle: u64
+    pub lru_seq: u64
+    pub is_cold: bool
+    pub bytes: u64
+}
+
+pub fn EvictCandidate.none() -> EvictCandidate {
+    EvictCandidate {
+        found: false,
+        handle: 0u64,
+        lru_seq: std.u64.MAX,
+        is_cold: true,
+        bytes: 0u64,
+    }
+}
+
+pub struct SurfaceShard {
+    pub entries: Vec<SurfaceEntry>
+    pub index: Map<u64, u64>
+    pub hot_surfaces: u64
+    pub cold_surfaces: u64
+    pub pinned_surfaces: u64
+    pub raw_bytes: u64
+    pub compressed_bytes: u64
+    pub evictions: u64
+    pub compressions: u64
+    pub thaws: u64
+    pub scratch_raw: Vec<u8>
+    pub decompress_scratch: std.compress.zstd.DecompressScratch
+}
+
+pub fn SurfaceShard.new() -> SurfaceShard {
+    SurfaceShard {
+        entries: [],
+        index: Map.new(),
+        hot_surfaces: 0u64,
+        cold_surfaces: 0u64,
+        pinned_surfaces: 0u64,
+        raw_bytes: 0u64,
+        compressed_bytes: 0u64,
+        evictions: 0u64,
+        compressions: 0u64,
+        thaws: 0u64,
+        scratch_raw: [],
+        decompress_scratch: std.compress.zstd.DecompressScratch.new(),
+    }
+}
+
+pub fn SurfaceShard.compress_bytes(src: [u8]) -> Result<Vec<u8>, i32> {
+    let out: Vec<u8> = []
+    let enc = std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions.small())
+    enc.push(src, mut out)
+    enc.finish(mut out) catch {
+        _ => return .Err(FB_ERR_CORRUPT)
+    }
+    .Ok(out)
+}
+
+pub fn SurfaceShard.insert_hot(
+    mut s: SurfaceShard,
+    handle: u64,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: u32,
+    buf: MmapBuf,
+    now_ms: u64,
+    lru_seq: u64,
+) {
+    let raw_len = buf.len
+    let pos = s.entries.len()
+    s.entries.push(SurfaceEntry {
+        handle: handle,
+        width: width,
+        height: height,
+        stride: stride,
+        format: format,
+        raw_len: raw_len,
+        pin_count: 0u64,
+        last_access_ms: now_ms,
+        lru_seq: lru_seq,
+        state: STATE_HOT,
+        hot: buf,
+        cold: [],
+    })
+    s.index.insert(handle, pos)
+    s.hot_surfaces += 1u64
+    s.raw_bytes += raw_len
+}
+
+/// Swap-removes entry at `pos`, updating the index map and shard counters.
+pub fn SurfaceShard.remove_at(mut s: SurfaceShard, pos: u64) -> (bool, u64, u64, u64) needs { MmapSys } {
+    let last_pos = s.entries.len() - 1u64
+    let handle = s.entries[pos].handle
+    let was_cold = s.entries[pos].state == STATE_COLD
+    let raw_delta = if was_cold { 0u64 } else { s.entries[pos].raw_len }
+    let comp_delta = if was_cold { s.entries[pos].cold.len() } else { 0u64 }
+    let pin_delta = if s.entries[pos].pin_count > 0u64 { 1u64 } else { 0u64 }
+
+    MmapBuf.release(mut s.entries[pos].hot)
+    s.entries[pos].cold.clear()
+    let _ = s.index.remove(handle)
+
+    if pos != last_pos {
+        let moved_handle = s.entries[last_pos].handle
+        let popped = try { s.entries.pop()? } catch {
+            std.NotFound { .. } => return (was_cold, raw_delta, comp_delta, pin_delta),
+        }
+        s.entries[pos] = popped
+        s.index.insert(moved_handle, pos)
+    } else {
+        let _ = try { s.entries.pop()? } catch {
+            std.NotFound { .. } => SurfaceEntry {
+                handle: 0u64,
+                width: 0u32,
+                height: 0u32,
+                stride: 0u32,
+                format: 0u32,
+                raw_len: 0u64,
+                pin_count: 0u64,
+                last_access_ms: 0u64,
+                lru_seq: 0u64,
+                state: STATE_COLD,
+                hot: MmapBuf.empty(),
+                cold: [],
+            }
+        }
+    }
+
+    if was_cold {
+        s.cold_surfaces -= 1u64
+        s.compressed_bytes -= comp_delta
+    } else {
+        s.hot_surfaces -= 1u64
+        s.raw_bytes -= raw_delta
+    }
+    s.pinned_surfaces -= pin_delta
+    (was_cold, raw_delta, comp_delta, pin_delta)
+}
+
+/// Compresses entry at `pos` from hot mmap storage to cold zstd bytes.
+/// Returns `(did_compress, raw_freed, comp_added)`.
+pub fn SurfaceShard.compress_at(mut s: SurfaceShard, pos: u64) -> (bool, u64, u64) needs { MmapSys } {
+    if s.entries[pos].state != STATE_HOT || s.entries[pos].pin_count > 0u64 {
+        return (false, 0u64, 0u64)
+    }
+    let raw_len = s.entries[pos].raw_len
+    MmapBuf.copy_to_vec(s.entries[pos].hot, mut s.scratch_raw)
+    let compressed = match SurfaceShard.compress_bytes(s.scratch_raw.view_of()) {
+        .Ok(c) => c,
+        .Err(_) => return (false, 0u64, 0u64),
+    }
+    let comp_len = compressed.len()
+    if comp_len == 0u64 || comp_len >= raw_len {
+        s.scratch_raw = []
+        return (false, 0u64, 0u64)
+    }
+    // Release physical raw pages and bounce buffer immediately to drop PSS.
+    MmapBuf.release(mut s.entries[pos].hot)
+    s.scratch_raw = []
+    s.entries[pos].cold = compressed
+    s.entries[pos].state = STATE_COLD
+    s.hot_surfaces -= 1u64
+    s.cold_surfaces += 1u64
+    s.raw_bytes -= raw_len
+    s.compressed_bytes += comp_len
+    s.compressions += 1u64
+    (true, raw_len, comp_len)
+}
+
+/// Thaws entry at `pos` from cold zstd bytes back into a page-aligned mmap buffer.
+/// Returns `(status, raw_added, comp_freed)`.
+pub fn SurfaceShard.thaw_at(mut s: SurfaceShard, pos: u64) -> (i32, u64, u64) needs { MmapSys } {
+    if s.entries[pos].state == STATE_HOT {
+        return (FB_OK, 0u64, 0u64)
+    }
+    let expected_len = s.entries[pos].raw_len
+    let comp_len = s.entries[pos].cold.len()
+    s.scratch_raw.clear()
+    let decoded = std.compress.zstd.decompress_with_scratch_into(
+        s.entries[pos].cold.view_of(),
+        expected_len,
+        mut s.decompress_scratch,
+        mut s.scratch_raw,
+    ) catch {
+        std.compress.zstd.Error.BadMagic => return (FB_ERR_CORRUPT, 0u64, 0u64),
+        std.compress.zstd.Error.Corrupt => return (FB_ERR_CORRUPT, 0u64, 0u64),
+        std.compress.zstd.Error.OutputTooLarge => return (FB_ERR_OVERFLOW, 0u64, 0u64),
+        std.compress.zstd.Error.UnsupportedDict => return (FB_ERR_CORRUPT, 0u64, 0u64),
+        std.compress.zstd.Error.DictMismatch => return (FB_ERR_CORRUPT, 0u64, 0u64),
+        std.compress.zstd.Error.WindowTooLarge => return (FB_ERR_OVERFLOW, 0u64, 0u64),
+        std.compress.zstd.Error.ChecksumMismatch => return (FB_ERR_CORRUPT, 0u64, 0u64),
+        std.compress.zstd.Error.Truncated => return (FB_ERR_CORRUPT, 0u64, 0u64),
+    }
+    if decoded != expected_len {
+        s.scratch_raw = []
+        return (FB_ERR_CORRUPT, 0u64, 0u64)
+    }
+    let buf = match MmapBuf.from_slice(s.scratch_raw.view_of(), expected_len) {
+        .Ok(b) => b,
+        .Err(e) => {
+            s.scratch_raw = []
+            return (e, 0u64, 0u64)
+        }
+    }
+    s.scratch_raw = []
+    s.entries[pos].cold.clear()
+    s.entries[pos].hot = buf
+    s.entries[pos].state = STATE_HOT
+    s.cold_surfaces -= 1u64
+    s.hot_surfaces += 1u64
+    s.compressed_bytes -= comp_len
+    s.raw_bytes += expected_len
+    s.thaws += 1u64
+    (FB_OK, expected_len, comp_len)
+}
+
+/// Locks and pins a surface, thawing transparently if cold.
+/// Returns `(status, LockedPixels, thawed_raw_added, thawed_comp_freed, newly_pinned)`.
+pub fn SurfaceShard.lock_handle(
+    mut s: SurfaceShard,
+    handle: u64,
+    now_ms: u64,
+    lru_seq: u64,
+) -> (i32, LockedPixels, u64, u64, bool) needs { MmapSys } {
+    let pos_opt = s.index.lookup(handle)
+    let .Some(pos) = pos_opt else {
+        return (FB_ERR_NOT_FOUND, LockedPixels.null(), 0u64, 0u64, false)
+    }
+    let raw_added: u64 = 0u64
+    let comp_freed: u64 = 0u64
+    if s.entries[pos].state == STATE_COLD {
+        let (st, ra, cf) = SurfaceShard.thaw_at(mut s, pos)
+        if st != FB_OK {
+            return (st, LockedPixels.null(), 0u64, 0u64, false)
+        }
+        raw_added = ra
+        comp_freed = cf
+    }
+    let newly_pinned = s.entries[pos].pin_count == 0u64
+    s.entries[pos].pin_count += 1u64
+    if newly_pinned {
+        s.pinned_surfaces += 1u64
+    }
+    s.entries[pos].last_access_ms = now_ms
+    s.entries[pos].lru_seq = lru_seq
+    let lp = LockedPixels {
+        ptr: s.entries[pos].hot.addr,
+        len: s.entries[pos].hot.len,
+    }
+    (FB_OK, lp, raw_added, comp_freed, newly_pinned)
+}
+
+/// Decrements pin count for `handle`. Returns `(status, unpinned_to_zero)`.
+pub fn SurfaceShard.unlock_handle(mut s: SurfaceShard, handle: u64, now_ms: u64, lru_seq: u64) -> (i32, bool) {
+    let pos_opt = s.index.lookup(handle)
+    let .Some(pos) = pos_opt else {
+        return (FB_ERR_NOT_FOUND, false)
+    }
+    if s.entries[pos].pin_count == 0u64 {
+        return (FB_ERR_BUSY, false)
+    }
+    s.entries[pos].pin_count -= 1u64
+    s.entries[pos].last_access_ms = now_ms
+    s.entries[pos].lru_seq = lru_seq
+    let to_zero = s.entries[pos].pin_count == 0u64
+    if to_zero {
+        s.pinned_surfaces -= 1u64
+    }
+    (FB_OK, to_zero)
+}
+
+/// Destroys a surface entry in this shard if unpinned.
+pub fn SurfaceShard.destroy_handle(mut s: SurfaceShard, handle: u64) -> (i32, bool, u64, u64) needs { MmapSys } {
+    let pos_opt = s.index.lookup(handle)
+    let .Some(pos) = pos_opt else {
+        return (FB_ERR_NOT_FOUND, false, 0u64, 0u64)
+    }
+    if s.entries[pos].pin_count > 0u64 {
+        return (FB_ERR_BUSY, false, 0u64, 0u64)
+    }
+    let (was_cold, raw_freed, comp_freed, _) = SurfaceShard.remove_at(mut s, pos)
+    (FB_OK, was_cold, raw_freed, comp_freed)
+}
+
+/// Compresses all unpinned hot surfaces idle for at least `idle_threshold_ms`.
+/// Returns `(count, total_raw_freed, total_comp_added)`.
+pub fn SurfaceShard.compress_idle(mut s: SurfaceShard, now_ms: u64, idle_threshold_ms: u64) -> (u64, u64, u64) needs { MmapSys } {
+    let count: u64 = 0u64
+    let raw_freed: u64 = 0u64
+    let comp_added: u64 = 0u64
+    let n = s.entries.len()
+    for i in 0..n {
+        if s.entries[i].state == STATE_HOT && s.entries[i].pin_count == 0u64 {
+            let age = if now_ms >= s.entries[i].last_access_ms {
+                now_ms - s.entries[i].last_access_ms
+            } else {
+                0u64
+            }
+            if age >= idle_threshold_ms {
+                let (ok, rf, ca) = SurfaceShard.compress_at(mut s, i)
+                if ok {
+                    count += 1u64
+                    raw_freed += rf
+                    comp_added += ca
+                }
+            }
+        }
+    }
+    (count, raw_freed, comp_added)
+}
+
+/// Finds the oldest unpinned entry matching `want_cold` in this shard.
+pub fn SurfaceShard.find_oldest_unpinned(s: SurfaceShard, want_cold: bool) -> EvictCandidate {
+    let best = EvictCandidate.none()
+    let target_state = if want_cold { STATE_COLD } else { STATE_HOT }
+    let n = s.entries.len()
+    for i in 0..n {
+        if s.entries[i].state == target_state && s.entries[i].pin_count == 0u64 {
+            if !best.found || s.entries[i].lru_seq < best.lru_seq {
+                let b = if want_cold { s.entries[i].cold.len() } else { s.entries[i].raw_len }
+                best = EvictCandidate {
+                    found: true,
+                    handle: s.entries[i].handle,
+                    lru_seq: s.entries[i].lru_seq,
+                    is_cold: want_cold,
+                    bytes: b,
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Releases all mmap buffers owned by this shard (called on pool teardown).
+pub fn SurfaceShard.clear_all(mut s: SurfaceShard) needs { MmapSys } {
+    let n = s.entries.len()
+    for i in 0..n {
+        MmapBuf.release(mut s.entries[i].hot)
+        s.entries[i].cold.clear()
+    }
+    s.entries.clear()
+    s.index = Map.new()
+    s.hot_surfaces = 0u64
+    s.cold_surfaces = 0u64
+    s.pinned_surfaces = 0u64
+    s.raw_bytes = 0u64
+    s.compressed_bytes = 0u64
+    s.scratch_raw.clear()
+}

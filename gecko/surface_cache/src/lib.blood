@@ -1,0 +1,149 @@
+namespace fireblood_gecko_surface_cache
+
+// Pure-Blood 16-shard thread-safe hot/cold zstd RGBA8/BGRA8 surface cache.
+// Active surfaces live in page-aligned mmap buffers; idle or over-hot-budget
+// unpinned surfaces are zstd-compressed and their raw backing pages are
+// returned immediately to the OS via madvise(MADV_DONTNEED) + munmap.
+
+pub const FB_OK: i32 = 0i32
+pub const FB_ERR_INVALID: i32 = -1i32
+pub const FB_ERR_NOT_FOUND: i32 = -2i32
+pub const FB_ERR_NOMEM: i32 = -3i32
+pub const FB_ERR_BUSY: i32 = -4i32
+pub const FB_ERR_CORRUPT: i32 = -5i32
+pub const FB_ERR_OVERFLOW: i32 = -6i32
+
+pub const FB_FMT_RGBA8: u32 = 0u32
+pub const FB_FMT_BGRA8: u32 = 1u32
+
+pub const NUM_SHARDS: u64 = 16u64
+pub const SHARD_MASK: u64 = 15u64
+pub const PAGE_SIZE: u64 = 4096u64
+
+pub const DEFAULT_BUDGET_BYTES: u64 = 268435456u64     // 256 MiB
+pub const DEFAULT_HOT_BUDGET_BYTES: u64 = 67108864u64  // 64 MiB
+pub const DEFAULT_IDLE_MS: u64 = 5000u64
+
+pub const MAX_SURFACE_DIM: u32 = 32768u32
+pub const MAX_SURFACE_BYTES: u64 = 268435456u64        // 256 MiB single surface cap
+
+@repr(C)
+@derive(Eq, Show)
+pub struct FbSurfaceStats {
+    pub total_surfaces: u64
+    pub hot_surfaces: u64
+    pub cold_surfaces: u64
+    pub pinned_surfaces: u64
+    pub raw_bytes: u64
+    pub compressed_bytes: u64
+    pub evictions: u64
+    pub compressions: u64
+    pub thaws: u64
+    pub budget_bytes: u64
+}
+
+pub fn FbSurfaceStats.zero(budget_bytes: u64) -> FbSurfaceStats {
+    FbSurfaceStats {
+        total_surfaces: 0u64,
+        hot_surfaces: 0u64,
+        cold_surfaces: 0u64,
+        pinned_surfaces: 0u64,
+        raw_bytes: 0u64,
+        compressed_bytes: 0u64,
+        evictions: 0u64,
+        compressions: 0u64,
+        thaws: 0u64,
+        budget_bytes: budget_bytes,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SurfaceConfig {
+    pub budget_bytes: u64
+    pub hot_budget_bytes: u64
+    pub idle_ms: u64
+}
+
+pub fn SurfaceConfig.default_config() -> SurfaceConfig {
+    SurfaceConfig {
+        budget_bytes: DEFAULT_BUDGET_BYTES,
+        hot_budget_bytes: DEFAULT_HOT_BUDGET_BYTES,
+        idle_ms: DEFAULT_IDLE_MS,
+    }
+}
+
+pub fn SurfaceConfig.normalized(budget_bytes: u64, hot_budget_bytes: u64, idle_ms: u64) -> SurfaceConfig {
+    let budget = if budget_bytes == 0u64 { DEFAULT_BUDGET_BYTES } else { budget_bytes }
+    let hot_raw = if hot_budget_bytes == 0u64 { DEFAULT_HOT_BUDGET_BYTES } else { hot_budget_bytes }
+    let hot = if hot_raw > budget { budget } else { hot_raw }
+    let idle = if idle_ms == 0u64 { DEFAULT_IDLE_MS } else { idle_ms }
+    SurfaceConfig {
+        budget_bytes: budget,
+        hot_budget_bytes: hot,
+        idle_ms: idle,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LockedPixels {
+    pub ptr: u64
+    pub len: u64
+}
+
+pub fn LockedPixels.null() -> LockedPixels {
+    LockedPixels { ptr: 0u64, len: 0u64 }
+}
+
+pub fn LockedPixels.is_valid(lp: LockedPixels) -> bool {
+    lp.ptr != 0u64 && lp.len > 0u64
+}
+
+pub fn shard_of_handle(handle: u64) -> u64 {
+    handle & SHARD_MASK
+}
+
+pub fn make_handle(seq: u64, shard_idx: u64) -> u64 {
+    (seq << 4u64) | (shard_idx & SHARD_MASK)
+}
+
+pub fn align_up_page(n: u64) -> u64 fails { std.Overflow } {
+    if n == 0u64 {
+        return PAGE_SIZE
+    }
+    let rem = n & (PAGE_SIZE - 1u64)
+    if rem == 0u64 {
+        return n
+    }
+    let add = PAGE_SIZE - rem
+    if n > std.u64.MAX - add {
+        fail std.Overflow {}
+    }
+    n + add
+}
+
+/// Validates surface geometry and returns the tight byte length (`height * stride`).
+pub fn validate_surface_dims(width: u32, height: u32, stride: u32, format: u32, data_len: u64) -> u64 {
+    if width == 0u32 || height == 0u32 {
+        return 0u64
+    }
+    if width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
+        return 0u64
+    }
+    if format != FB_FMT_RGBA8 && format != FB_FMT_BGRA8 {
+        return 0u64
+    }
+    let min_stride: u64 = width.to_u64() * 4u64
+    let eff_stride: u64 = if stride == 0u32 { min_stride } else { stride.to_u64() }
+    if eff_stride < min_stride {
+        return 0u64
+    }
+    let h: u64 = height.to_u64()
+    if eff_stride > MAX_SURFACE_BYTES / h {
+        return 0u64
+    }
+    let total = eff_stride * h
+    if total == 0u64 || total > data_len {
+        return 0u64
+    }
+    total
+}

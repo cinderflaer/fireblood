@@ -1,0 +1,477 @@
+namespace fireblood_gecko_bench
+
+// Pure-Blood benchmark & concurrent torture suite for libfireblood_gecko subsystems.
+// Reads real PSS/RSS directly from /proc/self/smaps_rollup (zero fabricated numbers).
+
+priv fn out_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+priv fn parse_rollup_kb(text: str, key: str) -> u64 {
+    for line in text.lines() {
+        if line.starts_with(key) {
+            let parts = line.split(" ")
+            for p in parts {
+                let t = p.trim()
+                if t.len() > 0u64 && !t.starts_with(key) && t != "kB" {
+                    let v = std.num.parse_u64(t) catch {
+                        std.Malformed { .. } => continue,
+                        std.Overflow { .. } => continue,
+                    }
+                    return v
+                }
+            }
+        }
+    }
+    0u64
+}
+
+priv fn read_self_pss_rss_kb() -> (u64, u64) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/smaps_rollup") catch {
+        std.sys.IoError { .. } => return (0u64, 0u64),
+        std.Malformed { .. } => return (0u64, 0u64),
+    }
+    (parse_rollup_kb(text, "Pss:"), parse_rollup_kb(text, "Rss:"))
+}
+
+@overflow(wrap)
+priv fn fill_ui_rgba(mut buf: [u8], width: u64, height: u64, seed: u32) {
+    // Realistic web chrome: flat panel background + thin borders + text-like bars.
+    let bg = (0x20u32 + (seed & 0x1fu32)).to_u8()
+    let panel = (0xf0u32 - (seed & 0x0fu32)).to_u8()
+    for y in 0..height {
+        let row_off = y * width * 4u64
+        let is_bar = (y % 64u64) < 6u64
+        for x in 0..width {
+            let idx = row_off + x * 4u64
+            let px = if is_bar && (x % 96u64) < 40u64 { panel } else { bg }
+            buf[idx] = px
+            buf[idx + 1u64] = px
+            buf[idx + 2u64] = px + 4u8
+            buf[idx + 3u64] = 0xffu8
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn fill_gradient_rgba(mut buf: [u8], width: u64, height: u64, seed: u32) {
+    // Smooth 2D RGB gradient typical of hero banners and video posters.
+    let s = (seed * 29u32) & 0xffu32
+    for y in 0..height {
+        let row_off = y * width * 4u64
+        let gy = ((y * 255u64) / height).to_u32()
+        for x in 0..width {
+            let idx = row_off + x * 4u64
+            let gx = ((x * 255u64) / width).to_u32()
+            buf[idx] = ((gx + s) & 0xffu32).to_u8()
+            buf[idx + 1u64] = ((gy + s) & 0xffu32).to_u8()
+            buf[idx + 2u64] = (((gx + gy) >> 1u32) & 0xffu32).to_u8()
+            buf[idx + 3u64] = 0xffu8
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn fill_photo_noise_rgba(mut buf: [u8], width: u64, height: u64, seed: u32) {
+    // Realistic photo-like surface: smooth luminance field + high-frequency film grain.
+    let state: u32 = 0x9e3779b9u32 ^ (seed * 2654435761u32)
+    for y in 0..height {
+        let row_off = y * width * 4u64
+        let base_l = ((y * 180u64) / height).to_u32() + 30u32
+        for x in 0..width {
+            state ^= state << 13u32
+            state ^= state >> 17u32
+            state ^= state << 5u32
+            let grain = (state & 0x3fu32)
+            let lum = (base_l + ((x * 40u64) / width).to_u32() + grain) & 0xffu32
+            let idx = row_off + x * 4u64
+            buf[idx] = lum.to_u8()
+            buf[idx + 1u64] = ((lum + ((state >> 8u32) & 0x1fu32)) & 0xffu32).to_u8()
+            buf[idx + 2u64] = ((lum + ((state >> 16u32) & 0x1fu32)) & 0xffu32).to_u8()
+            buf[idx + 3u64] = 0xffu8
+        }
+    }
+}
+
+priv fn torture_worker(
+    pool: view fireblood_gecko_surface_cache.SurfacePool,
+    handles: [u64],
+    tid: u64,
+    iters: u64,
+) -> u64 needs { fireblood_gecko_surface_cache.MmapSys } {
+    let local_ok = 0u64
+    let n = handles.len()
+    for iter in 0..iters {
+        let idx = (tid * 13u64 + iter) % n
+        let hd = handles[idx]
+        if fireblood_gecko_surface_cache.SurfacePool.lock_pixels_at(pool, hd, 100u64 + iter) is .Ok(_) {
+            let _ = fireblood_gecko_surface_cache.SurfacePool.unlock_at(pool, hd, 100u64 + iter)
+            local_ok += 1u64
+        }
+        if (iter & 15u64) == 0u64 {
+            let _ = fireblood_gecko_surface_cache.SurfacePool.evict_idle(pool, 500u64 + iter, 1u64)
+        }
+    }
+    local_ok
+}
+
+priv fn run_one_worker(
+    ch: std.sync.Channel<fireblood_gecko_surface_cache.SurfacePool>,
+    handles: [u64],
+    total_ok: std.sync.Atomic<u64>,
+    tid: u64,
+) needs { fireblood_gecko_surface_cache.MmapSys } {
+    if ch.try_recv() is .Ok(p) {
+        let n = torture_worker(p, handles, tid, 200u64)
+        let _ = std.sync.Atomic.fetch_add(total_ok, n, .Relaxed)
+        fireblood_gecko_surface_cache.SurfacePool.destroy_pool(move p)
+    }
+}
+
+priv fn bench_single_tier(label: str, tier: u32, count: u64) needs { std.sys.Fs, std.sys.Stdio, fireblood_gecko_surface_cache.MmapSys } fails { std.sys.IoError } {
+    let w: u32 = 1920u32
+    let h: u32 = 1080u32
+    let stride: u32 = w * 4u32
+    let surf_bytes: u64 = stride.to_u64() * h.to_u64()
+    let pool = fireblood_gecko_surface_cache.SurfacePool.new(
+        fireblood_gecko_surface_cache.SurfaceConfig {
+            budget_bytes: 1073741824u64,
+            hot_budget_bytes: 1073741824u64,
+            idle_ms: 100u64,
+        },
+    )
+    let raw_tpl = Vec.filled(surf_bytes, 0u8)
+    let handles: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        if tier == 0u32 {
+            fill_ui_rgba(mut raw_tpl.items.slice_mut(0u64, surf_bytes), w.to_u64(), h.to_u64(), i.to_u32())
+        } else if tier == 1u32 {
+            fill_gradient_rgba(mut raw_tpl.items.slice_mut(0u64, surf_bytes), w.to_u64(), h.to_u64(), i.to_u32())
+        } else {
+            fill_photo_noise_rgba(mut raw_tpl.items.slice_mut(0u64, surf_bytes), w.to_u64(), h.to_u64(), i.to_u32())
+        }
+        match fireblood_gecko_surface_cache.SurfacePool.create_at(pool, w, h, stride, fireblood_gecko_surface_cache.FB_FMT_RGBA8, raw_tpl.view_of(), 1000u64) {
+            .Ok(hd) => handles.push(hd),
+            .Err(_) => {},
+        }
+    }
+    raw_tpl = []
+    let st_hot = fireblood_gecko_surface_cache.SurfacePool.stats(pool)
+    let (hot_pss, _) = read_self_pss_rss_kb()
+    let compressed = fireblood_gecko_surface_cache.SurfacePool.evict_idle(pool, 5000u64, 100u64)
+    let st_cold = fireblood_gecko_surface_cache.SurfacePool.stats(pool)
+    let (cold_pss, _) = read_self_pss_rss_kb()
+    for i in 0..handles.len() {
+        let _ = fireblood_gecko_surface_cache.SurfacePool.destroy(pool, handles[i])
+    }
+    fireblood_gecko_surface_cache.SurfacePool.destroy_pool(move pool)
+    let retained_bytes = st_cold.raw_bytes + st_cold.compressed_bytes
+    let ratio_x100 = if retained_bytes > 0u64 { (st_hot.raw_bytes * 100u64) / retained_bytes } else { 0u64 }
+    out_line("SURFACE_TIER tier=${label} count=${count} raw_bytes=${st_hot.raw_bytes} hot_kept=${st_cold.hot_surfaces} compressed=${compressed} retained_bytes=${retained_bytes} ratio_x100=${ratio_x100} hot_pss_kb=${hot_pss} cold_pss_kb=${cold_pss}\n")?
+}
+
+priv fn bench_surface_cache() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, fireblood_gecko_surface_cache.MmapSys } fails { std.sys.IoError } {
+    bench_single_tier("ui", 0u32, 4u64)?
+    bench_single_tier("gradient", 1u32, 4u64)?
+    bench_single_tier("photo_noise", 2u32, 4u64)?
+
+    // Mixed 64x 1080p browser workload: 24 UI + 20 gradient + 20 noisy photo-like (~506.25 MiB raw).
+    let w: u32 = 1920u32
+    let h: u32 = 1080u32
+    let stride: u32 = w * 4u32
+    let surf_bytes: u64 = stride.to_u64() * h.to_u64()
+    let count: u64 = 64u64
+    let (base_pss, base_rss) = read_self_pss_rss_kb()
+    let pool = fireblood_gecko_surface_cache.SurfacePool.new(
+        fireblood_gecko_surface_cache.SurfaceConfig {
+            budget_bytes: 1073741824u64,
+            hot_budget_bytes: 1073741824u64,
+            idle_ms: 100u64,
+        },
+    )
+    let raw_tpl = Vec.filled(surf_bytes, 0u8)
+    let handles: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        if i < 24u64 {
+            fill_ui_rgba(mut raw_tpl.items.slice_mut(0u64, surf_bytes), w.to_u64(), h.to_u64(), i.to_u32())
+        } else if i < 44u64 {
+            fill_gradient_rgba(mut raw_tpl.items.slice_mut(0u64, surf_bytes), w.to_u64(), h.to_u64(), i.to_u32())
+        } else {
+            fill_photo_noise_rgba(mut raw_tpl.items.slice_mut(0u64, surf_bytes), w.to_u64(), h.to_u64(), i.to_u32())
+        }
+        match fireblood_gecko_surface_cache.SurfacePool.create_at(pool, w, h, stride, fireblood_gecko_surface_cache.FB_FMT_RGBA8, raw_tpl.view_of(), 1000u64) {
+            .Ok(hd) => handles.push(hd),
+            .Err(_) => {},
+        }
+    }
+    raw_tpl = []
+
+    let (hot_pss, hot_rss) = read_self_pss_rss_kb()
+    let st_hot = fireblood_gecko_surface_cache.SurfacePool.stats(pool)
+    let t_evict0 = std.perf.now_ns()
+    let compressed = fireblood_gecko_surface_cache.SurfacePool.evict_idle(pool, 5000u64, 100u64)
+    let t_evict_ms = (std.perf.now_ns() - t_evict0) / 1000000u64
+    let (cold_pss, cold_rss) = read_self_pss_rss_kb()
+    let st_cold = fireblood_gecko_surface_cache.SurfacePool.stats(pool)
+
+    let thaw_us: Vec<u64> = Vec.with_capacity(handles.len())
+    for i in 0..handles.len() {
+        let hd = handles[i]
+        let t0 = std.perf.now_ns()
+        let lp = fireblood_gecko_surface_cache.SurfacePool.lock_pixels(pool, hd)
+        let dt_us = (std.perf.now_ns() - t0) / 1000u64
+        thaw_us.push(dt_us)
+        if lp is .Ok(_) {
+            let _ = fireblood_gecko_surface_cache.SurfacePool.unlock(pool, hd)
+        }
+    }
+    thaw_us.sort()
+    let p50_us = if thaw_us.len() > 0u64 { thaw_us[thaw_us.len() / 2u64] } else { 0u64 }
+    let p95_idx = if thaw_us.len() > 0u64 { (thaw_us.len() * 95u64) / 100u64 } else { 0u64 }
+    let p95_us = if thaw_us.len() > 0u64 { thaw_us[p95_idx] } else { 0u64 }
+    let retained = st_cold.raw_bytes + st_cold.compressed_bytes
+    let ratio_x100 = if retained > 0u64 { (st_hot.raw_bytes * 100u64) / retained } else { 0u64 }
+
+    for i in 0..handles.len() {
+        let _ = fireblood_gecko_surface_cache.SurfacePool.destroy(pool, handles[i])
+    }
+    fireblood_gecko_surface_cache.SurfacePool.destroy_pool(move pool)
+    out_line(
+        "SURFACE_MIXED count=${handles.len()} raw_bytes=${st_hot.raw_bytes} hot_kept=${st_cold.hot_surfaces} comp_bytes=${st_cold.compressed_bytes} retained_bytes=${retained} ratio_x100=${ratio_x100} compressed=${compressed} evict_ms=${t_evict_ms} base_pss_kb=${base_pss} base_rss_kb=${base_rss} hot_pss_kb=${hot_pss} hot_rss_kb=${hot_rss} cold_pss_kb=${cold_pss} cold_rss_kb=${cold_rss} thaw_p50_us=${p50_us} thaw_p95_us=${p95_us}\n",
+    )?
+
+    // 16-thread concurrent lock/unlock/compress torture on a bounded pool.
+    let tpool = fireblood_gecko_surface_cache.SurfacePool.new(
+        fireblood_gecko_surface_cache.SurfaceConfig {
+            budget_bytes: 33554432u64,
+            hot_budget_bytes: 8388608u64,
+            idle_ms: 1u64,
+        },
+    )
+    let small_px = Vec.filled(64u64 * 64u64 * 4u64, 0x5au8)
+    let thandles: Vec<u64> = []
+    for _ in 0..64 {
+        match fireblood_gecko_surface_cache.SurfacePool.create_at(tpool, 64u32, 64u32, 256u32, 0u32, small_px.view_of(), 10u64) {
+            .Ok(hd) => thandles.push(hd),
+            .Err(_) => {},
+        }
+    }
+    let ch: std.sync.Channel<fireblood_gecko_surface_cache.SurfacePool> = std.sync.Channel.new(16u64)
+    for _ in 0..16 {
+        let pc = fireblood_gecko_surface_cache.SurfacePool.share(tpool)
+        match ch.try_send(move pc) {
+            .Ok(_) => (),
+            .Err(.Full { item }) => fireblood_gecko_surface_cache.SurfacePool.destroy_pool(move item),
+            .Err(.Closed { item }) => fireblood_gecko_surface_cache.SurfacePool.destroy_pool(move item),
+        }
+    }
+    std.sync.Channel.close(ch)
+    let ok_ops = std.sync.Atomic.new(0u64)
+    let h_view = thandles.view_of()
+    scope {
+        let f0 = fork { run_one_worker(ch, h_view, ok_ops, 0u64) }
+        let f1 = fork { run_one_worker(ch, h_view, ok_ops, 1u64) }
+        let f2 = fork { run_one_worker(ch, h_view, ok_ops, 2u64) }
+        let f3 = fork { run_one_worker(ch, h_view, ok_ops, 3u64) }
+        let f4 = fork { run_one_worker(ch, h_view, ok_ops, 4u64) }
+        let f5 = fork { run_one_worker(ch, h_view, ok_ops, 5u64) }
+        let f6 = fork { run_one_worker(ch, h_view, ok_ops, 6u64) }
+        let f7 = fork { run_one_worker(ch, h_view, ok_ops, 7u64) }
+        let f8 = fork { run_one_worker(ch, h_view, ok_ops, 8u64) }
+        let f9 = fork { run_one_worker(ch, h_view, ok_ops, 9u64) }
+        let f10 = fork { run_one_worker(ch, h_view, ok_ops, 10u64) }
+        let f11 = fork { run_one_worker(ch, h_view, ok_ops, 11u64) }
+        let f12 = fork { run_one_worker(ch, h_view, ok_ops, 12u64) }
+        let f13 = fork { run_one_worker(ch, h_view, ok_ops, 13u64) }
+        let f14 = fork { run_one_worker(ch, h_view, ok_ops, 14u64) }
+        let f15 = fork { run_one_worker(ch, h_view, ok_ops, 15u64) }
+        std.tasks.Task.join_ok(move f0)
+        std.tasks.Task.join_ok(move f1)
+        std.tasks.Task.join_ok(move f2)
+        std.tasks.Task.join_ok(move f3)
+        std.tasks.Task.join_ok(move f4)
+        std.tasks.Task.join_ok(move f5)
+        std.tasks.Task.join_ok(move f6)
+        std.tasks.Task.join_ok(move f7)
+        std.tasks.Task.join_ok(move f8)
+        std.tasks.Task.join_ok(move f9)
+        std.tasks.Task.join_ok(move f10)
+        std.tasks.Task.join_ok(move f11)
+        std.tasks.Task.join_ok(move f12)
+        std.tasks.Task.join_ok(move f13)
+        std.tasks.Task.join_ok(move f14)
+        std.tasks.Task.join_ok(move f15)
+    }
+    std.sync.Channel.close_drain(move ch) { move p =>
+        fireblood_gecko_surface_cache.SurfacePool.destroy_pool(move p)
+    }
+    let total_ok = std.sync.Atomic.load(ok_ops, .Relaxed)
+    fireblood_gecko_surface_cache.SurfacePool.destroy_pool(move tpool)
+    out_line("SURFACE_TORTURE threads=16 ops_ok=${total_ok}\n")?
+}
+
+priv fn bench_cache2_slab() needs { std.sys.Fs, std.sys.Stdio, fireblood_gecko_cache2_slab.SlabOs, std.Unsafe } fails { std.sys.IoError, std.Malformed } {
+    let entries: u64 = 10000u64
+    let slab_path = "/tmp/fireblood_gecko_bench.slab"
+    let fs_dir = "/tmp/fireblood_gecko_bench_fs"
+    std.sys.Fs.make_dir_all(fs_dir)?
+
+    // Unsynced page-cache mode explicitly labeled (no per-entry fdatasync).
+    let cfg = fireblood_gecko_cache2_slab.SlabConfig.with_defaults(
+        268435456u64,
+        1048576u64,
+        4194304u64,
+    )
+    let slab = fireblood_gecko_cache2_slab.SlabCache.open(slab_path, cfg)?
+
+    let meta = "content-type: application/octet-stream\r\n"
+    let meta_bytes = std.bytes.of_str(meta)
+    let body_4k = Vec.filled(4096u64, 0x41u8)
+    let body_16k = Vec.filled(16384u64, 0x42u8)
+    let body_64k = Vec.filled(65536u64, 0x43u8)
+
+    let (_, rss_before) = read_self_pss_rss_kb()
+    let t_w0 = std.perf.now_ns()
+    for i in 0..entries {
+        let key_str = "https://example.com/item/${i}"
+        let key_b = std.bytes.of_str(key_str)
+        let body = if (i % 20u64) == 0u64 {
+            body_64k.view_of()
+        } else if (i % 5u64) == 0u64 {
+            body_16k.view_of()
+        } else {
+            body_4k.view_of()
+        }
+        let _ = fireblood_gecko_cache2_slab.SlabCache.put(slab, key_b.view_of(), meta_bytes.view_of(), body)
+    }
+    let slab_write_ms = (std.perf.now_ns() - t_w0) / 1000000u64
+    let (_, rss_after) = read_self_pss_rss_kb()
+    let st = fireblood_gecko_cache2_slab.SlabCache.stats(slab)
+
+    let out_buf = Vec.filled(131072u64, 0u8)
+    let t_r0 = std.perf.now_ns()
+    let hits = 0u64
+    for i in 0..entries {
+        let key_str = "https://example.com/item/${i}"
+        let key_b = std.bytes.of_str(key_str)
+        let r = fireblood_gecko_cache2_slab.SlabCache.get(slab, key_b.view_of(), mut out_buf.items.slice_mut(0u64, 131072u64))
+        if r.status == fireblood_gecko_cache2_slab.FB_OK {
+            hits += 1u64
+        }
+    }
+    let slab_read_ms = (std.perf.now_ns() - t_r0) / 1000000u64
+    let _ = fireblood_gecko_cache2_slab.SlabCache.close(move slab)
+
+    // Fair FS comparison: pre-allocated buffers (meta+body combined, no to_vec() copy in loop).
+    let fs_4k = Vec.filled(meta_bytes.len() + 4096u64, 0x41u8)
+    let fs_16k = Vec.filled(meta_bytes.len() + 16384u64, 0x42u8)
+    let fs_64k = Vec.filled(meta_bytes.len() + 65536u64, 0x43u8)
+    let fs_n: u64 = 2000u64
+    let t_fsw0 = std.perf.now_ns()
+    for i in 0..fs_n {
+        let p = "${fs_dir}/e_${i}"
+        if (i % 20u64) == 0u64 {
+            std.sys.Fs.write(p, fs_64k)?
+        } else if (i % 5u64) == 0u64 {
+            std.sys.Fs.write(p, fs_16k)?
+        } else {
+            std.sys.Fs.write(p, fs_4k)?
+        }
+    }
+    let fs_write_ms = (std.perf.now_ns() - t_fsw0) / 1000000u64
+
+    let t_fsr0 = std.perf.now_ns()
+    for i in 0..fs_n {
+        let p = "${fs_dir}/e_${i}"
+        let _ = std.sys.Fs.read(p)?
+    }
+    let fs_read_ms = (std.perf.now_ns() - t_fsr0) / 1000000u64
+
+    out_line(
+        "CACHE2_SLAB mode=unsynced_page_cache entries=${entries} live=${st.live_entries} used_bytes=${st.used_bytes} index_bytes=${st.index_bytes} hits=${hits} slab_write_ms=${slab_write_ms} slab_read_ms=${slab_read_ms} fs2k_write_ms=${fs_write_ms} fs2k_read_ms=${fs_read_ms} rss_before_kb=${rss_before} rss_after_kb=${rss_after}\n",
+    )?
+}
+
+@overflow(wrap)
+priv fn bench_http_url() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let url = std.bytes.of_str("https://user:pass@music.youtube.com:443/watch?v=dQw4w9WgXcQ&list=RD#player")
+    let http = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 1024\r\nConnection: keep-alive\r\nCache-Control: max-age=3600\r\nServer: gws\r\n\r\n")
+    let mime = std.bytes.of_str("multipart/form-data; charset=utf-8; boundary=----FirebloodBoundary")
+
+    let iters: u64 = 500000u64
+    let u_out = fireblood_gecko_http_url.empty_url()
+    let u_ok = 0u64
+    let t0 = std.perf.now_ns()
+    for _ in 0..iters {
+        if fireblood_gecko_http_url.parse_url(url.view_of(), mut u_out) == fireblood_gecko_http_url.FB_OK {
+            u_ok += 1u64
+        }
+    }
+    let u_ns = std.perf.now_ns() - t0
+    let u_mbs = if u_ns > 0u64 { (iters * url.len() * 1000u64) / u_ns } else { 0u64 }
+
+    let h_out = fireblood_gecko_http_url.empty_response_head()
+    let hdrs = Vec.filled(16u64, fireblood_gecko_http_url.empty_header())
+    let h_ok = 0u64
+    let t1 = std.perf.now_ns()
+    for _ in 0..iters {
+        if fireblood_gecko_http_url.parse_http_response_head(http.view_of(), mut h_out, mut hdrs.items.slice_mut(0u64, 16u64)) == fireblood_gecko_http_url.FB_OK {
+            h_ok += 1u64
+        }
+    }
+    let h_ns = std.perf.now_ns() - t1
+    let h_mbs = if h_ns > 0u64 { (iters * http.len() * 1000u64) / h_ns } else { 0u64 }
+
+    let m_out = fireblood_gecko_http_url.empty_mime()
+    let m_ok = 0u64
+    let t2 = std.perf.now_ns()
+    for _ in 0..iters {
+        if fireblood_gecko_http_url.parse_mime(mime.view_of(), mut m_out) == fireblood_gecko_http_url.FB_OK {
+            m_ok += 1u64
+        }
+    }
+    let m_ns = std.perf.now_ns() - t2
+    let m_mbs = if m_ns > 0u64 { (iters * mime.len() * 1000u64) / m_ns } else { 0u64 }
+
+    let fuzz_buf = Vec.filled(64u64, 0u8)
+    let state: u64 = 0xdeadbeefcafebabeu64
+    let rejected = 0u64
+    for _ in 0..10000 {
+        for j in 0..64 {
+            state = state * 6364136223846793005u64 + 1442695040888963407u64
+            fuzz_buf[j] = ((state >> 32u64) & 0xffu64).to_u8()
+        }
+        if fireblood_gecko_http_url.parse_url(fuzz_buf.view_of(), mut u_out) != fireblood_gecko_http_url.FB_OK {
+            rejected += 1u64
+        }
+        let _ = fireblood_gecko_http_url.parse_http_response_head(fuzz_buf.view_of(), mut h_out, mut hdrs.items.slice_mut(0u64, 16u64))
+        let _ = fireblood_gecko_http_url.parse_mime(fuzz_buf.view_of(), mut m_out)
+    }
+
+    out_line(
+        "HTTP_URL iters=${iters} url_ns_op=${u_ns / iters} url_mbs=${u_mbs} url_ok=${u_ok} http_ns_op=${h_ns / iters} http_mbs=${h_mbs} http_ok=${h_ok} mime_ns_op=${m_ns / iters} mime_mbs=${m_mbs} mime_ok=${m_ok} fuzz_rejected=${rejected}\n",
+    )?
+}
+
+pub fn main() -> u8 {
+    let rc = 0u8
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            provide { fireblood_gecko_surface_cache.MmapSys } {
+                provide { fireblood_gecko_cache2_slab.SlabOs } {
+                    provide { std.Unsafe } {
+                        try {
+                            bench_http_url()?
+                            bench_surface_cache()?
+                            bench_cache2_slab()?
+                        } catch {
+                            std.sys.IoError { .. } => { rc = 1u8 },
+                            std.Malformed { .. } => { rc = 2u8 },
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rc
+}

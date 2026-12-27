@@ -1,0 +1,731 @@
+namespace fireblood_gecko_cabi
+
+// Thread-safe C-ABI exports for the compressed RGBA8/BGRA8 surface cache.
+// Stores pool headers in @fb_rt_bss (slot 0 = default global pool, 1..63 = custom).
+// Each pool stores up to 4096 surface descriptors in an mmap-backed flat array.
+// Hot pixel buffers live in page-aligned anonymous mmap regions; idle/over-budget
+// unpinned surfaces are zstd-compressed into a compact mmap buffer and their raw
+// pages are immediately returned to the OS via madvise(MADV_DONTNEED) + munmap.
+
+priv const SURF_CAP: u64 = 4096u64
+priv const SURF_ENTRY_SIZE: u64 = 128u64
+priv const SURF_TABLE_BYTES: u64 = 524288u64 // 4096 * 128 = 512 KiB
+
+priv const POOL_OFF_ACTIVE: u64 = 0u64       // u64: 0=free, 1=active
+priv const POOL_OFF_ID: u64 = 8u64           // u64: pool_id
+priv const POOL_OFF_LOCK: u64 = 16u64        // u64: per-pool spinlock
+priv const POOL_OFF_BUDGET: u64 = 24u64      // u64
+priv const POOL_OFF_HOT_BUDGET: u64 = 32u64  // u64
+priv const POOL_OFF_IDLE_MS: u64 = 40u64     // u64
+priv const POOL_OFF_TABLE_ADDR: u64 = 48u64  // u64: mmap addr of entries
+priv const POOL_OFF_NEXT_SEQ: u64 = 56u64    // u64
+priv const POOL_OFF_NEXT_LRU: u64 = 64u64    // u64
+priv const POOL_OFF_TOTAL: u64 = 72u64       // u64
+priv const POOL_OFF_HOT: u64 = 80u64         // u64
+priv const POOL_OFF_COLD: u64 = 88u64        // u64
+priv const POOL_OFF_PINNED: u64 = 96u64      // u64
+priv const POOL_OFF_RAW_BYTES: u64 = 104u64  // u64
+priv const POOL_OFF_COMP_BYTES: u64 = 112u64 // u64
+priv const POOL_OFF_EVICTIONS: u64 = 120u64  // u64
+priv const POOL_OFF_COMPRESSIONS: u64 = 128u64 // u64
+priv const POOL_OFF_THAWS: u64 = 136u64      // u64
+priv const POOL_OFF_ACTIVE_OPS: u64 = 144u64 // u64: guarded by glock
+
+// Surface entry offsets (128 bytes each):
+priv const SE_HANDLE: u64 = 0u64
+priv const SE_STATE: u64 = 8u64        // u32: 0=empty, 1=hot, 2=cold
+priv const SE_FORMAT: u64 = 12u64      // u32
+priv const SE_WIDTH: u64 = 16u64       // u32
+priv const SE_HEIGHT: u64 = 20u64      // u32
+priv const SE_STRIDE: u64 = 24u64      // u32
+priv const SE_RAW_LEN: u64 = 32u64     // u64
+priv const SE_PIN_COUNT: u64 = 40u64   // u64
+priv const SE_LAST_MS: u64 = 48u64     // u64
+priv const SE_LRU: u64 = 56u64         // u64
+priv const SE_HOT_ADDR: u64 = 64u64    // u64
+priv const SE_HOT_MAP: u64 = 72u64     // u64
+priv const SE_COLD_ADDR: u64 = 80u64   // u64
+priv const SE_COLD_LEN: u64 = 88u64    // u64
+priv const SE_COLD_MAP: u64 = 96u64    // u64
+
+priv fn pool_init_slot(slot_addr: u64, pool_id: u64, cfg: fireblood_gecko_surface_cache.SurfaceConfig) -> bool needs { RtSys, fireblood_gecko_surface_cache.MmapSys } {
+    let table_addr = fireblood_gecko_surface_cache.MmapSys.sys_mmap(
+        0u64,
+        SURF_TABLE_BYTES,
+        fireblood_gecko_surface_cache.PROT_READ_WRITE,
+        fireblood_gecko_surface_cache.MAP_PRIVATE_ANON,
+        -1i32,
+        0i64,
+    )
+    if table_addr == fireblood_gecko_surface_cache.MAP_FAILED_ADDR || table_addr == 0i64 {
+        return false
+    }
+    RtSys.zero_mem(slot_addr, POOL_SLOT_SIZE)
+    RtSys.write_u64(slot_addr + POOL_OFF_ACTIVE, 1u64)
+    RtSys.write_u64(slot_addr + POOL_OFF_ID, pool_id)
+    RtSys.write_u64(slot_addr + POOL_OFF_LOCK, 0u64)
+    RtSys.write_u64(slot_addr + POOL_OFF_BUDGET, cfg.budget_bytes)
+    RtSys.write_u64(slot_addr + POOL_OFF_HOT_BUDGET, cfg.hot_budget_bytes)
+    RtSys.write_u64(slot_addr + POOL_OFF_IDLE_MS, cfg.idle_ms)
+    RtSys.write_u64(slot_addr + POOL_OFF_TABLE_ADDR, table_addr.to_u64())
+    RtSys.write_u64(slot_addr + POOL_OFF_NEXT_SEQ, 1u64)
+    RtSys.write_u64(slot_addr + POOL_OFF_NEXT_LRU, 1u64)
+    true
+}
+
+priv fn ensure_default_pool() -> u64 needs { RtSys, fireblood_gecko_surface_cache.MmapSys } {
+    let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+    let slot0 = pool_slot_addr(0u64)
+    if RtSys.load_u64(RtSys.state_ptr() + BSS_DEFAULT_INIT_OFF) == 1u64 {
+        return slot0
+    }
+    lock_acquire(glock)
+    if RtSys.load_u64(RtSys.state_ptr() + BSS_DEFAULT_INIT_OFF) == 0u64 {
+        let cfg = fireblood_gecko_surface_cache.SurfaceConfig.default_config()
+        if pool_init_slot(slot0, 0u64, cfg) {
+            RtSys.store_u64(RtSys.state_ptr() + BSS_DEFAULT_INIT_OFF, 1u64)
+        }
+    }
+    lock_release(glock)
+    if RtSys.load_u64(RtSys.state_ptr() + BSS_DEFAULT_INIT_OFF) == 1u64 {
+        slot0
+    } else {
+        0u64
+    }
+}
+
+priv fn pool_acquire(pool_id: u64) -> u64 needs { RtSys, fireblood_gecko_surface_cache.MmapSys } {
+    if pool_id == 0u64 {
+        let s0 = ensure_default_pool()
+        if s0 == 0u64 {
+            return 0u64
+        }
+        let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+        lock_acquire(glock)
+        RtSys.write_u64(s0 + POOL_OFF_ACTIVE_OPS, RtSys.read_u64(s0 + POOL_OFF_ACTIVE_OPS) + 1u64)
+        lock_release(glock)
+        return s0
+    }
+    if pool_id >= MAX_POOLS {
+        return 0u64
+    }
+    let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+    lock_acquire(glock)
+    let addr = pool_slot_addr(pool_id)
+    if RtSys.load_u64(addr + POOL_OFF_ACTIVE) == 1u64 {
+        RtSys.write_u64(addr + POOL_OFF_ACTIVE_OPS, RtSys.read_u64(addr + POOL_OFF_ACTIVE_OPS) + 1u64)
+        lock_release(glock)
+        addr
+    } else {
+        lock_release(glock)
+        0u64
+    }
+}
+
+priv fn pool_release(slot: u64) needs { RtSys } {
+    let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+    lock_acquire(glock)
+    let ops = RtSys.read_u64(slot + POOL_OFF_ACTIVE_OPS)
+    if ops > 0u64 {
+        RtSys.write_u64(slot + POOL_OFF_ACTIVE_OPS, ops - 1u64)
+    }
+    lock_release(glock)
+}
+
+priv fn free_mmap_region(addr: u64, map_len: u64) needs { fireblood_gecko_surface_cache.MmapSys } {
+    if addr != 0u64 && map_len > 0u64 {
+        let _ = fireblood_gecko_surface_cache.MmapSys.sys_madvise(addr, map_len, fireblood_gecko_surface_cache.MADV_DONTNEED)
+        let _ = fireblood_gecko_surface_cache.MmapSys.sys_munmap(addr, map_len)
+    }
+}
+
+priv fn compress_entry(slot: u64, e_addr: u64) -> bool needs { RtSys, fireblood_gecko_surface_cache.MmapSys } {
+    let hot_addr = RtSys.read_u64(e_addr + SE_HOT_ADDR)
+    let hot_map = RtSys.read_u64(e_addr + SE_HOT_MAP)
+    let raw_len = RtSys.read_u64(e_addr + SE_RAW_LEN)
+    if hot_addr == 0u64 || raw_len == 0u64 {
+        return false
+    }
+    let raw_buf = Vec.filled(raw_len, 0u8)
+    let _ = fireblood_gecko_surface_cache.MmapSys.sys_memcpy_from_raw(mut raw_buf.items.slice_mut(0u64, raw_len), hot_addr, raw_len)
+    let comp = match fireblood_gecko_surface_cache.SurfaceShard.compress_bytes(raw_buf.view_of()) {
+        .Ok(c) => c,
+        .Err(_) => return false,
+    }
+    let comp_len = comp.len()
+    if comp_len == 0u64 || comp_len >= raw_len {
+        return false
+    }
+    let comp_map = fireblood_gecko_surface_cache.align_up_page(comp_len) catch {
+        std.Overflow { .. } => return false,
+    }
+    let c_addr_i = fireblood_gecko_surface_cache.MmapSys.sys_mmap(
+        0u64,
+        comp_map,
+        fireblood_gecko_surface_cache.PROT_READ_WRITE,
+        fireblood_gecko_surface_cache.MAP_PRIVATE_ANON,
+        -1i32,
+        0i64,
+    )
+    if c_addr_i == fireblood_gecko_surface_cache.MAP_FAILED_ADDR || c_addr_i == 0i64 {
+        return false
+    }
+    let c_addr = c_addr_i.to_u64()
+    let _ = fireblood_gecko_surface_cache.MmapSys.sys_memcpy_to_raw(c_addr, comp.view_of(), comp_len)
+
+    free_mmap_region(hot_addr, hot_map)
+
+    RtSys.write_u32(e_addr + SE_STATE, 2u32)
+    RtSys.write_u64(e_addr + SE_HOT_ADDR, 0u64)
+    RtSys.write_u64(e_addr + SE_HOT_MAP, 0u64)
+    RtSys.write_u64(e_addr + SE_COLD_ADDR, c_addr)
+    RtSys.write_u64(e_addr + SE_COLD_LEN, comp_len)
+    RtSys.write_u64(e_addr + SE_COLD_MAP, comp_map)
+
+    let hot_n = RtSys.read_u64(slot + POOL_OFF_HOT)
+    if hot_n > 0u64 {
+        RtSys.write_u64(slot + POOL_OFF_HOT, hot_n - 1u64)
+    }
+    RtSys.write_u64(slot + POOL_OFF_COLD, RtSys.read_u64(slot + POOL_OFF_COLD) + 1u64)
+    let raw_tot = RtSys.read_u64(slot + POOL_OFF_RAW_BYTES)
+    RtSys.write_u64(slot + POOL_OFF_RAW_BYTES, if raw_tot >= raw_len { raw_tot - raw_len } else { 0u64 })
+    RtSys.write_u64(slot + POOL_OFF_COMP_BYTES, RtSys.read_u64(slot + POOL_OFF_COMP_BYTES) + comp_len)
+    RtSys.write_u64(slot + POOL_OFF_COMPRESSIONS, RtSys.read_u64(slot + POOL_OFF_COMPRESSIONS) + 1u64)
+    true
+}
+
+priv fn thaw_entry(slot: u64, e_addr: u64) -> bool needs { RtSys, fireblood_gecko_surface_cache.MmapSys } {
+    let cold_addr = RtSys.read_u64(e_addr + SE_COLD_ADDR)
+    let cold_len = RtSys.read_u64(e_addr + SE_COLD_LEN)
+    let cold_map = RtSys.read_u64(e_addr + SE_COLD_MAP)
+    let raw_len = RtSys.read_u64(e_addr + SE_RAW_LEN)
+    if cold_addr == 0u64 || cold_len == 0u64 || raw_len == 0u64 {
+        return false
+    }
+    let comp_buf = Vec.filled(cold_len, 0u8)
+    let _ = fireblood_gecko_surface_cache.MmapSys.sys_memcpy_from_raw(mut comp_buf.items.slice_mut(0u64, cold_len), cold_addr, cold_len)
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    let raw_out: Vec<u8> = []
+    let got_len = std.compress.zstd.decompress_with_scratch_into(comp_buf.view_of(), raw_len, mut scratch, mut raw_out) catch {
+        std.compress.zstd.Error.BadMagic => return false,
+        std.compress.zstd.Error.Corrupt => return false,
+        std.compress.zstd.Error.OutputTooLarge => return false,
+        std.compress.zstd.Error.UnsupportedDict => return false,
+        std.compress.zstd.Error.DictMismatch => return false,
+        std.compress.zstd.Error.WindowTooLarge => return false,
+        std.compress.zstd.Error.ChecksumMismatch => return false,
+        std.compress.zstd.Error.Truncated => return false,
+    }
+    if got_len != raw_len {
+        return false
+    }
+    let hot_map = fireblood_gecko_surface_cache.align_up_page(raw_len) catch {
+        std.Overflow { .. } => return false,
+    }
+    let h_addr_i = fireblood_gecko_surface_cache.MmapSys.sys_mmap(
+        0u64,
+        hot_map,
+        fireblood_gecko_surface_cache.PROT_READ_WRITE,
+        fireblood_gecko_surface_cache.MAP_PRIVATE_ANON,
+        -1i32,
+        0i64,
+    )
+    if h_addr_i == fireblood_gecko_surface_cache.MAP_FAILED_ADDR || h_addr_i == 0i64 {
+        return false
+    }
+    let h_addr = h_addr_i.to_u64()
+    let _ = fireblood_gecko_surface_cache.MmapSys.sys_memcpy_to_raw(h_addr, raw_out.view_of(), raw_len)
+
+    free_mmap_region(cold_addr, cold_map)
+
+    RtSys.write_u32(e_addr + SE_STATE, 1u32)
+    RtSys.write_u64(e_addr + SE_HOT_ADDR, h_addr)
+    RtSys.write_u64(e_addr + SE_HOT_MAP, hot_map)
+    RtSys.write_u64(e_addr + SE_COLD_ADDR, 0u64)
+    RtSys.write_u64(e_addr + SE_COLD_LEN, 0u64)
+    RtSys.write_u64(e_addr + SE_COLD_MAP, 0u64)
+
+    let cold_n = RtSys.read_u64(slot + POOL_OFF_COLD)
+    if cold_n > 0u64 {
+        RtSys.write_u64(slot + POOL_OFF_COLD, cold_n - 1u64)
+    }
+    RtSys.write_u64(slot + POOL_OFF_HOT, RtSys.read_u64(slot + POOL_OFF_HOT) + 1u64)
+    let comp_tot = RtSys.read_u64(slot + POOL_OFF_COMP_BYTES)
+    RtSys.write_u64(slot + POOL_OFF_COMP_BYTES, if comp_tot >= cold_len { comp_tot - cold_len } else { 0u64 })
+    RtSys.write_u64(slot + POOL_OFF_RAW_BYTES, RtSys.read_u64(slot + POOL_OFF_RAW_BYTES) + raw_len)
+    RtSys.write_u64(slot + POOL_OFF_THAWS, RtSys.read_u64(slot + POOL_OFF_THAWS) + 1u64)
+    true
+}
+
+priv fn evict_entry(slot: u64, e_addr: u64) needs { RtSys, fireblood_gecko_surface_cache.MmapSys } {
+    let st = RtSys.read_u32(e_addr + SE_STATE)
+    if st == 1u32 {
+        let raw_len = RtSys.read_u64(e_addr + SE_RAW_LEN)
+        free_mmap_region(RtSys.read_u64(e_addr + SE_HOT_ADDR), RtSys.read_u64(e_addr + SE_HOT_MAP))
+        let h = RtSys.read_u64(slot + POOL_OFF_HOT)
+        RtSys.write_u64(slot + POOL_OFF_HOT, if h > 0u64 { h - 1u64 } else { 0u64 })
+        let rb = RtSys.read_u64(slot + POOL_OFF_RAW_BYTES)
+        RtSys.write_u64(slot + POOL_OFF_RAW_BYTES, if rb >= raw_len { rb - raw_len } else { 0u64 })
+    } else if st == 2u32 {
+        let comp_len = RtSys.read_u64(e_addr + SE_COLD_LEN)
+        free_mmap_region(RtSys.read_u64(e_addr + SE_COLD_ADDR), RtSys.read_u64(e_addr + SE_COLD_MAP))
+        let c = RtSys.read_u64(slot + POOL_OFF_COLD)
+        RtSys.write_u64(slot + POOL_OFF_COLD, if c > 0u64 { c - 1u64 } else { 0u64 })
+        let cb = RtSys.read_u64(slot + POOL_OFF_COMP_BYTES)
+        RtSys.write_u64(slot + POOL_OFF_COMP_BYTES, if cb >= comp_len { cb - comp_len } else { 0u64 })
+    }
+    let tot = RtSys.read_u64(slot + POOL_OFF_TOTAL)
+    RtSys.write_u64(slot + POOL_OFF_TOTAL, if tot > 0u64 { tot - 1u64 } else { 0u64 })
+    RtSys.zero_mem(e_addr, SURF_ENTRY_SIZE)
+}
+
+priv fn find_entry(table: u64, handle: u64) -> u64 needs { RtSys } {
+    for i in 0..SURF_CAP {
+        let e = table + i * SURF_ENTRY_SIZE
+        if RtSys.read_u32(e + SE_STATE) != 0u32 && RtSys.read_u64(e + SE_HANDLE) == handle {
+            return e
+        }
+    }
+    0u64
+}
+
+priv fn enforce_pool_budgets(slot: u64) -> u64 needs { RtSys, fireblood_gecko_surface_cache.MmapSys } {
+    let table = RtSys.read_u64(slot + POOL_OFF_TABLE_ADDR)
+    let hot_budget = RtSys.read_u64(slot + POOL_OFF_HOT_BUDGET)
+    let budget = RtSys.read_u64(slot + POOL_OFF_BUDGET)
+    let changed = 0u64
+
+    // 1. Compress oldest unpinned hot entries while raw_bytes > hot_budget
+    loop (iter: u64 = 0u64) {
+        if iter >= SURF_CAP || RtSys.read_u64(slot + POOL_OFF_RAW_BYTES) <= hot_budget {
+            break
+        }
+        let best_e = 0u64
+        let best_lru = std.u64.MAX
+        for i in 0..SURF_CAP {
+            let e = table + i * SURF_ENTRY_SIZE
+            if RtSys.read_u32(e + SE_STATE) == 1u32 && RtSys.read_u64(e + SE_PIN_COUNT) == 0u64 {
+                let lru = RtSys.read_u64(e + SE_LRU)
+                if lru < best_lru {
+                    best_lru = lru
+                    best_e = e
+                }
+            }
+        }
+        if best_e == 0u64 {
+            break
+        }
+        if compress_entry(slot, best_e) {
+            changed += 1u64
+            continue(iter + 1u64)
+        }
+        break
+    }
+
+    // 2. Evict oldest unpinned entries (cold first, then hot) while raw+comp > budget
+    loop (iter2: u64 = 0u64) {
+        let used = RtSys.read_u64(slot + POOL_OFF_RAW_BYTES) + RtSys.read_u64(slot + POOL_OFF_COMP_BYTES)
+        if iter2 >= SURF_CAP || used <= budget {
+            break
+        }
+        let best_cold = 0u64
+        let best_cold_lru = std.u64.MAX
+        let best_hot = 0u64
+        let best_hot_lru = std.u64.MAX
+        for i in 0..SURF_CAP {
+            let e = table + i * SURF_ENTRY_SIZE
+            let st = RtSys.read_u32(e + SE_STATE)
+            if st != 0u32 && RtSys.read_u64(e + SE_PIN_COUNT) == 0u64 {
+                let lru = RtSys.read_u64(e + SE_LRU)
+                if st == 2u32 && lru < best_cold_lru {
+                    best_cold_lru = lru
+                    best_cold = e
+                } else if st == 1u32 && lru < best_hot_lru {
+                    best_hot_lru = lru
+                    best_hot = e
+                }
+            }
+        }
+        let victim = if best_cold != 0u64 { best_cold } else { best_hot }
+        if victim == 0u64 {
+            break
+        }
+        evict_entry(slot, victim)
+        RtSys.write_u64(slot + POOL_OFF_EVICTIONS, RtSys.read_u64(slot + POOL_OFF_EVICTIONS) + 1u64)
+        changed += 1u64
+        continue(iter2 + 1u64)
+    }
+
+    changed
+}
+
+@export("fb_surf_pool_new")
+pub fn cabi_surf_pool_new(budget_bytes: u64, hot_budget_bytes: u64, idle_ms: u64) -> u64 {
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+            let cfg = fireblood_gecko_surface_cache.SurfaceConfig.normalized(budget_bytes, hot_budget_bytes, idle_ms)
+            lock_acquire(glock)
+            let chosen = 0u64
+            for i in 1..MAX_POOLS {
+                let addr = pool_slot_addr(i)
+                if RtSys.load_u64(addr + POOL_OFF_ACTIVE) == 0u64 {
+                    if pool_init_slot(addr, i, cfg) {
+                        chosen = i
+                    }
+                    break
+                }
+            }
+            lock_release(glock)
+            chosen
+        }
+    }
+}
+
+@export("fb_surf_pool_destroy")
+pub fn cabi_surf_pool_destroy(pool_id: u64) {
+    if pool_id == 0u64 || pool_id >= MAX_POOLS {
+        return
+    }
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+            lock_acquire(glock)
+            let slot = pool_slot_addr(pool_id)
+            if RtSys.load_u64(slot + POOL_OFF_ACTIVE) == 1u64 {
+                if RtSys.read_u64(slot + POOL_OFF_ACTIVE_OPS) > 0u64 {
+                    lock_release(glock)
+                    return
+                }
+                let plock = slot + POOL_OFF_LOCK
+                lock_acquire(plock)
+                if RtSys.read_u64(slot + POOL_OFF_PINNED) > 0u64 {
+                    lock_release(plock)
+                    lock_release(glock)
+                    return
+                }
+                let table = RtSys.read_u64(slot + POOL_OFF_TABLE_ADDR)
+                for i in 0..SURF_CAP {
+                    let e = table + i * SURF_ENTRY_SIZE
+                    if RtSys.read_u32(e + SE_STATE) != 0u32 {
+                        evict_entry(slot, e)
+                    }
+                }
+                free_mmap_region(table, SURF_TABLE_BYTES)
+                RtSys.zero_mem(slot, POOL_SLOT_SIZE)
+            }
+            lock_release(glock)
+        }
+    }
+}
+
+@export("fb_surf_create_in")
+pub fn cabi_surf_create_in(
+    pool_id: u64,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: u32,
+    rgba_ptr: Option<std.ffi.Ptr<u8>>,
+    rgba_len: std.ffi.CSize,
+) -> u64 {
+    let .Some(px_ptr) = rgba_ptr else {
+        return 0u64
+    }
+    let len_u64 = std.ffi.CSize.to_u64(rgba_len)
+    let byte_len = fireblood_gecko_surface_cache.validate_surface_dims(width, height, stride, format, len_u64)
+    if byte_len == 0u64 {
+        return 0u64
+    }
+    let eff_stride = if stride == 0u32 { width * 4u32 } else { stride }
+    let src_addr = std.ffi.Ptr.raw(px_ptr)
+
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            let slot = pool_acquire(pool_id)
+            if slot == 0u64 {
+                return 0u64
+            }
+            defer pool_release(slot)
+            let plock = slot + POOL_OFF_LOCK
+            lock_acquire(plock)
+            let table = RtSys.read_u64(slot + POOL_OFF_TABLE_ADDR)
+            let free_e = 0u64
+            for i in 0..SURF_CAP {
+                let e = table + i * SURF_ENTRY_SIZE
+                if RtSys.read_u32(e + SE_STATE) == 0u32 {
+                    free_e = e
+                    break
+                }
+            }
+            if free_e == 0u64 {
+                lock_release(plock)
+                return 0u64
+            }
+            let map_len = fireblood_gecko_surface_cache.align_up_page(byte_len) catch {
+                std.Overflow { .. } => {
+                    lock_release(plock)
+                    return 0u64
+                },
+            }
+            let h_addr_i = fireblood_gecko_surface_cache.MmapSys.sys_mmap(
+                0u64,
+                map_len,
+                fireblood_gecko_surface_cache.PROT_READ_WRITE,
+                fireblood_gecko_surface_cache.MAP_PRIVATE_ANON,
+                -1i32,
+                0i64,
+            )
+            if h_addr_i == fireblood_gecko_surface_cache.MAP_FAILED_ADDR || h_addr_i == 0i64 {
+                lock_release(plock)
+                return 0u64
+            }
+            let h_addr = h_addr_i.to_u64()
+            let _ = fireblood_gecko_surface_cache.MmapSys.sys_memcpy_raw(h_addr, src_addr, byte_len)
+
+            let seq = RtSys.read_u64(slot + POOL_OFF_NEXT_SEQ)
+            let lru = RtSys.read_u64(slot + POOL_OFF_NEXT_LRU)
+            RtSys.write_u64(slot + POOL_OFF_NEXT_SEQ, seq + 1u64)
+            RtSys.write_u64(slot + POOL_OFF_NEXT_LRU, lru + 1u64)
+            let handle = (pool_id << 48u64) | seq
+            let now_ms = std.perf.now_ns() / 1000000u64
+
+            RtSys.write_u64(free_e + SE_HANDLE, handle)
+            RtSys.write_u32(free_e + SE_STATE, 1u32)
+            RtSys.write_u32(free_e + SE_FORMAT, format)
+            RtSys.write_u32(free_e + SE_WIDTH, width)
+            RtSys.write_u32(free_e + SE_HEIGHT, height)
+            RtSys.write_u32(free_e + SE_STRIDE, eff_stride)
+            RtSys.write_u64(free_e + SE_RAW_LEN, byte_len)
+            RtSys.write_u64(free_e + SE_PIN_COUNT, 0u64)
+            RtSys.write_u64(free_e + SE_LAST_MS, now_ms)
+            RtSys.write_u64(free_e + SE_LRU, lru)
+            RtSys.write_u64(free_e + SE_HOT_ADDR, h_addr)
+            RtSys.write_u64(free_e + SE_HOT_MAP, map_len)
+            RtSys.write_u64(free_e + SE_COLD_ADDR, 0u64)
+            RtSys.write_u64(free_e + SE_COLD_LEN, 0u64)
+            RtSys.write_u64(free_e + SE_COLD_MAP, 0u64)
+
+            RtSys.write_u64(slot + POOL_OFF_TOTAL, RtSys.read_u64(slot + POOL_OFF_TOTAL) + 1u64)
+            RtSys.write_u64(slot + POOL_OFF_HOT, RtSys.read_u64(slot + POOL_OFF_HOT) + 1u64)
+            RtSys.write_u64(slot + POOL_OFF_RAW_BYTES, RtSys.read_u64(slot + POOL_OFF_RAW_BYTES) + byte_len)
+
+            let _ = enforce_pool_budgets(slot)
+            lock_release(plock)
+            handle
+        }
+    }
+}
+
+@export("fb_surf_create")
+pub fn cabi_surf_create(
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: u32,
+    rgba_ptr: Option<std.ffi.Ptr<u8>>,
+    rgba_len: std.ffi.CSize,
+) -> u64 {
+    cabi_surf_create_in(0u64, width, height, stride, format, rgba_ptr, rgba_len)
+}
+
+@export("fb_surf_lock_pixels")
+pub fn cabi_surf_lock_pixels(
+    handle: u64,
+    out_len: Option<std.ffi.MutPtr<u64>>,
+) -> std.ffi.Ptr<u8> {
+    if handle == 0u64 {
+        return std.ffi.Ptr.null()
+    }
+    let pool_id = handle >> 48u64
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            let slot = pool_acquire(pool_id)
+            if slot == 0u64 {
+                return std.ffi.Ptr.null()
+            }
+            defer pool_release(slot)
+            let plock = slot + POOL_OFF_LOCK
+            lock_acquire(plock)
+            let table = RtSys.read_u64(slot + POOL_OFF_TABLE_ADDR)
+            let e = find_entry(table, handle)
+            if e == 0u64 {
+                lock_release(plock)
+                return std.ffi.Ptr.null()
+            }
+            let st = RtSys.read_u32(e + SE_STATE)
+            if st == 2u32 {
+                if !thaw_entry(slot, e) {
+                    lock_release(plock)
+                    return std.ffi.Ptr.null()
+                }
+            }
+            let pin = RtSys.read_u64(e + SE_PIN_COUNT)
+            RtSys.write_u64(e + SE_PIN_COUNT, pin + 1u64)
+            if pin == 0u64 {
+                RtSys.write_u64(slot + POOL_OFF_PINNED, RtSys.read_u64(slot + POOL_OFF_PINNED) + 1u64)
+            }
+            let lru = RtSys.read_u64(slot + POOL_OFF_NEXT_LRU)
+            RtSys.write_u64(slot + POOL_OFF_NEXT_LRU, lru + 1u64)
+            RtSys.write_u64(e + SE_LRU, lru)
+            RtSys.write_u64(e + SE_LAST_MS, std.perf.now_ns() / 1000000u64)
+            let hot_addr = RtSys.read_u64(e + SE_HOT_ADDR)
+            let raw_len = RtSys.read_u64(e + SE_RAW_LEN)
+            lock_release(plock)
+            if out_len is .Some(lp) {
+                provide { std.Unsafe } {
+                    std.ffi.MutPtr.write(lp, raw_len)
+                }
+            }
+            provide { std.Unsafe } {
+                std.ffi.Ptr.from_raw(hot_addr)
+            }
+        }
+    }
+}
+
+@export("fb_surf_unlock")
+pub fn cabi_surf_unlock(handle: u64) -> i32 {
+    if handle == 0u64 {
+        return fireblood_gecko_surface_cache.FB_ERR_INVALID
+    }
+    let pool_id = handle >> 48u64
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            let slot = pool_acquire(pool_id)
+            if slot == 0u64 {
+                return fireblood_gecko_surface_cache.FB_ERR_NOT_FOUND
+            }
+            defer pool_release(slot)
+            let plock = slot + POOL_OFF_LOCK
+            lock_acquire(plock)
+            let table = RtSys.read_u64(slot + POOL_OFF_TABLE_ADDR)
+            let e = find_entry(table, handle)
+            if e == 0u64 {
+                lock_release(plock)
+                return fireblood_gecko_surface_cache.FB_ERR_NOT_FOUND
+            }
+            let pin = RtSys.read_u64(e + SE_PIN_COUNT)
+            if pin == 0u64 {
+                lock_release(plock)
+                return fireblood_gecko_surface_cache.FB_ERR_INVALID
+            }
+            RtSys.write_u64(e + SE_PIN_COUNT, pin - 1u64)
+            if pin == 1u64 {
+                let p = RtSys.read_u64(slot + POOL_OFF_PINNED)
+                RtSys.write_u64(slot + POOL_OFF_PINNED, if p > 0u64 { p - 1u64 } else { 0u64 })
+            }
+            RtSys.write_u64(e + SE_LAST_MS, std.perf.now_ns() / 1000000u64)
+            lock_release(plock)
+            fireblood_gecko_surface_cache.FB_OK
+        }
+    }
+}
+
+@export("fb_surf_evict_idle_in")
+pub fn cabi_surf_evict_idle_in(pool_id: u64, now_ms: u64, idle_threshold_ms: u64) -> u64 {
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            let slot = pool_acquire(pool_id)
+            if slot == 0u64 {
+                return 0u64
+            }
+            defer pool_release(slot)
+            let plock = slot + POOL_OFF_LOCK
+            lock_acquire(plock)
+            let table = RtSys.read_u64(slot + POOL_OFF_TABLE_ADDR)
+            let eff_idle = if idle_threshold_ms == 0u64 { RtSys.read_u64(slot + POOL_OFF_IDLE_MS) } else { idle_threshold_ms }
+            let count = 0u64
+            for i in 0..SURF_CAP {
+                let e = table + i * SURF_ENTRY_SIZE
+                if RtSys.read_u32(e + SE_STATE) == 1u32 && RtSys.read_u64(e + SE_PIN_COUNT) == 0u64 {
+                    let last = RtSys.read_u64(e + SE_LAST_MS)
+                    if now_ms >= last && (now_ms - last) >= eff_idle {
+                        if compress_entry(slot, e) {
+                            count += 1u64
+                        }
+                    }
+                }
+            }
+            count += enforce_pool_budgets(slot)
+            lock_release(plock)
+            count
+        }
+    }
+}
+
+@export("fb_surf_evict_idle")
+pub fn cabi_surf_evict_idle(now_ms: u64, idle_threshold_ms: u64) -> u64 {
+    cabi_surf_evict_idle_in(0u64, now_ms, idle_threshold_ms)
+}
+
+@export("fb_surf_destroy")
+pub fn cabi_surf_destroy(handle: u64) -> i32 {
+    if handle == 0u64 {
+        return fireblood_gecko_surface_cache.FB_ERR_INVALID
+    }
+    let pool_id = handle >> 48u64
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            let slot = pool_acquire(pool_id)
+            if slot == 0u64 {
+                return fireblood_gecko_surface_cache.FB_ERR_NOT_FOUND
+            }
+            defer pool_release(slot)
+            let plock = slot + POOL_OFF_LOCK
+            lock_acquire(plock)
+            let table = RtSys.read_u64(slot + POOL_OFF_TABLE_ADDR)
+            let e = find_entry(table, handle)
+            if e == 0u64 {
+                lock_release(plock)
+                return fireblood_gecko_surface_cache.FB_ERR_NOT_FOUND
+            }
+            if RtSys.read_u64(e + SE_PIN_COUNT) > 0u64 {
+                lock_release(plock)
+                return fireblood_gecko_surface_cache.FB_ERR_BUSY
+            }
+            evict_entry(slot, e)
+            lock_release(plock)
+            fireblood_gecko_surface_cache.FB_OK
+        }
+    }
+}
+
+@export("fb_surf_stats_in")
+pub fn cabi_surf_stats_in(
+    pool_id: u64,
+    out: Option<std.ffi.MutPtr<fireblood_gecko_surface_cache.FbSurfaceStats>>,
+) -> i32 {
+    let .Some(out_ptr) = out else {
+        return fireblood_gecko_surface_cache.FB_ERR_INVALID
+    }
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            let slot = pool_acquire(pool_id)
+            if slot == 0u64 {
+                return fireblood_gecko_surface_cache.FB_ERR_NOT_FOUND
+            }
+            defer pool_release(slot)
+            let plock = slot + POOL_OFF_LOCK
+            lock_acquire(plock)
+            let p_raw = std.ffi.MutPtr.raw(out_ptr)
+            RtSys.write_u64(p_raw + 0u64, RtSys.read_u64(slot + POOL_OFF_TOTAL))
+            RtSys.write_u64(p_raw + 8u64, RtSys.read_u64(slot + POOL_OFF_HOT))
+            RtSys.write_u64(p_raw + 16u64, RtSys.read_u64(slot + POOL_OFF_COLD))
+            RtSys.write_u64(p_raw + 24u64, RtSys.read_u64(slot + POOL_OFF_PINNED))
+            RtSys.write_u64(p_raw + 32u64, RtSys.read_u64(slot + POOL_OFF_RAW_BYTES))
+            RtSys.write_u64(p_raw + 40u64, RtSys.read_u64(slot + POOL_OFF_COMP_BYTES))
+            RtSys.write_u64(p_raw + 48u64, RtSys.read_u64(slot + POOL_OFF_EVICTIONS))
+            RtSys.write_u64(p_raw + 56u64, RtSys.read_u64(slot + POOL_OFF_COMPRESSIONS))
+            RtSys.write_u64(p_raw + 64u64, RtSys.read_u64(slot + POOL_OFF_THAWS))
+            RtSys.write_u64(p_raw + 72u64, RtSys.read_u64(slot + POOL_OFF_BUDGET))
+            lock_release(plock)
+            fireblood_gecko_surface_cache.FB_OK
+        }
+    }
+}
+
+@export("fb_surf_stats")
+pub fn cabi_surf_stats(out: Option<std.ffi.MutPtr<fireblood_gecko_surface_cache.FbSurfaceStats>>) -> i32 {
+    cabi_surf_stats_in(0u64, out)
+}
