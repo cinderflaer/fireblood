@@ -1,0 +1,194 @@
+namespace fireblood_gecko_http_url
+
+// Zero-allocation RFC 9110 / RFC 9112 HTTP/1.1 response-head parser.
+// Defends against NUL injection, bare CR/LF, obs-fold, whitespace before ':',
+// Content-Length overflow/duplicates, and TE+CL smuggling.
+
+// Finds the end of the current CRLF-terminated line starting at `pos`.
+// Returns .Some(line_end) pointing at '\r', or .None if incomplete/invalid.
+// Rejects NUL, bare CR, and bare LF strictly.
+priv fn find_crlf(input: [u8], pos: u64) -> Result<u64, i32> {
+    let n = input.len()
+    for i in pos..n {
+        let b = input[i]
+        if (b == 0 || b == 10) {
+            return .Err(FB_ERR_INVALID)
+        }
+        if (b == 13) {
+            if (i + 1 >= n) {
+                return .Err(FB_ERR_NOT_FOUND)
+            }
+            if (input[i + 1] != 10) {
+                return .Err(FB_ERR_INVALID)
+            }
+            return .Ok(i)
+        }
+    }
+    .Err(FB_ERR_NOT_FOUND)
+}
+
+pub fn parse_http_response_head(
+    input: [u8],
+    mut out_head: FbHttpResponseHead,
+    mut out_headers: [FbHttpHeader],
+) -> i32 {
+    out_head = empty_response_head()
+    let n = input.len()
+    if (n > std.u32.MAX.to_u64()) {
+        return FB_ERR_OVERFLOW
+    }
+    if (n == 0) {
+        return FB_ERR_NOT_FOUND
+    }
+
+    // 1. Parse status line: HTTP/<major>.<minor> <3-digit-status>[ <reason>]\r\n
+    let line_end_res = find_crlf(input, 0)
+    let line_end = match line_end_res {
+        .Ok(e) => e
+        .Err(err) => return err
+    }
+
+    // Minimum: "HTTP/1.1 200" = 12 bytes
+    if (line_end < 12) {
+        return FB_ERR_INVALID
+    }
+    if (
+        input[0] != 72
+        || input[1] != 84
+        || input[2] != 84
+        || input[3] != 80
+        || input[4] != 47
+        || !is_digit(input[5])
+        || input[6] != 46
+        || !is_digit(input[7])
+        || input[8] != 32
+        || !is_digit(input[9])
+        || !is_digit(input[10])
+        || !is_digit(input[11])
+    ) {
+        return FB_ERR_INVALID
+    }
+
+    out_head.version_major = input[5] - 48
+    out_head.version_minor = input[7] - 48
+    let s0 = (input[9] - 48).to_u16()
+    let s1 = (input[10] - 48).to_u16()
+    let s2 = (input[11] - 48).to_u16()
+    let status = s0 * 100 + s1 * 10 + s2
+    if (status < 100) {
+        return FB_ERR_INVALID
+    }
+    out_head.status_code = status
+
+    if (line_end > 12) {
+        if (input[12] != 32) {
+            return FB_ERR_INVALID
+        }
+        let r_start: u64 = 13
+        for i in r_start..line_end {
+            if (!is_field_content_byte(input[i])) {
+                return FB_ERR_INVALID
+            }
+        }
+        out_head.reason = make_span(r_start, line_end - r_start)
+    }
+
+    // 2. Parse header lines until empty CRLF line
+    let pos = line_end + 2
+    let count: u32 = 0
+    let max_store = out_headers.len()
+    let has_cl = false
+    let cl_val: u64 = 0
+    let flags: u32 = 0
+
+    while (true) {
+        let h_end_res = find_crlf(input, pos)
+        let h_end = match h_end_res {
+            .Ok(e) => e
+            .Err(err) => return err
+        }
+
+        // Empty line terminates header block
+        if (h_end == pos) {
+            out_head.header_count = count
+            out_head.head_len = (h_end + 2).to_u32()
+            out_head.content_length = cl_val
+            out_head.flags = flags
+            return FB_OK
+        }
+
+        // Reject obs-fold (line beginning with SP or HTAB)
+        if (is_ows(input[pos])) {
+            return FB_ERR_INVALID
+        }
+
+        // Header name: 1*tchar followed immediately by ':'
+        let name_end = pos
+        while (name_end < h_end && input[name_end] != 58) {
+            if (!is_tchar(input[name_end])) {
+                return FB_ERR_INVALID
+            }
+            name_end += 1
+        }
+        if (name_end == pos || name_end >= h_end) {
+            return FB_ERR_INVALID
+        }
+        let name_len = name_end - pos
+
+        // Header value: trim OWS on both ends, validate all bytes
+        let val_start = name_end + 1
+        while (val_start < h_end && is_ows(input[val_start])) {
+            val_start += 1
+        }
+        let val_end = h_end
+        while (val_end > val_start && is_ows(input[val_end - 1])) {
+            val_end -= 1
+        }
+        for i in val_start..val_end {
+            if (!is_field_content_byte(input[i])) {
+                return FB_ERR_INVALID
+            }
+        }
+        let val_len = val_end - val_start
+
+        // Smuggling & framing header inspection
+        if (eq_slice_ci_str(input, pos, name_len, "content-length")) {
+            let parsed = parse_u64_strict(input, val_start, val_end)
+            let .Some(v) = parsed else {
+                return FB_ERR_INVALID
+            }
+            if (has_cl) {
+                if (v != cl_val) {
+                    flags = flags | FB_FLAG_CL_CONFLICT
+                }
+            } else {
+                has_cl = true
+                cl_val = v
+                flags = flags | FB_FLAG_HAS_CL
+            }
+        } else if (eq_slice_ci_str(input, pos, name_len, "transfer-encoding")) {
+            if (has_token_ci(input, val_start, val_end, "chunked")) {
+                flags = flags | FB_FLAG_CHUNKED
+            }
+        } else if (eq_slice_ci_str(input, pos, name_len, "connection")) {
+            if (has_token_ci(input, val_start, val_end, "keep-alive")) {
+                flags = flags | FB_FLAG_KEEP_ALIVE
+            }
+            if (has_token_ci(input, val_start, val_end, "close")) {
+                flags = flags | FB_FLAG_CLOSE
+            }
+        }
+
+        let idx = count.to_u64()
+        if (idx < max_store) {
+            out_headers[idx] = FbHttpHeader {
+                name: make_span(pos, name_len),
+                value: make_span(val_start, val_len),
+            }
+        }
+        count += 1
+        pos = h_end + 2
+    }
+
+    FB_ERR_INVALID
+}
