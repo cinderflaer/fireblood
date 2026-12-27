@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="/flake.nix"><img src="https://img.shields.io/badge/Pure%20Blood-v0.0.24-e51e3b?style=flat-square" alt="Pure Blood v0.0.24"></a>
+  <a href="/flake.nix"><img src="https://img.shields.io/badge/Pure%20Blood-v0.0.25-e51e3b?style=flat-square" alt="Pure Blood v0.0.25"></a>
   <!-- BLOOD-STATS:START -->
   <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood-92.1%25-e51e3b?style=flat-square" alt="Pure Blood 92.1%"></a>
   <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood%20LOC-24,251-b8142c?style=flat-square" alt="24,251 lines of Pure Blood"></a>
@@ -25,7 +25,7 @@
 
 <br>
 
-Fireblood is a low-RAM browser runtime, drop-in `LD_PRELOAD` allocator, working-set reaper daemon, universal bounded preconnect/hover-preload/audio-skip cache engine, and **Code-Mode Browser-Use MCP server** for Gecko/Fission. All six packages (`50` source and test `.blood` files, `57` total `.blood` files) compile with **Pure Blood `v0.0.24`** with zero Gecko C++ rebuilds, zero `.c`/`.h` helpers, zero Python, and zero Shell scripts.
+Fireblood is a low-RAM browser runtime, drop-in `LD_PRELOAD` allocator, working-set reaper daemon, universal bounded preconnect/hover-preload/audio-skip cache engine, and **Code-Mode Browser-Use MCP server** for Gecko/Fission. All six packages (`50` source and test `.blood` files, `57` total `.blood` files) compile with **Pure Blood `v0.0.25`** with zero Gecko C++ rebuilds, zero `.c`/`.h` helpers, zero Python, and zero Shell scripts.
 
 > **Status:** `v0.1.9` ships `51/51` passing Linux workspace tests, `5/5` native Windows tests, and `0` `blood lint` findings across all six packages. Verification runs inside disposable [`vsection v0.0.3`](https://github.com/cinderflaer/Vsection) rootless FHS sandboxes via [`/system.conf`](/system.conf), and [`/.github/workflows/release.yml`](/.github/workflows/release.yml) builds Linux tarballs plus Windows Inno Setup `.exe` installers.
 
@@ -105,7 +105,7 @@ Download SHA-256-verified releases from [GitHub Releases](https://github.com/cin
 <summary><strong>Build from Source &amp; Disposable <code>vsection</code> Verification</strong></summary>
 <br>
 
-Requires Blood `v0.0.24`, `clang`, `lld`, and `llvm` (`nix develop` or [`vsection`](https://github.com/cinderflaer/Vsection)):
+Requires Blood `v0.0.25`, `clang`, `lld`, and `llvm` (`nix develop` or [`vsection`](https://github.com/cinderflaer/Vsection)):
 
 ```sh
 git clone https://github.com/cinderflaer/fireblood.git
@@ -170,7 +170,7 @@ All memory figures come from `/proc/<pid>/smaps_rollup` on Linux `x86_64`. `Tota
 
 | Check | Measured Output |
 | :--- | :--- |
-| Blood `v0.0.24` workspace gates | `blood check` OK · `blood lint --json` **`0` findings** · `blood test --release` **`50/50` passed** |
+| Blood `v0.0.25` workspace gates | `blood check` OK · `blood lint --json` **`0` findings** · `blood test --release` **`50/50` passed** |
 | Microbenchmarks (`%fs:0x10` TCache) | `fixed_64B` `132.07 Mops/s` (`7.6 ns/op`) · `small_mix` `115.28 Mops/s` (`8.7 ns/op`) |
 | Multithread + fork torture (`fireblood-torture`) | 16 threads, 64,235 ops (`16 B .. 8 MiB`), 32 concurrent `fork()`s -> **`failures=0`**, RSS `4820 -> 107220 -> 4820 KiB` (**`100.0%` dropped**) |
 | `100 MiB` spike (`fireblood-tool smoke`) | `2.72 -> 103.10 -> 3.18 MiB` (**`99.93 MiB` RSS / `99.99 MiB` PSS reclaimed**) |

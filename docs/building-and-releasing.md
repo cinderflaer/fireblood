@@ -1,20 +1,20 @@
 # Building & Releasing
 
-Fireblood builds through a **Pure-Blood `v0.0.24`** pipeline (`tools/`, `fireblood-tool`) with zero Python build scripts, zero shell wrappers, and zero `.c`/`.h` helper files.
+Fireblood builds through a **Pure-Blood `v0.0.25`** pipeline (`tools/`, `fireblood-tool`) with zero Python build scripts, zero shell wrappers, and zero `.c`/`.h` helper files.
 
 ## Toolchain
 
-Pin Blood `v0.0.24` (leaving `~/.blood/default` on `v0.0.23`):
+Pin Blood `v0.0.25` (leaving `~/.blood/default` on `v0.0.23`):
 
 ```sh
-export BLOOD="$HOME/.blood/toolchains/v0.0.24/blood"
-export PATH="$HOME/.blood/toolchains/v0.0.24:$PATH"
+export BLOOD="$HOME/.blood/toolchains/v0.0.25/blood"
+export PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"
 blood --version
 ```
 
 Required host tools:
-- **Linux `x86_64`:** `blood` (`v0.0.24`), `clang`, `lld`, `llvm` (`llvm-link`, `opt`), `binutils` (`strip`, `nm`), and `patchelf` (for portable release tarballs).
-- **Windows `x64`:** MSVC Build Tools (`x64`), LLVM/Clang 18+, `blood.exe` (`v0.0.24`), `7z`, ImageMagick (`magick`), and Inno Setup 6 (`ISCC.exe`) for compiling the `.exe` installer.
+- **Linux `x86_64`:** `blood` (`v0.0.25`), `clang`, `lld`, `llvm` (`llvm-link`, `opt`), `binutils` (`strip`, `nm`), and `patchelf` (for portable release tarballs).
+- **Windows `x64`:** MSVC Build Tools (`x64`), LLVM/Clang 18+, `blood.exe` (`v0.0.25`), `7z`, ImageMagick (`magick`), and Inno Setup 6 (`ISCC.exe`) for compiling the `.exe` installer.
 
 ## Linux Build
 
@@ -102,14 +102,14 @@ Runs on pushes or PRs to `main`, any `v*` tag push, or manual `workflow_dispatch
 
 1. **`version` (`ubuntu-latest`):** computes `version`, `tag`, and `should_publish` (`true` on `v*` tags or `workflow_dispatch` with `publish_release: true`).
 2. **`build-windows` (`windows-latest`):**
-   - Sets up MSVC `x64`, LLVM/Clang, and SHA-256-verified Blood `v0.0.24`.
+   - Sets up MSVC `x64`, LLVM/Clang, and SHA-256-verified Blood `v0.0.25`.
    - Runs `check`, `lint --json`, `test --release`, and `build --release --opt 3` for `win`, `tools`, and `mcp`.
    - Runs `fireblood-tool.exe patch-runtime`.
    - Embeds `assets\fireblood.ico` and `VersionInfo` into `fireblood.exe` and `fireblood-browser.exe` using SHA-256-verified `rcedit-x64.exe` v2.0.0.
    - Smoke-tests CLI flags (`version`, `paths`, `import --list`, `fireblood-mcp.exe --version`).
    - Compiles `Fireblood-<ver>-Setup-x64.exe`, builds `Fireblood-<ver>-windows-x64-portable.zip`, and writes `SHA256SUMS-windows.txt`.
 3. **`build-linux` (`ubuntu-latest`):**
-   - Installs `clang`, `lld`, `llvm`, `patchelf`, `binutils`, and SHA-256-verified Blood `v0.0.24`.
+   - Installs `clang`, `lld`, `llvm`, `patchelf`, `binutils`, and SHA-256-verified Blood `v0.0.25`.
    - Builds `fireblood-tool`, runs `build all`, `blood check`, `blood lint --json`, `blood test --release`, and `fireblood-tool smoke`.
    - Normalizes ELF interpreters with `patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 --remove-rpath` on `fireblood` and `fireblood-mcp`.
    - Packages `fireblood-<ver>-linux-x86_64.tar.gz` and `SHA256SUMS-linux.txt`.

@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VSECTION="${VSECTION_BIN:-$HOME/.local/bin/vsection}"
-BLOOD="${BLOOD_BIN:-$HOME/.blood/toolchains/v0.0.24/blood}"
+BLOOD="${BLOOD_BIN:-$HOME/.blood/toolchains/v0.0.25/blood}"
 SYSTEM_CONF="$ROOT/system.conf"
 
 if [[ ! -f "$ROOT/target/libfireblood_gecko.a" || ! -f "$ROOT/target/libfireblood_gecko.so" ]]; then

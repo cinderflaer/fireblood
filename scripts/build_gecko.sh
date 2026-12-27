@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BLOOD="${BLOOD_BIN:-$HOME/.blood/toolchains/v0.0.24/blood}"
+BLOOD="${BLOOD_BIN:-$HOME/.blood/toolchains/v0.0.25/blood}"
 RT_PREFIX="fb_gecko"
 
 if [[ ! -x "$BLOOD" ]]; then

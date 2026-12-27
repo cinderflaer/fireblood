@@ -1,6 +1,6 @@
 # `fireblood-mcp` Guide (Code-Mode Browser-Use MCP)
 
-`fireblood-mcp` is a standalone **Pure-Blood `v0.0.24`** MCP server (JSON-RPC 2.0 over stdio) that drives Fireblood or Firefox over **Gecko Marionette v3 TCP** with zero Node.js, zero Python, zero Playwright, and zero FFI.
+`fireblood-mcp` is a standalone **Pure-Blood `v0.0.25`** MCP server (JSON-RPC 2.0 over stdio) that drives Fireblood or Firefox over **Gecko Marionette v3 TCP** with zero Node.js, zero Python, zero Playwright, and zero FFI.
 
 ## Why Code Mode Replaces 30-Tool Bloat
 
