@@ -1,8 +1,8 @@
 ; Fireblood Windows x64 Installer (Inno Setup 6)
-; Compile with: iscc /DAppVersion=0.1.5 /DStageDir=..\..\dist\win /DOutDir=..\..\dist\release fireblood.iss
+; Compile with: iscc /DAppVersion=0.1.6 /DStageDir=..\..\dist\win /DOutDir=..\..\dist\release fireblood.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.1.5"
+  #define AppVersion "0.1.6"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\dist\win"

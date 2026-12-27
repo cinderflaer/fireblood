@@ -1,0 +1,159 @@
+namespace fireblood_tools
+
+// Pure-Blood loopback HTTP/1.1 benchmark server over std.sys.Net (zero Python http.server).
+// Serves deterministic 10-tab memory pages (/tab/<0..9>.html) and official YT.Player pages
+// (/tab/<1..20>?v=<vid> + /beacon telemetry) for bench-browser and bench-youtube20.
+
+pub fn make_det_tab_html(idx: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>Fireblood Tab ${idx}</title></head>\n<body>\n<h1>Tab ${idx}</h1>\n")
+    b.push_str("<canvas id=\"cv\" width=\"512\" height=\"512\"></canvas>\n<div id=\"dom\"></div>\n<script>\n")
+    b.push_str("window.__chunks = [];\nfor (let i = 0; i < 16; i++) {\n  const buf = new Uint8Array(1024 * 1024);\n")
+    b.push_str("  for (let off = 0; off < buf.length; off += 4096) {\n    buf[off] = (i + off + ${idx}) & 0xFF;\n  }\n")
+    b.push_str("  window.__chunks.push(buf);\n}\nconst host = document.getElementById('dom');\n")
+    b.push_str("const frag = document.createDocumentFragment();\nfor (let i = 0; i < 1500; i++) {\n")
+    b.push_str("  const d = document.createElement('div');\n  d.textContent = 'tab-${idx}-node-' + i + '-' + ('x'.repeat(24));\n")
+    b.push_str("  frag.appendChild(d);\n}\nhost.appendChild(frag);\nconst cv = document.getElementById('cv');\n")
+    b.push_str("const ctx = cv.getContext('2d');\nfor (let y = 0; y < 512; y += 8) {\n")
+    b.push_str("  ctx.fillStyle = `rgb($${(y + ${idx} * 23) % 255}, $${(y * 2) % 255}, 120)`;\n  ctx.fillRect(0, y, 512, 8);\n}\n")
+    if idx >= 5u64 {
+        b.push_str("\nsetTimeout(() => {\n  window.__chunks = null;\n  const host = document.getElementById('dom');\n")
+        b.push_str("  if (host) host.innerHTML = '';\n  const c = document.getElementById('cv');\n  if (c) { c.width = 1; c.height = 1; }\n")
+        b.push_str("  try { window.close(); } catch (e) {}\n  document.body.innerText = 'closed-' + ${idx};\n}, 50000);\n\n")
+    } else {
+        b.push_str("\n")
+    }
+    b.push_str("</script>\n</body></html>\n")
+    bytes_to_str_safe(b)
+}
+
+pub fn make_yt_tab_html(tab_num: u64, vid: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>Fireblood YT #${tab_num} (${vid})</title>\n")
+    b.push_str("<style>html,body,#player{margin:0;padding:0;width:100%;height:100%;background:#111;overflow:hidden}</style>\n")
+    b.push_str("</head><body><div id=\"player\"></div>\n<script>\n")
+    b.push_str("const TAB = ${tab_num}, VID = \"${vid}\";\n")
+    b.push_str("function ping(ev, s) { fetch('/beacon?tab=' + TAB + '&v=' + encodeURIComponent(VID) + '&ev=' + ev + '&s=' + encodeURIComponent(String(s || ''))).catch(() => {}); }\n")
+    b.push_str("window.onYouTubeIframeAPIReady = function() {\n")
+    b.push_str("  new YT.Player('player', {\n    videoId: VID,\n    playerVars: { autoplay: 1, mute: 1, playsinline: 1, loop: 1, playlist: VID, rel: 0 },\n")
+    b.push_str("    events: {\n")
+    b.push_str("      onReady: e => { e.target.mute(); e.target.playVideo(); ping('ready', 0); },\n")
+    b.push_str("      onStateChange: e => { if (e.data === 1) ping('playing', Math.round(e.target.getCurrentTime() || 0)); },\n")
+    b.push_str("      onError: e => { ping('error', e.data); }\n")
+    b.push_str("    }\n  });\n};\n")
+    b.push_str("const s = document.createElement('script'); s.src = 'https://www.youtube.com/iframe_api'; document.head.appendChild(s);\n")
+    b.push_str("</script></body></html>\n")
+    bytes_to_str_safe(b)
+}
+
+priv fn query_param(qs: str, key: str) -> str {
+    let parts = qs.split("&")
+    let prefix = "${key}="
+    for i in 0..parts.len() {
+        if parts[i].starts_with(prefix) {
+            return parts[i][prefix.len()..parts[i].len()].clone()
+        }
+    }
+    ""
+}
+
+priv fn send_http_response(fd: std.os.Fd, status: str, content_type: str, body: str) needs { std.sys.Net } {
+    let body_b = std.bytes.of_str(body)
+    let hdr = std.bytes.Bytes.with_capacity(body_b.len() + 192u64)
+    hdr.push_str("HTTP/1.1 ${status}\r\nContent-Type: ${content_type}\r\nContent-Length: ${body_b.len()}\r\nConnection: close\r\n\r\n")
+    hdr.push_bytes(body_b.view_of())
+    let _ = try { std.sys.Net.send(fd, hdr.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn append_line_file(path: str, line: str) needs { std.sys.Fs } {
+    if path.is_empty() {
+        return
+    }
+    let _ = try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        let b = std.bytes.of_str("${line}\n")
+        std.sys.Fs.write_all(fd, b.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn run_bench_http_server(port_file: str, beacon_log: str) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64i32, v6_only: .None }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+    defer { std.sys.Net.close_quiet(move listener) }
+    let port = std.sys.Net.local_port(listener)?
+
+    if !port_file.is_empty() {
+        let b = std.bytes.of_str("${port}")
+        std.sys.Fs.write_atomic(port_file, b.view_of())?
+    } else {
+        writeln_stdout("${port}")?
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    while true {
+        let conn = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+        defer { std.sys.Net.close_quiet(move conn) }
+        rx.clear()
+        let n = std.sys.Net.recv_upto(conn, mut rx, 4096u64) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 {
+            continue
+        }
+        let req_str = bytes_to_str_safe(rx)
+        let first_end = req_str.find("\r\n") catch { NotFound { .. } => req_str.len() }
+        let req_line = req_str[0..first_end].clone()
+        let toks = req_line.split(" ")
+        let target = if toks.len() >= 2u64 { toks[1u64].clone() } else { "/" }
+
+        if target == "/__shutdown" {
+            send_http_response(conn, "200 OK", "text/plain", "bye")
+            break
+        }
+        if target.starts_with("/beacon?") {
+            let qs = target[8u64..target.len()].clone()
+            let tab = query_param(qs, "tab")
+            let vid = query_param(qs, "v")
+            let ev = query_param(qs, "ev")
+            let st = query_param(qs, "s")
+            append_line_file(beacon_log, "${tab}\t${vid}\t${ev}\t${st}")
+            send_http_response(conn, "204 No Content", "text/plain", "")
+            continue
+        }
+        if target.starts_with("/tab/") {
+            let tail = target[5u64..target.len()].clone()
+            if tail.ends_with(".html") {
+                let num_s = tail[0..tail.len() - 5u64]
+                let idx_opt: Option<u64> = try {
+                    .Some(std.num.parse_u64(num_s)?)
+                } catch {
+                    std.Malformed { .. } => .None
+                    std.Overflow { .. } => .None
+                }
+                if idx_opt is .Some(idx) {
+                    if idx < 10u64 {
+                        send_http_response(conn, "200 OK", "text/html; charset=utf-8", make_det_tab_html(idx))
+                        continue
+                    }
+                }
+            } else {
+                let qpos = tail.find("?") catch { NotFound { .. } => tail.len() }
+                let num_s = tail[0..qpos]
+                let qs = if qpos + 1u64 < tail.len() { tail[qpos + 1u64..tail.len()].clone() } else { "" }
+                let vid = query_param(qs, "v")
+                let tab_n = std.num.parse_u64(num_s) catch {
+                    std.Malformed { .. } => 1u64
+                    std.Overflow { .. } => 1u64
+                }
+                if !vid.is_empty() {
+                    send_http_response(conn, "200 OK", "text/html; charset=utf-8", make_yt_tab_html(tab_n, vid))
+                    continue
+                }
+            }
+        }
+        send_http_response(conn, "404 Not Found", "text/plain", "not found")
+    }
+    0u8
+}

@@ -1,0 +1,220 @@
+namespace fireblood_tools
+
+// Pure-Blood Linux /proc process-tree sampler and terminator for browser benchmarks.
+// Replaces Python read_tree_json / kill_tree helpers in bench_browser.sh and bench_youtube20.sh.
+
+pub struct BenchProcRow {
+    pub pid: u64,
+    pub comm: str,
+    pub pss_kb: u64,
+    pub rss_kb: u64,
+    pub anon_kb: u64,
+    pub swappss_kb: u64,
+}
+
+pub struct TreeSample {
+    pub root_pid: u64,
+    pub proc_count: u64,
+    pub pss_kb: u64,
+    pub rss_kb: u64,
+    pub anon_kb: u64,
+    pub swappss_kb: u64,
+    pub procs: Vec<BenchProcRow>,
+}
+
+priv struct RawProcLink {
+    pid: u64,
+    ppid: u64,
+    comm: str,
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_proc_stat_link(pid: u64, raw: str) -> Option<RawProcLink> {
+    let lp = raw.find("(") catch { NotFound { .. } => return .None }
+    let rp_opt: Option<u64> = .None
+    for i in 0..raw.len() {
+        if raw.byte(i) == 41u8 {
+            rp_opt = .Some(i)
+        }
+    }
+    let .Some(rp) = rp_opt else { return .None }
+    if rp <= lp || rp + 2u64 >= raw.len() {
+        return .None
+    }
+    let comm = raw[lp + 1u64..rp].clone()
+    let rest = raw[rp + 2u64..raw.len()].trim()
+    let sp1 = rest.find(" ") catch { NotFound { .. } => return .None }
+    let after_state = rest[sp1 + 1u64..rest.len()].trim()
+    let sp2 = after_state.find(" ") catch { NotFound { .. } => after_state.len() }
+    let ppid = std.num.parse_u64(after_state[0..sp2].trim()) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(RawProcLink { pid, ppid, comm })
+}
+
+priv fn parse_rollup_kb(line: str) -> u64 {
+    let colon = line.find(":") catch { NotFound { .. } => return 0u64 }
+    let rest = line[colon + 1u64..line.len()].trim()
+    let sp = rest.find(" ") catch { NotFound { .. } => rest.len() }
+    std.num.parse_u64(rest[0..sp].trim()) catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
+    }
+}
+
+priv fn collect_proc_tree_links(root_pid: u64) -> Vec<RawProcLink> needs { std.sys.Fs } {
+    let all: Vec<RawProcLink> = Vec.new()
+    let entries = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => return all }
+    for i in 0..entries.len() {
+        if !is_all_digits(entries[i].name) {
+            continue
+        }
+        let pid = std.num.parse_u64(entries[i].name) catch {
+            std.Malformed { .. } => continue
+            std.Overflow { .. } => continue
+        }
+        let stat_text = std.sys.Fs.read_text("/proc/${pid}/stat") catch {
+            std.sys.IoError { .. } => continue
+            std.Malformed { .. } => continue
+        }
+        if parse_proc_stat_link(pid, stat_text) is .Some(link) {
+            all.push(link)
+        }
+    }
+
+    let seen: Set<u64> = Set.new()
+    let queue: Vec<u64> = [root_pid]
+    let _ = seen.insert(root_pid)
+    let q_idx: u64 = 0u64
+    while q_idx < queue.len() {
+        let cur = queue[q_idx]
+        q_idx += 1u64
+        for i in 0..all.len() {
+            if all[i].ppid == cur && !seen.contains(all[i].pid) {
+                let _ = seen.insert(all[i].pid)
+                queue.push(all[i].pid)
+            }
+        }
+    }
+
+    let matched: Vec<RawProcLink> = Vec.new()
+    for i in 0..all.len() {
+        if seen.contains(all[i].pid) {
+            matched.push(RawProcLink { pid: all[i].pid, ppid: all[i].ppid, comm: all[i].comm.clone() })
+        }
+    }
+    matched
+}
+
+pub fn sample_proc_tree(root_pid: u64) -> TreeSample needs { std.sys.Fs } {
+    let links = collect_proc_tree_links(root_pid)
+    let procs: Vec<BenchProcRow> = Vec.with_capacity(links.len())
+    let tot_pss: u64 = 0u64
+    let tot_rss: u64 = 0u64
+    let tot_anon: u64 = 0u64
+    let tot_swap: u64 = 0u64
+
+    for i in 0..links.len() {
+        let pid = links[i].pid
+        let text = std.sys.Fs.read_text("/proc/${pid}/smaps_rollup") catch {
+            std.sys.IoError { .. } => continue
+            std.Malformed { .. } => continue
+        }
+        let pss: u64 = 0u64
+        let rss: u64 = 0u64
+        let anon: u64 = 0u64
+        let swp: u64 = 0u64
+        let lines = text.lines()
+        for j in 0..lines.len() {
+            if lines[j].starts_with("Pss:") {
+                pss = parse_rollup_kb(lines[j])
+            } else if lines[j].starts_with("Rss:") {
+                rss = parse_rollup_kb(lines[j])
+            } else if lines[j].starts_with("Anonymous:") {
+                anon = parse_rollup_kb(lines[j])
+            } else if lines[j].starts_with("SwapPss:") {
+                swp = parse_rollup_kb(lines[j])
+            }
+        }
+        tot_pss += pss
+        tot_rss += rss
+        tot_anon += anon
+        tot_swap += swp
+        procs.push(BenchProcRow {
+            pid,
+            comm: links[i].comm.clone(),
+            pss_kb: pss,
+            rss_kb: rss,
+            anon_kb: anon,
+            swappss_kb: swp,
+        })
+    }
+
+    TreeSample {
+        root_pid,
+        proc_count: procs.len(),
+        pss_kb: tot_pss,
+        rss_kb: tot_rss,
+        anon_kb: tot_anon,
+        swappss_kb: tot_swap,
+        procs,
+    }
+}
+
+pub fn kill_proc_tree(root_pid: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if root_pid == 0u64 {
+        return
+    }
+    let links = collect_proc_tree_links(root_pid)
+    // SIGTERM children first, then root
+    let i = links.len()
+    while i > 0u64 {
+        i -= 1u64
+        let _ = try { std.sys.Process.kill(links[i].pid, 15i32)?; true } catch { std.os.Errno { .. } => false }
+    }
+    let _ = try { std.sys.Process.kill(root_pid, 15i32)?; true } catch { std.os.Errno { .. } => false }
+    std.sys.Clock.sleep(std.time.millis(800i64))
+    let j = links.len()
+    while j > 0u64 {
+        j -= 1u64
+        let _ = try { std.sys.Process.kill(links[j].pid, 9i32)?; true } catch { std.os.Errno { .. } => false }
+    }
+    let _ = try { std.sys.Process.kill(root_pid, 9i32)?; true } catch { std.os.Errno { .. } => false }
+}
+
+pub fn fmt_kb_as_mib2(kb: u64) -> str {
+    let hundredths = (kb * 100u64 + 512u64) / 1024u64
+    let whole = hundredths / 100u64
+    let frac = hundredths % 100u64
+    let frac_s = if frac < 10u64 { "0${frac}" } else { "${frac}" }
+    "${whole}.${frac_s}"
+}
+
+pub fn format_tree_json(s: TreeSample) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("{\"root_pid\":${s.root_pid},\"proc_count\":${s.proc_count},\"pss_mib\":${fmt_kb_as_mib2(s.pss_kb)},\"rss_mib\":${fmt_kb_as_mib2(s.rss_kb)},\"anon_mib\":${fmt_kb_as_mib2(s.anon_kb)},\"swappss_mib\":${fmt_kb_as_mib2(s.swappss_kb)},\"procs\":[")
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    for i in 0..s.procs.len() {
+        if i > 0u64 {
+            b.push_byte(44u8)
+        }
+        b.push_str("{\"pid\":${s.procs[i].pid},\"comm\":")
+        std.json.push_str_with(mut b, s.procs[i].comm, opts)
+        b.push_str(",\"Pss\":${s.procs[i].pss_kb},\"Rss\":${s.procs[i].rss_kb},\"Anonymous\":${s.procs[i].anon_kb},\"SwapPss\":${s.procs[i].swappss_kb}}")
+    }
+    b.push_str("]}")
+    bytes_to_str_safe(b)
+}

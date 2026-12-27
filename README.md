@@ -16,11 +16,10 @@ Standalone Linux `x86_64` low-RAM browser runtime, drop-in allocator, and workin
   - Process tree monitor (`--root-pid`), two-phase closed-loop `--target-mb` controller (`arm_soft_dirty_tracking` via `/proc/<pid>/clear_refs=4` -> signal `62` `smart-pageout`, optional `--reap-parent`; defaults `--target-mb 500 --interval 2 --grace-secs 15 --cooldown-secs 6 --arm-wait-secs 2 --busy-ticks 0`).
   - Fail-closed signal safety: requires `libbloodalloc.so` in `/proc/<pid>/maps` **and** matching `SigCgt` bit (`62` preferred, `12` fallback).
   - Uses `pidfd_open` + `process_madvise` with graceful `EPERM` reporting without `CAP_SYS_NICE`.
-- `profiles/` — neutral-gray + red-accent Fireblood theme (`chrome/userChrome.css`, `chrome/userContent.css`, `chrome/fireblood-logo.svg`, including Fireblood new-tab wordmark & favicon) and tuned ultra-fast-load + smooth-media prefs (`fireblood-user.js`, `dom.ipc.forkserver.enable=false`, `dom.ipc.processCount.webIsolated=4`, HTTP/3 0-RTT, eager JS bytecode cache, `initialpaint.delay=0`, `dom.timeout.throttling_delay=30000`, `media.hardware-video-decoding.enabled=true`, healthy 60 MiB video / 15 MiB audio MSE buffers, `network.dns.disablePrefetch` omitted due to a startup `SIGSEGV` in Gecko 153).
-- `tools/` (`fireblood_tools`) — `target/fireblood-tool` (Pure Blood `v0.0.24`, zero Python, zero FFI): embedded asset LLVM IR generator (`gen-assets`), allocator IR rewriter (`rewrite-alloc-ir`), Windows Gecko runtime + startup-ordered `ZIP_STORED` `omni.ja` patcher (`patch-runtime`), and Stage 3 `LD_PRELOAD` RSS spike verifier (`smoke-spike` / `smoke-stats`).
+- `profiles/` — neutral-gray + red-accent Fireblood theme (`chrome/userChrome.css`, `chrome/userContent.css`, `chrome/fireblood-logo.svg`, including Fireblood new-tab wordmark & favicon) and tuned ultra-fast-load + smart-caching prefs (`fireblood-user.js`: 2 GiB NVMe disk cache, 128 MiB hot RAM cache, uncompressed JS bytecode cache, BFCache=4, Gecko Predictor/hover-preconnect, 30 MiB audio / 60 MiB video MSE buffers + 256 MiB media disk cache for instant YouTube Music/Spotify skips, `media.hardware-video-decoding.enabled=true`).
+- `tools/` (`fireblood_tools`) — `target/fireblood-tool` (100% Pure Blood `v0.0.24`, zero Python, zero Shell, zero FFI): full workspace builder (`build` / `build-alloc`), embedded asset LLVM IR generator (`gen-assets`), allocator IR rewriter (`rewrite-alloc-ir`), Windows Gecko runtime + startup-ordered `ZIP_STORED` `omni.ja` patcher with `FirebloodCache` & wrap-around `Alt+scrollwheel` (`patch-runtime`), Stage 3 `LD_PRELOAD` smoke suite (`smoke` / `smoke-spike` / `smoke-stats`), and Pure-Blood loopback HTTP + `/proc` benchmark suite (`bench-browser`, `bench-youtube20`, `bench-server`, `tree-sample`).
 - `mcp/` (`fireblood_mcp`) — `target/fireblood-mcp` (Pure Blood `v0.0.24`, zero Node/Python/Playwright, zero FFI): **Code-Mode Browser-Use MCP server** over JSON-RPC 2.0 stdio talking directly to Gecko Marionette v3 (`browser_session`, `browser_run` with injected async `fb.*` SDK, `browser_snapshot` with `@e1..@eN` refs + PNG screenshots, `browser_cookies`). Safely snapshots live Fireblood/Firefox login cookies (with SQLite WAL checkpoint + optional `storage_domains`) into an isolated ephemeral profile (never locking your open browser) and runs a cleaner low-RAM headless mode by default (`headless: false` for visible).
 - `tests/torture/` (`fireblood_torture`) — 16-thread + concurrent `fork()` allocator torture test with full byte-pattern integrity checks and `/proc/self/smaps_rollup` RSS reclamation check.
-- `scripts/` — `build.sh`, `smoke_preload.sh`, `bench_browser.sh`, `bench_youtube20.sh` (official `YT.Player` `/beacon` verification).
 - `win/` (`fireblood_win`) — Pure-Blood `v0.0.24` Windows x64 launcher, Win32 working-set RAM reaper (`CreateToolhelp32Snapshot` + `K32GetProcessMemoryInfo` + `K32EmptyWorkingSet` targeting Windows Memory Compression), and Firefox/Waterfox profile importer (`%APPDATA%\Fireblood\default`).
 - `installer/windows/fireblood.iss` + `tools/` + `.github/workflows/release.yml` — 100% Pure-Blood GitHub Actions builder (zero Python!) that compiles `fireblood.exe`, `fireblood-mcp.exe`, and `fireblood-tool.exe` with Blood `v0.0.24`, patches the Windows Gecko runtime with Fireblood branding, hardcoded wrap-around `Alt + scrollwheel`, and `FirebloodMemory.sys.mjs`, and produces `Fireblood-<version>-Setup-x64.exe` (Inno Setup 6) + portable ZIP + Linux tarball on every `v*` tag or manual `workflow_dispatch`.
 - `system.conf` + `system.lock` — reproducible `vsection 0.0.3` disposable FHS sandbox config (verified `cache.nixos.org-1` Ed25519-signed NARs).
@@ -33,10 +32,11 @@ export BLOOD="$HOME/.blood/toolchains/v0.0.24/blood"
 export PATH="$HOME/.blood/toolchains/v0.0.24:$PATH"
 ```
 
-## Build & Run
+## Build & Run (100% Pure Blood — Zero Python, Zero Shell Scripts)
 ```sh
-./scripts/build.sh
-./scripts/smoke_preload.sh
+blood build fireblood_tools.main --release --opt 3 -o target/fireblood-tool
+./target/fireblood-tool build all
+./target/fireblood-tool smoke
 
 # Launch Fireblood (single binary, embeds libbloodalloc.so + theme + profile)
 ./target/fireblood

@@ -22,10 +22,15 @@ user_pref("security.tls.enable_0rtt_data", true);
 user_pref("network.http.rcwn.enabled", true);
 user_pref("network.early-hints.enabled", true);
 user_pref("network.early-hints.preconnect.enabled", true);
-user_pref("network.dnsCacheEntries", 4096);
-user_pref("network.dnsCacheExpiration", 3600);
+user_pref("network.dnsCacheEntries", 8192);
+user_pref("network.dnsCacheExpiration", 7200);
+user_pref("network.dnsCacheExpirationGracePeriod", 3600);
 // Omitted: network.dns.disablePrefetch=false triggers a startup SIGSEGV in Gecko 153.
 user_pref("network.prefetch-next", true);
+user_pref("network.predictor.enabled", true);
+user_pref("network.predictor.enable-hover-on-ssl", true);
+user_pref("network.predictor.enable-prefetch", true);
+user_pref("network.predictor.max-resources-per-entry", 200);
 user_pref("network.http.speculative-parallel-limit", 20);
 user_pref("network.buffer.cache.size", 262144);
 user_pref("network.buffer.cache.count", 128);
@@ -44,29 +49,34 @@ user_pref("image.mem.animated.discardable", true);
 user_pref("gfx.canvas.accelerated.cache-size", 32);
 user_pref("gfx.content.skia-font-cache-size", 32);
 
-// Aggressive JS bytecode caching + NVMe disk cache + in-RAM metadata index + bounded RAM cache.
+// Aggressive uncompressed JS bytecode cache + 2 GiB NVMe disk cache + 128 MiB hot RAM cache + BFCache.
 user_pref("dom.script_loader.bytecode_cache.enabled", true);
 user_pref("dom.script_loader.bytecode_cache.strategy", -1);
+user_pref("browser.cache.jsbc_compression_level", 0);
 user_pref("browser.cache.disk.enable", true);
 user_pref("browser.cache.disk.smart_size.enabled", false);
-user_pref("browser.cache.disk.capacity", 1048576);
-user_pref("browser.cache.disk.metadata_memory_limit", 2048);
-user_pref("browser.cache.memory.capacity", 32768);
-user_pref("browser.cache.memory.max_entry_size", 4096);
-user_pref("browser.sessionhistory.max_total_viewers", 0);
+user_pref("browser.cache.disk.capacity", 2097152);
+user_pref("browser.cache.disk.max_entry_size", 131072);
+user_pref("browser.cache.disk.metadata_memory_limit", 8192);
+user_pref("browser.cache.memory.enable", true);
+user_pref("browser.cache.memory.capacity", 131072);
+user_pref("browser.cache.memory.max_entry_size", 16384);
+user_pref("browser.cache.check_doc_frequency", 3);
+user_pref("browser.cache.offline.enable", true);
+user_pref("browser.sessionhistory.max_total_viewers", 4);
 user_pref("browser.sessionstore.max_tabs_undo", 5);
 
-// Balanced media cache & MSE buffer bounds: smooth 4K60/Shorts/YT Music playback
-// without evicting the active playhead, while suspending background video after 10s.
+// Balanced media cache & MSE buffer bounds: smooth 4K60/Shorts + instant YT Music/Spotify skips
+// (30 MiB audio MSE + 256 MiB media disk cache + 90s readahead), suspending background video after 10s.
 user_pref("media.hardware-video-decoding.enabled", true);
-user_pref("media.memory_caches_combined_limit_pc_sysmem", 5);
-user_pref("media.memory_caches_combined_limit_kb", 65536);
+user_pref("media.memory_caches_combined_limit_pc_sysmem", 10);
+user_pref("media.memory_caches_combined_limit_kb", 131072);
 user_pref("media.memory_cache_max_size", 32768);
-user_pref("media.cache_size", 131072);
-user_pref("media.cache_readahead_limit", 60);
-user_pref("media.cache_resume_threshold", 30);
+user_pref("media.cache_size", 262144);
+user_pref("media.cache_readahead_limit", 90);
+user_pref("media.cache_resume_threshold", 45);
 user_pref("media.mediasource.eviction_threshold.video", 62914560);
-user_pref("media.mediasource.eviction_threshold.audio", 15728640);
+user_pref("media.mediasource.eviction_threshold.audio", 31457280);
 user_pref("media.suspend-background-video.enabled", true);
 user_pref("media.suspend-background-video.delay-ms", 10000);
 user_pref("media.video-queue.default-size", 10);

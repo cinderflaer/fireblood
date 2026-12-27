@@ -1,0 +1,455 @@
+namespace fireblood_tools
+
+// Pure-Blood build orchestrator and Stage 3 LD_PRELOAD smoke harness.
+// Replaces alloc/build.sh, scripts/build.sh, and scripts/smoke_preload.sh (zero Shell, zero Python).
+
+priv fn resolve_env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(key) is .Some(v) {
+        if !v.is_empty() {
+            return v
+        }
+    }
+    fallback.clone()
+}
+
+priv fn resolve_blood_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOOD") is .Some(v) {
+        if !v.is_empty() {
+            return v
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        let pinned = std.path.join(home, ".blood/toolchains/v0.0.24/blood")
+        let exists = std.sys.Fs.exists(pinned) catch { std.sys.IoError { .. } => false }
+        if exists {
+            return pinned
+        }
+    }
+    "blood"
+}
+
+priv fn run_cmd_in(cwd: str, prog: str, args: [str]) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let c = std.sys.command(prog)
+    c.cwd = cwd.clone()
+    for i in 0..args.len() {
+        c.args.push(args[i].clone())
+    }
+    let out = std.sys.Process.run_status(c) catch {
+        std.sys.IoError { path, .. } => return .Err("failed to execute ${prog}: ${path}")
+    }
+    if out.status is .Code { code } {
+        if code == 0u8 {
+            return .Ok(out)
+        }
+        return .Err("${prog} exited ${code}: ${out.stderr}")
+    }
+    .Err("${prog} terminated by signal")
+}
+
+priv fn file_size_bytes(path: str) -> u64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return 0u64 }
+    st.len
+}
+
+priv fn path_exists_resolved(path: str) -> bool needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return false }
+    std.sys.Fs.exists(real) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn write_file_str(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.of_str(text)
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.write_all(fd, b.view_of())?
+}
+
+priv fn check_forbidden_nm_imports(so_path: str) -> Result<(), str> needs { std.sys.Process } {
+    let nm_args: Vec<str> = ["-D", "-u", so_path.clone()]
+    let out = run_cmd_in("", "nm", nm_args.view_of())?
+    let banned: Vec<str> = [
+        "malloc", "calloc", "realloc", "free",
+        "posix_memalign", "aligned_alloc", "memalign", "valloc",
+    ]
+    let lines = out.stdout.lines()
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        let is_undef = trimmed.starts_with("U ") || trimmed.starts_with("w ")
+        if !is_undef {
+            continue
+        }
+        let sym_full = trimmed[2u64..trimmed.len()].trim()
+        let at_pos = sym_full.find("@") catch { NotFound { .. } => sym_full.len() }
+        let sym = sym_full[0..at_pos]
+        if sym.starts_with("__blood_") || sym.starts_with("pthread_") {
+            return .Err("forbidden undefined import in ${so_path}: ${sym_full}")
+        }
+        for j in 0..banned.len() {
+            if sym == banned[j] {
+                return .Err("forbidden undefined allocator import in ${so_path}: ${sym_full}")
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn run_build_alloc(repo_root_in: str, out_override: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let root = std.sys.Fs.resolve(repo_root_in)?
+    let blood = resolve_blood_bin()
+    let llvm_link = resolve_env_or("LLVM_LINK", "llvm-link")
+    let opt_bin = resolve_env_or("OPT", "opt")
+    let cc = resolve_env_or("BLOOD_CC", "clang")
+    let strip_bin = resolve_env_or("STRIP", "strip")
+    let alloc_dir = std.path.join(root, "alloc")
+    let out_so_raw = if out_override.is_empty() {
+        std.path.join(root, "target/libbloodalloc.so")
+    } else {
+        out_override.clone()
+    }
+    let out_parent = std.path.parent(out_so_raw) catch { NotFound { .. } => "." }
+    std.sys.Fs.make_dir_all(out_parent)?
+    let out_so = std.sys.Fs.resolve(out_so_raw)?
+
+    let pid = std.sys.Process.pid()
+    let tmp_base = resolve_env_or("TMPDIR", "/tmp")
+    let tmp = std.path.join(tmp_base, "fireblood-alloc-build-${pid}")
+    remove_tree_quiet(tmp)
+    let tmp_src = std.path.join(tmp, "src")
+    std.sys.Fs.make_dir_all(tmp_src)?
+
+    let _ = std.sys.Fs.copy_file(std.path.join(alloc_dir, "package.blood"), std.path.join(tmp, "package.blood"))?
+    let _ = std.sys.Fs.copy_file(std.path.join(alloc_dir, "abi_rt.ll"), std.path.join(tmp, "abi_rt.ll"))?
+    let src_files = std.sys.Fs.list(std.path.join(alloc_dir, "src"))?
+    for i in 0..src_files.len() {
+        let name = src_files[i].name
+        if name.ends_with(".blood") && name != "alloc_tests.blood" {
+            let _ = std.sys.Fs.copy_file(
+                std.path.join(std.path.join(alloc_dir, "src"), name),
+                std.path.join(tmp_src, name),
+            )?
+        }
+    }
+
+    let entry_src = std.bytes.Bytes.with_capacity(512u64)
+    entry_src.push_str("namespace fireblood_alloc\n\npub fn main() -> u8 {\n    provide { Sys } {\n")
+    entry_src.push_str("        fb_init()\n        let p = fb_malloc(64u64)\n        let c = fb_calloc(4u64, 16u64)\n")
+    entry_src.push_str("        let r = fb_realloc(p, 128u64)\n        let _ = fb_malloc_usable_size(r)\n")
+    entry_src.push_str("        let _ = fb_aligned_alloc(64u64, 128u64)\n        let _ = fb_memalign(32u64, 64u64)\n")
+    entry_src.push_str("        let _ = fb_valloc(128u64)\n        let _ = fb_posix_memalign(0u64, 64u64, 64u64)\n")
+    entry_src.push_str("        fb_free(c)\n        fb_cfree(r)\n        fb_sigusr2_handler(12i32)\n")
+    entry_src.push_str("        fb_atfork_prepare()\n        fb_atfork_parent()\n        fb_atfork_child()\n")
+    entry_src.push_str("        fb_fini()\n    }\n    0u8\n}\n")
+    write_file_str(std.path.join(tmp_src, "cdylib_entry.blood"), bytes_to_str_safe(entry_src))?
+
+    let ir_dir = std.path.join(tmp, "ir_out")
+    let ir_args: Vec<str> = ["build", "fireblood_alloc.main", "--release", "--emit", "ir", "-o", ir_dir.clone()]
+    if run_cmd_in(tmp, blood, ir_args.view_of()) is .Err(e) {
+        remove_tree_quiet(tmp)
+        std.sys.Stdio.eprintln("error: ${e}")
+        return 1u8
+    }
+
+    let ir_entries = std.sys.Fs.list(ir_dir)?
+    let shard_path = ""
+    for i in 0..ir_entries.len() {
+        if ir_entries[i].name.ends_with(".ll") {
+            let cand = std.path.join(ir_dir, ir_entries[i].name)
+            let txt = std.sys.Fs.read_text(cand)?
+            if txt.contains("@fb_malloc") {
+                shard_path = cand
+                break
+            }
+        }
+    }
+    if shard_path.is_empty() {
+        remove_tree_quiet(tmp)
+        std.sys.Stdio.eprintln("error: could not locate emitted IR shard containing @fb_malloc")
+        return 1u8
+    }
+
+    let clean_ll = std.path.join(tmp, "shard_clean.ll")
+    let stub_ll = std.path.join(tmp, "const_stub.ll")
+    let rw_rc = run_rewrite_alloc_ir(shard_path, clean_ll, stub_ll)?
+    if rw_rc != 0u8 {
+        remove_tree_quiet(tmp)
+        return rw_rc
+    }
+
+    let linked_bc = std.path.join(tmp, "linked.bc")
+    let opt_bc = std.path.join(tmp, "opt.bc")
+    let link_args: Vec<str> = [clean_ll, std.path.join(alloc_dir, "abi_rt.ll"), stub_ll, "-o", linked_bc.clone()]
+    if run_cmd_in(tmp, llvm_link, link_args.view_of()) is .Err(e) {
+        remove_tree_quiet(tmp)
+        std.sys.Stdio.eprintln("error: ${e}")
+        return 1u8
+    }
+    let opt_args: Vec<str> = ["-passes=default<O3>", "-mcpu=x86-64-v3", linked_bc, "-o", opt_bc.clone()]
+    if run_cmd_in(tmp, opt_bin, opt_args.view_of()) is .Err(e) {
+        remove_tree_quiet(tmp)
+        std.sys.Stdio.eprintln("error: ${e}")
+        return 1u8
+    }
+    let ver_script = std.path.join(alloc_dir, "libbloodalloc.ver")
+    let cc_args: Vec<str> = [
+        "-O3", "-march=x86-64-v3", "-fomit-frame-pointer", "-ffunction-sections", "-fdata-sections",
+        "-shared", "-fPIC", opt_bc, "-o", out_so.clone(),
+        "-Wl,-soname,libbloodalloc.so",
+        "-Wl,--version-script=${ver_script}",
+        "-Wl,--gc-sections",
+        "-Wl,-O2",
+        "-Wl,-init,fb_init",
+        "-Wl,-fini,fb_fini",
+    ]
+    if run_cmd_in(tmp, cc, cc_args.view_of()) is .Err(e) {
+        remove_tree_quiet(tmp)
+        std.sys.Stdio.eprintln("error: ${e}")
+        return 1u8
+    }
+    let strip_args: Vec<str> = ["--strip-unneeded", out_so.clone()]
+    let _ = run_cmd_in("", strip_bin, strip_args.view_of())
+
+    remove_tree_quiet(tmp)
+
+    if check_forbidden_nm_imports(out_so) is .Err(e) {
+        std.sys.Stdio.eprintln("error: ${e}")
+        return 1u8
+    }
+    let sz = file_size_bytes(out_so)
+    writeln_stdout("OK: built ${out_so} (${sz} bytes, zero forbidden dynamic imports)")?
+    0u8
+}
+
+priv struct ExeBuildSpec {
+    root: str,
+    blood: str,
+    entry: str,
+    out_path: str,
+    do_strip: bool,
+}
+
+priv fn build_blood_exe(spec: ExeBuildSpec) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args: Vec<str> = ["build", spec.entry.clone(), "--release", "--opt", "3", "-o", spec.out_path.clone()]
+    let _ = run_cmd_in(spec.root, spec.blood, args.view_of())?
+    if spec.do_strip {
+        let strip_bin = resolve_env_or("STRIP", "strip")
+        let sargs: Vec<str> = ["--strip-unneeded", spec.out_path.clone()]
+        let _ = run_cmd_in("", strip_bin, sargs.view_of())
+    }
+    let sz = file_size_bytes(spec.out_path)
+    let _ = try { writeln_stdout("OK: built ${spec.out_path} (${sz} bytes)")?; true } catch { std.sys.IoError { .. } => false }
+    .Ok(())
+}
+
+pub fn run_build_workspace(repo_root_in: str, mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let root = std.sys.Fs.resolve(repo_root_in)?
+    let blood = resolve_blood_bin()
+    let ver_args: Vec<str> = ["--version"]
+    let ver_out = match run_cmd_in(root, blood, ver_args.view_of()) {
+        .Ok(o) => o
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: Blood toolchain unavailable at ${blood}: ${e}")
+            return 1u8
+        }
+    }
+    let ver_line = ver_out.stdout.trim()
+    writeln_stdout("Using: ${ver_line}")?
+    if !ver_line.contains("0.0.24") {
+        std.sys.Stdio.eprintln("error: expected Blood 0.0.24, got: ${ver_line}")
+        return 1u8
+    }
+
+    let target_dir = std.path.join(root, "target")
+    std.sys.Fs.make_dir_all(target_dir)?
+    let so_path = std.path.join(target_dir, "libbloodalloc.so")
+    let do_all = mode == "all"
+
+    if do_all || mode == "alloc" {
+        writeln_stdout("==> Building fireblood_alloc -> target/libbloodalloc.so")?
+        let rc = run_build_alloc(root, so_path)?
+        if rc != 0u8 {
+            return rc
+        }
+    }
+
+    if do_all || mode == "daemon" || mode == "fireblood" {
+        if !path_exists_resolved(so_path) {
+            let rc = run_build_alloc(root, so_path)?
+            if rc != 0u8 {
+                return rc
+            }
+        }
+        writeln_stdout("==> Embedding libbloodalloc.so + Fireblood assets -> daemon/assets_blob.ll")?
+        let grc = run_gen_assets(root, "")?
+        if grc != 0u8 {
+            return grc
+        }
+        let fb_out = std.path.join(target_dir, "fireblood")
+        writeln_stdout("==> Building single-binary fireblood -> target/fireblood")?
+        if build_blood_exe(ExeBuildSpec {
+            root: root.clone(), blood: blood.clone(), entry: "fireblood_daemon.main", out_path: fb_out.clone(), do_strip: true,
+        }) is .Err(e) {
+            std.sys.Stdio.eprintln("error: ${e}")
+            return 1u8
+        }
+        let _ = std.sys.Fs.copy_file(fb_out, std.path.join(target_dir, "fireblood-d"))?
+    }
+
+    if do_all || mode == "mcp" {
+        writeln_stdout("==> Building Pure-Blood Code-Mode MCP -> target/fireblood-mcp")?
+        if build_blood_exe(ExeBuildSpec {
+            root: root.clone(), blood: blood.clone(), entry: "fireblood_mcp.main", out_path: std.path.join(target_dir, "fireblood-mcp"), do_strip: true,
+        }) is .Err(e) {
+            std.sys.Stdio.eprintln("error: ${e}")
+            return 1u8
+        }
+    }
+
+    if do_all || mode == "torture" {
+        writeln_stdout("==> Building fireblood_torture -> target/fireblood-torture")?
+        if build_blood_exe(ExeBuildSpec {
+            root: root.clone(), blood: blood.clone(), entry: "fireblood_torture.main", out_path: std.path.join(target_dir, "fireblood-torture"), do_strip: false,
+        }) is .Err(e) {
+            std.sys.Stdio.eprintln("error: ${e}")
+            return 1u8
+        }
+    }
+
+    if do_all || mode == "tools" {
+        let tool_out = std.path.join(target_dir, "fireblood-tool")
+        if mode == "tools" {
+            writeln_stdout("==> Building fireblood_tools -> target/fireblood-tool")?
+            if build_blood_exe(ExeBuildSpec {
+                root: root.clone(), blood: blood.clone(), entry: "fireblood_tools.main", out_path: tool_out, do_strip: false,
+            }) is .Err(e) {
+                std.sys.Stdio.eprintln("error: ${e}")
+                return 1u8
+            }
+        }
+    }
+
+    writeln_stdout("Build complete.")?
+    0u8
+}
+
+pub fn run_smoke_suite(repo_root_in: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(repo_root_in)?
+    let lib = resolve_env_or("LIB", std.path.join(root, "target/libbloodalloc.so"))
+    let tool = resolve_env_or("TOOL", std.path.join(root, "target/fireblood-tool"))
+    let daemon = resolve_env_or("DAEMON", std.path.join(root, "target/fireblood-d"))
+    let torture = resolve_env_or("TORTURE", std.path.join(root, "target/fireblood-torture"))
+    let results_dir = std.path.join(root, "results")
+    std.sys.Fs.make_dir_all(results_dir)?
+
+    if !path_exists_resolved(lib) {
+        std.sys.Stdio.eprintln("error: missing ${lib} (run fireblood-tool build first)")
+        return 1u8
+    }
+
+    // [3a] LD_PRELOAD ls smoke
+    writeln_stdout("==> [3a] LD_PRELOAD ls smoke")?
+    let ls_args: Vec<str> = ["LD_PRELOAD=${lib}", "ls", "-la", root.clone()]
+    let ls_out = match run_cmd_in("", "env", ls_args.view_of()) {
+        .Ok(o) => o
+        .Err(e) => {
+            std.sys.Stdio.eprintln("FAIL [3a]: ${e}")
+            return 1u8
+        }
+    }
+    let line_count = ls_out.stdout.lines().len()
+    if line_count == 0u64 {
+        std.sys.Stdio.eprintln("FAIL [3a]: ls produced empty output")
+        return 1u8
+    }
+    writeln_stdout("PASS [3a]: ls exited 0 (${line_count} lines)")?
+
+    // [3b] LD_PRELOAD Pure-Blood 100 MiB spike & RSS reclamation + SIGUSR2
+    writeln_stdout("==> [3b] LD_PRELOAD Pure-Blood 100 MiB spike & RSS reclamation + SIGUSR2")?
+    let spike_args: Vec<str> = ["LD_PRELOAD=${lib}", "FIREBLOOD_DIRTY_BUDGET_KB=256", tool.clone(), "smoke-spike", "--mb", "100"]
+    let spike_out = match run_cmd_in("", "env", spike_args.view_of()) {
+        .Ok(o) => o
+        .Err(e) => {
+            std.sys.Stdio.eprintln("FAIL [3b]: ${e}")
+            return 1u8
+        }
+    }
+    write_stdout(spike_out.stdout)?
+    write_file_str(std.path.join(results_dir, "smoke_blood_rss.json"), spike_out.stdout)?
+    writeln_stdout("PASS [3b]: Pure-Blood 100 MiB spike & reclamation passed")?
+
+    // [3c] FIREBLOOD_STATS_ON_EXIT=1 stderr check
+    writeln_stdout("==> [3c] FIREBLOOD_STATS_ON_EXIT=1 stderr check")?
+    let stats_args: Vec<str> = ["LD_PRELOAD=${lib}", "FIREBLOOD_STATS_ON_EXIT=1", tool, "smoke-stats", "--mb", "16"]
+    let stats_out = match run_cmd_in("", "env", stats_args.view_of()) {
+        .Ok(o) => o
+        .Err(e) => {
+            std.sys.Stdio.eprintln("FAIL [3c]: ${e}")
+            return 1u8
+        }
+    }
+    writeln_stdout(stats_out.stderr.trim())?
+    if stats_out.stderr.trim().is_empty() {
+        std.sys.Stdio.eprintln("WARNING: FIREBLOOD_STATS_ON_EXIT=1 produced no stderr output")
+    }
+
+    // [3d] LD_PRELOAD fireblood-torture (16 threads + fork)
+    if path_exists_resolved(torture) {
+        writeln_stdout("==> [3d] LD_PRELOAD fireblood-torture (16 threads + fork)")?
+        let t_args: Vec<str> = ["LD_PRELOAD=${lib}", torture]
+        let t_out = match run_cmd_in("", "env", t_args.view_of()) {
+            .Ok(o) => o
+            .Err(e) => {
+                std.sys.Stdio.eprintln("FAIL [3d]: ${e}")
+                return 1u8
+            }
+        }
+        write_stdout(t_out.stdout)?
+        writeln_stdout("PASS [3d]: fireblood-torture exited 0 under LD_PRELOAD")?
+    } else {
+        writeln_stdout("SKIP [3d]: ${torture} not built yet")?
+    }
+
+    // [3e] fireblood-d safety check (must NOT signal unpreloaded sleep)
+    if path_exists_resolved(daemon) {
+        writeln_stdout("==> [3e] fireblood-d safety check (must NOT signal unpreloaded sleep)")?
+        let sleep_cmd = std.sys.command("sleep")
+        sleep_cmd.args.push("5")
+        let s_opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let child = std.sys.spawn_io(sleep_cmd, s_opts)?
+        defer { child.abort() }
+        let spid = child.pid()
+        std.sys.Clock.sleep(std.time.millis(150i64))
+        let d_args: Vec<str> = [
+            "--once", "--root-pid", "${spid}", "--match", "sleep",
+            "--purge-arenas", "--madvise-cold",
+        ]
+        let d_res = run_cmd_in("", daemon, d_args.view_of())
+        if d_res is .Ok(dout) {
+            write_stdout(dout.stdout)?
+        }
+        let alive = try {
+            std.sys.Process.kill(spid.to_u64(), 0i32)?
+            true
+        } catch {
+            std.os.Errno { .. } => false
+        }
+        if !alive {
+            std.sys.Stdio.eprintln("FAIL [3e]: unpreloaded sleep PID ${spid} died!")
+            return 1u8
+        }
+        writeln_stdout("PASS [3e]: unpreloaded sleep PID ${spid} stayed alive")?
+    }
+
+    writeln_stdout("Stage 3 smoke ladder complete.")?
+    0u8
+}
