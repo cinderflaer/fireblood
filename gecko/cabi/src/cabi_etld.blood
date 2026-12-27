@@ -1,0 +1,468 @@
+namespace fireblood_gecko_cabi
+
+// Zero-alloc-lookup C-ABI Public Suffix List (PSL) / eTLD+1 & SameSite engine.
+// Store headers live in @fb_rt_bss at offset 0x14000 (81,920): 32 slots * 256 B (ends 90,112 <= 131,072).
+// Rules live in an open-addressed mmap hash table (exact, wildcard, exception).
+// All ops take glock-guarded active_ops refcounts; fb_etld_close returns FB_ERR_BUSY if active.
+
+priv const BSS_ETLD_OFF: u64 = 81920u64
+priv const MAX_ETLD_TABLES: u64 = 32u64
+priv const ETLD_SLOT_SIZE: u64 = 256u64
+
+priv const ES_ACTIVE: u64 = 0u64        // u64: 0=free, 1=open
+priv const ES_ACTIVE_OPS: u64 = 8u64    // u64: guarded by glock
+priv const ES_LOCK: u64 = 16u64         // u64: table lock
+priv const ES_TBL_ADDR: u64 = 24u64     // u64: mmap base
+priv const ES_TBL_BYTES: u64 = 32u64    // u64
+priv const ES_TBL_CAP: u64 = 40u64      // u64: power-of-2 capacity
+priv const ES_CAP_RULES: u64 = 48u64    // u64
+priv const ES_EXACT: u64 = 56u64        // u64: atomic
+priv const ES_WILDCARD: u64 = 64u64     // u64: atomic
+priv const ES_EXCEPTION: u64 = 72u64    // u64: atomic
+priv const ES_LOOKUPS: u64 = 80u64      // u64: atomic
+priv const ES_HITS: u64 = 88u64         // u64: atomic
+priv const ES_IP_REJ: u64 = 96u64       // u64: atomic
+priv const ES_SAME_SITE: u64 = 104u64   // u64: atomic
+
+// Rule slot (272 bytes):
+//   0..8   hash (0 = empty)
+//   8..12  kind (0=exact, 1=wildcard, 2=exception)
+//  12..16  len (u32)
+//  16..269 rule bytes (max 253)
+priv const ER_SIZE: u64 = 272u64
+priv const ER_HASH: u64 = 0u64
+priv const ER_KIND: u64 = 8u64
+priv const ER_LEN: u64 = 12u64
+priv const ER_BYTES: u64 = 16u64
+
+priv fn etld_slot_addr(handle: u64) -> u64 needs { RtSys } {
+    RtSys.state_ptr() + BSS_ETLD_OFF + handle * ETLD_SLOT_SIZE
+}
+
+priv fn etld_acquire(handle: u64) -> u64 needs { RtSys } {
+    if handle == 0u64 || handle >= MAX_ETLD_TABLES {
+        return 0u64
+    }
+    let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+    lock_acquire(glock)
+    let addr = etld_slot_addr(handle)
+    if RtSys.load_u64(addr + ES_ACTIVE) == 1u64 {
+        RtSys.write_u64(addr + ES_ACTIVE_OPS, RtSys.read_u64(addr + ES_ACTIVE_OPS) + 1u64)
+        lock_release(glock)
+        addr
+    } else {
+        lock_release(glock)
+        0u64
+    }
+}
+
+priv fn etld_release(slot: u64) needs { RtSys } {
+    let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+    lock_acquire(glock)
+    let ops = RtSys.read_u64(slot + ES_ACTIVE_OPS)
+    if ops > 0u64 {
+        RtSys.write_u64(slot + ES_ACTIVE_OPS, ops - 1u64)
+    }
+    lock_release(glock)
+}
+
+priv fn etld_next_pow2(n: u64) -> u64 {
+    loop (cur: u64 = 256u64) {
+        if cur >= n || cur >= 65536u64 {
+            return cur
+        }
+        continue(cur * 2u64)
+    }
+}
+
+priv fn e_raw_eq_ci(addr: u64, len: u64, s: [u8]) -> bool needs { std.Unsafe } {
+    if len != s.len() {
+        return false
+    }
+    for i in 0..len {
+        let a = fireblood_gecko_etld.lower_ascii(fireblood_gecko_cache2_slab.read_u8(addr + i))
+        let b = fireblood_gecko_etld.lower_ascii(s[i])
+        if a != b {
+            return false
+        }
+    }
+    true
+}
+
+priv fn etld_insert_raw(slot: u64, raw: [u8], kind: u32) -> i32 needs { RtSys, std.Unsafe } {
+    if kind > fireblood_gecko_etld.ETLD_RULE_EXCEPTION {
+        return fireblood_gecko_etld.FB_ERR_INVALID
+    }
+    let r = fireblood_gecko_etld.normalize_rule(raw, kind)
+    if r.len() == 0u64 || r.len() > fireblood_gecko_etld.MAX_HOST_LEN {
+        return fireblood_gecko_etld.FB_ERR_INVALID
+    }
+    let base = RtSys.read_u64(slot + ES_TBL_ADDR)
+    let cap = RtSys.read_u64(slot + ES_TBL_CAP)
+    let mask = cap - 1u64
+    let h = fireblood_gecko_etld.hash_ci(r)
+    let start = h & mask
+
+    for step in 0..cap {
+        let pos = (start + step) & mask
+        let e = base + pos * ER_SIZE
+        let eh = RtSys.read_u64(e + ER_HASH)
+        if eh == 0u64 {
+            RtSys.write_u64(e + ER_HASH, h)
+            RtSys.write_u32(e + ER_KIND, kind)
+            RtSys.write_u32(e + ER_LEN, r.len().to_u32())
+            for j in 0..r.len() {
+                fireblood_gecko_cache2_slab.write_u8(e + ER_BYTES + j, r[j])
+            }
+            if kind == fireblood_gecko_etld.ETLD_RULE_EXACT {
+                let _ = RtSys.xadd_u64(slot + ES_EXACT, 1u64)
+            } else if kind == fireblood_gecko_etld.ETLD_RULE_WILDCARD {
+                let _ = RtSys.xadd_u64(slot + ES_WILDCARD, 1u64)
+            } else {
+                let _ = RtSys.xadd_u64(slot + ES_EXCEPTION, 1u64)
+            }
+            return fireblood_gecko_etld.FB_OK
+        }
+        if eh == h && RtSys.read_u32(e + ER_KIND) == kind && RtSys.read_u32(e + ER_LEN).to_u64() == r.len() && e_raw_eq_ci(e + ER_BYTES, r.len(), r) {
+            return fireblood_gecko_etld.FB_OK
+        }
+    }
+    fireblood_gecko_etld.FB_ERR_NOMEM
+}
+
+priv fn etld_has_rule(slot: u64, sub: [u8], kind: u32) -> bool needs { RtSys, std.Unsafe } {
+    let base = RtSys.read_u64(slot + ES_TBL_ADDR)
+    let cap = RtSys.read_u64(slot + ES_TBL_CAP)
+    let mask = cap - 1u64
+    let h = fireblood_gecko_etld.hash_ci(sub)
+    let start = h & mask
+    for step in 0..cap {
+        let pos = (start + step) & mask
+        let e = base + pos * ER_SIZE
+        let eh = RtSys.read_u64(e + ER_HASH)
+        if eh == 0u64 {
+            return false
+        }
+        if eh == h && RtSys.read_u32(e + ER_KIND) == kind && RtSys.read_u32(e + ER_LEN).to_u64() == sub.len() && e_raw_eq_ci(e + ER_BYTES, sub.len(), sub) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn etld_find_ps_start(slot: u64, host: [u8]) -> u64 needs { RtSys, std.Unsafe } {
+    let n = host.len()
+    let best_exact = n
+    let last_label_start = 0u64
+    loop (start: u64 = 0u64) {
+        if start >= n {
+            break
+        }
+        last_label_start = start
+        let sub = host[start..n]
+        if etld_has_rule(slot, sub, fireblood_gecko_etld.ETLD_RULE_EXCEPTION) {
+            for p in start..n {
+                if host[p] == 46u8 {
+                    let _ = RtSys.xadd_u64(slot + ES_HITS, 1u64)
+                    return p + 1u64
+                }
+            }
+        }
+        if best_exact == n && etld_has_rule(slot, sub, fireblood_gecko_etld.ETLD_RULE_EXACT) {
+            best_exact = start
+        }
+        for p in start..n {
+            if host[p] == 46u8 {
+                if etld_has_rule(slot, host[p + 1u64..n], fireblood_gecko_etld.ETLD_RULE_WILDCARD) {
+                    let _ = RtSys.xadd_u64(slot + ES_HITS, 1u64)
+                    return start
+                }
+                break
+            }
+        }
+        let next_start = n
+        for p in start..n {
+            if host[p] == 46u8 {
+                next_start = p + 1u64
+                break
+            }
+        }
+        continue(next_start)
+    }
+    if best_exact < n {
+        let _ = RtSys.xadd_u64(slot + ES_HITS, 1u64)
+        best_exact
+    } else {
+        last_label_start
+    }
+}
+
+priv fn etld_base_domain_inner(slot: u64, raw_host: [u8], additional_parts: u32) -> (i32, fireblood_gecko_etld.FbSpan) needs { RtSys, std.Unsafe } {
+    let _ = RtSys.xadd_u64(slot + ES_LOOKUPS, 1u64)
+    let h = fireblood_gecko_etld.strip_trailing_dot(raw_host)
+    let (valid, is_ip) = fireblood_gecko_etld.validate_host(h)
+    if !valid {
+        return (fireblood_gecko_etld.FB_ERR_INVALID, fireblood_gecko_etld.FbSpan { off: 0u32, len: 0u32 })
+    }
+    if is_ip {
+        let _ = RtSys.xadd_u64(slot + ES_IP_REJ, 1u64)
+        return (fireblood_gecko_etld.FB_ERR_NOT_FOUND, fireblood_gecko_etld.FbSpan { off: 0u32, len: 0u32 })
+    }
+    let ps = etld_find_ps_start(slot, h)
+    let (st, base_start) = fireblood_gecko_etld.compute_base_start(h, ps, additional_parts)
+    if st != fireblood_gecko_etld.FB_OK {
+        return (st, fireblood_gecko_etld.FbSpan { off: 0u32, len: 0u32 })
+    }
+    (fireblood_gecko_etld.FB_OK, fireblood_gecko_etld.FbSpan { off: base_start.to_u32(), len: (h.len() - base_start).to_u32() })
+}
+
+@export("fb_etld_open")
+pub fn cabi_etld_open(max_rules: u64) -> u64 {
+    let cap_rules = if max_rules == 0u64 {
+        fireblood_gecko_etld.DEFAULT_MAX_RULES
+    } else if max_rules < 128u64 {
+        128u64
+    } else if max_rules > 32768u64 {
+        32768u64
+    } else {
+        max_rules
+    }
+    let tbl_cap = etld_next_pow2(cap_rules * 2u64)
+    let tbl_bytes = tbl_cap * ER_SIZE
+
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            provide { std.Unsafe } {
+                let addr_i = fireblood_gecko_surface_cache.MmapSys.sys_mmap(
+                    0u64,
+                    tbl_bytes,
+                    fireblood_gecko_surface_cache.PROT_READ_WRITE,
+                    fireblood_gecko_surface_cache.MAP_PRIVATE_ANON,
+                    -1i32,
+                    0i64,
+                )
+                if addr_i == fireblood_gecko_surface_cache.MAP_FAILED_ADDR || addr_i == 0i64 {
+                    return 0u64
+                }
+                let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+                lock_acquire(glock)
+                let chosen = 0u64
+                let chosen_slot = 0u64
+                for i in 1..MAX_ETLD_TABLES {
+                    let slot = etld_slot_addr(i)
+                    if RtSys.load_u64(slot + ES_ACTIVE) == 0u64 {
+                        RtSys.zero_mem(slot, ETLD_SLOT_SIZE)
+                        RtSys.write_u64(slot + ES_ACTIVE, 1u64)
+                        RtSys.write_u64(slot + ES_TBL_ADDR, addr_i.to_u64())
+                        RtSys.write_u64(slot + ES_TBL_BYTES, tbl_bytes)
+                        RtSys.write_u64(slot + ES_TBL_CAP, tbl_cap)
+                        RtSys.write_u64(slot + ES_CAP_RULES, cap_rules)
+                        chosen = i
+                        chosen_slot = slot
+                        break
+                    }
+                }
+                if chosen != 0u64 {
+                    let ex = fireblood_gecko_etld.builtin_exact_rules()
+                    for i in 0..ex.len() {
+                        let _ = etld_insert_raw(chosen_slot, std.bytes.of_str(ex[i]).view_of(), fireblood_gecko_etld.ETLD_RULE_EXACT)
+                    }
+                    let wc = fireblood_gecko_etld.builtin_wildcard_rules()
+                    for i in 0..wc.len() {
+                        let _ = etld_insert_raw(chosen_slot, std.bytes.of_str(wc[i]).view_of(), fireblood_gecko_etld.ETLD_RULE_WILDCARD)
+                    }
+                    let exc = fireblood_gecko_etld.builtin_exception_rules()
+                    for i in 0..exc.len() {
+                        let _ = etld_insert_raw(chosen_slot, std.bytes.of_str(exc[i]).view_of(), fireblood_gecko_etld.ETLD_RULE_EXCEPTION)
+                    }
+                }
+                lock_release(glock)
+                if chosen == 0u64 {
+                    let _ = fireblood_gecko_surface_cache.MmapSys.sys_munmap(addr_i.to_u64(), tbl_bytes)
+                }
+                chosen
+            }
+        }
+    }
+}
+
+@export("fb_etld_add_rule")
+pub fn cabi_etld_add_rule(handle: u64, rule: [u8], kind: u32) -> i32 {
+    provide { RtSys } {
+        provide { std.Unsafe } {
+            let slot = etld_acquire(handle)
+            if slot == 0u64 {
+                return fireblood_gecko_etld.FB_ERR_INVALID
+            }
+            defer etld_release(slot)
+            let lock = slot + ES_LOCK
+            lock_acquire(lock)
+            let rc = etld_insert_raw(slot, rule, kind)
+            lock_release(lock)
+            rc
+        }
+    }
+}
+
+@export("fb_etld_base_domain")
+pub fn cabi_etld_base_domain(
+    handle: u64,
+    host: [u8],
+    additional_parts: u32,
+    out_span: Option<std.ffi.MutPtr<fireblood_gecko_etld.FbSpan>>,
+) -> i32 {
+    let .Some(op) = out_span else {
+        return fireblood_gecko_etld.FB_ERR_INVALID
+    }
+    provide { RtSys } {
+        provide { std.Unsafe } {
+            let slot = etld_acquire(handle)
+            if slot == 0u64 {
+                return fireblood_gecko_etld.FB_ERR_INVALID
+            }
+            defer etld_release(slot)
+            let lock = slot + ES_LOCK
+            lock_acquire(lock)
+            let (st, sp) = etld_base_domain_inner(slot, host, additional_parts)
+            lock_release(lock)
+            std.ffi.MutPtr.write(op, sp)
+            st
+        }
+    }
+}
+
+@export("fb_etld_public_suffix")
+pub fn cabi_etld_public_suffix(
+    handle: u64,
+    host: [u8],
+    out_span: Option<std.ffi.MutPtr<fireblood_gecko_etld.FbSpan>>,
+) -> i32 {
+    let .Some(op) = out_span else {
+        return fireblood_gecko_etld.FB_ERR_INVALID
+    }
+    provide { RtSys } {
+        provide { std.Unsafe } {
+            let slot = etld_acquire(handle)
+            if slot == 0u64 {
+                return fireblood_gecko_etld.FB_ERR_INVALID
+            }
+            defer etld_release(slot)
+            let lock = slot + ES_LOCK
+            lock_acquire(lock)
+            let _ = RtSys.xadd_u64(slot + ES_LOOKUPS, 1u64)
+            let h = fireblood_gecko_etld.strip_trailing_dot(host)
+            let (valid, is_ip) = fireblood_gecko_etld.validate_host(h)
+            if !valid {
+                lock_release(lock)
+                std.ffi.MutPtr.write(op, fireblood_gecko_etld.FbSpan { off: 0u32, len: 0u32 })
+                return fireblood_gecko_etld.FB_ERR_INVALID
+            }
+            if is_ip {
+                let _ = RtSys.xadd_u64(slot + ES_IP_REJ, 1u64)
+                lock_release(lock)
+                std.ffi.MutPtr.write(op, fireblood_gecko_etld.FbSpan { off: 0u32, len: 0u32 })
+                return fireblood_gecko_etld.FB_ERR_NOT_FOUND
+            }
+            let ps = etld_find_ps_start(slot, h)
+            lock_release(lock)
+            std.ffi.MutPtr.write(op, fireblood_gecko_etld.FbSpan { off: ps.to_u32(), len: (h.len() - ps).to_u32() })
+            fireblood_gecko_etld.FB_OK
+        }
+    }
+}
+
+@export("fb_etld_same_site")
+pub fn cabi_etld_same_site(handle: u64, host_a: [u8], host_b: [u8]) -> i32 {
+    provide { RtSys } {
+        provide { std.Unsafe } {
+            let slot = etld_acquire(handle)
+            if slot == 0u64 {
+                return fireblood_gecko_etld.FB_ERR_INVALID
+            }
+            defer etld_release(slot)
+            let lock = slot + ES_LOCK
+            lock_acquire(lock)
+            let _ = RtSys.xadd_u64(slot + ES_SAME_SITE, 1u64)
+            let ha = fireblood_gecko_etld.strip_trailing_dot(host_a)
+            let hb = fireblood_gecko_etld.strip_trailing_dot(host_b)
+            let (sa, ba) = etld_base_domain_inner(slot, ha, 0u32)
+            let (sb, bb) = etld_base_domain_inner(slot, hb, 0u32)
+            lock_release(lock)
+            if sa == fireblood_gecko_etld.FB_OK && sb == fireblood_gecko_etld.FB_OK {
+                let a_sub = ha[ba.off.to_u64()..ba.off.to_u64() + ba.len.to_u64()]
+                let b_sub = hb[bb.off.to_u64()..bb.off.to_u64() + bb.len.to_u64()]
+                return if fireblood_gecko_etld.eq_ci(a_sub, b_sub) { 1i32 } else { 0i32 }
+            }
+            if sa == fireblood_gecko_etld.FB_ERR_NOT_FOUND && sb == fireblood_gecko_etld.FB_ERR_NOT_FOUND {
+                return if fireblood_gecko_etld.eq_ci(ha, hb) { 1i32 } else { 0i32 }
+            }
+            if sa != fireblood_gecko_etld.FB_OK && sa != fireblood_gecko_etld.FB_ERR_NOT_FOUND {
+                return sa
+            }
+            if sb != fireblood_gecko_etld.FB_OK && sb != fireblood_gecko_etld.FB_ERR_NOT_FOUND {
+                return sb
+            }
+            0i32
+        }
+    }
+}
+
+@export("fb_etld_stats")
+pub fn cabi_etld_stats(
+    handle: u64,
+    out: Option<std.ffi.MutPtr<fireblood_gecko_etld.FbEtldStats>>,
+) -> i32 {
+    let .Some(op) = out else {
+        return fireblood_gecko_etld.FB_ERR_INVALID
+    }
+    provide { RtSys } {
+        let slot = etld_acquire(handle)
+        if slot == 0u64 {
+            return fireblood_gecko_etld.FB_ERR_INVALID
+        }
+        defer etld_release(slot)
+        let st = fireblood_gecko_etld.FbEtldStats {
+            exact_rules: RtSys.load_u64(slot + ES_EXACT),
+            wildcard_rules: RtSys.load_u64(slot + ES_WILDCARD),
+            exception_rules: RtSys.load_u64(slot + ES_EXCEPTION),
+            lookups: RtSys.load_u64(slot + ES_LOOKUPS),
+            hits: RtSys.load_u64(slot + ES_HITS),
+            ip_rejected: RtSys.load_u64(slot + ES_IP_REJ),
+            same_site_checks: RtSys.load_u64(slot + ES_SAME_SITE),
+            cap_rules: RtSys.read_u64(slot + ES_CAP_RULES),
+        }
+        provide { std.Unsafe } {
+            std.ffi.MutPtr.write(op, st)
+        }
+        fireblood_gecko_etld.FB_OK
+    }
+}
+
+@export("fb_etld_close")
+pub fn cabi_etld_close(handle: u64) -> i32 {
+    if handle == 0u64 || handle >= MAX_ETLD_TABLES {
+        return fireblood_gecko_etld.FB_ERR_INVALID
+    }
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+            lock_acquire(glock)
+            let slot = etld_slot_addr(handle)
+            if RtSys.load_u64(slot + ES_ACTIVE) == 0u64 {
+                lock_release(glock)
+                return fireblood_gecko_etld.FB_ERR_INVALID
+            }
+            if RtSys.read_u64(slot + ES_ACTIVE_OPS) > 0u64 {
+                lock_release(glock)
+                return fireblood_gecko_etld.FB_ERR_BUSY
+            }
+            let addr = RtSys.read_u64(slot + ES_TBL_ADDR)
+            let bytes = RtSys.read_u64(slot + ES_TBL_BYTES)
+            let _ = fireblood_gecko_surface_cache.MmapSys.sys_madvise(addr, bytes, fireblood_gecko_surface_cache.MADV_DONTNEED)
+            let _ = fireblood_gecko_surface_cache.MmapSys.sys_munmap(addr, bytes)
+            RtSys.zero_mem(slot, ETLD_SLOT_SIZE)
+            lock_release(glock)
+            fireblood_gecko_etld.FB_OK
+        }
+    }
+}
