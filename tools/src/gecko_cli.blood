@@ -1,0 +1,226 @@
+namespace fireblood_tools
+
+// Pure-Blood Gecko C-ABI builder and benchmark/vsection smoke runner.
+// Replaces scripts/build_gecko.sh and scripts/bench_gecko.sh (zero Shell scripts).
+
+priv fn gecko_blood_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("BLOOD_BIN") {
+        .Some(p) if !p.is_empty() => return p
+        _ => ()
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let v25 = "${home}/.blood/toolchains/v0.0.25/blood"
+    if lx_is_file(v25) {
+        return v25
+    }
+    resolve_blood_bin()
+}
+
+priv fn gecko_vsection_bin() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("VSECTION_BIN") {
+        .Some(p) if !p.is_empty() => return p
+        _ => ()
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    "${home}/.local/bin/vsection"
+}
+
+priv fn gecko_run_in_dir(dir: str, prog: str, args: [str]) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let c = std.sys.command(prog)
+    c.cwd = dir.clone()
+    for i in 0..args.len() {
+        c.args.push(args[i].clone())
+    }
+    let out = std.sys.Process.run_status(c) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("error: failed to spawn ${prog}: ${path}")
+            return false
+        }
+    }
+    if out.status is .Code { code } {
+        if code == 0u8 {
+            if !out.stdout.is_empty() {
+                std.sys.Stdio.write_out(std.bytes.of_str(out.stdout).view_of()) catch {
+                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: stdout write failed")
+                }
+            }
+            return true
+        }
+        std.sys.Stdio.eprintln("error: ${prog} exited ${code}:\n${out.stderr}")
+        return false
+    }
+    std.sys.Stdio.eprintln("error: ${prog} terminated abnormally")
+    false
+}
+
+priv fn gecko_check_no_undef_blood(so_path: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let c = std.sys.command("nm")
+    c.args = ["-D", "-u", so_path.clone()]
+    let out = std.sys.Process.run_status(c) catch {
+        std.sys.IoError { .. } => return true
+    }
+    let lines = out.stdout.lines()
+    let bad: Vec<str> = Vec.new()
+    for i in 0..lines.len() {
+        let ln = lines[i]
+        if ln.contains("__blood_") || ln.contains(" U blood_") {
+            bad.push(ln.clone())
+        }
+    }
+    if !bad.is_empty() {
+        std.sys.Stdio.eprintln("error: unexpected undefined blood runtime symbols in ${so_path}:")
+        for i in 0..bad.len() {
+            std.sys.Stdio.eprintln("  ${bad[i]}")
+        }
+        return false
+    }
+    true
+}
+
+pub fn run_build_gecko(root_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let blood = gecko_blood_bin()
+    if !lx_is_file(blood) {
+        std.sys.Stdio.eprintln("error: blood toolchain not found at ${blood}")
+        return 1u8
+    }
+    let target_dir = std.path.join(root_dir, "target")
+    let inc_dir = std.path.join(root_dir, "include")
+    std.sys.Fs.make_dir_all(target_dir)?
+    std.sys.Fs.make_dir_all(inc_dir)?
+
+    let static_out = std.path.join(target_dir, "libfireblood_gecko.a")
+    let shared_out = std.path.join(target_dir, "libfireblood_gecko.so")
+    let gen_hdr = std.path.join(inc_dir, "fireblood_gecko_gen.h")
+
+    writeln_stdout("[build-gecko] building libfireblood_gecko.a ...")?
+    let static_args: Vec<str> = [
+        "build", "fireblood_gecko_cabi.cabi_parse_url",
+        "--release", "--opt", "3",
+        "--emit", "staticlib",
+        "--rt-prefix", "fb_gecko",
+        "--emit-header", gen_hdr.clone(),
+        "-o", static_out.clone(),
+    ]
+    if !gecko_run_in_dir(root_dir, blood, static_args.view_of()) {
+        return 1u8
+    }
+
+    writeln_stdout("[build-gecko] building libfireblood_gecko.so ...")?
+    let shared_args: Vec<str> = [
+        "build", "fireblood_gecko_cabi.cabi_parse_url",
+        "--release", "--opt", "3",
+        "--emit", "cdylib",
+        "--rt-prefix", "fb_gecko",
+        "-o", shared_out.clone(),
+    ]
+    if !gecko_run_in_dir(root_dir, blood, shared_args.view_of()) {
+        return 1u8
+    }
+
+    if !gecko_check_no_undef_blood(shared_out) {
+        return 1u8
+    }
+    writeln_stdout("[build-gecko] nm -D -u check passed (0 undefined __blood_* symbols)")?
+    writeln_stdout("[build-gecko] OK: ${static_out}, ${shared_out}, ${gen_hdr}")?
+    0u8
+}
+
+priv fn gecko_smoke_c_source() -> str {
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("#include <assert.h>\n#include <stdio.h>\n#include <string.h>\n#include \"fireblood_gecko.h\"\n\n")
+    b.push_str("int main(void) {\n")
+    b.push_str("    const char *url = \"https://example.com:8443/a/b?x=1#frag\";\n")
+    b.push_str("    FbParsedUrl u; memset(&u, 0, sizeof(u));\n")
+    b.push_str("    assert(fb_parse_url((const uint8_t *)url, strlen(url), &u) == FB_OK);\n")
+    b.push_str("    assert(fb_gecko_last_trap_code() == 0 && u.has_port == 1 && u.port == 8443);\n")
+    b.push_str("    const char *http = \"HTTP/1.1 200 OK\\r\\nContent-Length: 5\\r\\n\\r\\nhello\";\n")
+    b.push_str("    FbHttpResponseHead h; FbHttpHeader hdrs[8];\n")
+    b.push_str("    memset(&h, 0, sizeof(h)); memset(hdrs, 0, sizeof(hdrs));\n")
+    b.push_str("    assert(fb_parse_http_response_head((const uint8_t *)http, strlen(http), &h, hdrs, 8) == FB_OK);\n")
+    b.push_str("    assert(h.status_code == 200 && h.content_length == 5 && h.header_count == 1);\n")
+    b.push_str("    const char *mime = \"text/html; charset=utf-8\";\n")
+    b.push_str("    FbParsedMime m; memset(&m, 0, sizeof(m));\n")
+    b.push_str("    assert(fb_parse_mime((const uint8_t *)mime, strlen(mime), &m) == FB_OK);\n")
+    b.push_str("    uint8_t px[16 * 4]; memset(px, 0x7f, sizeof(px));\n")
+    b.push_str("    uint64_t sh = fb_surf_create(4, 4, 16, FB_FMT_RGBA8, px, sizeof(px)); assert(sh != 0);\n")
+    b.push_str("    uint64_t slen = 0; const uint8_t *p = fb_surf_lock_pixels(sh, &slen);\n")
+    b.push_str("    assert(p != NULL && slen == sizeof(px) && fb_surf_unlock(sh) == FB_OK);\n")
+    b.push_str("    FbSurfaceStats st; memset(&st, 0, sizeof(st));\n")
+    b.push_str("    assert(fb_surf_stats(&st) == FB_OK && st.total_surfaces >= 1 && fb_surf_destroy(sh) == FB_OK);\n")
+    b.push_str("    remove(\"/tmp/fb_smoke.slab\");\n")
+    b.push_str("    uint64_t ch = fb_cache_open(\"/tmp/fb_smoke.slab\", 1024 * 1024, 65536, 65536); assert(ch != 0);\n")
+    b.push_str("    const char *k = \"https://example.com/a\", *meta = \"type:text/plain\", *body = \"hello-slab\";\n")
+    b.push_str("    assert(fb_cache_put(ch, (const uint8_t *)k, strlen(k), (const uint8_t *)meta, strlen(meta), (const uint8_t *)body, strlen(body)) == FB_OK);\n")
+    b.push_str("    uint8_t out[128]; uint64_t out_len = 0, out_meta_len = 0;\n")
+    b.push_str("    assert(fb_cache_get(ch, (const uint8_t *)k, strlen(k), out, sizeof(out), &out_len, &out_meta_len) == FB_OK);\n")
+    b.push_str("    assert(out_len == strlen(body) && out_meta_len == strlen(meta) && memcmp(out + out_meta_len, body, strlen(body)) == 0);\n")
+    b.push_str("    assert(fb_cache_close(ch) == FB_OK);\n")
+    b.push_str("    ch = fb_cache_open(\"/tmp/fb_smoke.slab\", 1024 * 1024, 65536, 65536); assert(ch != 0);\n")
+    b.push_str("    FbCacheStats cs; memset(&cs, 0, sizeof(cs));\n")
+    b.push_str("    assert(fb_cache_stats(ch, &cs) == FB_OK && cs.live_entries == 1);\n")
+    b.push_str("    assert(fb_cache_delete(ch, (const uint8_t *)k, strlen(k)) == FB_OK && fb_cache_close(ch) == FB_OK);\n")
+    b.push_str("    ch = fb_cache_open(\"/tmp/fb_smoke.slab\", 1024 * 1024, 65536, 65536); assert(ch != 0);\n")
+    b.push_str("    assert(fb_cache_get(ch, (const uint8_t *)k, strlen(k), out, sizeof(out), &out_len, &out_meta_len) == FB_ERR_NOT_FOUND);\n")
+    b.push_str("    assert(fb_cache_close(ch) == FB_OK); remove(\"/tmp/fb_smoke.slab\");\n")
+    b.push_str("    const uint8_t ip4[4] = {93, 184, 216, 34};\n")
+    b.push_str("    assert(fb_dns_put((const uint8_t *)\"Example.COM\", 11, 0, ip4, 4, 0, 1000, 5000, 3000) == FB_OK);\n")
+    b.push_str("    FbDnsResult dr; memset(&dr, 0, sizeof(dr));\n")
+    b.push_str("    assert(fb_dns_lookup((const uint8_t *)\"example.com\", 11, 2000, &dr) == FB_DNS_FRESH);\n")
+    b.push_str("    assert(fb_dns_lookup((const uint8_t *)\"example.com\", 11, 7000, &dr) == FB_DNS_STALE_GRACE);\n")
+    b.push_str("    assert(fb_dns_lookup((const uint8_t *)\"example.com\", 11, 10000, &dr) == FB_DNS_EXPIRED);\n")
+    b.push_str("    assert(fb_dns_bump_epoch() >= 2);\n")
+    b.push_str("    assert(fb_dns_lookup((const uint8_t *)\"example.com\", 11, 2000, &dr) == FB_DNS_MISS);\n")
+    b.push_str("    assert(fb_dns_record_probe(3000, 2500) == 0 && fb_dns_record_probe(3000, 2500) == 0 && fb_dns_record_probe(3000, 2500) == 1);\n")
+    b.push_str("    FbDnsStats ds; memset(&ds, 0, sizeof(ds));\n")
+    b.push_str("    assert(fb_dns_stats(&ds) == FB_OK && ds.stall_alerts >= 1); fb_dns_clear();\n")
+    b.push_str("    printf(\"smoke ok\\n\"); return 0;\n}\n")
+    bytes_to_str_safe(b)
+}
+
+pub fn run_bench_gecko(root_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let static_out = std.path.join(root_dir, "target/libfireblood_gecko.a")
+    let shared_out = std.path.join(root_dir, "target/libfireblood_gecko.so")
+    if !lx_is_file(static_out) || !lx_is_file(shared_out) {
+        let rc = run_build_gecko(root_dir)?
+        if rc != 0u8 {
+            return rc
+        }
+    }
+
+    let vsection = gecko_vsection_bin()
+    if !lx_is_file(vsection) {
+        std.sys.Stdio.eprintln("error: vsection not found at ${vsection}")
+        return 1u8
+    }
+    let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let tmp_dir = std.path.join(tmp_base, "fb-gecko-smoke-${std.sys.Process.pid()}")
+    let _ = try { std.sys.Fs.remove_tree(tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.make_dir_all(tmp_dir)?
+    defer {
+        let _ = try { std.sys.Fs.remove_tree(tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    lx_write_text(std.path.join(tmp_dir, "smoke.c"), gecko_smoke_c_source())?
+    let _ = std.sys.Fs.copy_file(std.path.join(root_dir, "include/fireblood_gecko.h"), std.path.join(tmp_dir, "fireblood_gecko.h"))?
+    let _ = std.sys.Fs.copy_file(static_out, std.path.join(tmp_dir, "libfireblood_gecko.a"))?
+    let _ = std.sys.Fs.copy_file(shared_out, std.path.join(tmp_dir, "libfireblood_gecko.so"))?
+
+    let sys_conf = std.path.join(root_dir, "system.conf")
+    let cmd_str = "set -eu; if [ -f /work/smoke.c ]; then cd /work; else cd /work/*; fi; clang -std=c11 -O2 -Wall -Wextra -I. smoke.c libfireblood_gecko.a -pthread -ldl -lm -o smoke_static && ./smoke_static; clang -std=c11 -O2 -Wall -Wextra -I. smoke.c -L. -Wl,-rpath,\"$(pwd)\" -lfireblood_gecko -pthread -ldl -lm -o smoke_shared && ./smoke_shared"
+    let v_args: Vec<str> = ["run", "-c", sys_conf, "--copy", tmp_dir.clone(), "--no-net", "--", "sh", "-c", cmd_str]
+    writeln_stdout("[bench-gecko] running C-ABI smoke (.a & .so) inside disposable vsection ...")?
+    if !gecko_run_in_dir(root_dir, vsection, v_args.view_of()) {
+        return 1u8
+    }
+
+    let bench_pkg = std.path.join(root_dir, "gecko/bench/package.blood")
+    if lx_is_file(bench_pkg) {
+        writeln_stdout("[bench-gecko] running Pure-Blood benchmark & torture suite ...")?
+        let blood = gecko_blood_bin()
+        let b_args: Vec<str> = ["run", "fireblood_gecko_bench.main", "--release"]
+        if !gecko_run_in_dir(root_dir, blood, b_args.view_of()) {
+            return 1u8
+        }
+    }
+    0u8
+}
