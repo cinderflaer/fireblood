@@ -13,19 +13,19 @@ fi
 mkdir -p "$ROOT/target" "$ROOT/include"
 
 echo "[build_gecko] building libfireblood_gecko.a ..."
-"$BLOOD" build "$ROOT/gecko/cabi" \
+(cd "$ROOT" && "$BLOOD" build fireblood_gecko_cabi.cabi_parse_url \
     --release --opt 3 \
     --emit staticlib \
     --rt-prefix "$RT_PREFIX" \
     --emit-header "$ROOT/include/fireblood_gecko_gen.h" \
-    -o "$ROOT/target/libfireblood_gecko.a"
+    -o "$ROOT/target/libfireblood_gecko.a")
 
 echo "[build_gecko] building libfireblood_gecko.so ..."
-"$BLOOD" build "$ROOT/gecko/cabi" \
+(cd "$ROOT" && "$BLOOD" build fireblood_gecko_cabi.cabi_parse_url \
     --release --opt 3 \
     --emit cdylib \
     --rt-prefix "$RT_PREFIX" \
-    -o "$ROOT/target/libfireblood_gecko.so"
+    -o "$ROOT/target/libfireblood_gecko.so")
 
 echo "[build_gecko] verifying undefined runtime symbols ..."
 if command -v nm >/dev/null 2>&1; then

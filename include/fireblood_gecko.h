@@ -203,8 +203,27 @@ int32_t fb_parse_mime(const uint8_t *ptr, size_t len, FbParsedMime *out);
 
 int32_t fb_gecko_last_trap_code(void);
 const char *fb_gecko_last_trap_msg(void);
-void fb_gecko_thread_enter(void);
+int32_t fb_gecko_cdylib_last_trap(void);
+int32_t fb_gecko_thread_enter(void);
 void fb_gecko_thread_leave(void);
+
+#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
+static_assert(sizeof(FbSurfaceStats) == 80 && alignof(FbSurfaceStats) == 8, "FbSurfaceStats ABI mismatch");
+static_assert(sizeof(FbCacheStats) == 64 && alignof(FbCacheStats) == 8, "FbCacheStats ABI mismatch");
+static_assert(sizeof(FbSpan) == 8 && alignof(FbSpan) == 4, "FbSpan ABI mismatch");
+static_assert(sizeof(FbParsedUrl) == 52 && alignof(FbParsedUrl) == 4, "FbParsedUrl ABI mismatch");
+static_assert(sizeof(FbHttpHeader) == 16 && alignof(FbHttpHeader) == 4, "FbHttpHeader ABI mismatch");
+static_assert(sizeof(FbHttpResponseHead) == 40 && alignof(FbHttpResponseHead) == 8, "FbHttpResponseHead ABI mismatch");
+static_assert(sizeof(FbParsedMime) == 36 && alignof(FbParsedMime) == 4, "FbParsedMime ABI mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(FbSurfaceStats) == 80 && _Alignof(FbSurfaceStats) == 8, "FbSurfaceStats ABI mismatch");
+_Static_assert(sizeof(FbCacheStats) == 64 && _Alignof(FbCacheStats) == 8, "FbCacheStats ABI mismatch");
+_Static_assert(sizeof(FbSpan) == 8 && _Alignof(FbSpan) == 4, "FbSpan ABI mismatch");
+_Static_assert(sizeof(FbParsedUrl) == 52 && _Alignof(FbParsedUrl) == 4, "FbParsedUrl ABI mismatch");
+_Static_assert(sizeof(FbHttpHeader) == 16 && _Alignof(FbHttpHeader) == 4, "FbHttpHeader ABI mismatch");
+_Static_assert(sizeof(FbHttpResponseHead) == 40 && _Alignof(FbHttpResponseHead) == 8, "FbHttpResponseHead ABI mismatch");
+_Static_assert(sizeof(FbParsedMime) == 36 && _Alignof(FbParsedMime) == 4, "FbParsedMime ABI mismatch");
+#endif
 
 #ifdef __cplusplus
 }

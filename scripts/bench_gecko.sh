@@ -69,6 +69,25 @@ int main(void) {
     assert(st.total_surfaces >= 1);
     assert(fb_surf_destroy(sh) == FB_OK);
 
+    /* 5. Cache2 slab open -> put -> get -> stats -> delete -> close */
+    uint64_t ch = fb_cache_open("/tmp/fb_smoke.slab", 1024 * 1024, 65536, 65536);
+    assert(ch != 0);
+    const char *k = "https://example.com/a";
+    const char *meta = "type:text/plain";
+    const char *body = "hello-slab";
+    assert(fb_cache_put(ch, (const uint8_t *)k, strlen(k), (const uint8_t *)meta, strlen(meta), (const uint8_t *)body, strlen(body)) == FB_OK);
+    uint8_t out[128];
+    size_t out_len = 0, out_meta_len = 0;
+    assert(fb_cache_get(ch, (const uint8_t *)k, strlen(k), out, sizeof(out), &out_len, &out_meta_len) == FB_OK);
+    assert(out_len == strlen(body) && out_meta_len == strlen(meta));
+    assert(memcmp(out + out_meta_len, body, strlen(body)) == 0);
+    FbCacheStats cs;
+    memset(&cs, 0, sizeof(cs));
+    assert(fb_cache_stats(ch, &cs) == FB_OK);
+    assert(cs.live_entries == 1 && cs.hits == 1);
+    assert(fb_cache_delete(ch, (const uint8_t *)k, strlen(k)) == FB_OK);
+    assert(fb_cache_close(ch) == FB_OK);
+
     printf("smoke ok\n");
     return 0;
 }
@@ -80,16 +99,20 @@ cp "$ROOT/target/libfireblood_gecko.so" "$TMP_TEST/"
 
 "$VSECTION" run -c "$SYSTEM_CONF" --copy "$TMP_TEST" --no-net -- sh -c '
     set -eu
-    cd /work
-    clang -O2 -Wall -Wextra -I. smoke.c libfireblood_gecko.a -pthread -ldl -lm -o smoke_static
+    if [ -f /work/smoke.c ]; then
+        cd /work
+    else
+        cd /work/*
+    fi
+    clang -std=c11 -O2 -Wall -Wextra -I. smoke.c libfireblood_gecko.a -pthread -ldl -lm -o smoke_static
     ./smoke_static
-    clang -O2 -Wall -Wextra -I. smoke.c -L. -Wl,-rpath,/work -lfireblood_gecko -pthread -ldl -lm -o smoke_shared
+    clang -std=c11 -O2 -Wall -Wextra -I. smoke.c -L. -Wl,-rpath,"$(pwd)" -lfireblood_gecko -pthread -ldl -lm -o smoke_shared
     ./smoke_shared
 '
 
 echo "[bench_gecko] running Pure-Blood benchmark & torture suite ..."
 if [[ -f "$ROOT/gecko/bench/package.blood" ]]; then
-    "$BLOOD" run "$ROOT/gecko/bench" --release
+    (cd "$ROOT" && "$BLOOD" run fireblood_gecko_bench.main --release)
 else
     echo "[bench_gecko] gecko/bench not present yet; skipping benchmark binary"
 fi
