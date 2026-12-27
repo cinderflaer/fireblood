@@ -1,0 +1,337 @@
+namespace fireblood_gecko_cache2_slab
+
+// Tests for fireblood_gecko_cache2_slab: CRUD, ceilings, index cap,
+// wraparound + eviction, delete/prune, reopen persistence, torn-write
+// crash recovery, zero-copy pinned views, and concurrent access.
+
+fn test_path(name: str) -> str {
+    "/tmp/fb_cache2_slab_test_$name.slab"
+}
+
+fn unlink_if_exists(path: str) needs { SlabOs } {
+    let _ = provide { std.mem.Arena } {
+        try {
+            let cpath = std.ffi.CStr.from_str(path)?
+            SlabOs.sys_unlink(cpath)
+        }
+    }
+}
+
+@overflow(wrap)
+fn make_bytes(len: u64, seed: u8) -> Vec<u8> {
+    let v = Vec.filled<u8>(len, 0u8)
+    for i in 0u64..len {
+        v[i] = seed + (i.to_u8() * 7u8)
+    }
+    v
+}
+
+test "index_cap_within_4mib" {
+    let cfg = SlabConfig.with_defaults(0u64, 0u64, 0u64)
+    assert(cfg.capacity_bytes == DEFAULT_CAPACITY_BYTES)
+    assert(cfg.max_entry_bytes == DEFAULT_MAX_ENTRY_BYTES)
+    assert(cfg.max_index_bytes == DEFAULT_MAX_INDEX_BYTES)
+    let idx = SlabIndex.new(cfg.max_index_bytes)
+    assert(idx.bytes() <= DEFAULT_MAX_INDEX_BYTES)
+    assert(idx.cap == 65536u64)
+    // Clamping even if caller asks for more than 4 MiB.
+    let idx2 = SlabIndex.new(64u64 * 1024u64 * 1024u64)
+    assert(idx2.bytes() <= DEFAULT_MAX_INDEX_BYTES)
+}
+
+test "basic_put_get_delete_reopen" {
+    provide { SlabOs, std.Unsafe } {
+    let p = test_path("basic")
+    unlink_if_exists(p)
+    let cfg = SlabConfig.with_defaults(262144u64, 65536u64, 16384u64)
+    let cache = SlabCache.open(p, cfg) catch { _ => { assert(false); return } }
+    let key = std.bytes.of_str("https://example.com/app.js")
+    let meta = std.bytes.of_str("Content-Type: application/javascript")
+    let body = make_bytes(1024u64, 17u8)
+
+    assert(cache.put(key.view_of(), meta.view_of(), body.view_of()) == FB_OK)
+    let sz = cache.get_sizes(key.view_of())
+    assert(sz.status == FB_OK)
+    assert(sz.meta_len == meta.len())
+    assert(sz.body_len == body.len())
+
+    let out = Vec.filled<u8>(meta.len() + body.len(), 0u8)
+    let gr = cache.get(key.view_of(), mut out.view_of_mut())
+    assert(gr.status == FB_OK)
+    assert(gr.meta_len == meta.len())
+    assert(gr.body_len == body.len())
+    for i in 0u64..meta.len() {
+        assert(out[i] == meta[i])
+    }
+    for i in 0u64..body.len() {
+        assert(out[meta.len() + i] == body[i])
+    }
+
+    let st = cache.stats()
+    assert(st.live_entries == 1u64)
+    assert(st.hits == 1u64)
+    assert(st.index_bytes <= DEFAULT_MAX_INDEX_BYTES)
+
+    // Delete & verify miss.
+    assert(cache.delete(key.view_of()) == FB_OK)
+    let out2 = Vec.filled<u8>(16u8.to_u64(), 0u8)
+    assert(cache.get(key.view_of(), mut out2.view_of_mut()).status == FB_ERR_NOT_FOUND)
+    assert(cache.stats().live_entries == 0u64)
+
+    // Re-insert another key, close, reopen, verify both live & deleted state persist.
+    let key2 = std.bytes.of_str("https://example.com/style.css")
+    let body2 = make_bytes(512u64, 42u8)
+    assert(cache.put(key2.view_of(), meta.view_of(), body2.view_of()) == FB_OK)
+    assert(cache.close() == FB_OK)
+
+    let reopened = SlabCache.open(p, cfg) catch { _ => { assert(false); return } }
+    assert(reopened.get_sizes(key.view_of()).status == FB_ERR_NOT_FOUND)
+    let out3 = Vec.filled<u8>(meta.len() + body2.len(), 0u8)
+    let gr3 = reopened.get(key2.view_of(), mut out3.view_of_mut())
+    assert(gr3.status == FB_OK)
+    for i in 0u64..body2.len() {
+        assert(out3[meta.len() + i] == body2[i])
+    }
+    assert(reopened.stats().live_entries == 1u64)
+    assert(reopened.close() == FB_OK)
+    unlink_if_exists(p)
+    }
+}
+
+test "max_entry_ceiling_and_prune" {
+    provide { SlabOs, std.Unsafe } {
+    let p = test_path("ceiling")
+    unlink_if_exists(p)
+    let cfg = SlabConfig.with_defaults(262144u64, 4096u64, 16384u64)
+    let cache = SlabCache.open(p, cfg) catch { _ => { assert(false); return } }
+    let empty: [u8; 0] = []
+    let big = make_bytes(4097u64, 3u8)
+    let k = std.bytes.of_str("too-big")
+    assert(cache.put(k.view_of(), empty, big.view_of()) == FB_ERR_OVERFLOW)
+
+    let ok_body = make_bytes(2048u64, 5u8)
+    for i in 0u64..10u64 {
+        let ki = std.bytes.of_str("k-$i")
+        assert(cache.put(ki.view_of(), empty, ok_body.view_of()) == FB_OK)
+    }
+    assert(cache.stats().live_entries == 10u64)
+    let pruned = cache.prune(6000u64)
+    assert(pruned > 0u64)
+    assert(cache.stats().used_bytes <= 6000u64)
+    assert(cache.close() == FB_OK)
+    unlink_if_exists(p)
+    }
+}
+
+test "ringbuffer_wraparound_and_eviction" {
+    provide { SlabOs, std.Unsafe } {
+    let p = test_path("wrap")
+    unlink_if_exists(p)
+    // 64 KiB slab: 4 KiB superblock + 60 KiB ring.
+    let cfg = SlabConfig.with_defaults(65536u64, 32768u64, 16384u64)
+    let cache = SlabCache.open(p, cfg) catch { _ => { assert(false); return } }
+    let empty: [u8; 0] = []
+
+    // Write 30 entries of ~4 KiB each (~120 KiB total -> ~2x full ring wrap).
+    for i in 0u64..30u64 {
+        let ki = std.bytes.of_str("wrap-key-$i")
+        let body = make_bytes(4000u64, i.to_u8())
+        assert(cache.put(ki.view_of(), empty, body.view_of()) == FB_OK)
+    }
+    let st = cache.stats()
+    assert(st.evictions > 0u64)
+    assert(st.used_bytes <= st.capacity_bytes - SUPERBLOCK_SIZE)
+
+    // Oldest key must have been evicted.
+    let k0 = std.bytes.of_str("wrap-key-0")
+    assert(cache.get_sizes(k0.view_of()).status == FB_ERR_NOT_FOUND)
+
+    // Most recent key must still be readable and byte-exact.
+    let k29 = std.bytes.of_str("wrap-key-29")
+    let out = Vec.filled<u8>(4000u64, 0u8)
+    let gr = cache.get(k29.view_of(), mut out.view_of_mut())
+    assert(gr.status == FB_OK)
+    let expected = make_bytes(4000u64, 29u8)
+    for i in 0u64..4000u64 {
+        assert(out[i] == expected[i])
+    }
+    assert(cache.close() == FB_OK)
+
+    // Reopen wrapped slab and confirm newest key survives, oldest stays gone.
+    let reopened = SlabCache.open(p, cfg) catch { _ => { assert(false); return } }
+    assert(reopened.get_sizes(k0.view_of()).status == FB_ERR_NOT_FOUND)
+    let out2 = Vec.filled<u8>(4000u64, 0u8)
+    assert(reopened.get(k29.view_of(), mut out2.view_of_mut()).status == FB_OK)
+    for i in 0u64..4000u64 {
+        assert(out2[i] == expected[i])
+    }
+    assert(reopened.close() == FB_OK)
+    unlink_if_exists(p)
+    }
+}
+
+test "torn_write_crash_recovery" {
+    provide { SlabOs, std.Unsafe } {
+    let p = test_path("crash")
+    unlink_if_exists(p)
+    let cfg = SlabConfig.with_defaults(65536u64, 32768u64, 16384u64)
+    let cache = SlabCache.open(p, cfg) catch { _ => { assert(false); return } }
+    let empty: [u8; 0] = []
+
+    let k1 = std.bytes.of_str("good-1")
+    let b1 = make_bytes(1024u64, 11u8)
+    assert(cache.put(k1.view_of(), empty, b1.view_of()) == FB_OK)
+
+    let k2 = std.bytes.of_str("corrupt-payload")
+    let b2 = make_bytes(1024u64, 22u8)
+    assert(cache.put(k2.view_of(), empty, b2.view_of()) == FB_OK)
+
+    let k3 = std.bytes.of_str("good-2")
+    let b3 = make_bytes(1024u64, 33u8)
+    assert(cache.put(k3.view_of(), empty, b3.view_of()) == FB_OK)
+
+    // Corrupt a payload byte inside slot 2 (starts at 4096 + align_up_64(64 + 6 + 1024) = 4096 + 1152 = 5248).
+    let slot2_off = SUPERBLOCK_SIZE + align_up_64(SLOT_HEADER_SIZE + k1.len() + b1.len())
+    assert(cache.corrupt_range_for_test(slot2_off + SLOT_HEADER_SIZE + 50u64, 255u8) == FB_OK)
+    // Inject a torn SLOT_WRITING header right after slot 3.
+    let slot3_off = slot2_off + align_up_64(SLOT_HEADER_SIZE + k2.len() + b2.len())
+    let torn_off = slot3_off + align_up_64(SLOT_HEADER_SIZE + k3.len() + b3.len())
+    assert(cache.write_raw_u32_for_test(torn_off, SLOT_MAGIC) == FB_OK)
+    assert(cache.write_raw_u32_for_test(torn_off + 4u64, SLOT_WRITING) == FB_OK)
+    assert(cache.close() == FB_OK)
+
+    let reopened = SlabCache.open(p, cfg) catch { _ => { assert(false); return } }
+    let st = reopened.stats()
+    assert(st.corrupt_skipped >= 2u64)
+    assert(st.live_entries == 2u64)
+
+    let out1 = Vec.filled<u8>(b1.len(), 0u8)
+    assert(reopened.get(k1.view_of(), mut out1.view_of_mut()).status == FB_OK)
+    assert(reopened.get_sizes(k2.view_of()).status == FB_ERR_NOT_FOUND)
+    let out3 = Vec.filled<u8>(b3.len(), 0u8)
+    assert(reopened.get(k3.view_of(), mut out3.view_of_mut()).status == FB_OK)
+    for i in 0u64..b3.len() {
+        assert(out3[i] == b3[i])
+    }
+    assert(reopened.close() == FB_OK)
+    unlink_if_exists(p)
+    }
+}
+
+test "zero_copy_view_pin_protection" {
+    provide { SlabOs, std.Unsafe } {
+    let p = test_path("view")
+    unlink_if_exists(p)
+    let cfg = SlabConfig.with_defaults(16384u64, 8192u64, 16384u64)
+    let cache = SlabCache.open(p, cfg) catch { _ => { assert(false); return } }
+    let meta = std.bytes.of_str("etag:1")
+    let body = make_bytes(2048u64, 77u8)
+    let k = std.bytes.of_str("pinned")
+    assert(cache.put(k.view_of(), meta.view_of(), body.view_of()) == FB_OK)
+
+    let .Ok(v) = cache.get_view(k.view_of()) else {
+        assert(false)
+        return
+    }
+    assert(v.meta_len == meta.len())
+    assert(v.body_len == body.len())
+    assert(read_u8(v.body_ptr()) == body[0])
+    assert(read_u8(v.body_ptr() + 100u64) == body[100])
+
+    // Deleting a pinned entry must return FB_ERR_BUSY.
+    assert(cache.delete(k.view_of()) == FB_ERR_BUSY)
+
+    // Release pin, then delete succeeds.
+    assert(cache.release_view(v.token) == FB_OK)
+    assert(cache.release_view(v.token) == FB_ERR_NOT_FOUND)
+    assert(cache.delete(k.view_of()) == FB_OK)
+    assert(cache.close() == FB_OK)
+    unlink_if_exists(p)
+    }
+}
+
+test "concurrent_read_write" {
+    provide { SlabOs, std.Unsafe } {
+    let p = test_path("concurrent")
+    unlink_if_exists(p)
+    let cfg = SlabConfig.with_defaults(262144u64, 65536u64, 32768u64)
+    let cache = SlabCache.open(p, cfg) catch { _ => { assert(false); return } }
+    let SlabCache { inner } = move cache
+    let st0 = std.sync.Mutex.into_inner(move inner)
+    let shared = std.sync.Shared.new_mutex(st0)
+    let ok_count = std.sync.Atomic.new<u64>(0u64)
+
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let t1 = fork {
+                let s1 = shared.share()
+                let empty: [u8; 0] = []
+                for i in 0u64..40u64 {
+                    let k = std.bytes.of_str("w1-$i")
+                    let b = make_bytes(256u64, i.to_u8())
+                    let rc = std.sync.Shared.with_mutex(s1, { mut s =>
+                        s.put_impl(k.view_of(), empty, b.view_of())
+                    })
+                    if rc == FB_OK {
+                        let _ = ok_count.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    }
+                }
+                std.sync.Shared.release_mutex(move s1)
+            }
+            let t2 = fork {
+                let s2 = shared.share()
+                let empty: [u8; 0] = []
+                for i in 0u64..40u64 {
+                    let k = std.bytes.of_str("w2-$i")
+                    let b = make_bytes(256u64, (i + 100u64).to_u8())
+                    let rc = std.sync.Shared.with_mutex(s2, { mut s =>
+                        s.put_impl(k.view_of(), empty, b.view_of())
+                    })
+                    if rc == FB_OK {
+                        let _ = ok_count.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    }
+                }
+                std.sync.Shared.release_mutex(move s2)
+            }
+            let t3 = fork {
+                let s3 = shared.share()
+                let out = Vec.filled<u8>(256u64, 0u8)
+                for i in 0u64..40u64 {
+                    let k = std.bytes.of_str("w1-$i")
+                    let (status, addr, blen, mlen, tok) = std.sync.Shared.with_mutex(s3, { mut s =>
+                        s.begin_get_impl(k.view_of(), out.len())
+                    })
+                    assert(status == FB_OK || status == FB_ERR_NOT_FOUND)
+                    if status == FB_OK {
+                        copy_to_slice(mut out.view_of_mut(), addr, mlen + blen)
+                        let _ = std.sync.Shared.with_mutex(s3, { mut s =>
+                            s.release_pin(tok)
+                        })
+                    }
+                }
+                std.sync.Shared.release_mutex(move s3)
+            }
+            std.tasks.Task.join_ok(move t1)
+            std.tasks.Task.join_ok(move t2)
+            std.tasks.Task.join_ok(move t3)
+        }
+    }
+    assert(ok_count.load(std.sync.Ordering.Acquire) == 80u64)
+    let live = std.sync.Shared.with_mutex(shared, { s => s.index.live })
+    assert(live > 0u64)
+    match std.sync.Shared.try_unwrap_mutex(move shared) {
+        .Ok(st_done) => {
+            if st_done.mmap_base != 0u64 {
+                let _ = SlabOs.sys_munmap(st_done.mmap_base, st_done.capacity_bytes)
+            }
+            if st_done.fd >= 0i32 {
+                let _ = SlabOs.sys_close(st_done.fd)
+            }
+        }
+        .Err(s_left) => {
+            std.sync.Shared.release_mutex(move s_left)
+        }
+    }
+    unlink_if_exists(p)
+    }
+}

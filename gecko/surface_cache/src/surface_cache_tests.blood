@@ -1,0 +1,376 @@
+namespace fireblood_gecko_surface_cache
+
+priv fn make_pattern(len: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        let row = (i / 4096u64) & 0xFFu64
+        let band = ((i / 64u64) + row) & 0x7u64
+        let b = ((band * 16u64) + seed.to_u64() + (i & 3u64)) & 0xFFu64
+        out.push(b.to_u8())
+    }
+    out
+}
+
+priv fn read_raw_to_vec(lp: LockedPixels) -> Vec<u8> needs { MmapSys } {
+    let out: Vec<u8> = []
+    std.Vec.resize_u8(mut out, lp.len, 0u8)
+    let _ = MmapSys.sys_memcpy_from_raw(mut out.view_of_mut(), lp.ptr, lp.len)
+    out
+}
+
+priv fn unwrap_u64(r: Result<u64, i32>) -> u64 {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn unwrap_lp(r: Result<LockedPixels, i32>) -> LockedPixels {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => LockedPixels.null(),
+    }
+}
+
+priv fn parse_pss_kb(text: str) -> u64 {
+    let lines = text.lines()
+    for line in lines {
+        if line.starts_with("Pss:") {
+            let rest = line[4..line.len()].trim()
+            let parts = rest.split(" ")
+            if parts.len() > 0u64 {
+                let n = std.num.parse_u64(parts[0]) catch {
+                    std.Malformed { .. } => 0u64,
+                    std.Overflow { .. } => 0u64,
+                }
+                return n
+            }
+        }
+    }
+    0u64
+}
+
+priv fn read_self_pss_kb() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/smaps_rollup") catch {
+        std.sys.IoError { .. } => return 0u64,
+        std.Malformed { .. } => return 0u64,
+    }
+    parse_pss_kb(text)
+}
+
+test "surface_cache basic rgba8 and bgra8 lifecycle" {
+    provide { MmapSys } {
+        let pool = SurfacePool.new(SurfaceConfig.default_config())
+        let px = make_pattern(64u64 * 64u64 * 4u64, 7u8)
+        let h1 = unwrap_u64(SurfacePool.create(pool, 64u32, 64u32, 0u32, FB_FMT_RGBA8, px.view_of()))
+        let h2 = unwrap_u64(SurfacePool.create(pool, 64u32, 64u32, 256u32, FB_FMT_BGRA8, px.view_of()))
+        assert(h1 != 0u64)
+        assert(h2 != 0u64)
+        assert(h1 != h2)
+
+        let lp1 = unwrap_lp(SurfacePool.lock_pixels(pool, h1))
+        assert(LockedPixels.is_valid(lp1))
+        assert(lp1.len == px.len())
+        assert((lp1.ptr & 4095u64) == 0u64)
+        let back = read_raw_to_vec(lp1)
+        assert(back == px)
+
+        let st = SurfacePool.stats(pool)
+        assert(st.total_surfaces == 2u64)
+        assert(st.hot_surfaces == 2u64)
+        assert(st.pinned_surfaces == 1u64)
+
+        assert(SurfacePool.destroy(pool, h1) == FB_ERR_BUSY)
+        assert(SurfacePool.unlock(pool, h1) == FB_OK)
+        assert(SurfacePool.unlock(pool, h1) == FB_ERR_BUSY)
+        assert(SurfacePool.destroy(pool, h1) == FB_OK)
+        assert(SurfacePool.destroy(pool, h2) == FB_OK)
+
+        let st2 = SurfacePool.stats(pool)
+        assert(st2.total_surfaces == 0u64)
+        assert(st2.raw_bytes == 0u64)
+        assert(st2.compressed_bytes == 0u64)
+        SurfacePool.destroy_pool(move pool)
+    }
+}
+
+test "surface_cache validation rejects bad geometry and handles" {
+    provide { MmapSys } {
+        let pool = SurfacePool.new(SurfaceConfig.default_config())
+        let px = make_pattern(4096u64, 1u8)
+        assert(SurfacePool.create(pool, 0u32, 16u32, 0u32, FB_FMT_RGBA8, px.view_of()).is_err())
+        assert(SurfacePool.create(pool, 16u32, 0u32, 0u32, FB_FMT_RGBA8, px.view_of()).is_err())
+        assert(SurfacePool.create(pool, 16u32, 16u32, 0u32, 99u32, px.view_of()).is_err())
+        assert(SurfacePool.create(pool, 16u32, 16u32, 16u32, FB_FMT_RGBA8, px.view_of()).is_err())
+        assert(SurfacePool.create(pool, 64u32, 64u32, 0u32, FB_FMT_RGBA8, px.view_of()).is_err())
+        assert(SurfacePool.lock_pixels(pool, 0u64).is_err())
+        assert(SurfacePool.lock_pixels(pool, 999999u64).is_err())
+        assert(SurfacePool.unlock(pool, 0u64) == FB_ERR_INVALID)
+        assert(SurfacePool.destroy(pool, 0u64) == FB_ERR_INVALID)
+        SurfacePool.destroy_pool(move pool)
+    }
+}
+
+test "surface_cache hot to cold zstd compression and transparent thaw" {
+    provide { MmapSys } {
+        let cfg = SurfaceConfig.normalized(268435456u64, 67108864u64, 1000u64)
+        let pool = SurfacePool.new(cfg)
+        let px = make_pattern(256u64 * 256u64 * 4u64, 11u8)
+        let h = unwrap_u64(SurfacePool.create_at(pool, 256u32, 256u32, 0u32, FB_FMT_RGBA8, px.view_of(), 100u64))
+        assert(h != 0u64)
+
+        let moved = SurfacePool.evict_idle(pool, 2000u64, 1000u64)
+        assert(moved == 1u64)
+        let st_cold = SurfacePool.stats(pool)
+        assert(st_cold.hot_surfaces == 0u64)
+        assert(st_cold.cold_surfaces == 1u64)
+        assert(st_cold.raw_bytes == 0u64)
+        assert(st_cold.compressed_bytes > 0u64)
+        assert(st_cold.compressed_bytes < px.len())
+        assert(st_cold.compressions == 1u64)
+
+        let lp = unwrap_lp(SurfacePool.lock_pixels_at(pool, h, 2500u64))
+        assert(LockedPixels.is_valid(lp))
+        let back = read_raw_to_vec(lp)
+        assert(back == px)
+
+        let st_hot = SurfacePool.stats(pool)
+        assert(st_hot.hot_surfaces == 1u64)
+        assert(st_hot.cold_surfaces == 0u64)
+        assert(st_hot.pinned_surfaces == 1u64)
+        assert(st_hot.thaws == 1u64)
+
+        assert(SurfacePool.unlock(pool, h) == FB_OK)
+        assert(SurfacePool.destroy(pool, h) == FB_OK)
+        SurfacePool.destroy_pool(move pool)
+    }
+}
+
+test "surface_cache pinned surface is never compressed or evicted" {
+    provide { MmapSys } {
+        let raw_sz: u64 = 64u64 * 64u64 * 4u64
+        let cfg = SurfaceConfig.normalized(raw_sz * 2u64, raw_sz, 100u64)
+        let pool = SurfacePool.new(cfg)
+        let px1 = make_pattern(raw_sz, 3u8)
+        let px2 = make_pattern(raw_sz, 4u8)
+        let px3 = make_pattern(raw_sz, 5u8)
+
+        let h1 = unwrap_u64(SurfacePool.create_at(pool, 64u32, 64u32, 0u32, FB_FMT_RGBA8, px1.view_of(), 10u64))
+        let lp1 = unwrap_lp(SurfacePool.lock_pixels_at(pool, h1, 11u64))
+        assert(LockedPixels.is_valid(lp1))
+
+        let h2 = unwrap_u64(SurfacePool.create_at(pool, 64u32, 64u32, 0u32, FB_FMT_RGBA8, px2.view_of(), 20u64))
+        let h3 = unwrap_u64(SurfacePool.create_at(pool, 64u32, 64u32, 0u32, FB_FMT_RGBA8, px3.view_of(), 30u64))
+        assert(h2 != 0u64)
+        assert(h3 != 0u64)
+
+        let _ = SurfacePool.evict_idle(pool, 5000u64, 100u64)
+        let back1 = read_raw_to_vec(lp1)
+        assert(back1 == px1)
+        let st = SurfacePool.stats(pool)
+        assert(st.pinned_surfaces == 1u64)
+        assert(st.hot_surfaces >= 1u64)
+
+        assert(SurfacePool.unlock(pool, h1) == FB_OK)
+        SurfacePool.destroy_pool(move pool)
+    }
+}
+
+test "surface_cache strict lru evicts oldest cold first then oldest hot" {
+    provide { MmapSys } {
+        let raw_sz: u64 = 128u64 * 128u64 * 4u64
+        let cfg = SurfaceConfig.normalized(raw_sz * 2u64 + 1024u64, raw_sz * 3u64, 1000u64)
+        let pool = SurfacePool.new(cfg)
+        let p1 = make_pattern(raw_sz, 1u8)
+        let p2 = make_pattern(raw_sz, 2u8)
+        let p3 = make_pattern(raw_sz, 3u8)
+
+        let h1 = unwrap_u64(SurfacePool.create_at(pool, 128u32, 128u32, 0u32, FB_FMT_RGBA8, p1.view_of(), 100u64))
+        let h2 = unwrap_u64(SurfacePool.create_at(pool, 128u32, 128u32, 0u32, FB_FMT_RGBA8, p2.view_of(), 200u64))
+        let _ = SurfacePool.evict_idle(pool, 2000u64, 1000u64)
+        let h3 = unwrap_u64(SurfacePool.create_at(pool, 128u32, 128u32, 0u32, FB_FMT_RGBA8, p3.view_of(), 3000u64))
+        let _ = h3
+
+        // Fill past budget so cold (h1) must be evicted (even after h3 compresses).
+        let h4 = unwrap_u64(SurfacePool.create_at(pool, 128u32, 128u32, 0u32, FB_FMT_RGBA8, p1.view_of(), 3100u64))
+        let h5 = unwrap_u64(SurfacePool.create_at(pool, 128u32, 128u32, 0u32, FB_FMT_RGBA8, p2.view_of(), 3200u64))
+        let _ = SurfacePool.lock_pixels_at(pool, h3, 3300u64)
+        let _ = SurfacePool.lock_pixels_at(pool, h4, 3400u64)
+        let h6 = unwrap_u64(SurfacePool.create_at(pool, 128u32, 128u32, 0u32, FB_FMT_RGBA8, p3.view_of(), 3500u64))
+        assert(h4 != 0u64)
+        assert(h5 != 0u64)
+        assert(h6 != 0u64)
+
+        let st = SurfacePool.stats(pool)
+        assert(st.evictions >= 1u64)
+        assert((st.raw_bytes + st.compressed_bytes) <= cfg.budget_bytes)
+        assert(SurfacePool.lock_pixels(pool, h1).is_err())
+        let _ = SurfacePool.unlock(pool, h3)
+        let _ = SurfacePool.unlock(pool, h4)
+        let _ = h2
+        SurfacePool.destroy_pool(move pool)
+    }
+}
+
+test "surface_cache real smaps_rollup pss drop on zstd compress" {
+    provide { std.sys.Host, MmapSys } {
+        let count: u64 = 16u64
+        let raw_sz: u64 = 1024u64 * 1024u64 * 4u64 // 4 MiB each -> 64 MiB total
+        let cfg = SurfaceConfig.normalized(268435456u64, 134217728u64, 100u64)
+        let pool = SurfacePool.new(cfg)
+        let sample = make_pattern(raw_sz, 23u8)
+
+        let pss_before_kb = read_self_pss_kb()
+        let handles: Vec<u64> = []
+        for i in 0..count {
+            let h = unwrap_u64(SurfacePool.create_at(pool, 1024u32, 1024u32, 0u32, FB_FMT_RGBA8, sample.view_of(), 10u64 + i))
+            assert(h != 0u64)
+            handles.push(h)
+        }
+        let pss_hot_kb = read_self_pss_kb()
+        let _ = SurfacePool.evict_idle(pool, 5000u64, 100u64)
+        let pss_cold_kb = read_self_pss_kb()
+
+        let st = SurfacePool.stats(pool)
+        assert(st.cold_surfaces == count)
+        assert(st.raw_bytes == 0u64)
+        assert(st.compressed_bytes < (raw_sz * count) / 4u64)
+
+        // Verify real OS PSS rose when hot and dropped sharply after compress + munmap.
+        assert(pss_hot_kb > pss_before_kb + 32768u64)
+        assert(pss_hot_kb > pss_cold_kb + 32768u64)
+
+        // Spot-check thaw fidelity.
+        let lp = unwrap_lp(SurfacePool.lock_pixels(pool, handles[0]))
+        assert(LockedPixels.is_valid(lp))
+        let thawed = read_raw_to_vec(lp)
+        assert(thawed == sample)
+        assert(SurfacePool.unlock(pool, handles[0]) == FB_OK)
+
+        SurfacePool.destroy_pool(move pool)
+    }
+}
+
+priv fn worker_run(pool: view SurfacePool, worker_id: u64, iters: u64) -> u64 needs { MmapSys } {
+    let px = make_pattern(32u64 * 32u64 * 4u64, (worker_id + 1u64).to_u8())
+    let ok_ops: u64 = 0u64
+    for i in 0..iters {
+        let now = 1000u64 + i * 10u64
+        let h = unwrap_u64(SurfacePool.create_at(pool, 32u32, 32u32, 0u32, FB_FMT_RGBA8, px.view_of(), now))
+        if h != 0u64 {
+            let lp = unwrap_lp(SurfacePool.lock_pixels_at(pool, h, now + 1u64))
+            if LockedPixels.is_valid(lp) {
+                let back = read_raw_to_vec(lp)
+                if back == px {
+                    ok_ops += 1u64
+                }
+                let _ = SurfacePool.unlock_at(pool, h, now + 2u64)
+            }
+            if (i & 3u64) == 0u64 {
+                let _ = SurfacePool.evict_idle(pool, now + 10000u64, 500u64)
+            }
+            let _ = SurfacePool.destroy(pool, h)
+        }
+    }
+    ok_ops
+}
+
+test "surface_cache multithread 8-worker stress across 16 shards" {
+    provide { std.sys.Host, std.tasks.PoolTasks, MmapSys } {
+        let pool = SurfacePool.new(SurfaceConfig.default_config())
+        let num_workers: u64 = 8u64
+        let iters: u64 = 24u64
+        let total_ops = std.sync.Atomic.new(0u64)
+
+        let ch: std.sync.Channel<SurfacePool> = std.sync.Channel.new(8u64)
+        for _ in 0..num_workers {
+            let p_clone = SurfacePool.share(pool)
+            match ch.try_send(move p_clone) {
+                .Ok(_) => (),
+                .Err(.Full { item }) => SurfacePool.destroy_pool(move item),
+                .Err(.Closed { item }) => SurfacePool.destroy_pool(move item),
+            }
+        }
+        std.sync.Channel.close(ch)
+
+        scope {
+            let t0 = fork {
+                if ch.try_recv() is .Ok(p) {
+                    let n = worker_run(p, 0u64, iters)
+                    let _ = std.sync.Atomic.fetch_add(total_ops, n, .Relaxed)
+                    SurfacePool.destroy_pool(move p)
+                }
+            }
+            let t1 = fork {
+                if ch.try_recv() is .Ok(p) {
+                    let n = worker_run(p, 1u64, iters)
+                    let _ = std.sync.Atomic.fetch_add(total_ops, n, .Relaxed)
+                    SurfacePool.destroy_pool(move p)
+                }
+            }
+            let t2 = fork {
+                if ch.try_recv() is .Ok(p) {
+                    let n = worker_run(p, 2u64, iters)
+                    let _ = std.sync.Atomic.fetch_add(total_ops, n, .Relaxed)
+                    SurfacePool.destroy_pool(move p)
+                }
+            }
+            let t3 = fork {
+                if ch.try_recv() is .Ok(p) {
+                    let n = worker_run(p, 3u64, iters)
+                    let _ = std.sync.Atomic.fetch_add(total_ops, n, .Relaxed)
+                    SurfacePool.destroy_pool(move p)
+                }
+            }
+            let t4 = fork {
+                if ch.try_recv() is .Ok(p) {
+                    let n = worker_run(p, 4u64, iters)
+                    let _ = std.sync.Atomic.fetch_add(total_ops, n, .Relaxed)
+                    SurfacePool.destroy_pool(move p)
+                }
+            }
+            let t5 = fork {
+                if ch.try_recv() is .Ok(p) {
+                    let n = worker_run(p, 5u64, iters)
+                    let _ = std.sync.Atomic.fetch_add(total_ops, n, .Relaxed)
+                    SurfacePool.destroy_pool(move p)
+                }
+            }
+            let t6 = fork {
+                if ch.try_recv() is .Ok(p) {
+                    let n = worker_run(p, 6u64, iters)
+                    let _ = std.sync.Atomic.fetch_add(total_ops, n, .Relaxed)
+                    SurfacePool.destroy_pool(move p)
+                }
+            }
+            let t7 = fork {
+                if ch.try_recv() is .Ok(p) {
+                    let n = worker_run(p, 7u64, iters)
+                    let _ = std.sync.Atomic.fetch_add(total_ops, n, .Relaxed)
+                    SurfacePool.destroy_pool(move p)
+                }
+            }
+            std.tasks.Task.join_ok(move t0)
+            std.tasks.Task.join_ok(move t1)
+            std.tasks.Task.join_ok(move t2)
+            std.tasks.Task.join_ok(move t3)
+            std.tasks.Task.join_ok(move t4)
+            std.tasks.Task.join_ok(move t5)
+            std.tasks.Task.join_ok(move t6)
+            std.tasks.Task.join_ok(move t7)
+        }
+        std.sync.Channel.close_drain(move ch) { move p =>
+            SurfacePool.destroy_pool(move p)
+        }
+
+        assert(std.sync.Atomic.load(total_ops, .Relaxed) == num_workers * iters)
+
+        let st = SurfacePool.stats(pool)
+        assert(st.total_surfaces == 0u64)
+        assert(st.raw_bytes == 0u64)
+        assert(st.compressed_bytes == 0u64)
+        assert(st.pinned_surfaces == 0u64)
+
+        SurfacePool.destroy_pool(move pool)
+    }
+}
