@@ -1,0 +1,610 @@
+namespace fireblood_gecko_cabi
+
+// 16-shard lock-sharded C-ABI RFC 6265 + Gecko v17 cookie store.
+// Store headers live in @fb_rt_bss at offset 0x8400 (33,792): 32 slots * 512 B.
+// Entries live in a demand-paged anonymous mmap region per store (cap_per_shard * 16 * 1024 B).
+// All ops take glock-guarded active_ops refcounts; fb_cookie_close returns FB_ERR_BUSY if active.
+
+priv const BSS_COOKIES_OFF: u64 = 33792u64
+priv const MAX_COOKIE_STORES: u64 = 32u64
+priv const COOKIE_STORE_SLOT_SIZE: u64 = 512u64
+
+priv const CS_ACTIVE: u64 = 0u64          // u64: 0=free, 1=open
+priv const CS_ACTIVE_OPS: u64 = 8u64      // u64: guarded by glock
+priv const CS_TABLE_ADDR: u64 = 16u64     // u64: mmap base
+priv const CS_TABLE_BYTES: u64 = 24u64    // u64: mmap length
+priv const CS_CAP_PER_SHARD: u64 = 32u64  // u64
+priv const CS_CAP_TOTAL: u64 = 40u64      // u64
+priv const CS_TOTAL: u64 = 48u64          // u64: atomic
+priv const CS_HITS: u64 = 56u64           // u64: atomic
+priv const CS_MISSES: u64 = 64u64         // u64: atomic
+priv const CS_EVICTIONS: u64 = 72u64      // u64: atomic
+priv const CS_PURGED: u64 = 80u64         // u64: atomic
+priv const CS_HDR_BYTES: u64 = 88u64      // u64: atomic
+priv const CS_NEXT_LRU: u64 = 96u64       // u64: atomic
+priv const CS_SHARD_LOCKS: u64 = 128u64   // 16 * 8 = 128 B
+priv const CS_SHARD_COUNTS: u64 = 256u64  // 16 * 8 = 128 B
+
+// Fixed 1024-byte slot layout:
+//    0..8   expiry_ms (u64, 0 = session)
+//    8..16  oa_hash (u64)
+//   16..24  lru_seq (u64)
+//   24..28  flags (u32)
+//   28..32  host_len (u32, 0 = empty)
+//   32..36  path_len (u32)
+//   36..40  name_len (u32)
+//   40..44  val_len (u32)
+//   44..48  oa_len (u32)
+//   64..320   host (max 253)
+//   320..448  path (max 128)
+//   448..576  name (max 128)
+//   576..896  value (max 320)
+//   896..1024 oa (max 128)
+priv const CE_SIZE: u64 = 1024u64
+priv const CE_EXP: u64 = 0u64
+priv const CE_OA_HASH: u64 = 8u64
+priv const CE_LRU: u64 = 16u64
+priv const CE_FLAGS: u64 = 24u64
+priv const CE_HLEN: u64 = 28u64
+priv const CE_PLEN: u64 = 32u64
+priv const CE_NLEN: u64 = 36u64
+priv const CE_VLEN: u64 = 40u64
+priv const CE_OLEN: u64 = 44u64
+priv const CE_HOST: u64 = 64u64
+priv const CE_PATH: u64 = 320u64
+priv const CE_NAME: u64 = 448u64
+priv const CE_VAL: u64 = 576u64
+priv const CE_OA: u64 = 896u64
+priv const CE_MAX_PATH: u64 = 128u64
+priv const CE_MAX_NAME: u64 = 128u64
+priv const CE_MAX_VAL: u64 = 320u64
+priv const CE_MAX_OA: u64 = 128u64
+
+priv fn cookie_store_addr(handle: u64) -> u64 needs { RtSys } {
+    RtSys.state_ptr() + BSS_COOKIES_OFF + handle * COOKIE_STORE_SLOT_SIZE
+}
+
+priv fn cookie_acquire(handle: u64) -> u64 needs { RtSys } {
+    if handle == 0u64 || handle >= MAX_COOKIE_STORES {
+        return 0u64
+    }
+    let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+    lock_acquire(glock)
+    let addr = cookie_store_addr(handle)
+    if RtSys.load_u64(addr + CS_ACTIVE) == 1u64 {
+        RtSys.write_u64(addr + CS_ACTIVE_OPS, RtSys.read_u64(addr + CS_ACTIVE_OPS) + 1u64)
+        lock_release(glock)
+        addr
+    } else {
+        lock_release(glock)
+        0u64
+    }
+}
+
+priv fn cookie_release(slot: u64) needs { RtSys } {
+    let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+    lock_acquire(glock)
+    let ops = RtSys.read_u64(slot + CS_ACTIVE_OPS)
+    if ops > 0u64 {
+        RtSys.write_u64(slot + CS_ACTIVE_OPS, ops - 1u64)
+    }
+    lock_release(glock)
+}
+
+priv fn raw_eq_ci(addr: u64, len: u64, s: [u8]) -> bool needs { std.Unsafe } {
+    if len != s.len() {
+        return false
+    }
+    for i in 0..len {
+        let a = fireblood_gecko_cookie_store.lower_ascii(fireblood_gecko_cache2_slab.read_u8(addr + i))
+        let b = fireblood_gecko_cookie_store.lower_ascii(s[i])
+        if a != b {
+            return false
+        }
+    }
+    true
+}
+
+priv fn raw_eq(addr: u64, len: u64, s: [u8]) -> bool needs { std.Unsafe } {
+    if len != s.len() {
+        return false
+    }
+    for i in 0..len {
+        if fireblood_gecko_cache2_slab.read_u8(addr + i) != s[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn raw_domain_matches(req_host: [u8], cd_addr: u64, cd_len: u64, host_only: bool) -> bool needs { std.Unsafe } {
+    let rh = fireblood_gecko_cookie_store.trim_trailing_dot(req_host)
+    let cs = cd_addr
+    let cl = cd_len
+    if cl > 0u64 && fireblood_gecko_cache2_slab.read_u8(cs) == 46u8 {
+        cs += 1u64
+        cl -= 1u64
+    }
+    if cl > 0u64 && fireblood_gecko_cache2_slab.read_u8(cs + cl - 1u64) == 46u8 {
+        cl -= 1u64
+    }
+    if rh.len() == 0u64 || cl == 0u64 {
+        return false
+    }
+    if host_only {
+        return raw_eq_ci(cs, cl, rh)
+    }
+    if raw_eq_ci(cs, cl, rh) {
+        return true
+    }
+    if rh.len() <= cl {
+        return false
+    }
+    let off = rh.len() - cl
+    if rh[off - 1u64] != 46u8 {
+        return false
+    }
+    raw_eq_ci(cs, cl, rh[off..rh.len()])
+}
+
+priv fn raw_path_matches(req_path: [u8], cp_addr: u64, cp_len: u64) -> bool needs { std.Unsafe } {
+    let rp_len = req_path.len()
+    if cp_len == 0u64 {
+        return true
+    }
+    if rp_len == 0u64 {
+        return cp_len == 1u64 && fireblood_gecko_cache2_slab.read_u8(cp_addr) == 47u8
+    }
+    if rp_len < cp_len {
+        return false
+    }
+    for i in 0..cp_len {
+        if req_path[i] != fireblood_gecko_cache2_slab.read_u8(cp_addr + i) {
+            return false
+        }
+    }
+    if rp_len == cp_len {
+        return true
+    }
+    if fireblood_gecko_cache2_slab.read_u8(cp_addr + cp_len - 1u64) == 47u8 {
+        return true
+    }
+    req_path[cp_len] == 47u8
+}
+
+priv fn raw_copy_in(dst: u64, src: [u8]) needs { std.Unsafe } {
+    for i in 0..src.len() {
+        fireblood_gecko_cache2_slab.write_u8(dst + i, src[i])
+    }
+}
+
+@export("fb_cookie_open")
+pub fn cabi_cookie_open(max_entries: u64) -> u64 {
+    let cap_total = if max_entries == 0u64 {
+        fireblood_gecko_cookie_store.DEFAULT_MAX_ENTRIES
+    } else if max_entries < 16u64 {
+        16u64
+    } else if max_entries > 65536u64 {
+        65536u64
+    } else {
+        max_entries
+    }
+    let cap_per_shard = (cap_total + 15u64) / 16u64
+    let table_bytes = cap_per_shard * 16u64 * CE_SIZE
+
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            let addr_i = fireblood_gecko_surface_cache.MmapSys.sys_mmap(
+                0u64,
+                table_bytes,
+                fireblood_gecko_surface_cache.PROT_READ_WRITE,
+                fireblood_gecko_surface_cache.MAP_PRIVATE_ANON,
+                -1i32,
+                0i64,
+            )
+            if addr_i == fireblood_gecko_surface_cache.MAP_FAILED_ADDR || addr_i == 0i64 {
+                return 0u64
+            }
+            let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+            lock_acquire(glock)
+            let chosen = 0u64
+            for i in 1..MAX_COOKIE_STORES {
+                let slot = cookie_store_addr(i)
+                if RtSys.load_u64(slot + CS_ACTIVE) == 0u64 {
+                    RtSys.zero_mem(slot, COOKIE_STORE_SLOT_SIZE)
+                    RtSys.write_u64(slot + CS_ACTIVE, 1u64)
+                    RtSys.write_u64(slot + CS_TABLE_ADDR, addr_i.to_u64())
+                    RtSys.write_u64(slot + CS_TABLE_BYTES, table_bytes)
+                    RtSys.write_u64(slot + CS_CAP_PER_SHARD, cap_per_shard)
+                    RtSys.write_u64(slot + CS_CAP_TOTAL, cap_per_shard * 16u64)
+                    RtSys.store_u64(slot + CS_NEXT_LRU, 1u64)
+                    chosen = i
+                    break
+                }
+            }
+            lock_release(glock)
+            if chosen == 0u64 {
+                let _ = fireblood_gecko_surface_cache.MmapSys.sys_munmap(addr_i.to_u64(), table_bytes)
+            }
+            chosen
+        }
+    }
+}
+
+@export("fb_cookie_set")
+pub fn cabi_cookie_set(
+    handle: u64,
+    host: [u8],
+    path: [u8],
+    name: [u8],
+    val: [u8],
+    oa: [u8],
+    expiry_ms: u64,
+    flags: u32,
+) -> i32 {
+    if host.len() == 0u64 || host.len() > fireblood_gecko_cookie_store.MAX_HOST_LEN {
+        return fireblood_gecko_cookie_store.FB_ERR_INVALID
+    }
+    if name.len() == 0u64 || name.len() > CE_MAX_NAME || path.len() > CE_MAX_PATH || val.len() > CE_MAX_VAL || oa.len() > CE_MAX_OA {
+        return fireblood_gecko_cookie_store.FB_ERR_INVALID
+    }
+    provide { RtSys } {
+        provide { std.Unsafe } {
+            let slot = cookie_acquire(handle)
+            if slot == 0u64 {
+                return fireblood_gecko_cookie_store.FB_ERR_INVALID
+            }
+            defer cookie_release(slot)
+
+            let shard = fireblood_gecko_cookie_store.shard_of_host(host)
+            let slock = slot + CS_SHARD_LOCKS + shard * 8u64
+            lock_acquire(slock)
+
+            let table = RtSys.read_u64(slot + CS_TABLE_ADDR)
+            let cap_s = RtSys.read_u64(slot + CS_CAP_PER_SHARD)
+            let s_base = table + shard * cap_s * CE_SIZE
+            let oa_h = fireblood_gecko_cookie_store.hash_bytes(oa)
+            let lru = RtSys.xadd_u64(slot + CS_NEXT_LRU, 1u64)
+
+            let dst = 0u64
+            let victim = s_base
+            let best_lru = std.u64.MAX
+            let is_new = false
+
+            for i in 0..cap_s {
+                let e = s_base + i * CE_SIZE
+                let hl = RtSys.read_u32(e + CE_HLEN).to_u64()
+                if hl == 0u64 {
+                    if dst == 0u64 {
+                        dst = e
+                        is_new = true
+                    }
+                } else {
+                    let pl = RtSys.read_u32(e + CE_PLEN).to_u64()
+                    let nl = RtSys.read_u32(e + CE_NLEN).to_u64()
+                    let ol = RtSys.read_u32(e + CE_OLEN).to_u64()
+                    let same_key = RtSys.read_u64(e + CE_OA_HASH) == oa_h &&
+                                   raw_eq_ci(e + CE_HOST, hl, host) &&
+                                   raw_eq(e + CE_PATH, pl, path) &&
+                                   raw_eq(e + CE_NAME, nl, name) &&
+                                   raw_eq(e + CE_OA, ol, oa)
+                    if same_key {
+                        dst = e
+                        is_new = false
+                        break
+                    }
+                    let elru = RtSys.read_u64(e + CE_LRU)
+                    if elru < best_lru {
+                        best_lru = elru
+                        victim = e
+                    }
+                }
+            }
+            if dst == 0u64 {
+                dst = victim
+                let _ = RtSys.xadd_u64(slot + CS_EVICTIONS, 1u64)
+            }
+            RtSys.write_u64(dst + CE_EXP, expiry_ms)
+            RtSys.write_u64(dst + CE_OA_HASH, oa_h)
+            RtSys.write_u64(dst + CE_LRU, lru)
+            RtSys.write_u32(dst + CE_FLAGS, flags)
+            RtSys.write_u32(dst + CE_HLEN, host.len().to_u32())
+            RtSys.write_u32(dst + CE_PLEN, path.len().to_u32())
+            RtSys.write_u32(dst + CE_NLEN, name.len().to_u32())
+            RtSys.write_u32(dst + CE_VLEN, val.len().to_u32())
+            RtSys.write_u32(dst + CE_OLEN, oa.len().to_u32())
+            raw_copy_in(dst + CE_HOST, host)
+            raw_copy_in(dst + CE_PATH, path)
+            raw_copy_in(dst + CE_NAME, name)
+            raw_copy_in(dst + CE_VAL, val)
+            raw_copy_in(dst + CE_OA, oa)
+            if is_new {
+                let _ = RtSys.xadd_u64(slot + CS_TOTAL, 1u64)
+                let _ = RtSys.xadd_u64(slot + CS_SHARD_COUNTS + shard * 8u64, 1u64)
+            }
+            lock_release(slock)
+            fireblood_gecko_cookie_store.FB_OK
+        }
+    }
+}
+
+@export("fb_cookie_match_header")
+pub fn cabi_cookie_match_header(
+    handle: u64,
+    host: [u8],
+    path: [u8],
+    oa: [u8],
+    now_ms: u64,
+    req_flags: u32,
+    out_buf: Option<std.ffi.MutPtr<u8>>,
+    out_cap: std.ffi.CSize,
+    out_len: Option<std.ffi.MutPtr<u64>>,
+) -> i32 {
+    if host.len() == 0u64 {
+        return fireblood_gecko_cookie_store.FB_ERR_INVALID
+    }
+    provide { RtSys } {
+        provide { std.Unsafe } {
+            let slot = cookie_acquire(handle)
+            if slot == 0u64 {
+                return fireblood_gecko_cookie_store.FB_ERR_INVALID
+            }
+            defer cookie_release(slot)
+
+            let shard = fireblood_gecko_cookie_store.shard_of_host(host)
+            let slock = slot + CS_SHARD_LOCKS + shard * 8u64
+            lock_acquire(slock)
+
+            let table = RtSys.read_u64(slot + CS_TABLE_ADDR)
+            let cap_s = RtSys.read_u64(slot + CS_CAP_PER_SHARD)
+            let s_base = table + shard * cap_s * CE_SIZE
+            let oa_h = fireblood_gecko_cookie_store.hash_bytes(oa)
+            let cap_u64 = std.ffi.CSize.to_u64(out_cap)
+
+            let matched: u64 = 0u64
+            let needed: u64 = 0u64
+            let wpos: u64 = 0u64
+            let overflow = false
+
+            for i in 0..cap_s {
+                let e = s_base + i * CE_SIZE
+                let hl = RtSys.read_u32(e + CE_HLEN).to_u64()
+                if hl == 0u64 {
+                    continue
+                }
+                let exp = RtSys.read_u64(e + CE_EXP)
+                if exp != 0u64 && now_ms >= exp {
+                    continue
+                }
+                let ol = RtSys.read_u32(e + CE_OLEN).to_u64()
+                if RtSys.read_u64(e + CE_OA_HASH) != oa_h || !raw_eq(e + CE_OA, ol, oa) {
+                    continue
+                }
+                let cflags = RtSys.read_u32(e + CE_FLAGS)
+                if !raw_domain_matches(host, e + CE_HOST, hl, (cflags & fireblood_gecko_cookie_store.COOKIE_FLAG_HOST_ONLY) != 0u32) {
+                    continue
+                }
+                let pl = RtSys.read_u32(e + CE_PLEN).to_u64()
+                if !raw_path_matches(path, e + CE_PATH, pl) {
+                    continue
+                }
+                if !fireblood_gecko_cookie_store.flags_allow(cflags, req_flags) {
+                    continue
+                }
+                let nl = RtSys.read_u32(e + CE_NLEN).to_u64()
+                let vl = RtSys.read_u32(e + CE_VLEN).to_u64()
+                let sep = if matched > 0u64 { 2u64 } else { 0u64 }
+                let piece = sep + nl + 1u64 + vl
+                needed += piece
+                if out_buf is .Some(dst_p) {
+                    if wpos + piece > cap_u64 {
+                        overflow = true
+                    } else {
+                        let dst = std.ffi.MutPtr.raw(dst_p)
+                        if matched > 0u64 {
+                            fireblood_gecko_cache2_slab.write_u8(dst + wpos, 59u8)
+                            fireblood_gecko_cache2_slab.write_u8(dst + wpos + 1u64, 32u8)
+                            wpos += 2u64
+                        }
+                        for j in 0..nl {
+                            fireblood_gecko_cache2_slab.write_u8(dst + wpos, fireblood_gecko_cache2_slab.read_u8(e + CE_NAME + j))
+                            wpos += 1u64
+                        }
+                        fireblood_gecko_cache2_slab.write_u8(dst + wpos, 61u8)
+                        wpos += 1u64
+                        for j in 0..vl {
+                            fireblood_gecko_cache2_slab.write_u8(dst + wpos, fireblood_gecko_cache2_slab.read_u8(e + CE_VAL + j))
+                            wpos += 1u64
+                        }
+                    }
+                }
+                matched += 1u64
+            }
+
+            if matched == 0u64 {
+                let _ = RtSys.xadd_u64(slot + CS_MISSES, 1u64)
+            } else {
+                let _ = RtSys.xadd_u64(slot + CS_HITS, 1u64)
+                if out_buf is .Some(_) && !overflow {
+                    let _ = RtSys.xadd_u64(slot + CS_HDR_BYTES, needed)
+                }
+            }
+            lock_release(slock)
+            if out_len is .Some(lp) {
+                std.ffi.MutPtr.write(lp, needed)
+            }
+            if out_buf is .Some(_) && overflow {
+                fireblood_gecko_cookie_store.FB_ERR_NOMEM
+            } else {
+                fireblood_gecko_cookie_store.FB_OK
+            }
+        }
+    }
+}
+
+@export("fb_cookie_delete")
+pub fn cabi_cookie_delete(
+    handle: u64,
+    host: [u8],
+    path: [u8],
+    name: [u8],
+    oa: [u8],
+) -> i32 {
+    if host.len() == 0u64 || name.len() == 0u64 {
+        return fireblood_gecko_cookie_store.FB_ERR_INVALID
+    }
+    provide { RtSys } {
+        provide { std.Unsafe } {
+            let slot = cookie_acquire(handle)
+            if slot == 0u64 {
+                return fireblood_gecko_cookie_store.FB_ERR_INVALID
+            }
+            defer cookie_release(slot)
+
+            let shard = fireblood_gecko_cookie_store.shard_of_host(host)
+            let slock = slot + CS_SHARD_LOCKS + shard * 8u64
+            lock_acquire(slock)
+            let table = RtSys.read_u64(slot + CS_TABLE_ADDR)
+            let cap_s = RtSys.read_u64(slot + CS_CAP_PER_SHARD)
+            let s_base = table + shard * cap_s * CE_SIZE
+            let oa_h = fireblood_gecko_cookie_store.hash_bytes(oa)
+            for i in 0..cap_s {
+                let e = s_base + i * CE_SIZE
+                let hl = RtSys.read_u32(e + CE_HLEN).to_u64()
+                if hl == 0u64 {
+                    continue
+                }
+                let pl = RtSys.read_u32(e + CE_PLEN).to_u64()
+                let nl = RtSys.read_u32(e + CE_NLEN).to_u64()
+                let ol = RtSys.read_u32(e + CE_OLEN).to_u64()
+                if RtSys.read_u64(e + CE_OA_HASH) == oa_h &&
+                   raw_eq_ci(e + CE_HOST, hl, host) &&
+                   raw_eq(e + CE_PATH, pl, path) &&
+                   raw_eq(e + CE_NAME, nl, name) &&
+                   raw_eq(e + CE_OA, ol, oa) {
+                    RtSys.write_u32(e + CE_HLEN, 0u32)
+                    let tot = RtSys.load_u64(slot + CS_TOTAL)
+                    if tot > 0u64 {
+                        RtSys.store_u64(slot + CS_TOTAL, tot - 1u64)
+                    }
+                    let sc = RtSys.read_u64(slot + CS_SHARD_COUNTS + shard * 8u64)
+                    if sc > 0u64 {
+                        RtSys.write_u64(slot + CS_SHARD_COUNTS + shard * 8u64, sc - 1u64)
+                    }
+                    lock_release(slock)
+                    return fireblood_gecko_cookie_store.FB_OK
+                }
+            }
+            lock_release(slock)
+            fireblood_gecko_cookie_store.FB_ERR_NOT_FOUND
+        }
+    }
+}
+
+@export("fb_cookie_purge_expired")
+pub fn cabi_cookie_purge_expired(handle: u64, now_ms: u64) -> u64 {
+    provide { RtSys } {
+        let slot = cookie_acquire(handle)
+        if slot == 0u64 {
+            return 0u64
+        }
+        defer cookie_release(slot)
+        let table = RtSys.read_u64(slot + CS_TABLE_ADDR)
+        let cap_s = RtSys.read_u64(slot + CS_CAP_PER_SHARD)
+        let purged: u64 = 0u64
+        for shard in 0..16u64 {
+            let slock = slot + CS_SHARD_LOCKS + shard * 8u64
+            lock_acquire(slock)
+            let s_base = table + shard * cap_s * CE_SIZE
+            let s_purged: u64 = 0u64
+            for i in 0..cap_s {
+                let e = s_base + i * CE_SIZE
+                if RtSys.read_u32(e + CE_HLEN) != 0u32 {
+                    let exp = RtSys.read_u64(e + CE_EXP)
+                    if exp != 0u64 && now_ms >= exp {
+                        RtSys.write_u32(e + CE_HLEN, 0u32)
+                        s_purged += 1u64
+                    }
+                }
+            }
+            if s_purged > 0u64 {
+                let sc = RtSys.read_u64(slot + CS_SHARD_COUNTS + shard * 8u64)
+                RtSys.write_u64(slot + CS_SHARD_COUNTS + shard * 8u64, if sc >= s_purged { sc - s_purged } else { 0u64 })
+                purged += s_purged
+            }
+            lock_release(slock)
+        }
+        if purged > 0u64 {
+            let tot = RtSys.load_u64(slot + CS_TOTAL)
+            RtSys.store_u64(slot + CS_TOTAL, if tot >= purged { tot - purged } else { 0u64 })
+            let _ = RtSys.xadd_u64(slot + CS_PURGED, purged)
+        }
+        purged
+    }
+}
+
+@export("fb_cookie_stats")
+pub fn cabi_cookie_stats(
+    handle: u64,
+    out: Option<std.ffi.MutPtr<fireblood_gecko_cookie_store.FbCookieStats>>,
+) -> i32 {
+    let .Some(op) = out else {
+        return fireblood_gecko_cookie_store.FB_ERR_INVALID
+    }
+    provide { RtSys } {
+        let slot = cookie_acquire(handle)
+        if slot == 0u64 {
+            return fireblood_gecko_cookie_store.FB_ERR_INVALID
+        }
+        defer cookie_release(slot)
+        let shards_used: u64 = 0u64
+        for s in 0..16u64 {
+            if RtSys.load_u64(slot + CS_SHARD_COUNTS + s * 8u64) > 0u64 {
+                shards_used += 1u64
+            }
+        }
+        let st = fireblood_gecko_cookie_store.FbCookieStats {
+            total_cookies: RtSys.load_u64(slot + CS_TOTAL),
+            shards_used: shards_used,
+            hits: RtSys.load_u64(slot + CS_HITS),
+            misses: RtSys.load_u64(slot + CS_MISSES),
+            evictions: RtSys.load_u64(slot + CS_EVICTIONS),
+            expired_purged: RtSys.load_u64(slot + CS_PURGED),
+            header_bytes_emitted: RtSys.load_u64(slot + CS_HDR_BYTES),
+            cap_entries: RtSys.read_u64(slot + CS_CAP_TOTAL),
+        }
+        provide { std.Unsafe } {
+            std.ffi.MutPtr.write(op, st)
+        }
+        fireblood_gecko_cookie_store.FB_OK
+    }
+}
+
+@export("fb_cookie_close")
+pub fn cabi_cookie_close(handle: u64) -> i32 {
+    if handle == 0u64 || handle >= MAX_COOKIE_STORES {
+        return fireblood_gecko_cookie_store.FB_ERR_INVALID
+    }
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+            lock_acquire(glock)
+            let slot = cookie_store_addr(handle)
+            if RtSys.load_u64(slot + CS_ACTIVE) == 0u64 {
+                lock_release(glock)
+                return fireblood_gecko_cookie_store.FB_ERR_NOT_FOUND
+            }
+            if RtSys.read_u64(slot + CS_ACTIVE_OPS) > 0u64 {
+                lock_release(glock)
+                return fireblood_gecko_cookie_store.FB_ERR_BUSY
+            }
+            let table = RtSys.read_u64(slot + CS_TABLE_ADDR)
+            let tbytes = RtSys.read_u64(slot + CS_TABLE_BYTES)
+            let _ = fireblood_gecko_surface_cache.MmapSys.sys_madvise(table, tbytes, fireblood_gecko_surface_cache.MADV_DONTNEED)
+            let _ = fireblood_gecko_surface_cache.MmapSys.sys_munmap(table, tbytes)
+            RtSys.zero_mem(slot, COOKIE_STORE_SLOT_SIZE)
+            lock_release(glock)
+            fireblood_gecko_cookie_store.FB_OK
+        }
+    }
+}

@@ -40,6 +40,24 @@ _Static_assert(sizeof(fireblood_gecko_cache2_slab_FbCacheStats) == 64, "firebloo
 _Static_assert(_Alignof(fireblood_gecko_cache2_slab_FbCacheStats) == 8, "fireblood_gecko_cache2_slab_FbCacheStats alignment mismatch");
 #endif
 
+typedef struct fireblood_gecko_cookie_store_FbCookieStats {
+    uint64_t total_cookies;
+    uint64_t shards_used;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t evictions;
+    uint64_t expired_purged;
+    uint64_t header_bytes_emitted;
+    uint64_t cap_entries;
+} fireblood_gecko_cookie_store_FbCookieStats;
+#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
+static_assert(sizeof(fireblood_gecko_cookie_store_FbCookieStats) == 64, "fireblood_gecko_cookie_store_FbCookieStats size mismatch");
+static_assert(alignof(fireblood_gecko_cookie_store_FbCookieStats) == 8, "fireblood_gecko_cookie_store_FbCookieStats alignment mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(fireblood_gecko_cookie_store_FbCookieStats) == 64, "fireblood_gecko_cookie_store_FbCookieStats size mismatch");
+_Static_assert(_Alignof(fireblood_gecko_cookie_store_FbCookieStats) == 8, "fireblood_gecko_cookie_store_FbCookieStats alignment mismatch");
+#endif
+
 typedef struct fireblood_gecko_dns_cache_FbDnsResult {
     int32_t status;
     uint8_t is_ipv6;
@@ -182,6 +200,13 @@ extern uint64_t fb_cache_open(const char *path, uint64_t capacity_bytes, uint64_
 extern uint64_t fb_cache_prune(uint64_t handle, uint64_t target_used_bytes);
 extern int32_t fb_cache_put(uint64_t handle, const uint8_t *key_ptr, size_t key_len, const uint8_t *meta_ptr, size_t meta_len, const uint8_t *body_ptr, size_t body_len);
 extern int32_t fb_cache_stats(uint64_t handle, fireblood_gecko_cache2_slab_FbCacheStats *out);
+extern int32_t fb_cookie_close(uint64_t handle);
+extern int32_t fb_cookie_delete(uint64_t handle, const uint8_t *host_ptr, size_t host_len, const uint8_t *path_ptr, size_t path_len, const uint8_t *name_ptr, size_t name_len, const uint8_t *oa_ptr, size_t oa_len);
+extern int32_t fb_cookie_match_header(uint64_t handle, const uint8_t *host_ptr, size_t host_len, const uint8_t *path_ptr, size_t path_len, const uint8_t *oa_ptr, size_t oa_len, uint64_t now_ms, uint32_t req_flags, uint8_t *out_buf, size_t out_cap, uint64_t *out_len);
+extern uint64_t fb_cookie_open(uint64_t max_entries);
+extern uint64_t fb_cookie_purge_expired(uint64_t handle, uint64_t now_ms);
+extern int32_t fb_cookie_set(uint64_t handle, const uint8_t *host_ptr, size_t host_len, const uint8_t *path_ptr, size_t path_len, const uint8_t *name_ptr, size_t name_len, const uint8_t *val_ptr, size_t val_len, const uint8_t *oa_ptr, size_t oa_len, uint64_t expiry_ms, uint32_t flags);
+extern int32_t fb_cookie_stats(uint64_t handle, fireblood_gecko_cookie_store_FbCookieStats *out);
 extern uint64_t fb_dns_bump_epoch(void);
 extern void fb_dns_clear(void);
 extern int32_t fb_dns_lookup(const uint8_t *host_ptr, size_t host_len, uint64_t now_ms, fireblood_gecko_dns_cache_FbDnsResult *out);

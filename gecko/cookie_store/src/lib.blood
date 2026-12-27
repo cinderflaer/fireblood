@@ -1,0 +1,463 @@
+namespace fireblood_gecko_cookie_store
+
+// Pure-Blood 16-shard RFC 6265 + Gecko v17 (ms expiry, CHIPS originAttributes)
+// in-RAM cookie store and zero-alloc `Cookie:` request-header builder.
+
+pub const NUM_SHARDS: u64 = 16u64
+pub const SHARD_MASK: u64 = 15u64
+pub const DEFAULT_MAX_ENTRIES: u64 = 16384u64
+pub const MAX_HOST_LEN: u64 = 253u64
+pub const MAX_PATH_LEN: u64 = 1024u64
+pub const MAX_NAME_LEN: u64 = 256u64
+pub const MAX_VALUE_LEN: u64 = 4096u64
+pub const MAX_OA_LEN: u64 = 512u64
+
+pub const FB_OK: i32 = 0i32
+pub const FB_ERR_INVALID: i32 = -1i32
+pub const FB_ERR_NOT_FOUND: i32 = -2i32
+pub const FB_ERR_NOMEM: i32 = -3i32
+pub const FB_ERR_BUSY: i32 = -4i32
+
+// Cookie flags (stored per cookie)
+pub const COOKIE_FLAG_SECURE: u32 = 1u32
+pub const COOKIE_FLAG_HTTP_ONLY: u32 = 2u32
+pub const COOKIE_FLAG_HOST_ONLY: u32 = 4u32
+pub const COOKIE_SAMESITE_SHIFT: u32 = 3u32
+pub const COOKIE_SAMESITE_MASK: u32 = 3u32
+
+// Request flags (passed to match_header)
+pub const REQ_FLAG_SECURE: u32 = 1u32
+pub const REQ_FLAG_HTTP: u32 = 2u32
+pub const REQ_FLAG_SAME_SITE: u32 = 4u32
+pub const REQ_FLAG_TOP_LEVEL_GET: u32 = 8u32
+
+@repr(C) @derive(Copy, Eq)
+pub struct FbCookieStats {
+    pub total_cookies: u64
+    pub shards_used: u64
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+    pub expired_purged: u64
+    pub header_bytes_emitted: u64
+    pub cap_entries: u64
+}
+
+pub fn FbCookieStats.empty(cap_entries: u64) -> FbCookieStats {
+    FbCookieStats {
+        total_cookies: 0u64,
+        shards_used: 0u64,
+        hits: 0u64,
+        misses: 0u64,
+        evictions: 0u64,
+        expired_purged: 0u64,
+        header_bytes_emitted: 0u64,
+        cap_entries: cap_entries,
+    }
+}
+
+pub fn lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if lower_ascii(a[i]) != lower_ascii(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+pub fn hash_bytes_ci(s: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0..s.len() {
+        h = (h ^ lower_ascii(s[i]).to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn hash_bytes(s: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0..s.len() {
+        h = (h ^ s[i].to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+pub fn trim_leading_dot(host: [u8]) -> [u8] {
+    if host.len() > 0u64 && host[0] == 46u8 {
+        host[1..host.len()]
+    } else {
+        host
+    }
+}
+
+pub fn trim_trailing_dot(host: [u8]) -> [u8] {
+    if host.len() > 0u64 && host[host.len() - 1u64] == 46u8 {
+        host[0..host.len() - 1u64]
+    } else {
+        host
+    }
+}
+
+// Extracts the last 2 DNS labels (e.g. `mail.google.com` -> `google.com`) so
+// exact-host and subdomain cookies always land in the same shard.
+pub fn shard_key_of_host(raw_host: [u8]) -> [u8] {
+    let h = trim_trailing_dot(trim_leading_dot(raw_host))
+    let n = h.len()
+    if n == 0u64 {
+        return h
+    }
+    let dots: u64 = 0u64
+    loop (i: u64 = n) {
+        if i == 0u64 {
+            break
+        }
+        let pos = i - 1u64
+        if h[pos] == 46u8 {
+            dots += 1u64
+            if dots == 2u64 {
+                return h[pos + 1u64..n]
+            }
+        }
+        continue(pos)
+    }
+    h
+}
+
+pub fn shard_of_host(raw_host: [u8]) -> u64 {
+    hash_bytes_ci(shard_key_of_host(raw_host)) & SHARD_MASK
+}
+
+// RFC 6265 domain matching (case-insensitive, rejects suffix spoofing like `evilgoogle.com`).
+pub fn domain_matches(req_host_raw: [u8], cookie_domain_raw: [u8], host_only: bool) -> bool {
+    let rh = trim_trailing_dot(req_host_raw)
+    let cd = trim_trailing_dot(trim_leading_dot(cookie_domain_raw))
+    if rh.len() == 0u64 || cd.len() == 0u64 {
+        return false
+    }
+    if host_only {
+        return eq_ci(rh, cd)
+    }
+    if eq_ci(rh, cd) {
+        return true
+    }
+    if rh.len() <= cd.len() {
+        return false
+    }
+    let off = rh.len() - cd.len()
+    // Preceding byte MUST be '.' (ASCII 46).
+    if rh[off - 1u64] != 46u8 {
+        return false
+    }
+    eq_ci(rh[off..rh.len()], cd)
+}
+
+// RFC 6265 §5.1.4 path matching.
+pub fn path_matches(req_path_raw: [u8], cookie_path_raw: [u8]) -> bool {
+    let rp = if req_path_raw.len() == 0u64 {
+        std.bytes.of_str("/")
+    } else {
+        req_path_raw.to_vec()
+    }
+    let cp = if cookie_path_raw.len() == 0u64 {
+        std.bytes.of_str("/")
+    } else {
+        cookie_path_raw.to_vec()
+    }
+    let rv = rp.view_of()
+    let cv = cp.view_of()
+    if eq_bytes(rv, cv) {
+        return true
+    }
+    if rv.len() < cv.len() {
+        return false
+    }
+    if !eq_bytes(rv[0..cv.len()], cv) {
+        return false
+    }
+    if cv[cv.len() - 1u64] == 47u8 {
+        return true
+    }
+    rv[cv.len()] == 47u8
+}
+
+pub fn flags_allow(cookie_flags: u32, req_flags: u32) -> bool {
+    if (cookie_flags & COOKIE_FLAG_SECURE) != 0u32 && (req_flags & REQ_FLAG_SECURE) == 0u32 {
+        return false
+    }
+    if (cookie_flags & COOKIE_FLAG_HTTP_ONLY) != 0u32 && (req_flags & REQ_FLAG_HTTP) == 0u32 {
+        return false
+    }
+    let ss = (cookie_flags >> COOKIE_SAMESITE_SHIFT) & COOKIE_SAMESITE_MASK
+    let same_site = (req_flags & REQ_FLAG_SAME_SITE) != 0u32
+    let top_get = (req_flags & REQ_FLAG_TOP_LEVEL_GET) != 0u32
+    if ss == 2u32 && !same_site {
+        return false
+    }
+    if ss == 1u32 && !same_site && !top_get {
+        return false
+    }
+    true
+}
+
+pub struct CookieEntry {
+    pub host: Vec<u8>
+    pub path: Vec<u8>
+    pub name: Vec<u8>
+    pub value: Vec<u8>
+    pub oa: Vec<u8>
+    pub oa_hash: u64
+    pub expiry_ms: u64
+    pub flags: u32
+    pub lru_seq: u64
+}
+
+pub struct CookieShard {
+    pub entries: Vec<CookieEntry>
+    pub max_entries: u64
+    pub next_lru: u64
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+    pub expired_purged: u64
+    pub header_bytes_emitted: u64
+}
+
+pub fn CookieShard.new(max_entries: u64) -> CookieShard {
+    let cap = if max_entries == 0u64 { 1u64 } else { max_entries }
+    CookieShard {
+        entries: [],
+        max_entries: cap,
+        next_lru: 1u64,
+        hits: 0u64,
+        misses: 0u64,
+        evictions: 0u64,
+        expired_purged: 0u64,
+        header_bytes_emitted: 0u64,
+    }
+}
+
+pub fn CookieShard.set(
+    mut s: CookieShard,
+    host: [u8],
+    path: [u8],
+    name: [u8],
+    val: [u8],
+    oa: [u8],
+    expiry_ms: u64,
+    flags: u32,
+) -> i32 {
+    if host.len() == 0u64 || host.len() > MAX_HOST_LEN || name.len() == 0u64 || name.len() > MAX_NAME_LEN {
+        return FB_ERR_INVALID
+    }
+    if path.len() > MAX_PATH_LEN || val.len() > MAX_VALUE_LEN || oa.len() > MAX_OA_LEN {
+        return FB_ERR_INVALID
+    }
+    let eff_path = if path.len() == 0u64 { std.bytes.of_str("/") } else { path.to_vec() }
+    let eff_pv = eff_path.view_of()
+    let oa_h = hash_bytes(oa)
+    let lru = s.next_lru
+    s.next_lru += 1u64
+
+    for i in 0..s.entries.len() {
+        if s.entries[i].oa_hash == oa_h &&
+           eq_ci(s.entries[i].host.view_of(), host) &&
+           eq_bytes(s.entries[i].path.view_of(), eff_pv) &&
+           eq_bytes(s.entries[i].name.view_of(), name) &&
+           eq_bytes(s.entries[i].oa.view_of(), oa) {
+            s.entries[i].value = val.to_vec()
+            s.entries[i].expiry_ms = expiry_ms
+            s.entries[i].flags = flags
+            s.entries[i].lru_seq = lru
+            return FB_OK
+        }
+    }
+
+    if s.entries.len() >= s.max_entries {
+        let victim = 0u64
+        let best_lru = std.u64.MAX
+        for i in 0..s.entries.len() {
+            if s.entries[i].lru_seq < best_lru {
+                best_lru = s.entries[i].lru_seq
+                victim = i
+            }
+        }
+        s.entries[victim] = CookieEntry {
+            host: host.to_vec(),
+            path: eff_path,
+            name: name.to_vec(),
+            value: val.to_vec(),
+            oa: oa.to_vec(),
+            oa_hash: oa_h,
+            expiry_ms: expiry_ms,
+            flags: flags,
+            lru_seq: lru,
+        }
+        s.evictions += 1u64
+        return FB_OK
+    }
+
+    s.entries.push(CookieEntry {
+        host: host.to_vec(),
+        path: eff_path,
+        name: name.to_vec(),
+        value: val.to_vec(),
+        oa: oa.to_vec(),
+        oa_hash: oa_h,
+        expiry_ms: expiry_ms,
+        flags: flags,
+        lru_seq: lru,
+    })
+    FB_OK
+}
+
+// Writes `name=value; name2=value2` into `out_buf`. Returns `(status, needed_len)`.
+// If `out_buf` is empty (probe mode) returns `(FB_OK, needed_len)`.
+pub fn CookieShard.match_header(
+    mut s: CookieShard,
+    host: [u8],
+    path: [u8],
+    oa: [u8],
+    now_ms: u64,
+    req_flags: u32,
+    mut out_buf: [u8],
+) -> (i32, u64) {
+    let oa_h = hash_bytes(oa)
+    let matched: u64 = 0u64
+    let needed: u64 = 0u64
+    let out_cap = out_buf.len()
+    let write_pos: u64 = 0u64
+    let overflow = false
+
+    for i in 0..s.entries.len() {
+        if s.entries[i].expiry_ms != 0u64 && now_ms >= s.entries[i].expiry_ms {
+            continue
+        }
+        if s.entries[i].oa_hash != oa_h || !eq_bytes(s.entries[i].oa.view_of(), oa) {
+            continue
+        }
+        let host_only = (s.entries[i].flags & COOKIE_FLAG_HOST_ONLY) != 0u32
+        if !domain_matches(host, s.entries[i].host.view_of(), host_only) {
+            continue
+        }
+        if !path_matches(path, s.entries[i].path.view_of()) {
+            continue
+        }
+        if !flags_allow(s.entries[i].flags, req_flags) {
+            continue
+        }
+        let sep_len = if matched > 0u64 { 2u64 } else { 0u64 }
+        let piece_len = sep_len + s.entries[i].name.len() + 1u64 + s.entries[i].value.len()
+        needed += piece_len
+        if out_cap > 0u64 {
+            if write_pos + piece_len > out_cap {
+                overflow = true
+            } else {
+                if matched > 0u64 {
+                    out_buf[write_pos] = 59u8 // ';'
+                    out_buf[write_pos + 1u64] = 32u8 // ' '
+                    write_pos += 2u64
+                }
+                for j in 0..s.entries[i].name.len() {
+                    out_buf[write_pos] = s.entries[i].name[j]
+                    write_pos += 1u64
+                }
+                out_buf[write_pos] = 61u8 // '='
+                write_pos += 1u64
+                for j in 0..s.entries[i].value.len() {
+                    out_buf[write_pos] = s.entries[i].value[j]
+                    write_pos += 1u64
+                }
+            }
+        }
+        s.entries[i].lru_seq = s.next_lru
+        s.next_lru += 1u64
+        matched += 1u64
+    }
+
+    if matched == 0u64 {
+        s.misses += 1u64
+        return (FB_OK, 0u64)
+    }
+    s.hits += 1u64
+    if out_cap > 0u64 && overflow {
+        return (FB_ERR_NOMEM, needed)
+    }
+    if out_cap > 0u64 {
+        s.header_bytes_emitted += needed
+    }
+    (FB_OK, needed)
+}
+
+pub fn CookieShard.delete(
+    mut s: CookieShard,
+    host: [u8],
+    path: [u8],
+    name: [u8],
+    oa: [u8],
+) -> i32 {
+    let eff_path = if path.len() == 0u64 { std.bytes.of_str("/") } else { path.to_vec() }
+    let eff_pv = eff_path.view_of()
+    let oa_h = hash_bytes(oa)
+    let n = s.entries.len()
+    for i in 0..n {
+        if s.entries[i].oa_hash == oa_h &&
+           eq_ci(s.entries[i].host.view_of(), host) &&
+           eq_bytes(s.entries[i].path.view_of(), eff_pv) &&
+           eq_bytes(s.entries[i].name.view_of(), name) &&
+           eq_bytes(s.entries[i].oa.view_of(), oa) {
+            let last = n - 1u64
+            let popped = s.entries.pop() catch {
+                std.NotFound { .. } => return FB_ERR_NOT_FOUND,
+            }
+            if i < last {
+                s.entries[i] = popped
+            }
+            return FB_OK
+        }
+    }
+    FB_ERR_NOT_FOUND
+}
+
+pub fn CookieShard.purge_expired(mut s: CookieShard, now_ms: u64) -> u64 {
+    let purged: u64 = 0u64
+    loop (i: u64 = 0u64) {
+        if i >= s.entries.len() {
+            break
+        }
+        let exp = s.entries[i].expiry_ms
+        if exp != 0u64 && now_ms >= exp {
+            let last = s.entries.len() - 1u64
+            let popped = s.entries.pop() catch {
+                std.NotFound { .. } => break,
+            }
+            if i < last {
+                s.entries[i] = popped
+            }
+            purged += 1u64
+            continue(i)
+        }
+        continue(i + 1u64)
+    }
+    s.expired_purged += purged
+    purged
+}
