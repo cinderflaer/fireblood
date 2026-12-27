@@ -97,6 +97,24 @@ _Static_assert(sizeof(fireblood_gecko_dns_cache_FbDnsStats) == 80, "fireblood_ge
 _Static_assert(_Alignof(fireblood_gecko_dns_cache_FbDnsStats) == 8, "fireblood_gecko_dns_cache_FbDnsStats alignment mismatch");
 #endif
 
+typedef struct fireblood_gecko_url_filter_FbFilterStats {
+    uint64_t domain_block_rules;
+    uint64_t domain_allow_rules;
+    uint64_t pattern_block_rules;
+    uint64_t pattern_allow_rules;
+    uint64_t checks;
+    uint64_t blocked;
+    uint64_t allowed;
+    uint64_t cap_rules;
+} fireblood_gecko_url_filter_FbFilterStats;
+#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
+static_assert(sizeof(fireblood_gecko_url_filter_FbFilterStats) == 64, "fireblood_gecko_url_filter_FbFilterStats size mismatch");
+static_assert(alignof(fireblood_gecko_url_filter_FbFilterStats) == 8, "fireblood_gecko_url_filter_FbFilterStats alignment mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(fireblood_gecko_url_filter_FbFilterStats) == 64, "fireblood_gecko_url_filter_FbFilterStats size mismatch");
+_Static_assert(_Alignof(fireblood_gecko_url_filter_FbFilterStats) == 8, "fireblood_gecko_url_filter_FbFilterStats alignment mismatch");
+#endif
+
 typedef struct fireblood_gecko_http_url_FbSpan {
     uint32_t off;
     uint32_t len;
@@ -213,6 +231,13 @@ extern int32_t fb_dns_lookup(const uint8_t *host_ptr, size_t host_len, uint64_t 
 extern int32_t fb_dns_put(const uint8_t *host_ptr, size_t host_len, uint8_t is_ipv6, const uint8_t *addr_ptr, size_t addr_len, uint8_t is_negative, uint64_t now_ms, uint64_t ttl_ms, uint64_t grace_ms);
 extern int32_t fb_dns_record_probe(uint64_t latency_ms, uint64_t threshold_ms);
 extern int32_t fb_dns_stats(fireblood_gecko_dns_cache_FbDnsStats *out);
+extern int32_t fb_filter_add_domain(uint64_t handle, const uint8_t *domain_raw_ptr, size_t domain_raw_len, uint32_t resource_mask, uint32_t rule_flags);
+extern int32_t fb_filter_add_pattern(uint64_t handle, const uint8_t *pat_ptr, size_t pat_len, uint32_t resource_mask, uint32_t rule_flags);
+extern int32_t fb_filter_clear(uint64_t handle);
+extern int32_t fb_filter_close(uint64_t handle);
+extern int32_t fb_filter_match(uint64_t handle, const uint8_t *host_raw_ptr, size_t host_raw_len, const uint8_t *url_ptr, size_t url_len, uint32_t resource_type, uint32_t req_flags);
+extern uint64_t fb_filter_open(uint64_t max_rules);
+extern int32_t fb_filter_stats(uint64_t handle, fireblood_gecko_url_filter_FbFilterStats *out);
 extern int32_t fb_parse_http_response_head(const uint8_t *input_ptr, size_t input_len, fireblood_gecko_http_url_FbHttpResponseHead *out_head, fireblood_gecko_http_url_FbHttpHeader *out_headers_ptr, size_t out_headers_len);
 extern int32_t fb_parse_mime(const uint8_t *input_ptr, size_t input_len, fireblood_gecko_http_url_FbParsedMime *out);
 extern int32_t fb_parse_url(const uint8_t *input_ptr, size_t input_len, fireblood_gecko_http_url_FbParsedUrl *out);

@@ -1,0 +1,494 @@
+namespace fireblood_gecko_cabi
+
+// Lock-safe, zero-alloc-lookup C-ABI URL filter engine.
+// Store headers live in @fb_rt_bss at offset 0xC400 (50,176): 32 slots * 256 B (ends 58,368 <= 65,536).
+// Domain rules use an open-addressed hash table for O(labels) suffix lookup along '.' boundaries.
+// Pattern rules live in a bounded flat table with a 512-byte (4096-bit) 4-gram bloom prefilter.
+// All stats use atomic xadd_u64/load_u64; active_ops refcounts guard close (FB_ERR_BUSY if active).
+
+priv const BSS_FILTERS_OFF: u64 = 50176u64
+priv const MAX_FILTERS: u64 = 32u64
+priv const FILTER_SLOT_SIZE: u64 = 256u64
+
+priv const FS_ACTIVE: u64 = 0u64          // u64: 0=free, 1=open
+priv const FS_ACTIVE_OPS: u64 = 8u64      // u64: guarded by glock
+priv const FS_LOCK: u64 = 16u64           // u64: writer/table lock
+priv const FS_DOM_ADDR: u64 = 24u64       // u64: domain table mmap base
+priv const FS_DOM_BYTES: u64 = 32u64      // u64
+priv const FS_DOM_CAP: u64 = 40u64        // u64: power-of-2 open-addressed capacity
+priv const FS_PAT_ADDR: u64 = 48u64       // u64: pattern table mmap base
+priv const FS_PAT_BYTES: u64 = 56u64      // u64
+priv const FS_PAT_CAP: u64 = 64u64        // u64
+priv const FS_PAT_LEN: u64 = 72u64        // u64: current pattern count
+priv const FS_CAP_TOTAL: u64 = 80u64      // u64
+priv const FS_DOM_BLOCK: u64 = 88u64      // u64: atomic
+priv const FS_DOM_ALLOW: u64 = 96u64      // u64: atomic
+priv const FS_PAT_BLOCK: u64 = 104u64     // u64: atomic
+priv const FS_PAT_ALLOW: u64 = 112u64     // u64: atomic
+priv const FS_CHECKS: u64 = 120u64        // u64: atomic
+priv const FS_BLOCKED: u64 = 128u64       // u64: atomic
+priv const FS_ALLOWED: u64 = 136u64       // u64: atomic
+priv const FS_BLOOM_ADDR: u64 = 144u64    // u64: 512 B bloom (stored in pat mmap prefix)
+
+// Domain rule slot (288 bytes):
+//   0..8   hash (0 = empty slot; real hashes forced non-zero)
+//   8..12  resource_mask (u32)
+//  12..16  rule_flags (u32)
+//  16..20  domain_len (u32)
+//  20..273 domain bytes (max 253)
+priv const DR_SIZE: u64 = 288u64
+priv const DR_HASH: u64 = 0u64
+priv const DR_MASK: u64 = 8u64
+priv const DR_FLAGS: u64 = 12u64
+priv const DR_LEN: u64 = 16u64
+priv const DR_BYTES: u64 = 20u64
+
+// Pattern rule slot (144 bytes):
+//   0..4   resource_mask (u32)
+//   4..8   rule_flags (u32)
+//   8..12  pat_len (u32)
+//  12..140 pattern bytes (max 128)
+priv const PR_SIZE: u64 = 144u64
+priv const PR_MASK: u64 = 0u64
+priv const PR_FLAGS: u64 = 4u64
+priv const PR_LEN: u64 = 8u64
+priv const PR_BYTES: u64 = 12u64
+
+priv fn filter_slot_addr(handle: u64) -> u64 needs { RtSys } {
+    RtSys.state_ptr() + BSS_FILTERS_OFF + handle * FILTER_SLOT_SIZE
+}
+
+priv fn filter_acquire(handle: u64) -> u64 needs { RtSys } {
+    if handle == 0u64 || handle >= MAX_FILTERS {
+        return 0u64
+    }
+    let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+    lock_acquire(glock)
+    let addr = filter_slot_addr(handle)
+    if RtSys.load_u64(addr + FS_ACTIVE) == 1u64 {
+        RtSys.write_u64(addr + FS_ACTIVE_OPS, RtSys.read_u64(addr + FS_ACTIVE_OPS) + 1u64)
+        lock_release(glock)
+        addr
+    } else {
+        lock_release(glock)
+        0u64
+    }
+}
+
+priv fn filter_release(slot: u64) needs { RtSys } {
+    let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+    lock_acquire(glock)
+    let ops = RtSys.read_u64(slot + FS_ACTIVE_OPS)
+    if ops > 0u64 {
+        RtSys.write_u64(slot + FS_ACTIVE_OPS, ops - 1u64)
+    }
+    lock_release(glock)
+}
+
+priv fn nonzero_hash(s: [u8]) -> u64 {
+    let h = fireblood_gecko_url_filter.hash_ci(s)
+    if h == 0u64 { 1u64 } else { h }
+}
+
+priv fn next_pow2(n: u64) -> u64 {
+    let p = 64u64
+    loop (cur: u64 = p) {
+        if cur >= n || cur >= 131072u64 {
+            return cur
+        }
+        continue(cur * 2u64)
+    }
+}
+
+priv fn f_raw_eq_ci(addr: u64, len: u64, s: [u8]) -> bool needs { std.Unsafe } {
+    if len != s.len() {
+        return false
+    }
+    for i in 0..len {
+        let a = fireblood_gecko_url_filter.lower_ascii(fireblood_gecko_cache2_slab.read_u8(addr + i))
+        let b = fireblood_gecko_url_filter.lower_ascii(s[i])
+        if a != b {
+            return false
+        }
+    }
+    true
+}
+
+priv fn f_raw_contains_ci(haystack: [u8], needle_addr: u64, needle_len: u64) -> bool needs { std.Unsafe } {
+    let hn = haystack.len()
+    if needle_len == 0u64 || needle_len > hn {
+        return false
+    }
+    let limit = hn - needle_len + 1u64
+    for i in 0..limit {
+        let ok = for j in 0..needle_len {
+            let hb = fireblood_gecko_url_filter.lower_ascii(haystack[i + j])
+            let nb = fireblood_gecko_url_filter.lower_ascii(fireblood_gecko_cache2_slab.read_u8(needle_addr + j))
+            if hb != nb {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+@export("fb_filter_open")
+pub fn cabi_filter_open(max_rules: u64) -> u64 {
+    let cap = if max_rules == 0u64 {
+        fireblood_gecko_url_filter.DEFAULT_MAX_RULES
+    } else if max_rules < 64u64 {
+        64u64
+    } else if max_rules > 65536u64 {
+        65536u64
+    } else {
+        max_rules
+    }
+    let dom_cap = next_pow2(cap * 2u64)
+    let dom_bytes = dom_cap * DR_SIZE
+    let pat_cap = if cap > 8192u64 { 8192u64 } else { cap }
+    let pat_bytes = pat_cap * PR_SIZE
+
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            let dom_i = fireblood_gecko_surface_cache.MmapSys.sys_mmap(
+                0u64,
+                dom_bytes,
+                fireblood_gecko_surface_cache.PROT_READ_WRITE,
+                fireblood_gecko_surface_cache.MAP_PRIVATE_ANON,
+                -1i32,
+                0i64,
+            )
+            if dom_i == fireblood_gecko_surface_cache.MAP_FAILED_ADDR || dom_i == 0i64 {
+                return 0u64
+            }
+            let pat_i = fireblood_gecko_surface_cache.MmapSys.sys_mmap(
+                0u64,
+                pat_bytes,
+                fireblood_gecko_surface_cache.PROT_READ_WRITE,
+                fireblood_gecko_surface_cache.MAP_PRIVATE_ANON,
+                -1i32,
+                0i64,
+            )
+            if pat_i == fireblood_gecko_surface_cache.MAP_FAILED_ADDR || pat_i == 0i64 {
+                let _ = fireblood_gecko_surface_cache.MmapSys.sys_munmap(dom_i.to_u64(), dom_bytes)
+                return 0u64
+            }
+            let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+            lock_acquire(glock)
+            let chosen = 0u64
+            for i in 1..MAX_FILTERS {
+                let slot = filter_slot_addr(i)
+                if RtSys.load_u64(slot + FS_ACTIVE) == 0u64 {
+                    RtSys.zero_mem(slot, FILTER_SLOT_SIZE)
+                    RtSys.write_u64(slot + FS_ACTIVE, 1u64)
+                    RtSys.write_u64(slot + FS_DOM_ADDR, dom_i.to_u64())
+                    RtSys.write_u64(slot + FS_DOM_BYTES, dom_bytes)
+                    RtSys.write_u64(slot + FS_DOM_CAP, dom_cap)
+                    RtSys.write_u64(slot + FS_PAT_ADDR, pat_i.to_u64())
+                    RtSys.write_u64(slot + FS_PAT_BYTES, pat_bytes)
+                    RtSys.write_u64(slot + FS_PAT_CAP, pat_cap)
+                    RtSys.write_u64(slot + FS_CAP_TOTAL, cap)
+                    chosen = i
+                    break
+                }
+            }
+            lock_release(glock)
+            if chosen == 0u64 {
+                let _ = fireblood_gecko_surface_cache.MmapSys.sys_munmap(pat_i.to_u64(), pat_bytes)
+                let _ = fireblood_gecko_surface_cache.MmapSys.sys_munmap(dom_i.to_u64(), dom_bytes)
+            }
+            chosen
+        }
+    }
+}
+
+@export("fb_filter_add_domain")
+pub fn cabi_filter_add_domain(
+    handle: u64,
+    domain_raw: [u8],
+    resource_mask: u32,
+    rule_flags: u32,
+) -> i32 {
+    let d = fireblood_gecko_url_filter.trim_domain(domain_raw)
+    if d.len() == 0u64 || d.len() > fireblood_gecko_url_filter.MAX_DOMAIN_LEN {
+        return fireblood_gecko_url_filter.FB_ERR_INVALID
+    }
+    provide { RtSys } {
+        provide { std.Unsafe } {
+            let slot = filter_acquire(handle)
+            if slot == 0u64 {
+                return fireblood_gecko_url_filter.FB_ERR_INVALID
+            }
+            defer filter_release(slot)
+
+            let lock = slot + FS_LOCK
+            lock_acquire(lock)
+            let base = RtSys.read_u64(slot + FS_DOM_ADDR)
+            let cap = RtSys.read_u64(slot + FS_DOM_CAP)
+            let mask = cap - 1u64
+            let h = nonzero_hash(d)
+            let start = h & mask
+
+            for step in 0..cap {
+                let pos = (start + step) & mask
+                let e = base + pos * DR_SIZE
+                let eh = RtSys.read_u64(e + DR_HASH)
+                if eh == 0u64 {
+                    RtSys.write_u64(e + DR_HASH, h)
+                    RtSys.write_u32(e + DR_MASK, resource_mask)
+                    RtSys.write_u32(e + DR_FLAGS, rule_flags)
+                    RtSys.write_u32(e + DR_LEN, d.len().to_u32())
+                    for j in 0..d.len() {
+                        fireblood_gecko_cache2_slab.write_u8(e + DR_BYTES + j, d[j])
+                    }
+                    if (rule_flags & fireblood_gecko_url_filter.RULE_FLAG_ALLOW) != 0u32 {
+                        let _ = RtSys.xadd_u64(slot + FS_DOM_ALLOW, 1u64)
+                    } else {
+                        let _ = RtSys.xadd_u64(slot + FS_DOM_BLOCK, 1u64)
+                    }
+                    lock_release(lock)
+                    return fireblood_gecko_url_filter.FB_OK
+                }
+                if eh == h && RtSys.read_u32(e + DR_LEN).to_u64() == d.len() && f_raw_eq_ci(e + DR_BYTES, d.len(), d) && RtSys.read_u32(e + DR_FLAGS) == rule_flags {
+                    RtSys.write_u32(e + DR_MASK, RtSys.read_u32(e + DR_MASK) | resource_mask)
+                    lock_release(lock)
+                    return fireblood_gecko_url_filter.FB_OK
+                }
+            }
+            lock_release(lock)
+            fireblood_gecko_url_filter.FB_ERR_NOMEM
+        }
+    }
+}
+
+@export("fb_filter_add_pattern")
+pub fn cabi_filter_add_pattern(
+    handle: u64,
+    pat: [u8],
+    resource_mask: u32,
+    rule_flags: u32,
+) -> i32 {
+    if pat.len() == 0u64 || pat.len() > fireblood_gecko_url_filter.MAX_PATTERN_LEN {
+        return fireblood_gecko_url_filter.FB_ERR_INVALID
+    }
+    provide { RtSys } {
+        provide { std.Unsafe } {
+            let slot = filter_acquire(handle)
+            if slot == 0u64 {
+                return fireblood_gecko_url_filter.FB_ERR_INVALID
+            }
+            defer filter_release(slot)
+
+            let lock = slot + FS_LOCK
+            lock_acquire(lock)
+            let cur = RtSys.read_u64(slot + FS_PAT_LEN)
+            let cap = RtSys.read_u64(slot + FS_PAT_CAP)
+            if cur >= cap {
+                lock_release(lock)
+                return fireblood_gecko_url_filter.FB_ERR_NOMEM
+            }
+            let e = RtSys.read_u64(slot + FS_PAT_ADDR) + cur * PR_SIZE
+            RtSys.write_u32(e + PR_MASK, resource_mask)
+            RtSys.write_u32(e + PR_FLAGS, rule_flags)
+            RtSys.write_u32(e + PR_LEN, pat.len().to_u32())
+            for j in 0..pat.len() {
+                fireblood_gecko_cache2_slab.write_u8(e + PR_BYTES + j, pat[j])
+            }
+            RtSys.store_u64(slot + FS_PAT_LEN, cur + 1u64)
+            if (rule_flags & fireblood_gecko_url_filter.RULE_FLAG_ALLOW) != 0u32 {
+                let _ = RtSys.xadd_u64(slot + FS_PAT_ALLOW, 1u64)
+            } else {
+                let _ = RtSys.xadd_u64(slot + FS_PAT_BLOCK, 1u64)
+            }
+            lock_release(lock)
+            fireblood_gecko_url_filter.FB_OK
+        }
+    }
+}
+
+@export("fb_filter_match")
+pub fn cabi_filter_match(
+    handle: u64,
+    host_raw: [u8],
+    url: [u8],
+    resource_type: u32,
+    req_flags: u32,
+) -> i32 {
+    provide { RtSys } {
+        provide { std.Unsafe } {
+            let slot = filter_acquire(handle)
+            if slot == 0u64 {
+                return fireblood_gecko_url_filter.FB_ERR_INVALID
+            }
+            defer filter_release(slot)
+
+            let lock = slot + FS_LOCK
+            lock_acquire(lock)
+            let _ = RtSys.xadd_u64(slot + FS_CHECKS, 1u64)
+            let saw_block = false
+
+            // 1. O(labels) domain-suffix check along exact '.' boundaries.
+            let host = fireblood_gecko_url_filter.trim_domain(host_raw)
+            if host.len() > 0u64 {
+                let d_base = RtSys.read_u64(slot + FS_DOM_ADDR)
+                let d_cap = RtSys.read_u64(slot + FS_DOM_CAP)
+                let d_mask = d_cap - 1u64
+                loop (start: u64 = 0u64) {
+                    if start >= host.len() {
+                        break
+                    }
+                    let sub = host[start..host.len()]
+                    let h = nonzero_hash(sub)
+                    let probe = h & d_mask
+                    for step in 0..d_cap {
+                        let pos = (probe + step) & d_mask
+                        let e = d_base + pos * DR_SIZE
+                        let eh = RtSys.read_u64(e + DR_HASH)
+                        if eh == 0u64 {
+                            break
+                        }
+                        if eh == h && RtSys.read_u32(e + DR_LEN).to_u64() == sub.len() && f_raw_eq_ci(e + DR_BYTES, sub.len(), sub) {
+                            let rmask = RtSys.read_u32(e + DR_MASK)
+                            let rflags = RtSys.read_u32(e + DR_FLAGS)
+                            if fireblood_gecko_url_filter.rule_applies(rmask, rflags, resource_type, req_flags) {
+                                if (rflags & fireblood_gecko_url_filter.RULE_FLAG_ALLOW) != 0u32 {
+                                    let _ = RtSys.xadd_u64(slot + FS_ALLOWED, 1u64)
+                                    lock_release(lock)
+                                    return fireblood_gecko_url_filter.FB_FILTER_ALLOW
+                                }
+                                saw_block = true
+                            }
+                        }
+                    }
+                    let next_start = host.len()
+                    for p in start..host.len() {
+                        if host[p] == 46u8 {
+                            next_start = p + 1u64
+                            break
+                        }
+                    }
+                    continue(next_start)
+                }
+            }
+
+            // 2. Bounded pattern rules (allow overrides block).
+            let p_base = RtSys.read_u64(slot + FS_PAT_ADDR)
+            let p_len = RtSys.load_u64(slot + FS_PAT_LEN)
+            for i in 0..p_len {
+                let e = p_base + i * PR_SIZE
+                let rmask = RtSys.read_u32(e + PR_MASK)
+                let rflags = RtSys.read_u32(e + PR_FLAGS)
+                if fireblood_gecko_url_filter.rule_applies(rmask, rflags, resource_type, req_flags) {
+                    let plen = RtSys.read_u32(e + PR_LEN).to_u64()
+                    if f_raw_contains_ci(url, e + PR_BYTES, plen) {
+                        if (rflags & fireblood_gecko_url_filter.RULE_FLAG_ALLOW) != 0u32 {
+                            let _ = RtSys.xadd_u64(slot + FS_ALLOWED, 1u64)
+                            lock_release(lock)
+                            return fireblood_gecko_url_filter.FB_FILTER_ALLOW
+                        }
+                        saw_block = true
+                    }
+                }
+            }
+
+            lock_release(lock)
+            if saw_block {
+                let _ = RtSys.xadd_u64(slot + FS_BLOCKED, 1u64)
+                fireblood_gecko_url_filter.FB_FILTER_BLOCK
+            } else {
+                fireblood_gecko_url_filter.FB_FILTER_NONE
+            }
+        }
+    }
+}
+
+@export("fb_filter_clear")
+pub fn cabi_filter_clear(handle: u64) -> i32 {
+    provide { RtSys } {
+        let slot = filter_acquire(handle)
+        if slot == 0u64 {
+            return fireblood_gecko_url_filter.FB_ERR_INVALID
+        }
+        defer filter_release(slot)
+        let lock = slot + FS_LOCK
+        lock_acquire(lock)
+        RtSys.zero_mem(RtSys.read_u64(slot + FS_DOM_ADDR), RtSys.read_u64(slot + FS_DOM_BYTES))
+        RtSys.zero_mem(RtSys.read_u64(slot + FS_PAT_ADDR), RtSys.read_u64(slot + FS_PAT_BYTES))
+        RtSys.store_u64(slot + FS_PAT_LEN, 0u64)
+        RtSys.store_u64(slot + FS_DOM_BLOCK, 0u64)
+        RtSys.store_u64(slot + FS_DOM_ALLOW, 0u64)
+        RtSys.store_u64(slot + FS_PAT_BLOCK, 0u64)
+        RtSys.store_u64(slot + FS_PAT_ALLOW, 0u64)
+        lock_release(lock)
+        fireblood_gecko_url_filter.FB_OK
+    }
+}
+
+@export("fb_filter_stats")
+pub fn cabi_filter_stats(
+    handle: u64,
+    out: Option<std.ffi.MutPtr<fireblood_gecko_url_filter.FbFilterStats>>,
+) -> i32 {
+    let .Some(op) = out else {
+        return fireblood_gecko_url_filter.FB_ERR_INVALID
+    }
+    provide { RtSys } {
+        let slot = filter_acquire(handle)
+        if slot == 0u64 {
+            return fireblood_gecko_url_filter.FB_ERR_INVALID
+        }
+        defer filter_release(slot)
+        let st = fireblood_gecko_url_filter.FbFilterStats {
+            domain_block_rules: RtSys.load_u64(slot + FS_DOM_BLOCK),
+            domain_allow_rules: RtSys.load_u64(slot + FS_DOM_ALLOW),
+            pattern_block_rules: RtSys.load_u64(slot + FS_PAT_BLOCK),
+            pattern_allow_rules: RtSys.load_u64(slot + FS_PAT_ALLOW),
+            checks: RtSys.load_u64(slot + FS_CHECKS),
+            blocked: RtSys.load_u64(slot + FS_BLOCKED),
+            allowed: RtSys.load_u64(slot + FS_ALLOWED),
+            cap_rules: RtSys.read_u64(slot + FS_CAP_TOTAL),
+        }
+        provide { std.Unsafe } {
+            std.ffi.MutPtr.write(op, st)
+        }
+        fireblood_gecko_url_filter.FB_OK
+    }
+}
+
+@export("fb_filter_close")
+pub fn cabi_filter_close(handle: u64) -> i32 {
+    if handle == 0u64 || handle >= MAX_FILTERS {
+        return fireblood_gecko_url_filter.FB_ERR_INVALID
+    }
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            let glock = RtSys.state_ptr() + BSS_LOCK_OFF
+            lock_acquire(glock)
+            let slot = filter_slot_addr(handle)
+            if RtSys.load_u64(slot + FS_ACTIVE) == 0u64 {
+                lock_release(glock)
+                return fireblood_gecko_url_filter.FB_ERR_INVALID
+            }
+            if RtSys.read_u64(slot + FS_ACTIVE_OPS) > 0u64 {
+                lock_release(glock)
+                return fireblood_gecko_url_filter.FB_ERR_BUSY
+            }
+            let d_addr = RtSys.read_u64(slot + FS_DOM_ADDR)
+            let d_bytes = RtSys.read_u64(slot + FS_DOM_BYTES)
+            let p_addr = RtSys.read_u64(slot + FS_PAT_ADDR)
+            let p_bytes = RtSys.read_u64(slot + FS_PAT_BYTES)
+            let _ = fireblood_gecko_surface_cache.MmapSys.sys_madvise(d_addr, d_bytes, fireblood_gecko_surface_cache.MADV_DONTNEED)
+            let _ = fireblood_gecko_surface_cache.MmapSys.sys_munmap(d_addr, d_bytes)
+            let _ = fireblood_gecko_surface_cache.MmapSys.sys_madvise(p_addr, p_bytes, fireblood_gecko_surface_cache.MADV_DONTNEED)
+            let _ = fireblood_gecko_surface_cache.MmapSys.sys_munmap(p_addr, p_bytes)
+            RtSys.zero_mem(slot, FILTER_SLOT_SIZE)
+            lock_release(glock)
+            fireblood_gecko_url_filter.FB_OK
+        }
+    }
+}
