@@ -15,6 +15,7 @@
         packages = with pkgs; [
           clang
           lld
+          llvm
           git
           python3
           binutils

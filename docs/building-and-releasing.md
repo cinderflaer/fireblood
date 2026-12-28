@@ -33,6 +33,22 @@ Build targets supported by `fireblood-tool build <mode>`:
 - `torture`: compiles `target/fireblood-torture`.
 - `tools`: rebuilds `target/fireblood-tool`.
 
+`llvm-link` and `opt` are looked up by plain name first, then with clang's major version as a suffix (`llvm-link-19`, `opt-19`), as packaged on Debian and Ubuntu. Set `LLVM_LINK` and `OPT` to use specific binaries.
+
+### Linux Browser Runtime
+
+`build all` builds the launcher, allocator, and tools, not the browser. Without a runtime, `./target/fireblood` exits with `failed to exec fireblood-browser`. Provide one of:
+
+- **Prebuilt Gargoyle runtime:** `gargoyle-<ver>-linux-x86_64.tar.xz` from [GitHub Releases](https://github.com/cinderflaer/fireblood/releases). The `0.1.15` build needs glibc `2.44` or newer, so it does not start on Ubuntu 24.04 (glibc `2.39`).
+- **Official Firefox build from Mozilla:** works on older distributions, but lacks the runtime patches (branding, smart cache, and DNS modules).
+
+```sh
+mkdir -p ~/.local/opt/fireblood-runtime
+curl -fL "https://download.mozilla.org/?product=firefox-latest-ssl&os=linux64&lang=en-US" \
+  | tar -xJ -C ~/.local/opt/fireblood-runtime --strip-components=1
+FIREBLOOD_BROWSER_BIN="$HOME/.local/opt/fireblood-runtime/firefox" ./target/fireblood
+```
+
 ### Verification Gates
 
 ```sh
