@@ -94,7 +94,7 @@ Fireblood resolves its runtime binary in order (`daemon/src/launcher.blood`):
 2. `/run/current-system/sw/lib/fireblood-runtime/bin/fireblood-browser` (NixOS system package path).
 3. `fireblood-browser` on `$PATH`.
 
-For NixOS setups, install the wrapped Gecko runtime at `/run/current-system/sw/lib/fireblood-runtime/bin/fireblood-browser` and place the single `fireblood` binary (plus `fireblood-mcp`) on `$PATH`. You need no wrapper script because `fireblood` extracts `libbloodalloc.so` to `$XDG_RUNTIME_DIR/fireblood/<hash>/` and sets `LD_PRELOAD` and `FIREBLOOD_*` env vars on launch.
+For NixOS setups, install the wrapped Gecko runtime at `/run/current-system/sw/lib/fireblood-runtime/bin/fireblood-browser` and place the single `fireblood` binary (plus `fireblood-mcp`) on `$PATH`. You need no wrapper script because `fireblood` extracts `libbloodalloc.so` to `$XDG_RUNTIME_DIR/fireblood/<hash>/` and sets `LD_PRELOAD` and `FIREBLOOD_*` env vars on launch. When wrapping the runtime with `pkgs.wrapFirefox` on nixpkgs 26.x, set `passthru.withFFmpeg = true` (not the legacy `ffmpegSupport = true`) so `libavcodec.so` is added to `LD_LIBRARY_PATH` for H.264/AAC playback (including YouTube livestreams).
 
 ## GitHub Actions Release Pipeline (`.github/workflows/release.yml`)
 
