@@ -1,0 +1,184 @@
+(function (root) {
+  "use strict";
+
+  const P = globalThis.FirebloodDL;
+  const UI = globalThis.FirebloodDLUI;
+
+  const BTN_CLASS = "fb-dl-yt-btn";
+  const STYLE_ID = "fb-dl-yt-style";
+
+  function injectStyles() {
+    if (document.getElementById(STYLE_ID)) return;
+    const style = document.createElement("style");
+    style.id = STYLE_ID;
+    style.textContent = `
+      .${BTN_CLASS} {
+        appearance: none;
+        border: 0;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        height: 36px;
+        padding: 0 14px;
+        margin-left: 8px;
+        border-radius: 18px;
+        font-family: "Roboto", "Arial", sans-serif;
+        font-size: 14px;
+        font-weight: 500;
+        cursor: pointer;
+        white-space: nowrap;
+        flex-shrink: 0;
+        background: rgba(255, 255, 255, 0.1);
+        color: #f1f1f1;
+        transition: background 120ms ease;
+      }
+      .${BTN_CLASS}:hover { background: rgba(255, 255, 255, 0.2); }
+      .${BTN_CLASS}[data-theme="light"] {
+        background: rgba(0, 0, 0, 0.05);
+        color: #0f0f0f;
+      }
+      .${BTN_CLASS}[data-theme="light"]:hover { background: rgba(0, 0, 0, 0.1); }
+      .${BTN_CLASS}:focus-visible { outline: 2px solid #e06142; outline-offset: 2px; }
+      .${BTN_CLASS}.fb-dl-yt-short {
+        margin: 12px 0 0 0;
+        padding: 0;
+        width: 48px;
+        height: 48px;
+        border-radius: 50%;
+      }
+      .${BTN_CLASS}.fb-dl-yt-playlist {
+        margin: 8px 0 0 0;
+      }
+    `;
+    document.head.appendChild(style);
+  }
+
+  function currentTheme() {
+    return document.documentElement.hasAttribute("dark") ? "dark" : "light";
+  }
+
+  function extractWatchContext(url) {
+    const info = P.parseMediaInfo(url || location.href);
+    const titleEl =
+      document.querySelector("ytd-watch-metadata h1 yt-formatted-string") ||
+      document.querySelector("h1.ytd-video-primary-info-renderer");
+    const channelEl =
+      document.querySelector("ytd-watch-metadata ytd-channel-name a") ||
+      document.querySelector("#owner #channel-name a");
+    const thumb = info.mediaId ? `https://i.ytimg.com/vi/${info.mediaId}/maxresdefault.jpg` : "";
+    return {
+      site: "youtube",
+      theme: currentTheme(),
+      url: info.canonicalUrl || P.cleanTrackingParams(location.href),
+      isPlaylist: info.isPlaylist,
+      metaHint: {
+        title: titleEl ? titleEl.textContent.trim() : document.title.replace(/\s*-\s*YouTube$/, ""),
+        artist: channelEl ? channelEl.textContent.trim() : "",
+        thumbnail_url: thumb
+      },
+      directImageUrls: thumb ? [thumb] : [],
+      getMediaElement: () => document.querySelector("video.html5-main-video") || document.querySelector("video")
+    };
+  }
+
+  function makeButton(kind, onClick) {
+    const btn = UI.el("button", {
+      type: "button",
+      class: kind === "short" ? `${BTN_CLASS} fb-dl-yt-short` : kind === "playlist" ? `${BTN_CLASS} fb-dl-yt-playlist` : BTN_CLASS,
+      "data-theme": currentTheme(),
+      "data-fb-dl-kind": kind,
+      "aria-label": "Download with Fireblood",
+      title: "Download with Fireblood",
+      onclick: (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onClick(btn);
+      }
+    }, kind === "short"
+      ? [UI.downloadIcon(20)]
+      : [UI.downloadIcon(16), UI.el("span", { text: "Download" })]);
+    return btn;
+  }
+
+  function injectWatchButton() {
+    if (!location.pathname.startsWith("/watch")) return;
+    const container =
+      document.querySelector("ytd-watch-metadata #top-level-buttons-computed") ||
+      document.querySelector("#actions-inner #top-level-buttons-computed") ||
+      document.querySelector("#actions-inner #menu");
+    if (!container) return;
+    const existing = container.querySelector(`.${BTN_CLASS}`);
+    if (existing) {
+      existing.setAttribute("data-theme", currentTheme());
+      return;
+    }
+    const btn = makeButton("watch", (anchor) => UI.openPopover(anchor, extractWatchContext(location.href)));
+    container.appendChild(btn);
+  }
+
+  function injectShortButton() {
+    if (!location.pathname.startsWith("/shorts/")) return;
+    const activeReel = document.querySelector("ytd-reel-video-renderer[is-active]");
+    if (!activeReel) return;
+    const actions = activeReel.querySelector("#actions");
+    if (!actions || actions.querySelector(`.${BTN_CLASS}`)) return;
+    const btn = makeButton("short", (anchor) => {
+      const ctx = extractWatchContext(location.href);
+      ctx.getMediaElement = () => activeReel.querySelector("video") || document.querySelector("video");
+      UI.openPopover(anchor, ctx);
+    });
+    actions.appendChild(btn);
+  }
+
+  function injectPlaylistButton() {
+    if (location.pathname !== "/playlist") return;
+    const header =
+      document.querySelector("yt-page-header-view-model .page-header-view-model-wiz__page-header-content-metadata") ||
+      document.querySelector("ytd-playlist-header-renderer #action-buttons");
+    if (!header || header.querySelector(`.${BTN_CLASS}`)) return;
+    const info = P.parseMediaInfo(location.href);
+    const titleEl = document.querySelector("ytd-playlist-header-renderer h1, yt-dynamic-sizing-formatted-string");
+    const btn = makeButton("playlist", (anchor) => {
+      UI.openPopover(anchor, {
+        site: "youtube",
+        theme: currentTheme(),
+        url: info.canonicalUrl || P.cleanTrackingParams(location.href),
+        isPlaylist: true,
+        defaultPatch: { playlist_mode: "playlist" },
+        metaHint: {
+          title: titleEl ? titleEl.textContent.trim() : document.title.replace(/\s*-\s*YouTube$/, ""),
+          artist: ""
+        },
+        directImageUrls: [],
+        getMediaElement: () => null
+      });
+    });
+    header.appendChild(btn);
+  }
+
+  function scan() {
+    injectStyles();
+    injectWatchButton();
+    injectShortButton();
+    injectPlaylistButton();
+  }
+
+  function start() {
+    let rafId = null;
+    const schedule = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        scan();
+      });
+    };
+    scan();
+    window.addEventListener("yt-navigate-finish", schedule, { passive: true });
+    const observer = new MutationObserver(schedule);
+    observer.observe(document.documentElement, { childList: true, subtree: true });
+  }
+
+  root.FirebloodDLAdapters = root.FirebloodDLAdapters || {};
+  root.FirebloodDLAdapters.youtube = { start, scan };
+})(typeof globalThis !== "undefined" ? globalThis : this);
