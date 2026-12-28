@@ -17,7 +17,7 @@
         appearance: none;
         border: 0;
         background: transparent;
-        color: #909090;
+        color: var(--fb-ytm-icon-color, var(--yt-spec-icon-active-other, var(--ytmusic-text-primary, rgba(255, 255, 255, 0.85))));
         width: 40px;
         height: 40px;
         padding: 8px;
@@ -27,15 +27,20 @@
         justify-content: center;
         cursor: pointer;
         flex-shrink: 0;
-        transition: color 120ms ease, background 120ms ease;
+        transition: color 120ms cubic-bezier(0.22, 1, 0.36, 1), background-color 120ms cubic-bezier(0.22, 1, 0.36, 1), transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
       }
       .${BTN_CLASS} svg {
         display: block;
+        width: 24px;
+        height: 24px;
         flex-shrink: 0;
       }
       .${BTN_CLASS}:hover {
         color: #ffffff;
         background: rgba(255, 255, 255, 0.1);
+      }
+      .${BTN_CLASS}:active {
+        transform: scale(0.92);
       }
       .${BTN_CLASS}:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }
       .${BTN_CLASS}.fb-dl-ytm-pill {
@@ -98,9 +103,28 @@
     };
   }
 
+  function syncNativeIconColor(controls, btn) {
+    if (!controls || !btn) return;
+    const ref = controls.querySelector(
+      ".repeat svg, .shuffle svg, .volume svg, .repeat, .shuffle, .volume, tp-yt-paper-icon-button.toggle-player-page-button"
+    );
+    if (!ref) return;
+    const cs = getComputedStyle(ref);
+    const valid = (v) => v && v !== "none" && v !== "transparent" && v !== "rgba(0, 0, 0, 0)" && v !== "rgb(0, 0, 0)";
+    const c = valid(cs.stroke) ? cs.stroke : (valid(cs.fill) ? cs.fill : cs.color);
+    if (valid(c)) {
+      btn.style.setProperty("--fb-ytm-icon-color", c);
+    }
+  }
+
   function injectPlayerBarButton() {
     const controls = document.querySelector("ytmusic-player-bar .right-controls-buttons");
-    if (!controls || controls.querySelector(`.${BTN_CLASS}`)) return;
+    if (!controls) return;
+    const existing = controls.querySelector(`.${BTN_CLASS}`);
+    if (existing) {
+      syncNativeIconColor(controls, existing);
+      return;
+    }
     const btn = UI.el("button", {
       type: "button",
       class: BTN_CLASS,
@@ -111,13 +135,14 @@
         e.stopPropagation();
         UI.openPopover(btn, extractPlayerContext());
       }
-    }, [UI.downloadIcon(24, 1.85)]);
+    }, [UI.downloadIcon(24, 1.6)]);
     const expandBtn = controls.querySelector(".toggle-player-page-button, tp-yt-paper-icon-button.toggle-player-page-button");
     if (expandBtn && expandBtn.parentElement === controls) {
       controls.insertBefore(btn, expandBtn);
     } else {
       controls.appendChild(btn);
     }
+    syncNativeIconColor(controls, btn);
   }
 
   function injectHeaderButton() {

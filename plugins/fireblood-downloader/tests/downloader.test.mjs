@@ -299,7 +299,7 @@ test("fast defaults, loopback browser_download bridge, sizing, and custom dark c
   const ytm = fs.readFileSync(path.join(pluginRoot, "content", "adapters", "ytmusic.js"), "utf8");
   assert.ok(ytm.includes("width: 40px;"));
   assert.ok(ytm.includes("height: 40px;"));
-  assert.ok(ytm.includes("UI.downloadIcon(24, 1.85)"));
+  assert.ok(ytm.includes("UI.downloadIcon(24, 1.6)"));
 
   const ui = fs.readFileSync(path.join(pluginRoot, "content", "common-ui.js"), "utf8");
   assert.ok(ui.includes("M12 3v13"));

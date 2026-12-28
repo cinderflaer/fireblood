@@ -47,10 +47,10 @@
   function makeIcon(name, size) {
     if (name === "vinyl") {
       return createSvg([
-        { tag: "circle", attrs: { cx: "12", cy: "12", r: "8.5" } },
-        { tag: "circle", attrs: { cx: "12", cy: "12", r: "2.8" } },
-        { tag: "path", attrs: { d: "M12 6.8a5.2 5.2 0 0 1 5.2 5.2" } }
-      ], size, 1.85);
+        { tag: "circle", attrs: { cx: "12", cy: "12", r: "9.75" } },
+        { tag: "circle", attrs: { cx: "12", cy: "12", r: "3" } },
+        { tag: "path", attrs: { d: "M12 6a6 6 0 0 1 6 6" } }
+      ], size, 1.6);
     }
     if (name === "close") {
       return createSvg([
@@ -1053,15 +1053,31 @@
     }
   }
 
+  function syncNativeBarColor(container, btn) {
+    if (!container || !btn) return;
+    const ref = container.querySelector(
+      ".repeat svg, .shuffle svg, .volume svg, .repeat, .shuffle, .volume, tp-yt-paper-icon-button.toggle-player-page-button"
+    );
+    if (!ref) return;
+    const cs = getComputedStyle(ref);
+    const valid = (v) => v && v !== "none" && v !== "transparent" && v !== "rgba(0, 0, 0, 0)" && v !== "rgb(0, 0, 0)";
+    const c = valid(cs.stroke) ? cs.stroke : (valid(cs.fill) ? cs.fill : cs.color);
+    if (valid(c)) {
+      btn.style.setProperty("--fb-ytm-icon-color", c);
+    }
+  }
+
   function injectPlayerButton() {
-    if (document.getElementById(BTN_ID)) {
+    const existing = document.getElementById(BTN_ID);
+    const container =
+      document.querySelector("ytmusic-player-bar .right-controls-buttons") ||
+      document.querySelector("ytmusic-player-bar .middle-controls-buttons");
+    if (existing) {
+      syncNativeBarColor(container, existing);
       updatePlayerButton();
       return;
     }
 
-    const container =
-      document.querySelector("ytmusic-player-bar .right-controls-buttons") ||
-      document.querySelector("ytmusic-player-bar .middle-controls-buttons");
     if (!container) return;
 
     if (!document.getElementById("fb-slowed-bar-style")) {
@@ -1080,18 +1096,27 @@
           padding: 8px;
           border-radius: 50%;
           background: transparent;
-          color: #909090;
+          color: var(--fb-ytm-icon-color, var(--yt-spec-icon-active-other, var(--ytmusic-text-primary, rgba(255, 255, 255, 0.85))));
           font-family: "Roboto", "Arial", sans-serif;
           font-size: 12px;
           font-weight: 500;
           cursor: pointer;
           flex-shrink: 0;
-          transition: color 120ms ease, background 120ms ease;
+          transition: color 120ms cubic-bezier(0.22, 1, 0.36, 1), background-color 120ms cubic-bezier(0.22, 1, 0.36, 1), transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+        }
+        #${BTN_ID} svg {
+          display: block;
+          width: 24px;
+          height: 24px;
+          flex-shrink: 0;
         }
         #${BTN_ID}:hover,
         #${BTN_ID}:focus-visible {
           background: rgba(255, 255, 255, 0.1);
           color: #ffffff;
+        }
+        #${BTN_ID}:active {
+          transform: scale(0.92);
         }
         #${BTN_ID}.is-active {
           width: auto;
@@ -1139,6 +1164,7 @@
     } else {
       container.appendChild(btn);
     }
+    syncNativeBarColor(container, btn);
     updatePlayerButton();
   }
 
