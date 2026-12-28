@@ -122,6 +122,10 @@ blood build fireblood_tools.main --release --opt 3 -o target/fireblood-tool
 # Build libbloodalloc.so, embedded assets_blob.ll, fireblood, fireblood-mcp, and fireblood-torture
 ./target/fireblood-tool build all
 
+# `build all` does not build the browser itself: point the launcher at a Gecko runtime
+# (see docs/building-and-releasing.md#linux-browser-runtime)
+FIREBLOOD_BROWSER_BIN=/path/to/firefox ./target/fireblood
+
 # Run compiler, lint, unit tests, and Stage 3 LD_PRELOAD smoke checks
 blood check && blood lint --json && blood test --release
 ./target/fireblood-tool smoke
