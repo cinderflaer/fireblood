@@ -464,7 +464,8 @@
       return { ok: false, error: "Invalid track URL" };
     }
     const metaHint = sanitizeMetaHint(msg.meta_hint);
-    const audioFx = sanitizeAudioFx(Object.assign({}, msg.audio_fx, { enabled: true }));
+    const fxEnabled = msg.audio_fx && msg.audio_fx.enabled === false ? false : true;
+    const audioFx = sanitizeAudioFx(Object.assign({}, msg.audio_fx, { enabled: fxEnabled }));
     return {
       ok: true,
       url: safeUrl,

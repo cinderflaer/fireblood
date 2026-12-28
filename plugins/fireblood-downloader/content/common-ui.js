@@ -663,6 +663,7 @@
       return;
     }
     closePopover();
+    document.dispatchEvent(new Event("fireblood:popover-open:downloader"));
 
     const stateRes = await sendBg({ type: "FB_DL_GET_STATE" });
     const bgState = stateRes && stateRes.ok ? stateRes.state : null;
@@ -1180,6 +1181,10 @@
     const firstBtn = panel.querySelector("button");
     if (firstBtn) firstBtn.focus();
   }
+
+  document.addEventListener("fireblood:popover-open:music-tweaks", () => {
+    closePopover();
+  });
 
   const ui = {
     el,

@@ -557,6 +557,7 @@
         mode: "audio",
         container: P.AUDIO_CONTAINERS.includes(defaults.container) ? defaults.container : "mp3",
         audio_bitrate: defaults.audio_bitrate || "320k",
+        playlist_mode: "single",
         audio_fx: check.audio_fx
       });
       startDownloadJob(check.url, fxOptions, check.meta_hint).then(sendResponse);

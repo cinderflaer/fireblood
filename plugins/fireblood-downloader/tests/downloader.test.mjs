@@ -183,6 +183,22 @@ test("validateExternalFxMessage allows strictly fireblood-ytm-slowed@fireblood.l
     url: "https://music.youtube.com/watch?v=abc"
   }, "fireblood-ytm-slowed@fireblood.local");
   assert.equal(wrongType.ok, false);
+
+  const bypass = P.validateExternalFxMessage({
+    type: "FB_DL_EXPORT_WITH_FX",
+    url: "https://music.youtube.com/watch?v=abc",
+    audio_fx: { enabled: false, speed: 1.0 }
+  }, "fireblood-ytm-slowed@fireblood.local");
+  assert.equal(bypass.ok, true);
+  assert.equal(bypass.audio_fx.enabled, false);
+});
+
+test("popover mutual exclusion coordinates with Music tweaks via Xray-safe events", () => {
+  const ui = fs.readFileSync(path.join(pluginRoot, "content", "common-ui.js"), "utf8");
+  assert.ok(ui.includes('new Event("fireblood:popover-open:downloader")'));
+  assert.ok(ui.includes('"fireblood:popover-open:music-tweaks"'));
+  const bg = fs.readFileSync(path.join(pluginRoot, "background", "background.js"), "utf8");
+  assert.ok(bg.includes('playlist_mode: "single"'));
 });
 
 test("buildYtDlpCommand includes delimiter, flags, and spotify search fallback", () => {

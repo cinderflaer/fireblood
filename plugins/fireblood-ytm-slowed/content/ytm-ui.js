@@ -74,14 +74,42 @@
   }
 
   function getTrackMeta() {
-    const titleEl = document.querySelector("ytmusic-player-bar .title");
-    const bylineEl = document.querySelector("ytmusic-player-bar .byline");
-    const thumbEl = document.querySelector("ytmusic-player-bar img.image");
+    const bar = document.querySelector("ytmusic-player-bar");
+    const titleEl = bar ? bar.querySelector(".title") : null;
+    const bylineEl = bar ? bar.querySelector(".byline") : null;
+    const thumbEl = bar ? bar.querySelector("img.image") : null;
+    const linkEl = bar ? bar.querySelector("a.ytp-title-link, a[href*='watch?v=']") : null;
+
+    let url = "";
+    if (linkEl && linkEl.href) {
+      url = linkEl.href;
+    } else {
+      const watchLink = document.querySelector("ytmusic-player-queue-item[selected] a[href*='watch?v=']");
+      if (watchLink && watchLink.href) {
+        url = watchLink.href;
+      }
+    }
+    if (!url && thumbEl && thumbEl.src) {
+      const viMatch = thumbEl.src.match(/\/vi\/([A-Za-z0-9_-]{11})\//);
+      if (viMatch) {
+        url = `https://music.youtube.com/watch?v=${viMatch[1]}`;
+      }
+    }
+    if (!url) {
+      const canonical = document.querySelector("link[rel='canonical']");
+      if (canonical && canonical.href && canonical.href.includes("watch?v=")) {
+        url = canonical.href;
+      }
+    }
+    if (!url) {
+      url = location.href;
+    }
+
     const bylineText = bylineEl ? bylineEl.textContent.trim() : "";
     const parts = bylineText.split("•").map((p) => p.trim()).filter(Boolean);
     return {
-      url: location.href,
-      trackKey: Presets.normalizeTrackKey(location.href),
+      url,
+      trackKey: Presets.normalizeTrackKey(url),
       title: titleEl ? titleEl.textContent.trim() : "",
       artist: parts[0] || "",
       album: parts[1] || "",
@@ -991,28 +1019,40 @@
     dlBtn.type = "button";
     dlBtn.append(makeIcon("download", 12), el("span", "", "Download"));
     dlBtn.addEventListener("click", async () => {
+      if (dlBtn.disabled) return;
       const meta = getTrackMeta();
-      const res = await sendBg({
-        type: "FB_SLOWED_EXPORT_DOWNLOAD",
-        url: meta.url,
-        meta_hint: {
-          title: meta.title,
-          artist: meta.artist,
-          album: meta.album,
-          thumbnail_url: meta.thumbnail_url
-        },
-        params: state
-      });
-      if (res.ok) {
-        showToast("Sent to Fireblood Downloader");
-      } else {
-        const cmd = res.fallbackCommand || Presets.buildFfmpegCommand("input.opus", state, "output_slowed.flac");
-        try {
-          await navigator.clipboard.writeText(cmd);
-          showToast("Downloader missing — copied FFmpeg command");
-        } catch {
-          showToast("Downloader extension not installed");
+      if (!meta.url || (!meta.url.includes("watch?v=") && !meta.title)) {
+        showToast("Play a track first");
+        return;
+      }
+      dlBtn.disabled = true;
+      try {
+        const res = await sendBg({
+          type: "FB_SLOWED_EXPORT_DOWNLOAD",
+          url: meta.url,
+          meta_hint: {
+            title: meta.title,
+            artist: meta.artist,
+            album: meta.album,
+            thumbnail_url: meta.thumbnail_url
+          },
+          params: state
+        });
+        if (res.ok) {
+          showToast("Downloading in Fireblood Downloads");
+          setTimeout(() => setPopoverOpen(false), 750);
+        } else if (res.fallbackCommand) {
+          try {
+            await navigator.clipboard.writeText(res.fallbackCommand);
+            showToast("Downloader missing — copied FFmpeg command");
+          } catch {
+            showToast(res.error || "Downloader extension not installed");
+          }
+        } else {
+          showToast(res.error || "Download failed to start");
         }
+      } finally {
+        dlBtn.disabled = false;
       }
     });
 
@@ -1062,6 +1102,7 @@
     ui.panel.classList.toggle("open", popoverOpen);
     updatePlayerButton();
     if (popoverOpen) {
+      document.dispatchEvent(new Event("fireblood:popover-open:music-tweaks"));
       if (state.enabled) {
         engine.ensureAttached();
       }
@@ -1205,6 +1246,21 @@
 
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape" && popoverOpen) {
+      setPopoverOpen(false);
+    }
+  });
+
+  document.addEventListener("pointerdown", (ev) => {
+    if (!popoverOpen) return;
+    const btn = document.getElementById(BTN_ID);
+    if (hostEl && hostEl.contains(ev.target)) return;
+    if (btn && btn.contains(ev.target)) return;
+    if (ui && ui.panel && ev.composedPath && ev.composedPath().includes(ui.panel)) return;
+    setPopoverOpen(false);
+  }, true);
+
+  document.addEventListener("fireblood:popover-open:downloader", () => {
+    if (popoverOpen) {
       setPopoverOpen(false);
     }
   });

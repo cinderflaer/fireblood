@@ -272,4 +272,14 @@ test("ytm-ui uses compact 3-tab popover, custom dark toggle switches, and 24px p
   // Keep debounced MutationObserver intact
   assert.match(uiSrc, /setTimeout\(/);
   assert.match(uiSrc, /250\)/);
+
+  // Mutual exclusion with Downloader popover + outside-click dismissal + watch?v= track URL extraction
+  assert.ok(uiSrc.includes('new Event("fireblood:popover-open:music-tweaks")'));
+  assert.ok(uiSrc.includes('"fireblood:popover-open:downloader"'));
+  assert.ok(uiSrc.includes('document.addEventListener("pointerdown"'));
+  assert.ok(uiSrc.includes("ytmusic-player-queue-item[selected] a[href*='watch?v=']"));
+  assert.ok(uiSrc.includes("Downloading in Fireblood Downloads"));
+
+  const bgSrc = fs.readFileSync(path.join(PLUGIN_ROOT, "background", "background.js"), "utf8");
+  assert.ok(bgSrc.includes("if (response && response.ok)"));
 });

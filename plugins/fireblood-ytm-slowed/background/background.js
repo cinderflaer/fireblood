@@ -189,7 +189,15 @@
         };
         try {
           const response = await browser.runtime.sendMessage(DOWNLOADER_ID, payload);
-          sendResponse({ ok: true, response });
+          if (response && response.ok) {
+            sendResponse({ ok: true, response });
+          } else {
+            sendResponse({
+              ok: false,
+              error: (response && response.error) || "Fireblood Media Downloader rejected the export.",
+              response
+            });
+          }
         } catch {
           sendResponse({
             ok: false,
