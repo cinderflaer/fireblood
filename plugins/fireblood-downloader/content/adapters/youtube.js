@@ -15,26 +15,26 @@
       .${BTN_CLASS} {
         box-sizing: border-box;
         appearance: none;
-        border: 0;
+        border: 1px solid rgba(255, 255, 255, 0.08);
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        gap: 6px;
-        height: 36px;
+        gap: 8px;
+        height: 40px;
         padding: 0 16px;
         margin: 0 0 0 8px;
-        border-radius: 18px;
+        border-radius: 20px;
         font-family: "Roboto", "Arial", sans-serif;
         font-size: 14px;
         font-weight: 500;
-        line-height: 36px;
+        line-height: 40px;
         vertical-align: middle;
         cursor: pointer;
         white-space: nowrap;
         flex-shrink: 0;
         background: rgba(255, 255, 255, 0.1);
-        color: #f1f1f1;
-        transition: background 120ms ease;
+        color: #ffffff;
+        transition: background 120ms ease, border-color 120ms ease;
       }
       .${BTN_CLASS} svg {
         display: block;
@@ -42,6 +42,7 @@
       }
       .${BTN_CLASS}:hover { background: rgba(255, 255, 255, 0.2); }
       .${BTN_CLASS}[data-theme="youtube-light"] {
+        border-color: rgba(0, 0, 0, 0.08);
         background: rgba(0, 0, 0, 0.05);
         color: #0f0f0f;
       }
@@ -104,8 +105,40 @@
       }
     }, kind === "short"
       ? [UI.downloadIcon(22, 1.85)]
-      : [UI.downloadIcon(20, 1.6), UI.el("span", { text: "Download" })]);
+      : [UI.downloadIcon(22, 1.85), UI.el("span", { text: "Download" })]);
     return btn;
+  }
+
+  function syncButtonStyleFromSibling(btn, container) {
+    if (!btn || !container || typeof getComputedStyle !== "function") return;
+    const sibling = container.querySelector(
+      "yt-button-view-model button:not(." + BTN_CLASS + "), button.yt-spec-button-shape-next:not(." + BTN_CLASS + ")"
+    );
+    if (!sibling) return;
+    try {
+      const cs = getComputedStyle(sibling);
+      const h = parseFloat(cs.height);
+      if (Number.isFinite(h) && h >= 32 && h <= 48) {
+        const px = `${Math.round(h)}px`;
+        btn.style.height = px;
+        btn.style.lineHeight = px;
+        btn.style.borderRadius = `${Math.round(h / 2)}px`;
+      }
+      if (cs.backgroundColor && cs.backgroundColor !== "rgba(0, 0, 0, 0)") {
+        btn.style.backgroundColor = cs.backgroundColor;
+      }
+      if (cs.color) btn.style.color = cs.color;
+      if (cs.fontFamily) btn.style.fontFamily = cs.fontFamily;
+      if (cs.fontSize) btn.style.fontSize = cs.fontSize;
+      if (cs.fontWeight) btn.style.fontWeight = cs.fontWeight;
+      if (cs.borderTopWidth && cs.borderTopWidth !== "0px" && cs.borderTopStyle !== "none") {
+        btn.style.border = `${cs.borderTopWidth} ${cs.borderTopStyle} ${cs.borderTopColor}`;
+      }
+      if (cs.boxShadow && cs.boxShadow !== "none") btn.style.boxShadow = cs.boxShadow;
+      if (cs.backdropFilter && cs.backdropFilter !== "none") btn.style.backdropFilter = cs.backdropFilter;
+    } catch (_) {
+      // Keep default CSS geometry
+    }
   }
 
   function injectWatchButton() {
@@ -118,10 +151,12 @@
     const existing = container.querySelector(`.${BTN_CLASS}`);
     if (existing) {
       existing.setAttribute("data-theme", currentTheme());
+      syncButtonStyleFromSibling(existing, container);
       return;
     }
     const btn = makeButton("watch", (anchor) => UI.openPopover(anchor, extractWatchContext(location.href)));
     container.appendChild(btn);
+    syncButtonStyleFromSibling(btn, container);
   }
 
   function injectShortButton() {

@@ -376,9 +376,119 @@ pub fn build_ytdlp_format_arg(req: DownloadRequest) -> str {
     }
     if (req.mode == "video_only" || req.mode == "gif") {
         "bestvideo${h_clause}${fps_clause}${codec_clause}/bestvideo${h_clause}/best"
+    } else if (req.container == "mp4" && req.codec == "auto") {
+        "bestvideo${h_clause}${fps_clause}[ext=mp4]+bestaudio[ext=m4a]/bestvideo${h_clause}${fps_clause}+bestaudio/best${h_clause}/best"
     } else {
         "bestvideo${h_clause}${fps_clause}${codec_clause}+bestaudio/best${h_clause}/best"
     }
+}
+
+priv fn is_youtube_target(site: str, url: str) -> bool {
+    site == "youtube"
+        || site == "ytmusic"
+        || url.contains("youtube.com")
+        || url.contains("youtu.be")
+}
+
+pub fn can_live_stream_audio(req: DownloadRequest) -> bool {
+    if (req.mode != "audio" || req.audio_fx.enabled || req.playlist_mode == "playlist") {
+        return false
+    }
+    if (!req.clip_start.is_empty() || !req.clip_end.is_empty()) {
+        return false
+    }
+    if (req.embed_thumbnail || req.embed_subtitles || req.embed_chapters || req.sponsorblock_remove) {
+        return false
+    }
+    req.container == "mp3"
+        || req.container == "opus"
+        || req.container == "flac"
+        || req.container == "wav"
+}
+
+pub fn build_live_stream_ytdlp_args(req: DownloadRequest, out_template: str, effective_url: str) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    args.push("--no-color")
+    args.push("--no-warnings")
+    args.push("--no-check-formats")
+    args.push("--no-playlist")
+    args.push("--quiet")
+    args.push("--concurrent-fragments")
+    args.push("16")
+    if (is_youtube_target(req.site, effective_url)) {
+        args.push("--extractor-args")
+        args.push("youtube:player_client=web;skip=hls,dash")
+    }
+    args.push("-f")
+    args.push("bestaudio/best")
+    args.push("-o")
+    args.push(out_template.clone())
+    args.push("--")
+    args.push(effective_url.clone())
+    args
+}
+
+pub fn build_live_stream_ffmpeg_args(req: DownloadRequest, in_path: str) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    args.push("-hide_banner")
+    args.push("-loglevel")
+    args.push("error")
+    args.push("-i")
+    args.push(in_path.clone())
+    args.push("-vn")
+    args.push("-flush_packets")
+    args.push("1")
+    if (req.metadata_mode != "embed") {
+        args.push("-map_metadata")
+        args.push("-1")
+        args.push("-map_chapters")
+        args.push("-1")
+        args.push("-fflags")
+        args.push("+bitexact")
+    }
+    if (req.container == "opus") {
+        args.push("-c:a")
+        args.push("libopus")
+        args.push("-b:a")
+        args.push("192k")
+        args.push("-f")
+        args.push("ogg")
+    } else if (req.container == "flac") {
+        args.push("-c:a")
+        args.push("flac")
+        args.push("-compression_level")
+        args.push("3")
+        args.push("-f")
+        args.push("flac")
+    } else if (req.container == "wav") {
+        args.push("-c:a")
+        args.push("pcm_s16le")
+        args.push("-f")
+        args.push("wav")
+    } else {
+        args.push("-c:a")
+        args.push("libmp3lame")
+        let br = audio_bitrate_arg(req.audio_bitrate)
+        if (br == "0") {
+            args.push("-q:a")
+            args.push("0")
+        } else {
+            args.push("-b:a")
+            args.push(br)
+        }
+        if (req.metadata_mode != "embed") {
+            args.push("-id3v2_version")
+            args.push("0")
+            args.push("-write_id3v1")
+            args.push("0")
+            args.push("-write_xing")
+            args.push("0")
+        }
+        args.push("-f")
+        args.push("mp3")
+    }
+    args.push("pipe:1")
+    args
 }
 
 priv fn template_pattern(name: str, scramble_tag: str) -> str {
@@ -418,11 +528,14 @@ pub fn build_ytdlp_args(
     args.push("--newline")
     args.push("--progress")
     args.push("--no-color")
-    args.push("--no-cache-dir")
     args.push("--no-warnings")
     args.push("--no-check-formats")
     args.push("--concurrent-fragments")
-    args.push("8")
+    args.push("16")
+    if (is_youtube_target(req.site, effective_url)) {
+        args.push("--extractor-args")
+        args.push("youtube:skip=hls,dash")
+    }
 
     if (req.playlist_mode == "playlist") {
         args.push("--yes-playlist")
@@ -1521,6 +1634,193 @@ priv fn infer_initial_filename(req: DownloadRequest) -> str {
     }
 }
 
+priv struct LoopbackTarget {
+    expected_host: str
+    token: str
+    initial_name: str
+    dl_filename: str
+    stage_dir: str
+}
+
+priv fn handle_live_stream_audio(
+    req: DownloadRequest,
+    ytdlp_bin: Option<str>,
+    effective_url: str,
+    move listener_in: Option<std.os.Fd>,
+    target: LoopbackTarget,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let listener_opt = move listener_in
+    let expected_host = target.expected_host
+    let token = target.token
+    let initial_name = target.initial_name
+    let dl_filename = target.dl_filename
+    let stage_dir = target.stage_dir
+
+    let raw_tpl = std.path.join(stage_dir, "raw.%(ext)s")
+    let yt_args = build_live_stream_ytdlp_args(req, raw_tpl, effective_url)
+    let yt_cmd = build_ytdlp_command(ytdlp_bin, yt_args.view_of())
+    let yt_child = std.sys.spawn_io(yt_cmd, std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }) catch {
+        std.sys.IoError { .. } => {
+            dl_cleanup(.None, move listener_opt, stage_dir, true)
+            write_nm_message(format_error_json(req.id, "failed to start audio downloader"))
+            return
+        }
+    }
+
+    let client_opt: Option<std.os.Fd> = .None
+    let err_chunk = std.bytes.Bytes.new()
+    let stderr_tail = ""
+    let yt_done = false
+
+    while (!yt_done) {
+        if (client_opt.is_none()) {
+            let (l_next, c_next) = dl_try_accept_and_send_hdr(
+                move listener_opt,
+                move client_opt,
+                expected_host,
+                token,
+                initial_name,
+            )
+            listener_opt = move l_next
+            client_opt = move c_next
+        }
+        err_chunk.clear()
+        let en = yt_child.read_stderr_within(mut err_chunk, 25_000_000u64) catch {
+            std.sys.IoError { .. } => {
+                yt_done = true
+                0
+            }
+        }
+        if (en > 0) {
+            let es = err_chunk.to_str() catch { std.Malformed { .. } => "<non-utf8 stderr>" }
+            if (!es.is_empty()) {
+                stderr_tail = append_stderr_tail(stderr_tail, es, 2048u64)
+            }
+        } else {
+            let yex = yt_child.try_wait() catch { std.sys.IoError { .. } => .None }
+            if (yex.is_some()) {
+                yt_done = true
+            }
+        }
+    }
+
+    let yt_exit = yt_child.wait() catch { std.sys.IoError { .. } => std.sys.Exit.Code { code: 1u8 } }
+    let yt_ok = match yt_exit {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+    let raw_path = if (yt_ok) { find_staged_file(stage_dir) } else { "" }
+    if (!yt_ok || raw_path.is_empty()) {
+        dl_cleanup(move client_opt, move listener_opt, stage_dir, true)
+        let reason = last_stderr_line(stderr_tail)
+        let msg = if (reason.is_empty()) { "audio download failed" } else { "audio download failed: ${reason}" }
+        write_nm_message(format_error_json(req.id, msg))
+        return
+    }
+
+    let ff_args = build_live_stream_ffmpeg_args(req, raw_path)
+    let ff_cmd = std.sys.command("ffmpeg")
+    for i in 0..ff_args.len() {
+        ff_cmd.args.push(ff_args[i].clone())
+    }
+    let ff_child = std.sys.spawn_io(ff_cmd, std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }) catch {
+        std.sys.IoError { .. } => {
+            dl_cleanup(move client_opt, move listener_opt, stage_dir, true)
+            write_nm_message(format_error_json(req.id, "failed to start ffmpeg streamer"))
+            return
+        }
+    }
+
+    // Wait briefly for browser client if not yet accepted during yt-dlp phase.
+    if (client_opt.is_none()) {
+        let wait_i: u64 = 0
+        while (wait_i < 200 && client_opt.is_none()) {
+            let (l_next, c_next) = dl_try_accept_and_send_hdr(
+                move listener_opt,
+                move client_opt,
+                expected_host,
+                token,
+                initial_name,
+            )
+            listener_opt = move l_next
+            client_opt = move c_next
+            if (client_opt.is_none()) {
+                std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+            }
+            wait_i += 1
+        }
+    }
+
+    let ff_buf = std.bytes.Bytes.with_capacity(65536)
+    let client_ok = client_opt.is_some()
+    let total_bytes: u64 = 0
+
+    while (client_ok) {
+        ff_buf.clear()
+        let n = ff_child.read_stdout_some(mut ff_buf) catch { std.sys.IoError { .. } => 0 }
+        if (n == 0) {
+            break
+        }
+        total_bytes += n
+        if (client_opt is .Some(cfd)) {
+            let hc = encode_http_chunk(ff_buf.view_of())
+            let sent = try { std.os.send_all(cfd, hc.view_of())?; true } catch { std.os.Errno { .. } => false }
+            if (!sent) {
+                client_ok = false
+            }
+        }
+    }
+
+    if (!client_ok) {
+        std.sys.IoChild.abort(move ff_child)
+        dl_cleanup(move client_opt, move listener_opt, stage_dir, true)
+        write_nm_message(format_error_json(req.id, "browser download stream interrupted"))
+        return
+    }
+
+    let ff_exit = ff_child.wait() catch { std.sys.IoError { .. } => std.sys.Exit.Code { code: 1u8 } }
+    let ff_ok = match ff_exit {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+
+    let finish_ok = match client_opt {
+        .Some(cfd) => {
+            let ok_end = if (ff_ok && total_bytes > 0) {
+                let end_chunk = std.bytes.of_str("0\r\n\r\n")
+                try { std.os.send_all(cfd, end_chunk.view_of())?; true } catch { std.os.Errno { .. } => false }
+            } else {
+                false
+            }
+            dl_close_fd_quiet(move cfd)
+            ok_end
+        }
+        .None => false
+    }
+    dl_close_opt_listener(move listener_opt)
+    cleanup_stage_dir(stage_dir)
+
+    if (!finish_ok || !ff_ok || total_bytes == 0) {
+        write_nm_message(format_error_json(req.id, "audio stream transcode failed"))
+        return
+    }
+    write_nm_message(format_complete_json(req.id, dl_filename, total_bytes))
+}
+
 priv fn handle_download(
     mut req: DownloadRequest,
     tools: ToolAvailability,
@@ -1624,6 +1924,24 @@ priv fn handle_download(
         }
     } else {
         url
+    }
+
+    if (use_loopback && can_live_stream_audio(req) && ytdlp_bin.is_some() && tools.ffmpeg) {
+        let target = LoopbackTarget {
+            expected_host: expected_host,
+            token: token,
+            initial_name: initial_name,
+            dl_filename: dl_filename,
+            stage_dir: stage_dir,
+        }
+        handle_live_stream_audio(
+            req,
+            ytdlp_bin,
+            effective_url,
+            move listener_opt,
+            target,
+        )
+        return
     }
 
     let tag_arg = if (req.metadata_mode == "scramble") { scramble_tag } else { "" }
@@ -2071,11 +2389,11 @@ test "dl_host fast yt-dlp defaults and loopback HTTP validation" {
     assert(!def.embed_thumbnail)
     assert(!def.embed_chapters)
     let args = build_ytdlp_args(def, "/tmp/stage", "https://www.youtube.com/watch?v=jNQXAC9IVRw", "")
-    assert(args.contains("--no-cache-dir"))
     assert(args.contains("--no-warnings"))
     assert(args.contains("--no-check-formats"))
     assert(args.contains("--concurrent-fragments"))
-    assert(args.contains("8"))
+    assert(args.contains("16"))
+    assert(args.contains("youtube:skip=hls,dash"))
 
     assert(ct_eq_str("abc123", "abc123"))
     assert(!ct_eq_str("abc123", "abc124"))
@@ -2145,4 +2463,22 @@ test "dl_host fast yt-dlp defaults and loopback HTTP validation" {
     assert(has_http_header_end("GET / HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n"))
     assert(has_http_header_end("GET / HTTP/1.1\nHost: 127.0.0.1:1\n\n"))
     assert(!has_http_header_end("GET / HTTP/1.1\r\nHost: 127.0.0.1:1\r\n"))
+
+    let a_req = default_download_request()
+    a_req.mode = "audio"
+    a_req.container = "mp3"
+    a_req.site = "ytmusic"
+    a_req.embed_thumbnail = false
+    a_req.embed_chapters = false
+    assert(can_live_stream_audio(a_req))
+    let sy = build_live_stream_ytdlp_args(a_req, "/tmp/raw.%(ext)s", "https://music.youtube.com/watch?v=abc")
+    assert(sy.contains("youtube:player_client=web;skip=hls,dash"))
+    assert(sy.contains("-o"))
+    assert(sy.contains("/tmp/raw.%(ext)s"))
+    let sf = build_live_stream_ffmpeg_args(a_req, "/tmp/raw.webm")
+    assert(sf.contains("libmp3lame"))
+    assert(sf.contains("-flush_packets"))
+    assert(sf.contains("pipe:1"))
+    a_req.embed_thumbnail = true
+    assert(!can_live_stream_audio(a_req))
 }

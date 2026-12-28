@@ -242,7 +242,7 @@ test("ytm-ui uses compact 3-tab popover, custom dark toggle switches, and 24px p
 
   // Compact 3-tab structure
   assert.match(uiSrc, /width:\s*316px/);
-  assert.match(uiSrc, /height:\s*16px/);
+  assert.match(uiSrc, /height:\s*48px/);
   assert.match(uiSrc, /role",\s*"tablist"/);
   assert.match(uiSrc, /role",\s*"tab"/);
   assert.match(uiSrc, /role",\s*"tabpanel"/);

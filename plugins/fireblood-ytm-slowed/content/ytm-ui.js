@@ -290,8 +290,8 @@
       }
       .viz {
         width: 100%;
-        height: 16px;
-        border-radius: 5px;
+        height: 48px;
+        border-radius: 7px;
         background: #161616;
         border: 1px solid rgba(255, 255, 255, 0.06);
         display: block;
@@ -738,12 +738,18 @@
       const count = 24;
       const gap = 3;
       const barW = (w - gap * (count + 1)) / count;
+      const activeGrad = state.enabled ? ctx.createLinearGradient(0, 4, 0, h - 4) : null;
+      if (activeGrad) {
+        activeGrad.addColorStop(0, "#ff3355");
+        activeGrad.addColorStop(1, "#c80028");
+      }
+      ctx.fillStyle = activeGrad || "#4a4a4a";
       for (let i = 0; i < count; i++) {
-        const val = ok ? bins[i] / 255 : 0.08;
-        const barH = Math.max(2, Math.round(val * (h - 6)));
+        const raw = ok ? bins[i] / 255 : 0.1;
+        const val = Math.pow(Math.min(1, raw * 1.12), 0.8);
+        const barH = Math.max(3, Math.round(val * (h - 8)));
         const x = gap + i * (barW + gap);
-        const y = h - 3 - barH;
-        ctx.fillStyle = state.enabled ? "#ff0033" : "#525252";
+        const y = h - 4 - barH;
         ctx.fillRect(x, y, barW, barH);
       }
       rafId = requestAnimationFrame(draw);
@@ -790,7 +796,7 @@
     const canvas = document.createElement("canvas");
     canvas.className = "viz";
     canvas.width = 292;
-    canvas.height = 16;
+    canvas.height = 48;
 
     const tabBar = el("div", "tabs");
     tabBar.setAttribute("role", "tablist");

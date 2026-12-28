@@ -274,10 +274,11 @@ test("fast defaults, loopback browser_download bridge, sizing, and custom dark c
 
   const yt = fs.readFileSync(path.join(pluginRoot, "content", "adapters", "youtube.js"), "utf8");
   assert.ok(yt.includes("box-sizing: border-box;"));
-  assert.ok(yt.includes("height: 36px;"));
+  assert.ok(yt.includes("height: 40px;"));
   assert.ok(yt.includes("padding: 0 16px;"));
-  assert.ok(yt.includes("border-radius: 18px;"));
-  assert.ok(yt.includes("UI.downloadIcon(20, 1.6)"));
+  assert.ok(yt.includes("border-radius: 20px;"));
+  assert.ok(yt.includes("UI.downloadIcon(22, 1.85)"));
+  assert.ok(yt.includes("syncButtonStyleFromSibling"));
 
   const ytm = fs.readFileSync(path.join(pluginRoot, "content", "adapters", "ytmusic.js"), "utf8");
   assert.ok(ytm.includes("width: 40px;"));
