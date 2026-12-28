@@ -1,0 +1,218 @@
+namespace fireblood_daemon
+
+// Pure-Blood `fireblood plugins` CLI for listing, installing, uninstalling,
+// and inspecting Fireblood's WebExtension XPIs and native messaging host.
+
+priv fn nm_host_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    std.path.join(home, ".mozilla/native-messaging-hosts")
+}
+
+priv fn nm_manifest_path() -> str needs { std.sys.Env } {
+    std.path.join(nm_host_dir(), "${DL_HOST_NAME}.json")
+}
+
+priv fn host_link_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    std.path.join(home, ".local/share/fireblood")
+}
+
+priv fn host_link_path() -> str needs { std.sys.Env } {
+    std.path.join(host_link_dir(), "fireblood-dl-host")
+}
+
+pub fn render_nm_manifest_json(host_path: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n  \"name\": ")
+    push_nm_json_str(mut b, DL_HOST_NAME)
+    b.push_str(",\n  \"description\": \"Fireblood Pure-Blood native messaging host for media downloads\",\n  \"path\": ")
+    push_nm_json_str(mut b, host_path)
+    b.push_str(",\n  \"type\": \"stdio\",\n  \"allowed_extensions\": [")
+    push_nm_json_str(mut b, PLUGIN_DOWNLOADER_ID)
+    b.push_str("]\n}\n")
+    b.to_str() catch { std.Malformed { .. } => "{}\n" }
+}
+
+priv fn read_self_exe_path() -> str needs { LaunchSys } {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let view = buf.items.slice_mut(0, 4096)
+    let n = provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str("/proc/self/exe") catch { std.Malformed { .. } => return "" }
+        LaunchSys.readlink(cs, mut view[0], 4095)
+    }
+    if (n <= 0) {
+        return ""
+    }
+    let slice = buf.slice(0, n.to_u64())
+    std.text.from_utf8(slice) catch {
+        std.Malformed { .. } => {
+            return "<invalid-utf8>"
+        }
+    }
+}
+
+priv fn recreate_symlink(target: str, link_path: str) -> bool needs { LaunchSys } {
+    provide { std.mem.Arena } {
+        let lt = std.ffi.CStr.from_str(link_path) catch { std.Malformed { .. } => return false }
+        let tt = std.ffi.CStr.from_str(target) catch { std.Malformed { .. } => return false }
+        let _ = LaunchSys.unlink(lt)
+        LaunchSys.symlink(tt, lt) == 0
+    }
+}
+
+priv fn install_one_xpi(
+    ext_dir: str,
+    from_dir: str,
+    ext_id: str,
+    emb_ptr: u64,
+    emb_len: u64,
+) -> Result<u64, str> needs { std.sys.Fs, LaunchSys } {
+    let dst = std.path.join(ext_dir, "${ext_id}.xpi")
+    if (!from_dir.is_empty()) {
+        let src = std.path.join(from_dir, "${ext_id}.xpi")
+        if (fs_exists_quiet(src)) {
+            let copied = std.sys.Fs.copy_file(src, dst) catch {
+                std.sys.IoError { .. } => return .Err("failed to copy $src -> $dst")
+            }
+            return .Ok(copied)
+        }
+    }
+    if (emb_len == 0) {
+        return .Err("no XPI found for $ext_id (pass --from-dir target/plugins or rebuild with embedded XPIs)")
+    }
+    let data = read_embedded(emb_ptr, emb_len)
+    if (!write_bytes_always(dst, data.view_of(), false)) {
+        return .Err("failed to write $dst")
+    }
+    .Ok(emb_len)
+}
+
+priv fn file_size_quiet(path: str) -> u64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return 0 }
+    st.len
+}
+
+pub fn run_plugins_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, LaunchSys } {
+    let sub = if (args.len() > 0) { args[0].clone() } else { "list" }
+    let profile_dir = default_profile_dir()
+    let from_dir = ""
+    let i: u64 = if (args.len() > 0 && !args[0].starts_with("-")) { 1 } else { 0 }
+    while (i < args.len()) {
+        if (args[i] == "--profile" && i + 1 < args.len()) {
+            i += 1
+            profile_dir = args[i].clone()
+        } else if (args[i] == "--from-dir" && i + 1 < args.len()) {
+            i += 1
+            from_dir = args[i].clone()
+        } else if (args[i] == "-h" || args[i] == "--help") {
+            write_stdout_line("Usage: fireblood plugins <list|install|uninstall|status> [--profile DIR] [--from-dir DIR]\n")
+            return 0
+        }
+        i += 1
+    }
+
+    let ext_dir = std.path.join(profile_dir, "extensions")
+    let nm_path = nm_manifest_path()
+    let link_path = host_link_path()
+
+    if (sub == "list") {
+        let dl_len = LaunchSys.plugin_downloader_xpi_len()
+        let sw_len = LaunchSys.plugin_ytm_slowed_xpi_len()
+        write_stdout_line("Fireblood WebExtension Plugins:\n")
+        write_stdout_line("  1. Fireblood Media Downloader  (${PLUGIN_DOWNLOADER_ID})  embedded=${dl_len}B  host=${DL_HOST_NAME}\n")
+        write_stdout_line("  2. ${PLUGIN_YTM_SLOWED_NAME}              (${PLUGIN_YTM_SLOWED_ID})  embedded=${sw_len}B\n")
+        return 0
+    }
+
+    if (sub == "status") {
+        let dl_xpi = std.path.join(ext_dir, "${PLUGIN_DOWNLOADER_ID}.xpi")
+        let sw_xpi = std.path.join(ext_dir, "${PLUGIN_YTM_SLOWED_ID}.xpi")
+        write_stdout_line("profile=$profile_dir\n")
+        write_stdout_line("downloader_xpi=${if (fs_exists_quiet(dl_xpi)) { "installed (${file_size_quiet(dl_xpi)}B)" } else { "missing" }}\n")
+        write_stdout_line("music_tweaks_xpi=${if (fs_exists_quiet(sw_xpi)) { "installed (${file_size_quiet(sw_xpi)}B)" } else { "missing" }}\n")
+        write_stdout_line("native_host_link=${if (fs_exists_quiet(link_path)) { link_path } else { "missing" }}\n")
+        write_stdout_line("native_host_manifest=${if (fs_exists_quiet(nm_path)) { nm_path } else { "missing" }}\n")
+        return 0
+    }
+
+    if (sub == "uninstall") {
+        let targets: [str] = [
+            std.path.join(ext_dir, "${PLUGIN_DOWNLOADER_ID}.xpi"),
+            std.path.join(ext_dir, "${PLUGIN_YTM_SLOWED_ID}.xpi"),
+            nm_path.clone(),
+            link_path.clone(),
+        ]
+        for k in 0..targets.len() {
+            if (fs_exists_quiet(targets[k])) {
+                let _ = try { std.sys.Fs.remove(targets[k])?; true } catch { std.sys.IoError { .. } => false }
+                write_stdout_line("removed ${targets[k]}\n")
+            }
+        }
+        return 0
+    }
+
+    if (sub == "install") {
+        std.sys.Fs.make_dir_all(ext_dir) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("fireblood plugins: failed to create $ext_dir")
+                return 1
+            }
+        }
+        std.sys.Fs.make_dir_all(nm_host_dir()) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("fireblood plugins: failed to create ${nm_host_dir()}")
+                return 1
+            }
+        }
+        std.sys.Fs.make_dir_all(host_link_dir()) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("fireblood plugins: failed to create ${host_link_dir()}")
+                return 1
+            }
+        }
+
+        match install_one_xpi(ext_dir, from_dir, PLUGIN_DOWNLOADER_ID, LaunchSys.plugin_downloader_xpi_ptr(), LaunchSys.plugin_downloader_xpi_len()) {
+            .Ok(sz) => write_stdout_line("installed ${PLUGIN_DOWNLOADER_ID}.xpi (${sz}B)\n")
+            .Err(e) => {
+                std.sys.Stdio.eprintln("fireblood plugins: $e")
+                return 1
+            }
+        }
+        match install_one_xpi(ext_dir, from_dir, PLUGIN_YTM_SLOWED_ID, LaunchSys.plugin_ytm_slowed_xpi_ptr(), LaunchSys.plugin_ytm_slowed_xpi_len()) {
+            .Ok(sz) => write_stdout_line("installed ${PLUGIN_YTM_SLOWED_ID}.xpi (${sz}B)\n")
+            .Err(e) => {
+                std.sys.Stdio.eprintln("fireblood plugins: $e")
+                return 1
+            }
+        }
+
+        let self_exe = read_self_exe_path()
+        if (self_exe.is_empty()) {
+            std.sys.Stdio.eprintln("fireblood plugins: failed to resolve /proc/self/exe")
+            return 1
+        }
+        if (!recreate_symlink(self_exe, link_path)) {
+            std.sys.Stdio.eprintln("fireblood plugins: failed to symlink $link_path -> $self_exe")
+            return 1
+        }
+        let manifest_json = render_nm_manifest_json(link_path)
+        let mbytes = std.bytes.of_str(manifest_json)
+        if (!write_bytes_always(nm_path, mbytes.view_of(), false)) {
+            std.sys.Stdio.eprintln("fireblood plugins: failed to write $nm_path")
+            return 1
+        }
+        write_stdout_line("installed native messaging host: $nm_path -> $link_path\n")
+        return 0
+    }
+
+    std.sys.Stdio.eprintln("fireblood plugins: unknown subcommand: $sub")
+    2
+}
+
+test "plugins_cmd renders valid native messaging manifest JSON" {
+    let j = render_nm_manifest_json("/home/user/.local/share/fireblood/fireblood-dl-host")
+    assert(j.contains("\"name\": \"fireblood_downloader\""))
+    assert(j.contains("\"type\": \"stdio\""))
+    assert(j.contains("\"fireblood-downloader@fireblood.local\""))
+    assert(j.contains("/home/user/.local/share/fireblood/fireblood-dl-host"))
+}

@@ -56,6 +56,28 @@ entry:
   ret i64 16533
 }
 
+@_fb_blob_plugin_downloader_xpi = private unnamed_addr constant [1 x i8] c"\00", align 16
+define dso_local i64 @fb_asset_plugin_downloader_xpi_ptr() local_unnamed_addr nounwind willreturn memory(none) {
+entry:
+  %p = ptrtoint ptr @_fb_blob_plugin_downloader_xpi to i64
+  ret i64 %p
+}
+define dso_local i64 @fb_asset_plugin_downloader_xpi_len() local_unnamed_addr nounwind willreturn memory(none) {
+entry:
+  ret i64 0
+}
+
+@_fb_blob_plugin_ytm_slowed_xpi = private unnamed_addr constant [1 x i8] c"\00", align 16
+define dso_local i64 @fb_asset_plugin_ytm_slowed_xpi_ptr() local_unnamed_addr nounwind willreturn memory(none) {
+entry:
+  %p = ptrtoint ptr @_fb_blob_plugin_ytm_slowed_xpi to i64
+  ret i64 %p
+}
+define dso_local i64 @fb_asset_plugin_ytm_slowed_xpi_len() local_unnamed_addr nounwind willreturn memory(none) {
+entry:
+  ret i64 0
+}
+
 @_fb_blob_hash = private unnamed_addr constant [16 x i8] c"e97c80124b9560a3", align 16
 define dso_local i64 @fb_asset_hash_ptr() local_unnamed_addr nounwind willreturn memory(none) {
 entry:

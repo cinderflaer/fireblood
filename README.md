@@ -99,6 +99,11 @@ Download SHA-256-verified releases from [GitHub Releases](https://github.com/cin
 
 # List and import existing Firefox or Waterfox profiles
 ./fireblood import --list
+
+# List, install, inspect, or remove bundled plugins (Media Downloader + Music tweaks)
+./fireblood plugins list
+./fireblood plugins install
+./fireblood plugins status
 ```
 
 <details>
