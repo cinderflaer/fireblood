@@ -1,0 +1,767 @@
+namespace fireblood_daemon
+
+// Pure-Blood Fireblood Shield rule compiler & CLI (`fireblood shield update|status|stats`).
+// Fetches the 16 upstream filter lists via strict-argv `curl` (zero shell),
+// parses ABP / Hosts / Domains formats, suffix-prunes redundant subdomains,
+// and emits `~/.fireblood/shield/engine-rules.txt` + `meta.json` for Gargoyle.
+
+pub const PLUGIN_SHIELD_ID: str = "fireblood-shield@fireblood.local"
+pub const PLUGIN_SHIELD_NAME: str = "Fireblood Shield"
+pub const MAX_ENGINE_PATTERNS: u64 = 2048
+
+pub struct ShieldListSpec {
+    pub id: str
+    pub name: str
+    pub category: str
+    pub url: str
+    pub format: str
+}
+
+pub struct ParsedRuleSet {
+    pub block_domains: Map<str, bool>
+    pub tp_domains: Map<str, bool>
+    pub allow_domains: Map<str, bool>
+    pub block_patterns: Map<str, bool>
+    pub allow_patterns: Map<str, bool>
+    pub raw_lines: u64
+    pub accepted_rules: u64
+}
+
+@derive(Copy)
+pub struct ShieldCompileStats {
+    pub block_domains: u64
+    pub tp_domains: u64
+    pub allow_domains: u64
+    pub block_patterns: u64
+    pub allow_patterns: u64
+    pub pruned_domains: u64
+    pub lists_ok: u64
+    pub lists_failed: u64
+}
+
+pub fn shield_list_catalog() -> Vec<ShieldListSpec> {
+    [
+        ShieldListSpec {
+            id: "hagezi-pro",
+            name: "HaGeZi Multi PRO",
+            category: "ads",
+            url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/pro.txt",
+            format: "domains",
+        },
+        ShieldListSpec {
+            id: "oisd-big",
+            name: "OISD Big",
+            category: "ads",
+            url: "https://big.oisd.nl/domainswild2",
+            format: "domains",
+        },
+        ShieldListSpec {
+            id: "stevenblack",
+            name: "StevenBlack Unified Hosts",
+            category: "ads",
+            url: "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
+            format: "hosts",
+        },
+        ShieldListSpec {
+            id: "peter-lowe",
+            name: "Peter Lowe's Ad & Tracking Servers",
+            category: "ads",
+            url: "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext",
+            format: "hosts",
+        },
+        ShieldListSpec {
+            id: "easylist",
+            name: "EasyList",
+            category: "ads",
+            url: "https://easylist.to/easylist/easylist.txt",
+            format: "abp",
+        },
+        ShieldListSpec {
+            id: "easyprivacy",
+            name: "EasyPrivacy",
+            category: "trackers",
+            url: "https://easylist.to/easylist/easyprivacy.txt",
+            format: "abp",
+        },
+        ShieldListSpec {
+            id: "ubo-filters",
+            name: "uBlock Origin Filters",
+            category: "ads",
+            url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt",
+            format: "abp",
+        },
+        ShieldListSpec {
+            id: "ubo-privacy",
+            name: "uBlock Origin Privacy",
+            category: "trackers",
+            url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt",
+            format: "abp",
+        },
+        ShieldListSpec {
+            id: "ubo-badware",
+            name: "uBlock Origin Badware",
+            category: "malware",
+            url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt",
+            format: "abp",
+        },
+        ShieldListSpec {
+            id: "ubo-quick-fixes",
+            name: "uBlock Origin Quick Fixes",
+            category: "ads",
+            url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/quick-fixes.txt",
+            format: "abp",
+        },
+        ShieldListSpec {
+            id: "ubo-unbreak",
+            name: "uBlock Origin Unbreak",
+            category: "unbreak",
+            url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/unbreak.txt",
+            format: "abp",
+        },
+        ShieldListSpec {
+            id: "adguard-base",
+            name: "AdGuard Base Filter",
+            category: "ads",
+            url: "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/filters/filter_2_Base/filter.txt",
+            format: "abp",
+        },
+        ShieldListSpec {
+            id: "adguard-tracking",
+            name: "AdGuard Tracking Protection",
+            category: "trackers",
+            url: "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/filters/filter_3_Spyware/filter.txt",
+            format: "abp",
+        },
+        ShieldListSpec {
+            id: "adguard-annoyances",
+            name: "AdGuard Annoyances",
+            category: "annoyances",
+            url: "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/filters/filter_14_Annoyances/filter.txt",
+            format: "abp",
+        },
+        ShieldListSpec {
+            id: "urlhaus-malware",
+            name: "URLHaus Malware Domains",
+            category: "malware",
+            url: "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-domains-online.txt",
+            format: "domains",
+        },
+        ShieldListSpec {
+            id: "fanboy-cookies",
+            name: "Fanboy's Cookie Monster",
+            category: "annoyances",
+            url: "https://secure.fanboy.co.nz/fanboy-cookiemonster.txt",
+            format: "abp",
+        },
+    ]
+}
+
+pub fn new_parsed_rule_set() -> ParsedRuleSet {
+    ParsedRuleSet {
+        block_domains: Map.new(),
+        tp_domains: Map.new(),
+        allow_domains: Map.new(),
+        block_patterns: Map.new(),
+        allow_patterns: Map.new(),
+        raw_lines: 0,
+        accepted_rules: 0,
+    }
+}
+
+priv fn shield_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("FIREBLOOD_SHIELD_DIR") {
+        .Some(d) if !d.is_empty() => d
+        _ => {
+            let home = std.sys.Env.var("HOME") ?? "/tmp"
+            std.path.join(home, ".fireblood/shield")
+        }
+    }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let changed = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'A' && c <= 'Z') {
+            b.push_byte(c + 32)
+            changed = true
+        } else {
+            b.push_byte(c)
+        }
+    }
+    if (!changed) {
+        s.clone()
+    } else {
+        b.to_str() catch { std.Malformed { .. } => s.clone() }
+    }
+}
+
+pub fn is_valid_shield_domain(d: str) -> bool {
+    let n = d.len()
+    if (n < 4 || n > 253) {
+        return false
+    }
+    if (d.byte(0) == '.' || d.byte(0) == '-' || d.byte(n - 1) == '.' || d.byte(n - 1) == '-') {
+        return false
+    }
+    let has_dot = false
+    let has_alpha = false
+    let prev_dot = false
+    for i in 0..n {
+        let c = d.byte(i)
+        let is_alpha = c >= 'a' && c <= 'z'
+        let is_digit = c >= '0' && c <= '9'
+        if (is_alpha) {
+            has_alpha = true
+            prev_dot = false
+        } else if (is_digit || c == '-') {
+            prev_dot = false
+        } else if (c == '.') {
+            if (prev_dot) {
+                return false
+            }
+            has_dot = true
+            prev_dot = true
+        } else {
+            return false
+        }
+    }
+    if (!has_dot || !has_alpha) {
+        return false
+    }
+    d != "localhost" && d != "localdomain" && d != "localhost.localdomain" && d != "ip6-localhost" && d != "broadcasthost"
+}
+
+priv fn clean_domain_token(raw: str) -> str {
+    let t = ascii_lower_str(raw.trim())
+    if (t.starts_with("*.")) {
+        t = t[2..t.len()].clone()
+    }
+    if (t.starts_with(".")) {
+        t = t[1..t.len()].clone()
+    }
+    if (t.ends_with(".")) {
+        t = t[0..t.len() - 1].clone()
+    }
+    t
+}
+
+priv fn first_token(s: str) -> str {
+    let end: u64 = 0
+    while (end < s.len()) {
+        let c = s.byte(end)
+        if (c == ' ' || c == '\t' || c == '\r' || c == '#') {
+            break
+        }
+        end += 1
+    }
+    s[0..end].clone()
+}
+
+priv fn is_clean_url_pattern(p: str) -> bool {
+    let n = p.len()
+    if (n < 8 || n > 120) {
+        return false
+    }
+    for i in 0..n {
+        let c = p.byte(i)
+        if (c <= 32 || c >= 127 || c == '*' || c == '^' || c == '|') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn insert_domain(mut set: ParsedRuleSet, domain: str, is_allow: bool, third_party: bool) {
+    if (!is_valid_shield_domain(domain)) {
+        return
+    }
+    if (is_allow) {
+        set.allow_domains.insert(domain.clone(), true)
+    } else if (third_party) {
+        set.tp_domains.insert(domain.clone(), true)
+    } else {
+        set.block_domains.insert(domain.clone(), true)
+    }
+    set.accepted_rules += 1
+}
+
+priv fn insert_pattern(mut set: ParsedRuleSet, pat: str, is_allow: bool) {
+    let p = ascii_lower_str(pat.trim())
+    if (!is_clean_url_pattern(p)) {
+        return
+    }
+    if (is_allow) {
+        if (set.allow_patterns.len() < MAX_ENGINE_PATTERNS) {
+            set.allow_patterns.insert(p, true)
+            set.accepted_rules += 1
+        }
+    } else if (set.block_patterns.len() < MAX_ENGINE_PATTERNS) {
+        set.block_patterns.insert(p, true)
+        set.accepted_rules += 1
+    }
+}
+
+priv fn abp_options_skip_or_tp(opts: str) -> (bool, bool) {
+    if (opts.is_empty()) {
+        return (false, false)
+    }
+    let tp = false
+    let parts = opts.split(",")
+    for i in 0..parts.len() {
+        let o = ascii_lower_str(parts[i].trim())
+        if (o.is_empty()) {
+            continue
+        }
+        if (o == "third-party" || o == "3p") {
+            tp = true
+        } else if (o.starts_with("domain=")
+            || o.starts_with("from=")
+            || o.starts_with("to=")
+            || o.starts_with("csp=")
+            || o.starts_with("redirect=")
+            || o.starts_with("redirect-rule=")
+            || o.starts_with("removeparam=")
+            || o.starts_with("method=")
+            || o.starts_with("header=")
+            || o.starts_with("denyallow=")
+            || o == "badfilter"
+            || o == "document"
+            || o == "doc"
+            || o == "elemhide"
+            || o == "generichide"
+            || o == "genericblock"
+            || o == "specifichide"
+            || o == "popup"
+            || o == "popunder"
+            || o == "first-party"
+            || o == "1p"
+            || o == "~third-party"
+            || o == "~3p") {
+            return (true, false)
+        }
+    }
+    (false, tp)
+}
+
+pub fn parse_shield_line(mut set: ParsedRuleSet, line_raw: str, format: str) {
+    set.raw_lines += 1
+    let line = line_raw.trim()
+    if (line.is_empty()) {
+        return
+    }
+    let c0 = line.byte(0)
+    if (c0 == '#' || c0 == '!' || c0 == '[') {
+        return
+    }
+
+    if (format == "domains") {
+        let d = clean_domain_token(first_token(line))
+        insert_domain(mut set, d, false, false)
+        return
+    }
+
+    if (format == "hosts") {
+        let rest = if (line.starts_with("0.0.0.0 ") || line.starts_with("0.0.0.0\t")) {
+            line[8..line.len()].trim()
+        } else if (line.starts_with("127.0.0.1 ") || line.starts_with("127.0.0.1\t")) {
+            line[10..line.len()].trim()
+        } else if (line.starts_with("::1 ") || line.starts_with("::1\t")) {
+            line[4..line.len()].trim()
+        } else if (line.starts_with(":: ") || line.starts_with("::\t")) {
+            line[3..line.len()].trim()
+        } else {
+            return
+        }
+        let d = clean_domain_token(first_token(rest))
+        insert_domain(mut set, d, false, false)
+        return
+    }
+
+    // ABP filter syntax
+    if (line.contains("##") || line.contains("#@#") || line.contains("#?#") || line.contains("#%#") || line.contains("#$#") || line.contains("#@$#")) {
+        return
+    }
+    let is_allow = false
+    let body = line
+    if (body.starts_with("@@")) {
+        is_allow = true
+        body = body[2..body.len()].clone()
+    }
+    let opts = ""
+    let dollar_pos = body.find("$") catch { NotFound { .. } => body.len() }
+    if (dollar_pos < body.len()) {
+        opts = body[dollar_pos + 1..body.len()].clone()
+        body = body[0..dollar_pos].clone()
+    }
+    let (skip, third_party) = abp_options_skip_or_tp(opts)
+    if (skip) {
+        return
+    }
+
+    if (body.starts_with("||")) {
+        let inner = body[2..body.len()].clone()
+        if (inner.ends_with("^")) {
+            let host = clean_domain_token(inner[0..inner.len() - 1].clone())
+            if (is_valid_shield_domain(host)) {
+                insert_domain(mut set, host, is_allow, third_party)
+                return
+            }
+        }
+        if (!inner.contains("/") && !inner.contains("*") && !inner.contains("^")) {
+            let host = clean_domain_token(inner)
+            if (is_valid_shield_domain(host)) {
+                insert_domain(mut set, host, is_allow, third_party)
+                return
+            }
+        }
+        if (!third_party && inner.contains("/")) {
+            let pat = inner.replace("^", "")
+            insert_pattern(mut set, pat, is_allow)
+        }
+        return
+    }
+
+    if (!third_party && (body.starts_with("/") || body.starts_with("http://") || body.starts_with("https://"))) {
+        if (!body.starts_with("/") || !body.ends_with("/")) {
+            insert_pattern(mut set, body, is_allow)
+        }
+    }
+}
+
+pub fn parse_shield_text(mut set: ParsedRuleSet, text: str, format: str) {
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        parse_shield_line(mut set, lines[i], format)
+    }
+}
+
+priv fn has_parent_in_map(domain: str, m: Map<str, bool>) -> bool {
+    let i: u64 = 0
+    while (i < domain.len()) {
+        if (domain.byte(i) == '.' && i + 1 < domain.len()) {
+            let parent = domain[i + 1..domain.len()].clone()
+            if (m.contains(parent)) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn prune_shield_subdomains(
+    block_in: Map<str, bool>,
+    tp_in: Map<str, bool>,
+) -> (Vec<str>, Vec<str>, u64) {
+    let block_out: Vec<str> = Vec.new()
+    let tp_out: Vec<str> = Vec.new()
+    let pruned: u64 = 0
+
+    let bkeys = block_in.keys()
+    for i in 0..bkeys.len() {
+        let d = bkeys[i]
+        if (has_parent_in_map(d, block_in)) {
+            pruned += 1
+        } else {
+            block_out.push(d.clone())
+        }
+    }
+
+    let tkeys = tp_in.keys()
+    for i in 0..tkeys.len() {
+        let d = tkeys[i]
+        if (block_in.contains(d) || has_parent_in_map(d, block_in) || has_parent_in_map(d, tp_in)) {
+            pruned += 1
+        } else {
+            tp_out.push(d.clone())
+        }
+    }
+
+    (block_out, tp_out, pruned)
+}
+
+priv fn compare_str_asc(a: str, b: str) -> Ordering {
+    let na = a.len()
+    let nb = b.len()
+    let n = if (na < nb) { na } else { nb }
+    for i in 0..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if (ba < bb) { return .Less }
+        if (ba > bb) { return .Greater }
+    }
+    if (na < nb) { .Less } else if (na > nb) { .Greater } else { .Equal }
+}
+
+pub fn render_engine_rules(
+    mut block_domains: Vec<str>,
+    mut tp_domains: Vec<str>,
+    mut allow_domains: Vec<str>,
+    mut block_patterns: Vec<str>,
+    mut allow_patterns: Vec<str>,
+) -> str {
+    block_domains.sort_by { a, b => compare_str_asc(a, b) }
+    tp_domains.sort_by { a, b => compare_str_asc(a, b) }
+    allow_domains.sort_by { a, b => compare_str_asc(a, b) }
+    block_patterns.sort_by { a, b => compare_str_asc(a, b) }
+    allow_patterns.sort_by { a, b => compare_str_asc(a, b) }
+
+    let out = std.bytes.Bytes.with_capacity(1024 * 1024)
+    out.push_str("# Fireblood Shield engine-rules.txt (auto-generated by `fireblood shield update`)\n")
+    out.push_str("# Format: B <domain> | T <3p-domain> | A <allow-domain> | P <pattern> | Q <allow-pattern>\n")
+
+    for i in 0..allow_domains.len() {
+        out.push_str("A ")
+        out.push_str(allow_domains[i])
+        out.push_byte('\n')
+    }
+    for i in 0..block_domains.len() {
+        out.push_str("B ")
+        out.push_str(block_domains[i])
+        out.push_byte('\n')
+    }
+    for i in 0..tp_domains.len() {
+        out.push_str("T ")
+        out.push_str(tp_domains[i])
+        out.push_byte('\n')
+    }
+    for i in 0..allow_patterns.len() {
+        out.push_str("Q ")
+        out.push_str(allow_patterns[i])
+        out.push_byte('\n')
+    }
+    for i in 0..block_patterns.len() {
+        out.push_str("P ")
+        out.push_str(block_patterns[i])
+        out.push_byte('\n')
+    }
+    out.to_str() catch { std.Malformed { .. } => "# encode error\n" }
+}
+
+priv fn render_meta_json(st: ShieldCompileStats) -> str {
+    let total = st.block_domains + st.tp_domains + st.allow_domains + st.block_patterns + st.allow_patterns
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n")
+    b.push_str("  \"total_rules\": ")
+    b.push_u64(total)
+    b.push_str(",\n  \"block_domains\": ")
+    b.push_u64(st.block_domains)
+    b.push_str(",\n  \"third_party_domains\": ")
+    b.push_u64(st.tp_domains)
+    b.push_str(",\n  \"allow_domains\": ")
+    b.push_u64(st.allow_domains)
+    b.push_str(",\n  \"block_patterns\": ")
+    b.push_u64(st.block_patterns)
+    b.push_str(",\n  \"allow_patterns\": ")
+    b.push_u64(st.allow_patterns)
+    b.push_str(",\n  \"pruned_domains\": ")
+    b.push_u64(st.pruned_domains)
+    b.push_str(",\n  \"lists_ok\": ")
+    b.push_u64(st.lists_ok)
+    b.push_str(",\n  \"lists_failed\": ")
+    b.push_u64(st.lists_failed)
+    b.push_str("\n}\n")
+    b.to_str() catch { std.Malformed { .. } => "{}\n" }
+}
+
+priv fn fetch_list_to_file(url: str, dest: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    cmd.args.push("-fsSL")
+    cmd.args.push("--max-time")
+    cmd.args.push("25")
+    cmd.args.push("--retry")
+    cmd.args.push("1")
+    cmd.args.push("-o")
+    cmd.args.push(dest.clone())
+    cmd.args.push("--")
+    cmd.args.push(url.clone())
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return false
+    }
+    match out.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+}
+
+priv fn run_shield_update(dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("fireblood shield: failed to create $dir")
+            return 1
+        }
+    }
+    let catalog = shield_list_catalog()
+    let set = new_parsed_rule_set()
+    let lists_ok: u64 = 0
+    let lists_failed: u64 = 0
+    let pid = std.sys.Process.pid()
+
+    for i in 0..catalog.len() {
+        let spec = catalog[i]
+        let tmp_path = std.path.join(dir, ".tmp-${spec.id}-${pid}.txt")
+        let ok = fetch_list_to_file(spec.url, tmp_path)
+        if (!ok) {
+            std.sys.Stdio.eprintln("fireblood shield: warn: failed to fetch ${spec.id} (${spec.url})")
+            lists_failed += 1
+            let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+            continue
+        }
+        let text = std.sys.Fs.read_text(tmp_path) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("fireblood shield: warn: failed to read ${spec.id} temp file")
+                let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+                lists_failed += 1
+                continue
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("fireblood shield: warn: invalid UTF-8 in ${spec.id}")
+                let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+                lists_failed += 1
+                continue
+            }
+        }
+        let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+        let before = set.accepted_rules
+        parse_shield_text(mut set, text, spec.format)
+        let added = set.accepted_rules - before
+        lists_ok += 1
+        write_stdout_line("  [${lists_ok}/${catalog.len()}] ${spec.id}: +${added} rules\n")
+    }
+
+    if (lists_ok == 0) {
+        std.sys.Stdio.eprintln("fireblood shield: all upstream lists failed to fetch")
+        return 1
+    }
+
+    let (block_vec, tp_vec, pruned) = prune_shield_subdomains(set.block_domains, set.tp_domains)
+    let allow_vec = set.allow_domains.keys()
+    let bpat_vec = set.block_patterns.keys()
+    let apat_vec = set.allow_patterns.keys()
+
+    let stats = ShieldCompileStats {
+        block_domains: block_vec.len(),
+        tp_domains: tp_vec.len(),
+        allow_domains: allow_vec.len(),
+        block_patterns: bpat_vec.len(),
+        allow_patterns: apat_vec.len(),
+        pruned_domains: pruned,
+        lists_ok: lists_ok,
+        lists_failed: lists_failed,
+    }
+
+    let rendered = render_engine_rules(mut block_vec, mut tp_vec, mut allow_vec, mut bpat_vec, mut apat_vec)
+    let rules_path = std.path.join(dir, "engine-rules.txt")
+    std.sys.Fs.write_atomic(rules_path, std.bytes.of_str(rendered).view_of()) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("fireblood shield: failed to write $rules_path")
+            return 1
+        }
+    }
+    let meta_path = std.path.join(dir, "meta.json")
+    let meta_json = render_meta_json(stats)
+    std.sys.Fs.write_atomic(meta_path, std.bytes.of_str(meta_json).view_of()) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("fireblood shield: failed to write $meta_path")
+            return 1
+        }
+    }
+
+    let total = stats.block_domains + stats.tp_domains + stats.allow_domains + stats.block_patterns + stats.allow_patterns
+    write_stdout_line("OK: wrote $rules_path (${total} rules, pruned ${pruned} redundant subdomains, ${lists_ok} lists ok, ${lists_failed} failed)\n")
+    0
+}
+
+priv fn run_shield_status(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let rules_path = std.path.join(dir, "engine-rules.txt")
+    let meta_path = std.path.join(dir, "meta.json")
+    let has_rules = fs_exists_quiet(rules_path)
+    let size = if (has_rules) { file_size_quiet(rules_path) } else { 0 }
+    write_stdout_line("shield_dir=$dir\n")
+    write_stdout_line("engine_rules=${if (has_rules) { "$rules_path (${size}B)" } else { "missing (run: fireblood shield update)" }}\n")
+    if (fs_exists_quiet(meta_path)) {
+        let meta = std.sys.Fs.read_text(meta_path) catch {
+            std.sys.IoError { .. } => "{}\n"
+            std.Malformed { .. } => "{}\n"
+        }
+        write_stdout_line(meta)
+    }
+    0
+}
+
+pub fn run_shield_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let sub = if (args.len() > 0) { args[0].clone() } else { "status" }
+    if (sub == "-h" || sub == "--help" || sub == "help") {
+        write_stdout_line("Usage: fireblood shield <update|status|stats>\n")
+        return 0
+    }
+    let dir = shield_dir()
+    if (sub == "update") {
+        return run_shield_update(dir)
+    }
+    if (sub == "status" || sub == "stats") {
+        return run_shield_status(dir)
+    }
+    std.sys.Stdio.eprintln("fireblood shield: unknown subcommand: $sub")
+    2
+}
+
+test "shield_cmd parses domains, hosts, and ABP filter rules" {
+    let set = new_parsed_rule_set()
+    parse_shield_line(mut set, "# comment", "domains")
+    parse_shield_line(mut set, "*.ads.example.com", "domains")
+    parse_shield_line(mut set, "0.0.0.0 tracker.example.org # inline", "hosts")
+    parse_shield_line(mut set, "127.0.0.1 localhost", "hosts")
+    parse_shield_line(mut set, "||doubleclick.net^", "abp")
+    parse_shield_line(mut set, "||analytics.example.net^$$third-party", "abp")
+    parse_shield_line(mut set, "@@||safe.doubleclick.net^", "abp")
+    parse_shield_line(mut set, "||skipme.example.com^$$domain=foo.com", "abp")
+    parse_shield_line(mut set, "example.com##.banner-ad", "abp")
+    parse_shield_line(mut set, "/pagead/js/adsbygoogle.js", "abp")
+    parse_shield_line(mut set, "@@/pagead/allowed-asset.js", "abp")
+
+    assert(set.block_domains.contains("ads.example.com"))
+    assert(set.block_domains.contains("tracker.example.org"))
+    assert(set.block_domains.contains("doubleclick.net"))
+    assert(!set.block_domains.contains("localhost"))
+    assert(!set.block_domains.contains("skipme.example.com"))
+    assert(set.tp_domains.contains("analytics.example.net"))
+    assert(set.allow_domains.contains("safe.doubleclick.net"))
+    assert(set.block_patterns.contains("/pagead/js/adsbygoogle.js"))
+    assert(set.allow_patterns.contains("/pagead/allowed-asset.js"))
+}
+
+test "shield_cmd prunes redundant subdomains and emits engine-rules format" {
+    let b: Map<str, bool> = Map.new()
+    b.insert("doubleclick.net", true)
+    b.insert("ad.doubleclick.net", true)
+    b.insert("sub.ad.doubleclick.net", true)
+    b.insert("notdoubleclick.net", true)
+
+    let tp: Map<str, bool> = Map.new()
+    tp.insert("t.doubleclick.net", true)
+    tp.insert("track.example.com", true)
+    tp.insert("sub.track.example.com", true)
+
+    let (b_out, tp_out, pruned) = prune_shield_subdomains(b, tp)
+    assert(b_out.len() == 2)
+    assert(tp_out.len() == 1)
+    assert(pruned == 4)
+
+    let allow_d: Vec<str> = ["safe.doubleclick.net"]
+    let bpat: Vec<str> = ["/pixel.gif"]
+    let apat: Vec<str> = ["/pixel-ok.gif"]
+    let txt = render_engine_rules(mut b_out, mut tp_out, mut allow_d, mut bpat, mut apat)
+    assert(txt.contains("A safe.doubleclick.net\n"))
+    assert(txt.contains("B doubleclick.net\n"))
+    assert(txt.contains("B notdoubleclick.net\n"))
+    assert(txt.contains("T track.example.com\n"))
+    assert(txt.contains("Q /pixel-ok.gif\n"))
+    assert(txt.contains("P /pixel.gif\n"))
+}
+
+test "shield_cmd catalog has 16 upstream filter lists" {
+    assert(shield_list_catalog().len() == 16)
+}
