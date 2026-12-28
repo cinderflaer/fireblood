@@ -6,6 +6,7 @@ First-party WebExtension plugins bundled with Fireblood (Manifest V2, zero telem
 |---|---|---|---|
 | **Fireblood Media Downloader** | `plugins/fireblood-downloader/` | `fireblood-downloader@fireblood.local` | `fireblood-downloader@fireblood.local.xpi` |
 | **Music tweaks** | `plugins/fireblood-ytm-slowed/` | `fireblood-ytm-slowed@fireblood.local` | `fireblood-ytm-slowed@fireblood.local.xpi` |
+| **Fireblood Link Cleaner** | `plugins/fireblood-link-cleaner/` | `fireblood-link-cleaner@fireblood.local` | `fireblood-link-cleaner@fireblood.local.xpi` |
 
 ## Packaging & Installation
 
