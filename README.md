@@ -5,7 +5,7 @@
 <p align="center">
   <a href="/flake.nix"><img src="https://img.shields.io/badge/Pure%20Blood-v0.0.25-e51e3b?style=flat-square" alt="Pure Blood v0.0.25"></a>
   <!-- BLOOD-STATS:START -->
-  <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood-74.6%25-e51e3b?style=flat-square" alt="Pure Blood 74.6%"></a>
+  <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood-74.1%25-e51e3b?style=flat-square" alt="Pure Blood 74.1%"></a>
   <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood%20LOC-34,740-b8142c?style=flat-square" alt="34,740 lines of Pure Blood"></a>
   <!-- BLOOD-STATS:END -->
   <a href="/LICENSE"><img src="https://img.shields.io/badge/License-MIT-3a7ca5?style=flat-square" alt="MIT License"></a>
