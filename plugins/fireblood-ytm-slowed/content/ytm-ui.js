@@ -885,7 +885,7 @@
 
     const toast = el("div", "toast");
     toast.setAttribute("role", "status");
-    const hint = el("div", "hint", "Shortcuts: Alt+Shift+S toggle, [ or ] speed, R reset");
+    const hint = el("div", "hint", "Shortcuts: Alt+Shift+S toggle, , or . speed, R reset");
 
     panel.append(header, canvas, segmented, presetSec, speedSec, reverbSec, toneSec, footer, toast, hint);
     shadow.appendChild(panel);
