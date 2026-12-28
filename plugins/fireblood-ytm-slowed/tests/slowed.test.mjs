@@ -235,3 +235,41 @@ test("FirebloodSlowedEngine stays strictly lazy when enabled is false", () => {
     else globalThis.AudioContext = origAC;
   }
 });
+
+test("ytm-ui uses compact 3-tab popover, custom dark toggle switches, and 24px player icon", () => {
+  const uiSrc = fs.readFileSync(path.join(PLUGIN_ROOT, "content", "ytm-ui.js"), "utf8");
+  const popupCss = fs.readFileSync(path.join(PLUGIN_ROOT, "popup", "popup.css"), "utf8");
+
+  // Compact 3-tab structure
+  assert.match(uiSrc, /width:\s*316px/);
+  assert.match(uiSrc, /height:\s*16px/);
+  assert.match(uiSrc, /role",\s*"tablist"/);
+  assert.match(uiSrc, /role",\s*"tab"/);
+  assert.match(uiSrc, /role",\s*"tabpanel"/);
+  assert.match(uiSrc, /id:\s*"speed",\s*label:\s*"Speed"/);
+  assert.match(uiSrc, /id:\s*"space",\s*label:\s*"Space"/);
+  assert.match(uiSrc, /id:\s*"tone",\s*label:\s*"Tone"/);
+  assert.match(uiSrc, /"Per-song"/);
+  assert.match(uiSrc, /"Remember settings for this track"/);
+  assert.match(uiSrc, /"8D Auto-Pan"/);
+  assert.ok(!uiSrc.includes("Shortcuts: Alt+Shift+S toggle, , or . speed, R reset"), "cluttered bottom hint line should be removed");
+  assert.match(uiSrc, /btn\.title\s*=\s*"Music tweaks \(Alt\+Shift\+S/);
+
+  // Custom dark pill toggle switches (no native white checkboxes)
+  assert.match(uiSrc, /\.switch\s*\{[\s\S]*?appearance:\s*none;[\s\S]*?width:\s*32px;[\s\S]*?height:\s*18px;/);
+  assert.match(uiSrc, /\.switch:checked\s*\{[\s\S]*?background:\s*#ff0033;/);
+  assert.match(uiSrc, /eightDCheck\.className\s*=\s*"switch"/);
+  assert.match(uiSrc, /warmthCheck\.className\s*=\s*"switch"/);
+  assert.match(uiSrc, /rememberCheck\.className\s*=\s*"switch"/);
+  assert.match(popupCss, /input\[type="checkbox"\]\s*\{[\s\S]*?appearance:\s*none;[\s\S]*?width:\s*32px;[\s\S]*?height:\s*18px;/);
+
+  // Exact YTM 24px player-bar icon size and button geometry
+  assert.match(uiSrc, /btn\.appendChild\(makeIcon\("vinyl",\s*24\)\)/);
+  assert.match(uiSrc, /r:\s*"8\.5"/);
+  assert.match(uiSrc, /1\.85/);
+  assert.match(uiSrc, /width:\s*40px;\s*\n\s*height:\s*40px;\s*\n\s*padding:\s*8px;\s*\n\s*border-radius:\s*50%;/);
+
+  // Keep debounced MutationObserver intact
+  assert.match(uiSrc, /setTimeout\(/);
+  assert.match(uiSrc, /250\)/);
+});

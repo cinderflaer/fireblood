@@ -13,6 +13,7 @@
   let customPresets = [];
   let rememberPerSong = false;
   let popoverOpen = false;
+  let activeTab = "speed";
   let activeTrackKey = "";
   let rafId = null;
   let toastTimer = null;
@@ -21,7 +22,7 @@
   let shadow = null;
   let ui = null;
 
-  function createSvg(paths, size) {
+  function createSvg(paths, size, strokeWidth) {
     const ns = "http://www.w3.org/2000/svg";
     const svg = document.createElementNS(ns, "svg");
     svg.setAttribute("viewBox", "0 0 24 24");
@@ -29,7 +30,7 @@
     svg.setAttribute("height", String(size || 18));
     svg.setAttribute("fill", "none");
     svg.setAttribute("stroke", "currentColor");
-    svg.setAttribute("stroke-width", "1.8");
+    svg.setAttribute("stroke-width", String(strokeWidth || 1.8));
     svg.setAttribute("stroke-linecap", "round");
     svg.setAttribute("stroke-linejoin", "round");
     svg.setAttribute("aria-hidden", "true");
@@ -46,10 +47,10 @@
   function makeIcon(name, size) {
     if (name === "vinyl") {
       return createSvg([
-        { tag: "circle", attrs: { cx: "12", cy: "12", r: "9" } },
-        { tag: "circle", attrs: { cx: "12", cy: "12", r: "3" } },
-        { tag: "path", attrs: { d: "M12 6.5a5.5 5.5 0 0 1 5.5 5.5" } }
-      ], size);
+        { tag: "circle", attrs: { cx: "12", cy: "12", r: "8.5" } },
+        { tag: "circle", attrs: { cx: "12", cy: "12", r: "2.8" } },
+        { tag: "path", attrs: { d: "M12 6.8a5.2 5.2 0 0 1 5.2 5.2" } }
+      ], size, 1.85);
     }
     if (name === "close") {
       return createSvg([
@@ -196,18 +197,18 @@
         box-sizing: border-box;
       }
       .panel {
-        width: 340px;
-        max-width: calc(100vw - 32px);
-        max-height: calc(100vh - 104px);
+        width: 316px;
+        max-width: calc(100vw - 24px);
+        max-height: calc(100vh - 96px);
         overflow-y: auto;
         background: #212121;
         border: 1px solid rgba(255, 255, 255, 0.1);
         border-radius: 12px;
         box-shadow: 0 4px 32px rgba(0, 0, 0, 0.62), 0 1px 4px rgba(0, 0, 0, 0.35);
-        padding: 14px;
+        padding: 12px;
         display: none;
         flex-direction: column;
-        gap: 11px;
+        gap: 9px;
         scrollbar-width: thin;
         scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
       }
@@ -223,7 +224,7 @@
       .brand {
         display: flex;
         align-items: center;
-        gap: 8px;
+        gap: 7px;
         min-width: 0;
       }
       .brand-icon {
@@ -232,7 +233,7 @@
         flex-shrink: 0;
       }
       .title {
-        font-size: 14px;
+        font-size: 13.5px;
         font-weight: 500;
         color: #ffffff;
         letter-spacing: -0.01em;
@@ -241,21 +242,22 @@
       .head-actions {
         display: flex;
         align-items: center;
-        gap: 6px;
+        gap: 5px;
       }
       .toggle-btn {
         border: 0;
         background: rgba(255, 255, 255, 0.1);
         color: #aaaaaa;
-        font-size: 12px;
+        font-size: 11.5px;
         font-weight: 500;
-        height: 28px;
-        padding: 0 12px;
-        border-radius: 14px;
+        height: 26px;
+        padding: 0 10px;
+        border-radius: 13px;
         cursor: pointer;
         transition: background 120ms ease, color 120ms ease;
       }
-      .toggle-btn:hover {
+      .toggle-btn:hover,
+      .toggle-btn:focus-visible {
         background: rgba(255, 255, 255, 0.18);
         color: #ffffff;
       }
@@ -264,8 +266,8 @@
         color: #030303;
       }
       .icon-btn {
-        width: 30px;
-        height: 30px;
+        width: 26px;
+        height: 26px;
         border-radius: 50%;
         border: none;
         background: transparent;
@@ -275,7 +277,8 @@
         justify-content: center;
         cursor: pointer;
       }
-      .icon-btn:hover {
+      .icon-btn:hover,
+      .icon-btn:focus-visible {
         background: rgba(255, 255, 255, 0.1);
         color: #ffffff;
       }
@@ -287,45 +290,77 @@
       }
       .viz {
         width: 100%;
-        height: 22px;
-        border-radius: 6px;
+        height: 16px;
+        border-radius: 5px;
         background: #161616;
         border: 1px solid rgba(255, 255, 255, 0.06);
         display: block;
       }
-      .segmented {
+      .tabs {
         display: grid;
-        grid-template-columns: 1fr 1fr;
+        grid-template-columns: repeat(3, 1fr);
         background: rgba(255, 255, 255, 0.07);
         border-radius: 8px;
-        padding: 3px;
-        gap: 3px;
+        padding: 2px;
+        gap: 2px;
       }
-      .seg-btn {
+      .tab-btn {
         border: none;
         background: transparent;
         color: #aaaaaa;
         font-size: 12px;
         font-weight: 500;
-        padding: 5px 8px;
+        height: 26px;
         border-radius: 6px;
         cursor: pointer;
+        transition: background 120ms ease, color 120ms ease;
       }
-      .seg-btn.active {
+      .tab-btn:hover,
+      .tab-btn:focus-visible {
+        color: #ffffff;
+        background: rgba(255, 255, 255, 0.08);
+      }
+      .tab-btn.active {
         background: #ffffff;
         color: #030303;
       }
-      .section {
-        display: flex;
+      .tab-panel {
+        display: none;
         flex-direction: column;
-        gap: 8px;
-        padding-top: 9px;
-        border-top: 1px solid rgba(255, 255, 255, 0.1);
+        gap: 9px;
+      }
+      .tab-panel.active {
+        display: flex;
+      }
+      .segmented {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        background: rgba(255, 255, 255, 0.06);
+        border-radius: 7px;
+        padding: 2px;
+        gap: 2px;
+      }
+      .seg-btn {
+        border: none;
+        background: transparent;
+        color: #aaaaaa;
+        font-size: 11.5px;
+        font-weight: 500;
+        height: 24px;
+        padding: 0 8px;
+        border-radius: 5px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .seg-btn.active {
+        background: rgba(255, 255, 255, 0.16);
+        color: #ffffff;
       }
       .section-head {
         display: flex;
         align-items: center;
         justify-content: space-between;
+        gap: 8px;
       }
       .section-title {
         font-size: 11.5px;
@@ -335,29 +370,40 @@
       .chips {
         display: flex;
         flex-wrap: wrap;
-        gap: 6px;
+        gap: 5px;
       }
       .chip {
         border: 0;
         background: rgba(255, 255, 255, 0.08);
         color: #f1f1f1;
-        font-size: 12px;
+        font-size: 11.5px;
         font-weight: 500;
-        height: 28px;
-        padding: 0 10px;
-        border-radius: 8px;
+        height: 26px;
+        padding: 0 9px;
+        border-radius: 7px;
         cursor: pointer;
         display: inline-flex;
         align-items: center;
         gap: 4px;
         transition: background 120ms ease, color 120ms ease;
       }
-      .chip:hover {
+      .chip:hover,
+      .chip:focus-visible {
         background: rgba(255, 255, 255, 0.16);
       }
       .chip.active {
         background: #ffffff;
         color: #030303;
+      }
+      .chip-save {
+        background: transparent;
+        border: 1px dashed rgba(255, 255, 255, 0.24);
+        color: #c8c8c8;
+      }
+      .chip-save:hover,
+      .chip-save:focus-visible {
+        background: rgba(255, 255, 255, 0.1);
+        color: #ffffff;
       }
       .chip-del {
         border: none;
@@ -368,24 +414,10 @@
         font-size: 12px;
         cursor: pointer;
       }
-      .mini-link {
-        border: none;
-        background: transparent;
-        color: #aaaaaa;
-        font-size: 11.5px;
-        font-weight: 500;
-        cursor: pointer;
-        padding: 2px 6px;
-        border-radius: 6px;
-      }
-      .mini-link:hover {
-        background: rgba(255, 255, 255, 0.1);
-        color: #ffffff;
-      }
       .control-row {
         display: flex;
         flex-direction: column;
-        gap: 5px;
+        gap: 4px;
       }
       .control-head {
         display: flex;
@@ -442,11 +474,16 @@
         grid-template-columns: 1fr 1fr;
         gap: 8px;
       }
+      .grid-3 {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 8px;
+      }
       select.select {
         background: #181818;
         color: #ffffff;
         border: 1px solid rgba(255, 255, 255, 0.14);
-        border-radius: 8px;
+        border-radius: 7px;
         padding: 4px 8px;
         font-size: 11.5px;
       }
@@ -457,50 +494,90 @@
         gap: 8px;
         font-size: 12px;
         color: #e0e0e0;
+        padding: 2px 0;
       }
       .pill-check {
         display: inline-flex;
         align-items: center;
-        gap: 6px;
+        justify-content: space-between;
+        gap: 7px;
         cursor: pointer;
         font-size: 12px;
         color: #e0e0e0;
+        white-space: nowrap;
+        flex-shrink: 0;
       }
-      .pill-check input {
-        accent-color: #ff0033;
+      .switch-row .pill-check {
+        width: 100%;
+      }
+      .switch {
+        position: relative;
+        -webkit-appearance: none;
+        appearance: none;
+        width: 32px;
+        height: 18px;
+        flex-shrink: 0;
         margin: 0;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.16);
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        cursor: pointer;
+        transition: background 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      .switch::before {
+        content: "";
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 12px;
+        height: 12px;
+        border-radius: 50%;
+        background: rgba(255, 255, 255, 0.85);
+        transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), background 140ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      .switch:checked {
+        background: #ff0033;
+        border-color: #ff0033;
+      }
+      .switch:checked::before {
+        transform: translateX(14px);
+        background: #ffffff;
       }
       .footer {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 8px;
-        padding-top: 9px;
+        padding-top: 8px;
         border-top: 1px solid rgba(255, 255, 255, 0.1);
+        flex-wrap: nowrap;
       }
       .action-group {
         display: flex;
-        gap: 6px;
+        gap: 5px;
+        flex-shrink: 0;
       }
       .btn-secondary,
       .btn-primary {
         display: inline-flex;
         align-items: center;
-        gap: 5px;
-        font-size: 12px;
+        gap: 4px;
+        font-size: 11.5px;
         font-weight: 500;
-        height: 32px;
-        padding: 0 12px;
-        border-radius: 16px;
+        height: 28px;
+        padding: 0 10px;
+        border-radius: 14px;
         cursor: pointer;
         border: 0;
+        white-space: nowrap;
         transition: background 120ms ease;
       }
       .btn-secondary {
         background: rgba(255, 255, 255, 0.1);
         color: #f1f1f1;
       }
-      .btn-secondary:hover {
+      .btn-secondary:hover,
+      .btn-secondary:focus-visible {
         background: rgba(255, 255, 255, 0.18);
       }
       .btn-primary {
@@ -508,7 +585,8 @@
         color: #030303;
         font-weight: 600;
       }
-      .btn-primary:hover {
+      .btn-primary:hover,
+      .btn-primary:focus-visible {
         background: #e5e5e5;
       }
       .toast {
@@ -517,15 +595,11 @@
         background: #2c2c2c;
         border: 1px solid rgba(255, 255, 255, 0.12);
         border-radius: 8px;
-        padding: 6px 10px;
+        padding: 5px 9px;
         display: none;
       }
       .toast.visible {
         display: block;
-      }
-      .hint {
-        font-size: 10.5px;
-        color: #888888;
       }
       .save-row {
         display: none;
@@ -539,13 +613,18 @@
         min-width: 0;
         background: #181818;
         border: 1px solid rgba(255, 255, 255, 0.16);
-        border-radius: 8px;
+        border-radius: 7px;
         color: #ffffff;
-        padding: 5px 9px;
-        font-size: 12px;
+        padding: 4px 8px;
+        font-size: 11.5px;
       }
     `;
     return style;
+  }
+
+  function shortPresetLabel(preset) {
+    if (preset.id === "muffled_car") return "Muffled";
+    return preset.name;
   }
 
   function renderPresetChips() {
@@ -555,8 +634,9 @@
     }
     const all = [...Presets.BUILTIN_PRESETS, ...customPresets];
     for (const preset of all) {
-      const chip = el("button", "chip", preset.name);
+      const chip = el("button", "chip", shortPresetLabel(preset));
       chip.type = "button";
+      chip.title = preset.name;
       chip.classList.toggle("active", state.preset_id === preset.id);
       chip.addEventListener("click", () => applyPreset(preset));
       if (preset.custom) {
@@ -574,6 +654,26 @@
         chip.appendChild(del);
       }
       ui.chips.appendChild(chip);
+    }
+    const saveToggle = el("button", "chip chip-save", "+ Save");
+    saveToggle.type = "button";
+    saveToggle.addEventListener("click", () => {
+      if (!ui || !ui.saveRow || !ui.saveInput) return;
+      ui.saveRow.classList.toggle("open");
+      if (ui.saveRow.classList.contains("open")) ui.saveInput.focus();
+    });
+    ui.chips.appendChild(saveToggle);
+  }
+
+  function selectTab(tabId) {
+    if (!ui || !ui.tabs) return;
+    activeTab = tabId;
+    for (const entry of ui.tabs) {
+      const isCurrent = entry.id === tabId;
+      entry.btn.classList.toggle("active", isCurrent);
+      entry.btn.setAttribute("aria-selected", String(isCurrent));
+      entry.btn.tabIndex = isCurrent ? 0 : -1;
+      entry.panel.classList.toggle("active", isCurrent);
     }
   }
 
@@ -670,7 +770,7 @@
     const header = el("div", "header");
     const brand = el("div", "brand");
     const iconWrap = el("span", "brand-icon");
-    iconWrap.appendChild(makeIcon("vinyl", 18));
+    iconWrap.appendChild(makeIcon("vinyl", 16));
     brand.append(iconWrap, el("span", "title", "Music tweaks"));
 
     const headActions = el("div", "head-actions");
@@ -681,7 +781,7 @@
     const closeBtn = el("button", "icon-btn");
     closeBtn.type = "button";
     closeBtn.setAttribute("aria-label", "Close studio popover");
-    closeBtn.appendChild(makeIcon("close", 16));
+    closeBtn.appendChild(makeIcon("close", 15));
     closeBtn.addEventListener("click", () => setPopoverOpen(false));
 
     headActions.append(powerBtn, closeBtn);
@@ -689,24 +789,56 @@
 
     const canvas = document.createElement("canvas");
     canvas.className = "viz";
-    canvas.width = 320;
-    canvas.height = 24;
+    canvas.width = 292;
+    canvas.height = 16;
 
+    const tabBar = el("div", "tabs");
+    tabBar.setAttribute("role", "tablist");
+    tabBar.setAttribute("aria-label", "Music tweaks sections");
+
+    const tabDefs = [
+      { id: "speed", label: "Speed" },
+      { id: "space", label: "Space" },
+      { id: "tone", label: "Tone" }
+    ];
+    const tabPanels = {};
+    const tabs = tabDefs.map((def) => {
+      const btn = el("button", "tab-btn", def.label);
+      btn.type = "button";
+      btn.id = `fb-tab-${def.id}`;
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-controls", `fb-tabpanel-${def.id}`);
+      btn.setAttribute("aria-selected", String(def.id === activeTab));
+      btn.tabIndex = def.id === activeTab ? 0 : -1;
+      btn.addEventListener("click", () => selectTab(def.id));
+      btn.addEventListener("keydown", (ev) => {
+        if (ev.key !== "ArrowRight" && ev.key !== "ArrowLeft") return;
+        ev.preventDefault();
+        const idx = tabDefs.findIndex((t) => t.id === def.id);
+        const next = tabDefs[(idx + (ev.key === "ArrowRight" ? 1 : -1) + tabDefs.length) % tabDefs.length];
+        selectTab(next.id);
+        const nextBtn = tabs.find((t) => t.id === next.id);
+        if (nextBtn) nextBtn.btn.focus();
+      });
+      tabBar.appendChild(btn);
+
+      const tp = el("div", "tab-panel");
+      tp.id = `fb-tabpanel-${def.id}`;
+      tp.setAttribute("role", "tabpanel");
+      tp.setAttribute("aria-labelledby", btn.id);
+      tabPanels[def.id] = tp;
+      return { id: def.id, btn, panel: tp };
+    });
+
+    // Tab 1: Speed
     const segmented = el("div", "segmented");
     const modeTape = el("button", "seg-btn", "Tape-Linked");
     modeTape.type = "button";
     modeTape.addEventListener("click", () => commitParams({ tape_linked: true, enabled: true, preset_id: "custom" }, true));
-    const modeIndep = el("button", "seg-btn", "Independent Pitch");
+    const modeIndep = el("button", "seg-btn", "Independent");
     modeIndep.type = "button";
     modeIndep.addEventListener("click", () => commitParams({ tape_linked: false, enabled: true, preset_id: "custom" }, true));
     segmented.append(modeTape, modeIndep);
-
-    const presetSec = el("div", "section");
-    const presetHead = el("div", "section-head");
-    presetHead.appendChild(el("span", "section-title", "Presets"));
-    const saveToggle = el("button", "mini-link", "+ Save");
-    saveToggle.type = "button";
-    presetHead.appendChild(saveToggle);
 
     const saveRow = el("div", "save-row");
     const saveInput = document.createElement("input");
@@ -718,10 +850,6 @@
     saveConfirm.type = "button";
     saveRow.append(saveInput, saveConfirm);
 
-    saveToggle.addEventListener("click", () => {
-      saveRow.classList.toggle("open");
-      if (saveRow.classList.contains("open")) saveInput.focus();
-    });
     saveConfirm.addEventListener("click", async () => {
       const name = saveInput.value.trim();
       if (!name) return;
@@ -737,9 +865,6 @@
     });
 
     const chips = el("div", "chips");
-    presetSec.append(presetHead, saveRow, chips);
-
-    const speedSec = el("div", "section");
     const speed = createSliderRow("Speed", {
       key: "speed", min: Presets.SPEED_MIN, max: Presets.SPEED_MAX, step: 0.01, defaultValue: 1.0,
       onInput: (v) => commitParams({ enabled: true, preset_id: "custom", speed: v }, true)
@@ -748,11 +873,11 @@
       key: "pitch", min: Presets.SEMITONES_MIN, max: Presets.SEMITONES_MAX, step: 0.5, defaultValue: 0,
       onInput: (v) => commitParams({ enabled: true, tape_linked: false, preset_id: "custom", semitones: v }, true)
     });
-    speedSec.append(speed.row, pitch.row);
+    tabPanels.speed.append(segmented, chips, saveRow, speed.row, pitch.row);
 
-    const reverbSec = el("div", "section");
+    // Tab 2: Space
     const revHead = el("div", "section-head");
-    revHead.appendChild(el("span", "section-title", "Reverb"));
+    revHead.appendChild(el("span", "section-title", "Reverb Space"));
     const reverbSpace = document.createElement("select");
     reverbSpace.className = "select";
     reverbSpace.setAttribute("aria-label", "Reverb space");
@@ -787,15 +912,23 @@
       onInput: (v) => commitParams({ enabled: true, preset_id: "custom", pre_delay: v }, true)
     });
     revGrid.append(decay.row, preDelay.row);
-    reverbSec.append(revHead, wet.row, revGrid);
 
-    const toneSec = el("div", "section");
-    toneSec.appendChild(el("span", "section-title", "Tone & Analog"));
+    const eightDRow = el("div", "switch-row");
+    const eightDLabel = el("label", "pill-check");
+    const eightDCheck = document.createElement("input");
+    eightDCheck.type = "checkbox";
+    eightDCheck.className = "switch";
+    eightDCheck.addEventListener("change", () => commitParams({ enabled: true, preset_id: "custom", stereo_8d: eightDCheck.checked }, true));
+    eightDLabel.append(el("span", "", "8D Auto-Pan"), eightDCheck);
+    eightDRow.appendChild(eightDLabel);
+    tabPanels.space.append(revHead, wet.row, revGrid, eightDRow);
+
+    // Tab 3: Tone
     const lowpass = createSliderRow("Muffled Low-Pass", {
       key: "lowpass", min: 300, max: 20000, step: 100, defaultValue: 20000,
       onInput: (v) => commitParams({ enabled: true, preset_id: "custom", lowpass_hz: v }, true)
     });
-    const eqGrid = el("div", "grid-2");
+    const eqGrid = el("div", "grid-3");
     const bass = createSliderRow("Bass", {
       key: "bass", min: -12, max: 12, step: 0.5, defaultValue: 0,
       onInput: (v) => commitParams({ enabled: true, preset_id: "custom", bass_db: v }, true)
@@ -808,39 +941,36 @@
       key: "treble", min: -12, max: 12, step: 0.5, defaultValue: 0,
       onInput: (v) => commitParams({ enabled: true, preset_id: "custom", treble_db: v }, true)
     });
-    const togglesWrap = el("div", "switch-row");
+    eqGrid.append(bass.row, mid.row, treble.row);
+
+    const warmthRow = el("div", "switch-row");
     const warmthLabel = el("label", "pill-check");
     const warmthCheck = document.createElement("input");
     warmthCheck.type = "checkbox";
+    warmthCheck.className = "switch";
     warmthCheck.addEventListener("change", () => commitParams({ enabled: true, preset_id: "custom", tape_warmth: warmthCheck.checked }, true));
-    warmthLabel.append(warmthCheck, el("span", "", "Tape Warmth"));
-
-    const eightDLabel = el("label", "pill-check");
-    const eightDCheck = document.createElement("input");
-    eightDCheck.type = "checkbox";
-    eightDCheck.addEventListener("change", () => commitParams({ enabled: true, preset_id: "custom", stereo_8d: eightDCheck.checked }, true));
-    eightDLabel.append(eightDCheck, el("span", "", "8D Pan"));
-    togglesWrap.append(warmthLabel, eightDLabel);
-
-    eqGrid.append(bass.row, mid.row, treble.row);
-    toneSec.append(lowpass.row, eqGrid, togglesWrap);
+    warmthLabel.append(el("span", "", "Tape Warmth"), warmthCheck);
+    warmthRow.appendChild(warmthLabel);
+    tabPanels.tone.append(lowpass.row, eqGrid, warmthRow);
 
     const footer = el("div", "footer");
     const rememberLabel = el("label", "pill-check");
+    rememberLabel.title = "Remember settings for this track";
     const rememberCheck = document.createElement("input");
     rememberCheck.type = "checkbox";
+    rememberCheck.className = "switch";
     rememberCheck.addEventListener("change", async () => {
       rememberPerSong = rememberCheck.checked;
       await sendBg({ type: "FB_SLOWED_SET_REMEMBER", enabled: rememberPerSong });
       showToast(rememberPerSong ? "Per-song memory enabled" : "Per-song memory off");
     });
-    rememberLabel.append(rememberCheck, el("span", "", "Remember song"));
+    rememberLabel.append(rememberCheck, el("span", "", "Per-song"));
 
     const actionGroup = el("div", "action-group");
     const copyBtn = el("button", "btn-secondary");
     copyBtn.type = "button";
     copyBtn.title = "Copy FFmpeg command";
-    copyBtn.append(makeIcon("copy", 13), el("span", "", "FFmpeg"));
+    copyBtn.append(makeIcon("copy", 12), el("span", "", "FFmpeg"));
     copyBtn.addEventListener("click", async () => {
       const cmd = Presets.buildFfmpegCommand("input.opus", state, "output_slowed.flac");
       try {
@@ -853,7 +983,7 @@
 
     const dlBtn = el("button", "btn-primary");
     dlBtn.type = "button";
-    dlBtn.append(makeIcon("download", 13), el("span", "", "Download"));
+    dlBtn.append(makeIcon("download", 12), el("span", "", "Download"));
     dlBtn.addEventListener("click", async () => {
       const meta = getTrackMeta();
       const res = await sendBg({
@@ -885,9 +1015,8 @@
 
     const toast = el("div", "toast");
     toast.setAttribute("role", "status");
-    const hint = el("div", "hint", "Shortcuts: Alt+Shift+S toggle, , or . speed, R reset");
 
-    panel.append(header, canvas, segmented, presetSec, speedSec, reverbSec, toneSec, footer, toast, hint);
+    panel.append(header, canvas, tabBar, tabPanels.speed, tabPanels.space, tabPanels.tone, footer, toast);
     shadow.appendChild(panel);
     document.body.appendChild(hostEl);
 
@@ -895,9 +1024,12 @@
       panel,
       powerBtn,
       canvas,
+      tabs,
       modeTape,
       modeIndep,
       chips,
+      saveRow,
+      saveInput,
       speed,
       pitch,
       reverbSpace,
@@ -914,6 +1046,7 @@
       toast
     };
 
+    selectTab(activeTab);
     syncUiValues();
   }
 
@@ -953,10 +1086,10 @@
           align-items: center;
           justify-content: center;
           gap: 5px;
-          min-width: 40px;
+          width: 40px;
           height: 40px;
-          padding: 0 8px;
-          border-radius: 20px;
+          padding: 8px;
+          border-radius: 50%;
           background: transparent;
           color: #909090;
           font-family: "Roboto", "Arial", sans-serif;
@@ -966,14 +1099,18 @@
           flex-shrink: 0;
           transition: color 120ms ease, background 120ms ease;
         }
-        #${BTN_ID}:hover {
+        #${BTN_ID}:hover,
+        #${BTN_ID}:focus-visible {
           background: rgba(255, 255, 255, 0.1);
           color: #ffffff;
         }
         #${BTN_ID}.is-active {
+          width: auto;
+          min-width: 40px;
           height: 32px;
           margin: 0 4px;
           padding: 0 10px;
+          border-radius: 16px;
           background: rgba(255, 255, 255, 0.14);
           color: #ffffff;
         }
@@ -994,9 +1131,9 @@
     const btn = document.createElement("button");
     btn.id = BTN_ID;
     btn.type = "button";
-    btn.title = "Music tweaks";
+    btn.title = "Music tweaks (Alt+Shift+S toggle, Alt+Shift+, / . speed, Alt+Shift+R reset)";
     btn.setAttribute("aria-label", "Music tweaks");
-    btn.appendChild(makeIcon("vinyl", 22));
+    btn.appendChild(makeIcon("vinyl", 24));
 
     const rate = el("span", "fb-slowed-rate", "");
     rate.style.display = "none";
