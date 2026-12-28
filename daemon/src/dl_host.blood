@@ -52,6 +52,7 @@ pub struct DownloadRequest {
     pub embed_chapters: bool
     pub sponsorblock_remove: bool
     pub playlist_mode: str
+    pub zip_playlist: bool
     pub filename_template: str
     pub subfolder: str
     pub meta_hint: MetaHint
@@ -111,6 +112,7 @@ pub fn default_download_request() -> DownloadRequest {
         embed_chapters: false,
         sponsorblock_remove: false,
         playlist_mode: "single",
+        zip_playlist: false,
         filename_template: "title",
         subfolder: "",
         meta_hint: default_meta_hint(),
@@ -782,6 +784,7 @@ pub fn parse_nm_request(json_text: str) -> Result<DownloadRequest, str> {
     req.embed_chapters = cursor_bool_or(c, "embed_chapters", false)
     req.sponsorblock_remove = cursor_bool_or(c, "sponsorblock_remove", false)
     req.playlist_mode = cursor_str_or(c, "playlist_mode", "single")
+    req.zip_playlist = cursor_bool_or(c, "zip_playlist", false)
     req.filename_template = cursor_str_or(c, "filename_template", "title")
     req.subfolder = cursor_str_or(c, "subfolder", "")
 
@@ -1918,6 +1921,227 @@ priv fn handle_live_stream_audio(
     write_nm_message(format_complete_json(req.id, dl_filename, total_bytes))
 }
 
+priv fn dl_crc32_table() -> Vec<u32> {
+    let tbl: Vec<u32> = Vec.with_capacity(256u64)
+    for n in 0..256u64 {
+        let c = n.to_u32()
+        for _k in 0..8u64 {
+            if (c & 1u32) != 0u32 {
+                c = 0xEDB88320u32 ^ (c >> 1u32)
+            } else {
+                c = c >> 1u32
+            }
+        }
+        tbl.push(c)
+    }
+    tbl
+}
+
+priv fn dl_crc32_with_table(tbl: [u32], data: [u8]) -> u32 {
+    let crc = 0xFFFFFFFFu32
+    for i in 0..data.len() {
+        let idx = ((crc ^ data[i].to_u32()) & 0xFFu32).to_u64()
+        crc = tbl[idx] ^ (crc >> 8u32)
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+priv struct DlZipCentral {
+    name: str
+    crc: u32
+    size: u32
+    local_offset: u32
+}
+
+pub fn bundle_dir_to_zip_stored(dir_path: str, out_zip_path: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir_path) catch {
+        std.sys.IoError { .. } => return .Err("failed to list playlist tracks directory")
+    }
+    let files: Vec<str> = Vec.new()
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if (name.ends_with(".part") || name.ends_with(".ytdl") || name.ends_with(".zip") || name.ends_with(".tmp")) {
+            continue
+        }
+        match entries[i].kind {
+            .File => files.push(name.clone())
+            _ => ()
+        }
+    }
+    if (files.is_empty()) {
+        return .Err("no playlist tracks found to archive")
+    }
+    files.sort()
+
+    let fd = std.sys.Fs.open(out_zip_path, std.sys.OpenHow.Truncate) catch {
+        std.sys.IoError { .. } => return .Err("failed to create playlist zip")
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+
+    let tbl = dl_crc32_table()
+    let central: Vec<DlZipCentral> = Vec.with_capacity(files.len())
+    let offset: u64 = 0u64
+    let hdr = std.bytes.Bytes.with_capacity(256u64)
+    let file_buf = std.bytes.Bytes.new()
+    let dos_time: u16 = 0u16
+    let dos_date: u16 = 0x5C21u16
+
+    for i in 0..files.len() {
+        let arc_name = files[i].clone()
+        let disk_path = std.path.join(dir_path, arc_name)
+        file_buf.clear()
+        let read_ok = try {
+            std.sys.Fs.read_into(disk_path, mut file_buf)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if (!read_ok) {
+            return .Err("failed to read playlist track ${arc_name}")
+        }
+        let data_view = file_buf.view_of()
+        let size_u32 = data_view.len().to_u32()
+        let crc = dl_crc32_with_table(tbl.view_of(), data_view)
+        let name_bytes = std.bytes.of_str(arc_name)
+        let name_len = name_bytes.len().to_u16()
+
+        hdr.clear()
+        hdr.push_u32_le(0x04034B50u32)
+        hdr.push_u16_le(20u16)
+        hdr.push_u16_le(0u16)
+        hdr.push_u16_le(0u16)
+        hdr.push_u16_le(dos_time)
+        hdr.push_u16_le(dos_date)
+        hdr.push_u32_le(crc)
+        hdr.push_u32_le(size_u32)
+        hdr.push_u32_le(size_u32)
+        hdr.push_u16_le(name_len)
+        hdr.push_u16_le(0u16)
+        hdr.push_bytes(name_bytes.view_of())
+
+        let write_ok = try {
+            std.sys.Fs.write_all(fd, hdr.view_of())?
+            if (data_view.len() > 0u64) {
+                std.sys.Fs.write_all(fd, data_view)?
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if (!write_ok) {
+            return .Err("failed to write zip entry ${arc_name}")
+        }
+        central.push(DlZipCentral {
+            name: arc_name,
+            crc,
+            size: size_u32,
+            local_offset: offset.to_u32(),
+        })
+        offset += hdr.len() + data_view.len()
+    }
+
+    let cd_offset = offset
+    let cd_buf = std.bytes.Bytes.with_capacity(central.len() * 96u64)
+    for i in 0..central.len() {
+        let name_bytes = std.bytes.of_str(central[i].name)
+        let name_len = name_bytes.len().to_u16()
+        cd_buf.push_u32_le(0x02014B50u32)
+        cd_buf.push_u16_le(20u16)
+        cd_buf.push_u16_le(20u16)
+        cd_buf.push_u16_le(0u16)
+        cd_buf.push_u16_le(0u16)
+        cd_buf.push_u16_le(dos_time)
+        cd_buf.push_u16_le(dos_date)
+        cd_buf.push_u32_le(central[i].crc)
+        cd_buf.push_u32_le(central[i].size)
+        cd_buf.push_u32_le(central[i].size)
+        cd_buf.push_u16_le(name_len)
+        cd_buf.push_u16_le(0u16)
+        cd_buf.push_u16_le(0u16)
+        cd_buf.push_u16_le(0u16)
+        cd_buf.push_u16_le(0u16)
+        cd_buf.push_u32_le(0x81A40000u32)
+        cd_buf.push_u32_le(central[i].local_offset)
+        cd_buf.push_bytes(name_bytes.view_of())
+    }
+    let cd_size = cd_buf.len()
+    let eocd = std.bytes.Bytes.with_capacity(22u64)
+    eocd.push_u32_le(0x06054B50u32)
+    eocd.push_u16_le(0u16)
+    eocd.push_u16_le(0u16)
+    let count_u16 = central.len().to_u16()
+    eocd.push_u16_le(count_u16)
+    eocd.push_u16_le(count_u16)
+    eocd.push_u32_le(cd_size.to_u32())
+    eocd.push_u32_le(cd_offset.to_u32())
+    eocd.push_u16_le(0u16)
+
+    let end_ok = try {
+        std.sys.Fs.write_all(fd, cd_buf.view_of())?
+        std.sys.Fs.write_all(fd, eocd.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if (!end_ok) {
+        return .Err("failed to finalize playlist zip")
+    }
+    .Ok(central.len())
+}
+
+priv fn infer_playlist_zip_name(req: DownloadRequest) -> str {
+    let raw = req.meta_hint.title.trim()
+    let base = if (raw.is_empty()) {
+        "playlist"
+    } else {
+        let cleaned = sanitize_download_filename(raw)
+        if (cleaned.is_empty()) { "playlist" } else { cleaned }
+    }
+    if (base.ends_with(".zip")) { base } else { "${base}.zip" }
+}
+
+priv fn resolve_cookie_profile_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if (std.sys.Env.var("FIREBLOOD_PROFILE") is .Some(env_p)) {
+        let p = env_p.trim()
+        if (!p.is_empty()) {
+            let ck = std.path.join(p, "cookies.sqlite")
+            let ok = std.sys.Fs.exists(ck) catch { std.sys.IoError { .. } => false }
+            if (ok) {
+                return .Some(p.clone())
+            }
+        }
+    }
+    if (std.sys.Env.var("HOME") is .Some(home)) {
+        let p = std.path.join(home, ".fireblood/default")
+        let ck = std.path.join(p, "cookies.sqlite")
+        let ok = std.sys.Fs.exists(ck) catch { std.sys.IoError { .. } => false }
+        if (ok) {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+priv fn concise_ytdlp_error(stderr_tail: str) -> str {
+    let lines = stderr_tail.split("\n")
+    let best = ""
+    let i = lines.len()
+    while (i > 0u64) {
+        i -= 1u64
+        let l = lines[i].trim()
+        if (l.is_empty()) {
+            continue
+        }
+        if (l.starts_with("ERROR:") || l.contains("ERROR:")) {
+            return l.clone()
+        }
+        if (best.is_empty()) {
+            best = l.clone()
+        }
+    }
+    best
+}
+
 priv fn handle_download(
     mut req: DownloadRequest,
     tools: ToolAvailability,
@@ -1969,10 +2193,15 @@ priv fn handle_download(
     let token = ""
     let port: u16 = 0
     let expected_host = ""
-    let initial_name = infer_initial_filename(req)
+    let use_zip = req.playlist_mode == "playlist" && req.zip_playlist
+    let initial_name = if (use_zip) {
+        infer_playlist_zip_name(req)
+    } else {
+        infer_initial_filename(req)
+    }
     let dl_filename = if (sub.is_empty()) { initial_name.clone() } else { "${sub}/${initial_name}" }
 
-    let listener_opt: Option<std.os.Fd> = if (req.playlist_mode != "playlist") {
+    let listener_opt: Option<std.os.Fd> = if (req.playlist_mode != "playlist" || use_zip) {
         match make_download_token() {
             .Some(tok) => {
                 match open_loopback_listener() {
@@ -1992,7 +2221,10 @@ priv fn handle_download(
         .None
     }
 
-    let out_dir = if (use_loopback) {
+    let tracks_dir = std.path.join(stage_dir, "tracks")
+    let out_dir = if (use_zip && use_loopback) {
+        tracks_dir.clone()
+    } else if (use_loopback) {
         stage_dir.clone()
     } else if (sub.is_empty()) {
         downloads_dir.clone()
@@ -2042,7 +2274,22 @@ priv fn handle_download(
     }
 
     let tag_arg = if (req.metadata_mode == "scramble") { scramble_tag } else { "" }
-    let yt_args = build_ytdlp_args(req, out_dir, effective_url, tag_arg)
+    let base_yt_args = build_ytdlp_args(req, out_dir, effective_url, tag_arg)
+    let cookie_dir_opt: Option<str> = if (is_youtube_target(req.site, effective_url)) {
+        resolve_cookie_profile_dir()
+    } else {
+        .None
+    }
+    let yt_args: Vec<str> = Vec.with_capacity(base_yt_args.len() + 2u64)
+    let used_cookies = false
+    if (cookie_dir_opt is .Some(cdir)) {
+        yt_args.push("--cookies-from-browser")
+        yt_args.push("firefox:${cdir}")
+        used_cookies = true
+    }
+    for ai in 0..base_yt_args.len() {
+        yt_args.push(base_yt_args[ai].clone())
+    }
     let cmd = build_ytdlp_command(ytdlp_bin, yt_args.view_of())
     let opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
@@ -2177,21 +2424,106 @@ priv fn handle_download(
         .Code { code } => code == 0u8
         _ => false
     }
+    // Retry once without cookies if cookie DB was locked or unreadable.
+    if (!ok && used_cookies) {
+        let retry_cmd = build_ytdlp_command(ytdlp_bin, base_yt_args.view_of())
+        let retry_ok = try {
+            let ro = std.sys.Process.run_status(retry_cmd)?
+            match ro.status {
+                .Code { code } => code == 0u8
+                _ => false
+            }
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if (retry_ok) {
+            ok = true
+        }
+    }
     if (!ok) {
         dl_cleanup(move client_opt, move listener_opt, stage_dir, use_loopback)
-        let reason = last_stderr_line(stderr_tail)
+        let reason = concise_ytdlp_error(stderr_tail)
         let msg = if (reason.is_empty()) { "download failed" } else { "download failed: ${reason}" }
         write_nm_message(format_error_json(req.id, msg))
         return
     }
 
-    if (output_path.is_empty() && use_loopback) {
+    if (output_path.is_empty() && use_loopback && !use_zip) {
         output_path = find_staged_file(stage_dir)
     }
     let final_path = output_path.clone()
     let need_strip = req.metadata_mode == "strip" || req.metadata_mode == "scramble"
     let need_fx = req.audio_fx.enabled
-    if ((need_strip || need_fx) && !output_path.is_empty()) {
+    if (use_zip) {
+        if (need_strip || need_fx) {
+            if (!tools.ffmpeg) {
+                dl_cleanup(move client_opt, move listener_opt, stage_dir, use_loopback)
+                write_nm_message(format_error_json(req.id, "ffmpeg not found in PATH for playlist post-processing"))
+                return
+            }
+            let t_entries = std.sys.Fs.list(tracks_dir) catch {
+                std.sys.IoError { .. } => {
+                    dl_cleanup(move client_opt, move listener_opt, stage_dir, use_loopback)
+                    write_nm_message(format_error_json(req.id, "failed to list playlist tracks"))
+                    return
+                }
+            }
+            for ti in 0..t_entries.len() {
+                let tn = t_entries[ti].name
+                if (tn.ends_with(".part") || tn.ends_with(".ytdl") || tn.ends_with(".zip") || tn.ends_with(".tmp")) {
+                    continue
+                }
+                let is_file = match t_entries[ti].kind {
+                    .File => true
+                    _ => false
+                }
+                if (!is_file) {
+                    continue
+                }
+                let tp = std.path.join(tracks_dir, tn)
+                let tmp_tp = postprocess_tmp_path(tp)
+                let ff_args = if (need_fx) {
+                    build_ffmpeg_fx_args(tp, tmp_tp, req.audio_fx, need_strip)
+                } else {
+                    build_ffmpeg_strip_args(tp, tmp_tp)
+                }
+                let ff_cmd = std.sys.command("ffmpeg")
+                for fi in 0..ff_args.len() {
+                    ff_cmd.args.push(ff_args[fi].clone())
+                }
+                let ff_ok = try {
+                    let fo = std.sys.Process.run_status(ff_cmd)?
+                    match fo.status {
+                        .Code { code } => code == 0u8
+                        _ => false
+                    }
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if (ff_ok) {
+                    let _ = try { std.sys.Fs.rename(tmp_tp, tp)?; true } catch { std.sys.IoError { .. } => false }
+                } else {
+                    let _ = try { std.sys.Fs.remove(tmp_tp)?; true } catch { std.sys.IoError { .. } => false }
+                }
+            }
+        }
+        write_nm_message(format_progress_json(req.id, 99.0, "", "", "archiving"))
+        let zip_path = if (use_loopback) {
+            std.path.join(stage_dir, initial_name)
+        } else {
+            std.path.join(out_dir, initial_name)
+        }
+        match bundle_dir_to_zip_stored(tracks_dir, zip_path) {
+            .Ok(_count) => {
+                final_path = zip_path
+            }
+            .Err(zerr) => {
+                dl_cleanup(move client_opt, move listener_opt, stage_dir, use_loopback)
+                write_nm_message(format_error_json(req.id, zerr))
+                return
+            }
+        }
+    } else if ((need_strip || need_fx) && !output_path.is_empty()) {
         if (!tools.ffmpeg) {
             dl_cleanup(move client_opt, move listener_opt, stage_dir, use_loopback)
             write_nm_message(format_error_json(req.id, "ffmpeg not found in PATH for post-processing"))
