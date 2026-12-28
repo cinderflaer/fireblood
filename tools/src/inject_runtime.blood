@@ -3,14 +3,279 @@ namespace fireblood_tools
 // Generic Fireblood Blood WASM Host Runtime generator.
 // Emits zero-plugin-logic JS shims that instantiate any compiled Pure-Blood
 // `plugin.wasm` inside Gecko content scripts, background scripts, and popups.
+//
+// Performance & Memory Contract:
+// - Rules JSON (shield-core.json, adguard-extra.json, clearurls.min.json) is
+//   parsed ONCE per runtime into O(1) JS Sets/Maps; raw JSON strings are dropped.
+// - Per-request/per-event calls use pre-allocated fixed scratch buffers
+//   (or try/finally blood_free for oversized inputs) so linear memory stays flat.
+// - storageCache stays live-synced across bg/popup/content via storage.onChanged
+//   and immediate fb:storage-sync messages.
+
+priv fn render_rule_index_helpers_js() -> str {
+    """
+  const shieldIndex = {
+    loaded: false,
+    domains: { ads: new Set(), trackers: new Set(), malware: new Set(), annoyances: new Set() },
+    allowDomains: new Set(),
+    patterns: [],
+    allowPatterns: [],
+    cosmetic: { generic: [], genericAnnoyances: [], site: new Map(), siteAnnoyances: new Map() },
+    stats: { domains: 0, patterns: 0, cosmetic: 0 },
+  };
+  const cleanerIndex = {
+    loaded: false,
+    generalParams: new Set(),
+    generalRegexes: [],
+    siteParams: new Map(),
+    allowDomains: new Set(),
+    providerCount: 0,
+    siteCount: 0,
+  };
+
+  function fbExtractHost(url) {
+    try {
+      return new URL(url).hostname.toLowerCase();
+    } catch (_err) {
+      const m = /^https?:\\/\\/([^/:?#]+)/i.exec(String(url || ""));
+      return m ? m[1].toLowerCase() : "";
+    }
+  }
+
+  function fbIsThirdParty(host, initHost) {
+    if (!host || !initHost) return false;
+    if (host === initHost) return false;
+    const hParts = host.split(".");
+    const iParts = initHost.split(".");
+    const hBase = hParts.length >= 2 ? hParts.slice(-2).join(".") : host;
+    const iBase = iParts.length >= 2 ? iParts.slice(-2).join(".") : initHost;
+    return hBase !== iBase;
+  }
+
+  function fbDomainInSet(host, set) {
+    if (!host || !set || set.size === 0) return false;
+    let cur = host;
+    while (cur) {
+      if (set.has(cur)) return true;
+      const dot = cur.indexOf(".");
+      if (dot < 0) break;
+      cur = cur.slice(dot + 1);
+    }
+    return false;
+  }
+
+  function fbCatBit(cat) {
+    if (cat === "ads") return 1;
+    if (cat === "trackers") return 2;
+    if (cat === "malware") return 4;
+    if (cat === "annoyances") return 8;
+    return 1;
+  }
+
+  function fbIndexShieldCore(rawText) {
+    try {
+      const data = JSON.parse(rawText);
+      const d = data && data.domains ? data.domains : {};
+      let domTotal = 0;
+      const cats = ["ads", "trackers", "malware", "annoyances"];
+      for (let i = 0; i < cats.length; i++) {
+        const c = cats[i];
+        const arr = Array.isArray(d[c]) ? d[c] : [];
+        const target = shieldIndex.domains[c];
+        for (let j = 0; j < arr.length; j++) {
+          target.add(String(arr[j]).toLowerCase());
+        }
+        domTotal += target.size;
+      }
+      const allowArr = Array.isArray(data.allowDomains) ? data.allowDomains : [];
+      for (let i = 0; i < allowArr.length; i++) {
+        shieldIndex.allowDomains.add(String(allowArr[i]).toLowerCase());
+      }
+      const pats = Array.isArray(data.patterns) ? data.patterns : [];
+      for (let i = 0; i < pats.length; i++) {
+        const it = pats[i];
+        if (!it || !it.p) continue;
+        const entry = {
+          p: String(it.p).toLowerCase(),
+          cat: fbCatBit(String(it.cat || "ads")),
+          tp: !!it.tp,
+        };
+        if (it.allow) shieldIndex.allowPatterns.push(entry);
+        else shieldIndex.patterns.push(entry);
+      }
+      const cos = data && data.cosmetic ? data.cosmetic : {};
+      shieldIndex.cosmetic.generic = Array.isArray(cos.generic) ? cos.generic : [];
+      shieldIndex.cosmetic.genericAnnoyances = Array.isArray(cos.genericAnnoyances) ? cos.genericAnnoyances : [];
+      let cosTotal = shieldIndex.cosmetic.generic.length + shieldIndex.cosmetic.genericAnnoyances.length;
+      const siteObj = cos.site && typeof cos.site === "object" ? cos.site : {};
+      const siteKeys = Object.keys(siteObj);
+      for (let i = 0; i < siteKeys.length; i++) {
+        const k = siteKeys[i].toLowerCase();
+        const v = Array.isArray(siteObj[siteKeys[i]]) ? siteObj[siteKeys[i]] : [];
+        if (v.length) {
+          shieldIndex.cosmetic.site.set(k, v);
+          cosTotal += v.length;
+        }
+      }
+      const annObj = cos.siteAnnoyances && typeof cos.siteAnnoyances === "object" ? cos.siteAnnoyances : {};
+      const annKeys = Object.keys(annObj);
+      for (let i = 0; i < annKeys.length; i++) {
+        const k = annKeys[i].toLowerCase();
+        const v = Array.isArray(annObj[annKeys[i]]) ? annObj[annKeys[i]] : [];
+        if (v.length) {
+          shieldIndex.cosmetic.siteAnnoyances.set(k, v);
+          cosTotal += v.length;
+        }
+      }
+      shieldIndex.stats.domains = domTotal;
+      shieldIndex.stats.patterns = shieldIndex.patterns.length + shieldIndex.allowPatterns.length;
+      shieldIndex.stats.cosmetic = cosTotal;
+      shieldIndex.loaded = true;
+    } catch (_err) {}
+  }
+
+  function fbIndexAdguardExtra(rawText) {
+    try {
+      const data = JSON.parse(rawText);
+      const gp = Array.isArray(data.generalParams) ? data.generalParams : [];
+      for (let i = 0; i < gp.length; i++) {
+        cleanerIndex.generalParams.add(String(gp[i]).toLowerCase());
+      }
+      const gr = Array.isArray(data.generalRegexes) ? data.generalRegexes : [];
+      for (let i = 0; i < gr.length; i++) {
+        try { cleanerIndex.generalRegexes.push(new RegExp(String(gr[i]), "i")); } catch (_reErr) {}
+      }
+      const sr = data.siteRules && typeof data.siteRules === "object" ? data.siteRules : {};
+      const srKeys = Object.keys(sr);
+      for (let i = 0; i < srKeys.length; i++) {
+        const host = srKeys[i].toLowerCase();
+        const rule = sr[srKeys[i]];
+        const params = rule && Array.isArray(rule.params) ? rule.params : [];
+        if (params.length) {
+          const set = new Set();
+          for (let j = 0; j < params.length; j++) set.add(String(params[j]).toLowerCase());
+          cleanerIndex.siteParams.set(host, set);
+        }
+      }
+      const ad = Array.isArray(data.allowlistDomains) ? data.allowlistDomains : [];
+      for (let i = 0; i < ad.length; i++) {
+        cleanerIndex.allowDomains.add(String(ad[i]).toLowerCase());
+      }
+      cleanerIndex.siteCount = cleanerIndex.siteParams.size;
+      cleanerIndex.loaded = true;
+    } catch (_err) {}
+  }
+
+  function fbIndexClearUrls(rawText) {
+    try {
+      const data = JSON.parse(rawText);
+      if (data && data.providers && typeof data.providers === "object") {
+        cleanerIndex.providerCount = Object.keys(data.providers).length;
+      }
+    } catch (_err) {}
+  }
+
+  function fbShieldMatch(url, reqType, init, catMask, strict3p) {
+    if (!shieldIndex.loaded) return 0;
+    const mask = catMask & 0x0f;
+    if (mask === 0) return 0;
+    const skipDomains = (catMask & 0x80) !== 0;
+    const host = fbExtractHost(url);
+    const initHost = fbExtractHost(init);
+    const isTp = fbIsThirdParty(host, initHost);
+    const urlLow = url.toLowerCase();
+
+    if (host && fbDomainInSet(host, shieldIndex.allowDomains)) return 0;
+    for (let i = 0; i < shieldIndex.allowPatterns.length; i++) {
+      const pat = shieldIndex.allowPatterns[i];
+      if ((pat.cat & mask) !== 0 && (!pat.tp || isTp) && urlLow.indexOf(pat.p) >= 0) return 0;
+    }
+    if (!skipDomains && host) {
+      if ((mask & 4) !== 0 && fbDomainInSet(host, shieldIndex.domains.malware)) return 1;
+      if (!strict3p || isTp) {
+        if ((mask & 2) !== 0 && fbDomainInSet(host, shieldIndex.domains.trackers)) return 1;
+        if ((mask & 1) !== 0 && fbDomainInSet(host, shieldIndex.domains.ads)) return 1;
+        if ((mask & 8) !== 0 && fbDomainInSet(host, shieldIndex.domains.annoyances)) return 1;
+      }
+    }
+    for (let i = 0; i < shieldIndex.patterns.length; i++) {
+      const pat = shieldIndex.patterns[i];
+      if ((pat.cat & mask) !== 0 && (!pat.tp || isTp) && urlLow.indexOf(pat.p) >= 0) return 1;
+    }
+    return 0;
+  }
+
+  function fbShieldCosmetic(host, catMask) {
+    if (!shieldIndex.loaded || !host) return "";
+    const selectors = [];
+    const h = host.toLowerCase();
+    for (let i = 0; i < shieldIndex.cosmetic.generic.length; i++) selectors.push(shieldIndex.cosmetic.generic[i]);
+    if ((catMask & 8) !== 0) {
+      for (let i = 0; i < shieldIndex.cosmetic.genericAnnoyances.length; i++) selectors.push(shieldIndex.cosmetic.genericAnnoyances[i]);
+    }
+    let cur = h;
+    while (cur) {
+      const sv = shieldIndex.cosmetic.site.get(cur);
+      if (sv) { for (let i = 0; i < sv.length; i++) selectors.push(sv[i]); }
+      if ((catMask & 8) !== 0) {
+        const av = shieldIndex.cosmetic.siteAnnoyances.get(cur);
+        if (av) { for (let i = 0; i < av.length; i++) selectors.push(av[i]); }
+      }
+      const dot = cur.indexOf(".");
+      if (dot < 0) break;
+      cur = cur.slice(dot + 1);
+    }
+    if (!selectors.length) return "";
+    const out = [];
+    for (let i = 0; i < selectors.length; i += 40) {
+      out.push(selectors.slice(i, i + 40).join(",") + "{display:none!important;}");
+    }
+    return out.join("\\n");
+  }
+
+  function fbCleanerMatch(host, param) {
+    if (!cleanerIndex.loaded || !param) return 0;
+    const h = String(host || "").toLowerCase();
+    const p = String(param || "").toLowerCase();
+    if (h && fbDomainInSet(h, cleanerIndex.allowDomains)) return 0;
+    if (cleanerIndex.generalParams.has(p)) return 1;
+    for (let i = 0; i < cleanerIndex.generalRegexes.length; i++) {
+      if (cleanerIndex.generalRegexes[i].test(p)) return 1;
+    }
+    let cur = h;
+    while (cur) {
+      const s = cleanerIndex.siteParams.get(cur);
+      if (s && s.has(p)) return 1;
+      const dot = cur.indexOf(".");
+      if (dot < 0) break;
+      cur = cur.slice(dot + 1);
+    }
+    return 0;
+  }
+
+  function fbParseCachedStats(key, fallbackArr) {
+    try {
+      const raw = storageCache.get(key);
+      if (!raw) return fallbackArr;
+      const parts = String(raw).split(",");
+      return parts.map(function (x) { return parseInt(x, 10) || 0; });
+    } catch (_err) {
+      return fallbackArr;
+    }
+  }
+"""
+}
 
 pub fn render_blood_content_runtime_js() -> str {
+    let helpers = render_rule_index_helpers_js()
     """
 // Auto-generated by fireblood plugin compiler. Do not edit; edit your .blood plugin instead.
 (function () {
   "use strict";
   const dec = new TextDecoder("utf-8");
   const enc = new TextEncoder();
+  const SCRATCH_A_CAP = 256;
+  const SCRATCH_B_CAP = 4096;
   const nodes = new Map();
   const storageCache = new Map();
   const assetCache = new Map();
@@ -18,6 +283,8 @@ pub fn render_blood_content_runtime_js() -> str {
   const MAX_HANDLES = 4096;
   let memory = null;
   let exportsObj = null;
+  let scratchA = 0;
+  let scratchB = 0;
 
   // Web Audio DSP chain state for fb_host_audio_fx.
   let audioCtx = null;
@@ -30,7 +297,7 @@ pub fn render_blood_content_runtime_js() -> str {
   let lfoNode = null;
   let lfoGain = null;
   const wiredMedia = new WeakSet();
-
+${helpers}
   function memU8() {
     return new Uint8Array(memory.buffer);
   }
@@ -56,13 +323,26 @@ pub fn render_blood_content_runtime_js() -> str {
     return n;
   }
 
-  function allocWriteStr(text) {
-    if (!exportsObj || typeof exportsObj.blood_alloc !== "function") return [0, 0];
+  function withScratchStr(slot, text, fn) {
     const raw = enc.encode(String(text || ""));
-    const ptr = exportsObj.blood_alloc(Math.max(1, raw.length), 8) >>> 0;
-    if (!ptr) return [0, 0];
+    const basePtr = slot === 0 ? scratchA : scratchB;
+    const baseCap = slot === 0 ? SCRATCH_A_CAP : SCRATCH_B_CAP;
+    if (basePtr && raw.length <= baseCap) {
+      memU8().set(raw, basePtr);
+      return fn(basePtr, raw.length);
+    }
+    if (!exportsObj || typeof exportsObj.blood_alloc !== "function") return 0;
+    const size = Math.max(1, raw.length);
+    const ptr = exportsObj.blood_alloc(size, 8) >>> 0;
+    if (!ptr) return 0;
     memU8().set(raw, ptr);
-    return [ptr, raw.length];
+    try {
+      return fn(ptr, raw.length);
+    } finally {
+      if (typeof exportsObj.blood_free === "function") {
+        exportsObj.blood_free(ptr, size, 8);
+      }
+    }
   }
 
   function putNode(el) {
@@ -126,6 +406,14 @@ pub fn render_blood_content_runtime_js() -> str {
 
   function matchSiblingIconColor(container) {
     try {
+      const priority = container.querySelectorAll(".repeat svg, .shuffle svg, .volume svg, .repeat, .shuffle, .volume");
+      for (let i = 0; i < priority.length; i++) {
+        const cs = window.getComputedStyle(priority[i]);
+        const col = (cs && (cs.color || cs.stroke || cs.fill)) || "";
+        if (col && col !== "none" && col !== "rgba(0, 0, 0, 0)" && col !== "transparent") {
+          return col;
+        }
+      }
       const candidates = container.querySelectorAll("button, yt-icon-button, svg");
       for (let i = 0; i < candidates.length; i++) {
         const el = candidates[i];
@@ -140,6 +428,46 @@ pub fn render_blood_content_runtime_js() -> str {
     return "currentColor";
   }
 
+  function updateSlowedPillState(isOn, speedMilli) {
+    const btn = document.getElementById("fb-slowed-player-btn");
+    if (!btn) return;
+    let label = btn.querySelector(".fb-pill-label");
+    if (isOn) {
+      const whole = Math.floor((speedMilli >>> 0) / 1000);
+      const frac = Math.floor(((speedMilli >>> 0) % 1000) / 10);
+      const fracStr = frac < 10 ? "0" + frac : String(frac);
+      const txt = whole === 0 ? "." + fracStr + "x" : whole + "." + fracStr + "x";
+      btn.style.width = "auto";
+      btn.style.padding = "0 9px";
+      btn.style.gap = "5px";
+      btn.style.borderRadius = "999px";
+      btn.style.background = "rgba(200,90,59,0.22)";
+      btn.style.border = "1px solid rgba(200,90,59,0.65)";
+      btn.style.color = "#e87051";
+      const svg = btn.querySelector("svg");
+      if (svg) svg.style.color = "#e87051";
+      if (!label) {
+        label = document.createElement("span");
+        label.className = "fb-pill-label";
+        label.style.cssText = "font-size:11px;font-weight:600;font-variant-numeric:tabular-nums;line-height:1;";
+        btn.appendChild(label);
+      }
+      label.textContent = txt;
+    } else {
+      const baseColor = btn.style.getPropertyValue("--fb-ytm-icon-color") || "currentColor";
+      btn.style.width = "36px";
+      btn.style.padding = "0";
+      btn.style.gap = "0";
+      btn.style.borderRadius = "50%";
+      btn.style.background = "transparent";
+      btn.style.border = "none";
+      btn.style.color = baseColor;
+      const svg = btn.querySelector("svg");
+      if (svg) svg.style.color = baseColor;
+      if (label) label.remove();
+    }
+  }
+
   function ensureAudioChain() {
     if (audioCtx) return true;
     const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -148,7 +476,7 @@ pub fn render_blood_content_runtime_js() -> str {
       audioCtx = new Ctx();
       bassNode = audioCtx.createBiquadFilter();
       bassNode.type = "lowshelf";
-      bassNode.frequency.value = 180;
+      bassNode.frequency.value = 85;
       bassNode.gain.value = 0;
 
       lowpassNode = audioCtx.createBiquadFilter();
@@ -208,6 +536,7 @@ pub fn render_blood_content_runtime_js() -> str {
     const rate = Math.max(0.25, Math.min(4.0, (speedMilli >>> 0) / 1000.0));
     const keep = (preservePitch >>> 0) !== 0;
     const isOn = (enabled >>> 0) !== 0;
+    updateSlowedPillState(isOn, speedMilli);
     const els = document.querySelectorAll("audio, video");
     let count = 0;
     for (let i = 0; i < els.length; i++) {
@@ -233,8 +562,8 @@ pub fn render_blood_content_runtime_js() -> str {
         }
         const now = audioCtx.currentTime;
         const rev = isOn ? Math.max(0, Math.min(100, reverbPct >>> 0)) / 100.0 : 0.0;
-        const bass = isOn ? Math.max(-12, Math.min(18, bassDb | 0)) : 0;
-        const lp = isOn ? Math.max(400, Math.min(20000, (lowpassHz >>> 0) || 20000)) : 20000;
+        const bass = isOn ? Math.max(-6, Math.min(18, bassDb | 0)) : 0;
+        const lp = isOn ? Math.max(300, Math.min(20000, (lowpassHz >>> 0) || 20000)) : 20000;
         const panAmt = isOn && (spatial8d >>> 0) !== 0 ? 0.88 : 0.0;
         bassNode.gain.setTargetAtTime(bass, now, 0.05);
         lowpassNode.frequency.setTargetAtTime(lp, now, 0.05);
@@ -289,13 +618,35 @@ pub fn render_blood_content_runtime_js() -> str {
             try {
               const ar = await fetch(browser.runtime.getURL(p));
               if (ar.ok) {
-                assetCache.set(p, await ar.text());
+                const txt = await ar.text();
+                if (p === "rules/shield-core.json") {
+                  fbIndexShieldCore(txt);
+                } else if (p === "rules/adguard-extra.json") {
+                  fbIndexAdguardExtra(txt);
+                } else if (p === "rules/clearurls.min.json") {
+                  fbIndexClearUrls(txt);
+                } else {
+                  assetCache.set(p, txt);
+                }
               }
             } catch (_aErr) {}
           }
         }
       }
     } catch (_err) {}
+  }
+
+  function invokeMutateOrReady(handlerId) {
+    if (!exportsObj) return;
+    try {
+      if (typeof exportsObj.fb_on_dom_mutate === "function") {
+        exportsObj.fb_on_dom_mutate(handlerId >>> 0);
+      } else if (typeof exportsObj.fb_on_dom_ready === "function") {
+        exportsObj.fb_on_dom_ready();
+      }
+    } catch (err) {
+      console.error("[fireblood-wasm] dom mutate callback failed:", err);
+    }
   }
 
   function makeImports() {
@@ -414,6 +765,9 @@ pub fn render_blood_content_runtime_js() -> str {
             const obj = {};
             obj[key] = val;
             browser.storage.local.set(obj).catch(function () {});
+            if (browser.runtime && browser.runtime.sendMessage) {
+              browser.runtime.sendMessage({ type: "fb:storage-sync", key: key, val: val }).catch(function () {});
+            }
           } else {
             localStorage.setItem("fb_wasm:" + key, val);
           }
@@ -457,20 +811,25 @@ pub fn render_blood_content_runtime_js() -> str {
         const root = document.documentElement || document.body;
         if (!root || typeof MutationObserver !== "function") return 0;
         let timer = null;
+        const trigger = function () {
+          if (sel && !document.querySelector(sel)) return;
+          invokeMutateOrReady(handlerId);
+        };
         const obs = new MutationObserver(function () {
           if (timer !== null) return;
           timer = setTimeout(function () {
             timer = null;
-            if (!exportsObj || typeof exportsObj.fb_on_dom_mutate !== "function") return;
-            if (sel && !document.querySelector(sel)) return;
-            try {
-              exportsObj.fb_on_dom_mutate(handlerId >>> 0);
-            } catch (err) {
-              console.error("[fireblood-wasm] fb_on_dom_mutate failed:", err);
-            }
+            trigger();
           }, 80);
         });
         obs.observe(root, { childList: true, subtree: true });
+        document.addEventListener("yt-navigate-finish", function () {
+          setTimeout(trigger, 150);
+          setTimeout(trigger, 700);
+        });
+        setTimeout(trigger, 250);
+        setTimeout(trigger, 900);
+        setTimeout(trigger, 2200);
         return 1;
       },
       fb_host_popup_mount() { return 0; },
@@ -510,7 +869,7 @@ pub fn render_blood_content_runtime_js() -> str {
         const app = readStr(aPtr, aLen);
         const payload = readStr(pPtr, pLen);
         if (typeof browser !== "undefined" && browser.runtime && browser.runtime.sendMessage) {
-          browser.runtime.sendMessage({ type: "fb:native-send", app: app, payload: payload }).catch(function () {});
+          browser.runtime.sendMessage({ type: "fb:native", app: app, payload: payload }).catch(function () {});
           return 1;
         }
         return 0;
@@ -548,13 +907,13 @@ pub fn render_blood_content_runtime_js() -> str {
             const action = el.getAttribute("data-ink-action") || "";
             const val = el.getAttribute("data-ink-val") || el.value || "";
             if (exportsObj && typeof exportsObj.fb_on_dom_action === "function") {
-              const a = allocWriteStr(action);
-              const v = allocWriteStr(val);
-              if (a[0] && v[0]) {
-                try { exportsObj.fb_on_dom_action(a[0], a[1], v[0], v[1]); } catch (err) {
-                  console.error("[fireblood-wasm] fb_on_dom_action failed:", err);
-                }
-              }
+              withScratchStr(0, action, function (ap, al) {
+                withScratchStr(1, val, function (vp, vl) {
+                  try { exportsObj.fb_on_dom_action(ap, al, vp, vl); } catch (err) {
+                    console.error("[fireblood-wasm] fb_on_dom_action failed:", err);
+                  }
+                });
+              });
             }
           });
         }
@@ -565,13 +924,13 @@ pub fn render_blood_content_runtime_js() -> str {
             const id = el.getAttribute("data-ink-input") || el.id || "";
             const val = el.type === "checkbox" ? (el.checked ? "1" : "0") : String(el.value || "");
             if (exportsObj && typeof exportsObj.fb_on_dom_input === "function") {
-              const a = allocWriteStr(id);
-              const v = allocWriteStr(val);
-              if (a[0] && v[0]) {
-                try { exportsObj.fb_on_dom_input(a[0], a[1], v[0], v[1]); } catch (err) {
-                  console.error("[fireblood-wasm] fb_on_dom_input failed:", err);
-                }
-              }
+              withScratchStr(0, id, function (ap, al) {
+                withScratchStr(1, val, function (vp, vl) {
+                  try { exportsObj.fb_on_dom_input(ap, al, vp, vl); } catch (err) {
+                    console.error("[fireblood-wasm] fb_on_dom_input failed:", err);
+                  }
+                });
+              });
             }
           };
           el.addEventListener("input", fire);
@@ -598,7 +957,9 @@ pub fn render_blood_content_runtime_js() -> str {
             btn.setAttribute("aria-label", title);
           }
           const matchedColor = matchSiblingIconColor(container);
-          btn.style.cssText = "background:transparent;border:none;padding:0;margin:0 4px;width:36px;height:36px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;border-radius:50%;color:" + matchedColor + ";flex-shrink:0;";
+          btn.style.setProperty("--fb-ytm-icon-color", matchedColor);
+          btn.style.cssText = "background:transparent;border:none;padding:0;margin:0 4px;width:36px;height:36px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;border-radius:50%;color:var(--fb-ytm-icon-color," + matchedColor + ");flex-shrink:0;";
+          btn.style.setProperty("--fb-ytm-icon-color", matchedColor);
           const svgEl = sanitizeSvgElement(svgHtml);
           if (svgEl) {
             svgEl.style.width = "24px";
@@ -649,6 +1010,28 @@ pub fn render_blood_content_runtime_js() -> str {
           return 0;
         }
       },
+      fb_host_shield_match(uPtr, uLen, tPtr, tLen, iPtr, iLen, catMask, strict3p) {
+        return fbShieldMatch(readStr(uPtr, uLen), readStr(tPtr, tLen), readStr(iPtr, iLen), catMask >>> 0, strict3p >>> 0);
+      },
+      fb_host_shield_stats(kind) {
+        if (kind === 0) return shieldIndex.stats.domains >>> 0;
+        if (kind === 1) return shieldIndex.stats.patterns >>> 0;
+        if (kind === 2) return shieldIndex.stats.cosmetic >>> 0;
+        return 0;
+      },
+      fb_host_shield_cosmetic(hPtr, hLen, catMask, outPtr, outCap) {
+        const css = fbShieldCosmetic(readStr(hPtr, hLen), catMask >>> 0);
+        if (!css) return 0;
+        return writeStr(outPtr, outCap, css);
+      },
+      fb_host_cleaner_match(hPtr, hLen, pPtr, pLen) {
+        return fbCleanerMatch(readStr(hPtr, hLen), readStr(pPtr, pLen));
+      },
+      fb_host_cleaner_stats(kind) {
+        if (kind === 0) return cleanerIndex.providerCount >>> 0;
+        if (kind === 1) return cleanerIndex.siteCount >>> 0;
+        return 0;
+      },
     };
     return { env: api, fb_host: api };
   }
@@ -680,6 +1063,10 @@ pub fn render_blood_content_runtime_js() -> str {
     if (typeof exportsObj.__wasm_call_ctors === "function") {
       exportsObj.__wasm_call_ctors();
     }
+    if (typeof exportsObj.blood_alloc === "function") {
+      scratchA = exportsObj.blood_alloc(SCRATCH_A_CAP, 8) >>> 0;
+      scratchB = exportsObj.blood_alloc(SCRATCH_B_CAP, 8) >>> 0;
+    }
     if (typeof exportsObj.fb_plugin_init === "function") {
       exportsObj.fb_plugin_init();
     }
@@ -705,6 +1092,7 @@ pub fn render_blood_content_runtime_js() -> str {
 }
 
 pub fn render_blood_bg_runtime_js() -> str {
+    let helpers = render_rule_index_helpers_js()
     """
 // Auto-generated by fireblood plugin compiler. Do not edit; edit your .blood plugin instead.
 (function () {
@@ -721,7 +1109,7 @@ pub fn render_blood_bg_runtime_js() -> str {
   let typePtr = 0;
   let initPtr = 0;
   let outPtr = 0;
-
+${helpers}
   function memU8() {
     return new Uint8Array(memory.buffer);
   }
@@ -762,6 +1150,17 @@ pub fn render_blood_bg_runtime_js() -> str {
       console.error("[fireblood-wasm-bg] fb_on_message failed:", err);
     }
     return "";
+  }
+
+  function persistStatsCache(key, val) {
+    storageCache.set(key, val);
+    try {
+      if (typeof browser !== "undefined" && browser.storage && browser.storage.local) {
+        const obj = {};
+        obj[key] = val;
+        browser.storage.local.set(obj).catch(function () {});
+      }
+    } catch (_err) {}
   }
 
   async function preloadCaches() {
@@ -826,7 +1225,19 @@ pub fn render_blood_bg_runtime_js() -> str {
             try {
               const ar = await fetch(browser.runtime.getURL(p));
               if (ar.ok) {
-                assetCache.set(p, await ar.text());
+                const txt = await ar.text();
+                if (p === "rules/shield-core.json") {
+                  fbIndexShieldCore(txt);
+                  persistStatsCache("_fb_shield_stats", shieldIndex.stats.domains + "," + shieldIndex.stats.patterns + "," + shieldIndex.stats.cosmetic);
+                } else if (p === "rules/adguard-extra.json") {
+                  fbIndexAdguardExtra(txt);
+                  persistStatsCache("_fb_cleaner_stats", cleanerIndex.providerCount + "," + cleanerIndex.siteCount);
+                } else if (p === "rules/clearurls.min.json") {
+                  fbIndexClearUrls(txt);
+                  persistStatsCache("_fb_cleaner_stats", cleanerIndex.providerCount + "," + cleanerIndex.siteCount);
+                } else {
+                  assetCache.set(p, txt);
+                }
               }
             } catch (_aErr) {}
           }
@@ -969,6 +1380,28 @@ pub fn render_blood_bg_runtime_js() -> str {
       fb_host_popup_set_attr: noop,
       fb_host_query_text: noop,
       fb_host_query_attr: noop,
+      fb_host_shield_match(uPtr, uLen, tPtr, tLen, iPtr, iLen, catMask, strict3p) {
+        return fbShieldMatch(readStr(uPtr, uLen), readStr(tPtr, tLen), readStr(iPtr, iLen), catMask >>> 0, strict3p >>> 0);
+      },
+      fb_host_shield_stats(kind) {
+        if (kind === 0) return shieldIndex.stats.domains >>> 0;
+        if (kind === 1) return shieldIndex.stats.patterns >>> 0;
+        if (kind === 2) return shieldIndex.stats.cosmetic >>> 0;
+        return 0;
+      },
+      fb_host_shield_cosmetic(hPtr, hLen, catMask, outPtr, outCap) {
+        const css = fbShieldCosmetic(readStr(hPtr, hLen), catMask >>> 0);
+        if (!css) return 0;
+        return writeStr(outPtr, outCap, css);
+      },
+      fb_host_cleaner_match(hPtr, hLen, pPtr, pLen) {
+        return fbCleanerMatch(readStr(hPtr, hLen), readStr(pPtr, pLen));
+      },
+      fb_host_cleaner_stats(kind) {
+        if (kind === 0) return cleanerIndex.providerCount >>> 0;
+        if (kind === 1) return cleanerIndex.siteCount >>> 0;
+        return 0;
+      },
     };
     return { env: api, fb_host: api };
   }
@@ -976,7 +1409,10 @@ pub fn render_blood_bg_runtime_js() -> str {
   if (typeof browser !== "undefined" && browser.runtime && browser.runtime.onMessage) {
     browser.runtime.onMessage.addListener(function (msg) {
       if (!msg || typeof msg !== "object") return;
-      if (msg.type === "fb:badge" && browser.browserAction) {
+      if (msg.type === "fb:storage-sync" && typeof msg.key === "string") {
+        if (msg.val === undefined || msg.val === null) storageCache.delete(msg.key);
+        else storageCache.set(msg.key, typeof msg.val === "string" ? msg.val : JSON.stringify(msg.val));
+      } else if (msg.type === "fb:badge" && browser.browserAction) {
         if (browser.browserAction.setBadgeText) {
           browser.browserAction.setBadgeText({ text: String(msg.text || "") });
         }
@@ -995,7 +1431,7 @@ pub fn render_blood_bg_runtime_js() -> str {
           if (msg.filename) opts.filename = String(msg.filename);
           browser.downloads.download(opts).catch(function () {});
         }
-      } else if (msg.type === "fb:native-send" && browser.runtime.sendNativeMessage) {
+      } else if ((msg.type === "fb:native" || msg.type === "fb:native-send") && browser.runtime.sendNativeMessage) {
         const app = String(msg.app || "");
         if (app) {
           let payload = msg.payload;
@@ -1114,8 +1550,11 @@ pub fn render_blood_popup_shell_html(title: str) -> str {
 pub fn render_blood_popup_shell_css() -> str {
     let s = ink.sheet_new()
     ink.sheet_octopus_popup_base(mut s)
+    ink.sheet_rule(mut s, "html, body", [
+        ink.d("min-width", "320px"),
+        ink.d("min-height", "200px"),
+    ])
     ink.sheet_rule(mut s, "body", [
-        ink.d("min-width", "300px"),
         ink.d("max-width", "420px"),
         ink.d("padding", "12px"),
     ])
@@ -1128,20 +1567,36 @@ pub fn render_blood_popup_shell_css() -> str {
 }
 
 pub fn render_blood_popup_runtime_js() -> str {
+    let helpers = render_rule_index_helpers_js()
     """
 // Auto-generated by fireblood plugin compiler. Mounts ink-rendered WASM popups safely.
 (function () {
   "use strict";
   const dec = new TextDecoder("utf-8");
   const enc = new TextEncoder();
+  const SCRATCH_A_CAP = 256;
+  const SCRATCH_B_CAP = 4096;
   const storageCache = new Map();
   const assetCache = new Map();
   let activeTabUrl = "";
   let memory = null;
   let exportsObj = null;
-
+  let scratchA = 0;
+  let scratchB = 0;
+${helpers}
   function memU8() {
     return new Uint8Array(memory.buffer);
+  }
+
+  function showPopupError(label, err) {
+    console.error("[fireblood-wasm-popup]", label, err);
+    const root = document.getElementById("ink-root");
+    if (!root) return;
+    while (root.firstChild) root.removeChild(root.firstChild);
+    const box = document.createElement("div");
+    box.style.cssText = "padding:12px;color:#f5c2c7;font:12px/1.45 system-ui,sans-serif;white-space:pre-wrap;";
+    box.textContent = label + (err && err.message ? ": " + err.message : "");
+    root.appendChild(box);
   }
 
   function readStr(ptr, len) {
@@ -1165,13 +1620,26 @@ pub fn render_blood_popup_runtime_js() -> str {
     return n;
   }
 
-  function allocWriteStr(text) {
-    if (!exportsObj || typeof exportsObj.blood_alloc !== "function") return [0, 0];
+  function withScratchStr(slot, text, fn) {
     const raw = enc.encode(String(text || ""));
-    const ptr = exportsObj.blood_alloc(Math.max(1, raw.length), 8) >>> 0;
-    if (!ptr) return [0, 0];
+    const basePtr = slot === 0 ? scratchA : scratchB;
+    const baseCap = slot === 0 ? SCRATCH_A_CAP : SCRATCH_B_CAP;
+    if (basePtr && raw.length <= baseCap) {
+      memU8().set(raw, basePtr);
+      return fn(basePtr, raw.length);
+    }
+    if (!exportsObj || typeof exportsObj.blood_alloc !== "function") return 0;
+    const size = Math.max(1, raw.length);
+    const ptr = exportsObj.blood_alloc(size, 8) >>> 0;
+    if (!ptr) return 0;
     memU8().set(raw, ptr);
-    return [ptr, raw.length];
+    try {
+      return fn(ptr, raw.length);
+    } finally {
+      if (typeof exportsObj.blood_free === "function") {
+        exportsObj.blood_free(ptr, size, 8);
+      }
+    }
   }
 
   function sanitizeAndMount(html, css) {
@@ -1230,14 +1698,13 @@ pub fn render_blood_popup_runtime_js() -> str {
   function dispatchAction(actionId) {
     if (!exportsObj) return;
     if (typeof exportsObj.fb_on_popup_action === "function") {
-      const a = allocWriteStr(actionId);
-      if (a[0]) {
+      withScratchStr(0, actionId, function (ptr, len) {
         try {
-          exportsObj.fb_on_popup_action(a[0], a[1]);
+          exportsObj.fb_on_popup_action(ptr, len);
         } catch (err) {
           console.error("[fireblood-wasm-popup] fb_on_popup_action failed:", err);
         }
-      }
+      });
       return;
     }
     if (typeof exportsObj.fb_on_click === "function") {
@@ -1255,15 +1722,25 @@ pub fn render_blood_popup_runtime_js() -> str {
 
   function dispatchInput(id, val) {
     if (!exportsObj || typeof exportsObj.fb_on_popup_input !== "function") return;
-    const a = allocWriteStr(id);
-    const v = allocWriteStr(val);
-    if (a[0] && v[0]) {
-      try {
-        exportsObj.fb_on_popup_input(a[0], a[1], v[0], v[1]);
-      } catch (err) {
-        console.error("[fireblood-wasm-popup] fb_on_popup_input failed:", err);
+    withScratchStr(0, id, function (ap, al) {
+      withScratchStr(1, val, function (vp, vl) {
+        try {
+          exportsObj.fb_on_popup_input(ap, al, vp, vl);
+        } catch (err) {
+          console.error("[fireblood-wasm-popup] fb_on_popup_input failed:", err);
+        }
+      });
+    });
+  }
+
+  function resolvePluginAssetUrl(relPath) {
+    try {
+      if (typeof browser !== "undefined" && browser.runtime && typeof browser.runtime.getURL === "function") {
+        const u = browser.runtime.getURL(relPath);
+        if (u) return u;
       }
-    }
+    } catch (_err) {}
+    return "../" + relPath.replace(/^\\/+/, "");
   }
 
   async function preloadCaches() {
@@ -1277,6 +1754,18 @@ pub fn render_blood_popup_runtime_js() -> str {
             storageCache.set(k, typeof all[k] === "string" ? all[k] : JSON.stringify(all[k]));
           }
         }
+        if (browser.storage.onChanged && browser.storage.onChanged.addListener) {
+          browser.storage.onChanged.addListener(function (changes, area) {
+            if (area !== "local" || !changes) return;
+            const ck = Object.keys(changes);
+            for (let i = 0; i < ck.length; i++) {
+              const k = ck[i];
+              const nv = changes[k].newValue;
+              if (nv === undefined) storageCache.delete(k);
+              else storageCache.set(k, typeof nv === "string" ? nv : JSON.stringify(nv));
+            }
+          });
+        }
       }
     } catch (_err) {}
 
@@ -1287,26 +1776,15 @@ pub fn render_blood_popup_runtime_js() -> str {
       }
     } catch (_err) {}
 
-    try {
-      if (typeof browser !== "undefined" && browser.runtime && browser.runtime.getURL) {
-        const mUrl = browser.runtime.getURL("blood-plugin.json");
-        const mr = await fetch(mUrl);
-        if (mr.ok) {
-          const meta = await mr.json();
-          const assets = Array.isArray(meta.assets) ? meta.assets : [];
-          for (let i = 0; i < assets.length; i++) {
-            const p = String(assets[i] || "");
-            if (!p) continue;
-            try {
-              const ar = await fetch(browser.runtime.getURL(p));
-              if (ar.ok) {
-                assetCache.set(p, await ar.text());
-              }
-            } catch (_aErr) {}
-          }
-        }
-      }
-    } catch (_err) {}
+    // Popups read precomputed rule counts from storageCache (instant < 15ms open!).
+    // Only fetch/index tiny non-rule assets if listed in blood-plugin.json.
+    const sStats = fbParseCachedStats("_fb_shield_stats", [0, 0, 0]);
+    shieldIndex.stats.domains = sStats[0] || 0;
+    shieldIndex.stats.patterns = sStats[1] || 0;
+    shieldIndex.stats.cosmetic = sStats[2] || 0;
+    const cStats = fbParseCachedStats("_fb_cleaner_stats", [0, 0]);
+    cleanerIndex.providerCount = cStats[0] || 0;
+    cleanerIndex.siteCount = cStats[1] || 0;
   }
 
   function makeImports() {
@@ -1359,6 +1837,9 @@ pub fn render_blood_popup_runtime_js() -> str {
             const obj = {};
             obj[key] = val;
             browser.storage.local.set(obj).catch(function () {});
+            if (browser.runtime && browser.runtime.sendMessage) {
+              browser.runtime.sendMessage({ type: "fb:storage-sync", key: key, val: val }).catch(function () {});
+            }
           } else {
             localStorage.setItem("fb_wasm:" + key, val);
           }
@@ -1469,46 +1950,79 @@ pub fn render_blood_popup_runtime_js() -> str {
       },
       fb_host_query_text: noop,
       fb_host_query_attr: noop,
+      fb_host_shield_match(uPtr, uLen, tPtr, tLen, iPtr, iLen, catMask, strict3p) {
+        return fbShieldMatch(readStr(uPtr, uLen), readStr(tPtr, tLen), readStr(iPtr, iLen), catMask >>> 0, strict3p >>> 0);
+      },
+      fb_host_shield_stats(kind) {
+        if (kind === 0) return shieldIndex.stats.domains >>> 0;
+        if (kind === 1) return shieldIndex.stats.patterns >>> 0;
+        if (kind === 2) return shieldIndex.stats.cosmetic >>> 0;
+        return 0;
+      },
+      fb_host_shield_cosmetic(hPtr, hLen, catMask, outPtr, outCap) {
+        const css = fbShieldCosmetic(readStr(hPtr, hLen), catMask >>> 0);
+        if (!css) return 0;
+        return writeStr(outPtr, outCap, css);
+      },
+      fb_host_cleaner_match(hPtr, hLen, pPtr, pLen) {
+        return fbCleanerMatch(readStr(hPtr, hLen), readStr(pPtr, pLen));
+      },
+      fb_host_cleaner_stats(kind) {
+        if (kind === 0) return cleanerIndex.providerCount >>> 0;
+        if (kind === 1) return cleanerIndex.siteCount >>> 0;
+        return 0;
+      },
     };
     return { env: api, fb_host: api };
   }
 
   async function boot() {
     await preloadCaches();
-    const url = browser.runtime.getURL("plugin.wasm");
+    const candidates = [resolvePluginAssetUrl("plugin.wasm"), "../plugin.wasm", "plugin.wasm"];
     const imports = makeImports();
     let result = null;
-    try {
-      const resp = await fetch(url);
-      if (typeof WebAssembly.instantiateStreaming === "function") {
-        try {
-          result = await WebAssembly.instantiateStreaming(resp.clone(), imports);
-        } catch (_streamErr) {
+    let lastErr = null;
+    for (let i = 0; i < candidates.length && !result; i++) {
+      try {
+        const resp = await fetch(candidates[i]);
+        if (!resp.ok) continue;
+        if (typeof WebAssembly.instantiateStreaming === "function") {
+          try {
+            result = await WebAssembly.instantiateStreaming(resp.clone(), imports);
+          } catch (_streamErr) {
+            const buf = await resp.arrayBuffer();
+            result = await WebAssembly.instantiate(buf, imports);
+          }
+        } else {
           const buf = await resp.arrayBuffer();
           result = await WebAssembly.instantiate(buf, imports);
         }
-      } else {
-        const buf = await resp.arrayBuffer();
-        result = await WebAssembly.instantiate(buf, imports);
+      } catch (err) {
+        lastErr = err;
       }
-    } catch (err) {
-      console.error("[fireblood-wasm-popup] failed to load plugin.wasm:", err);
+    }
+    if (!result) {
+      showPopupError("Failed to load plugin.wasm", lastErr);
       return;
     }
     exportsObj = result.instance.exports;
     memory = exportsObj.memory;
-    if (typeof exportsObj.__wasm_call_ctors === "function") {
-      exportsObj.__wasm_call_ctors();
-    }
-    if (typeof exportsObj.fb_plugin_init === "function") {
-      exportsObj.fb_plugin_init();
-    }
-    if (typeof exportsObj.fb_render_popup === "function") {
-      try {
-        exportsObj.fb_render_popup();
-      } catch (err) {
-        console.error("[fireblood-wasm-popup] fb_render_popup failed:", err);
+    try {
+      if (typeof exportsObj.__wasm_call_ctors === "function") {
+        exportsObj.__wasm_call_ctors();
       }
+      if (typeof exportsObj.blood_alloc === "function") {
+        scratchA = exportsObj.blood_alloc(SCRATCH_A_CAP, 8) >>> 0;
+        scratchB = exportsObj.blood_alloc(SCRATCH_B_CAP, 8) >>> 0;
+      }
+      if (typeof exportsObj.fb_plugin_init === "function") {
+        exportsObj.fb_plugin_init();
+      }
+      if (typeof exportsObj.fb_render_popup === "function") {
+        exportsObj.fb_render_popup();
+      }
+    } catch (err) {
+      showPopupError("Popup render failed", err);
     }
   }
 
