@@ -923,7 +923,9 @@
     ui.panel.classList.toggle("open", popoverOpen);
     updatePlayerButton();
     if (popoverOpen) {
-      engine.ensureAttached();
+      if (state.enabled) {
+        engine.ensureAttached();
+      }
       syncUiValues();
       startVisualizer();
     }
@@ -1080,10 +1082,15 @@
     injectPlayerButton();
     engine.applyParams(state, true);
 
+    let btnCheckTimer = null;
     const observer = new MutationObserver(() => {
-      if (!document.getElementById(BTN_ID)) {
-        injectPlayerButton();
-      }
+      if (btnCheckTimer !== null) return;
+      btnCheckTimer = setTimeout(() => {
+        btnCheckTimer = null;
+        if (!document.getElementById(BTN_ID)) {
+          injectPlayerButton();
+        }
+      }, 250);
     });
     observer.observe(document.documentElement, { childList: true, subtree: true });
   }

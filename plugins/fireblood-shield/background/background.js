@@ -21,9 +21,15 @@
   const MAX_TAB_LOG = 60;
   const FETCH_TIMEOUT_MS = 20000;
   const AUTO_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+  const INITIAL_UPDATE_DELAY_MS = 25000;
   const BADGE_COLOR = "#dc1126";
   const MAX_PATTERNS_PER_PACK = 40000;
   const MAX_COSMETIC_GENERIC = 4000;
+  const MERGE_YIELD_EVERY = 4000;
+
+  function yieldToEventLoop() {
+    return new Promise((resolve) => setTimeout(resolve, 0));
+  }
 
   let settings = Shield.normalizeSettings(Shield.DEFAULT_SETTINGS);
   let corePack = null;
@@ -34,6 +40,7 @@
   let updating = false;
   let updatePromise = null;
   let readyPromise = null;
+  let initialUpdateTimer = null;
 
   const stats = {
     totalBlocked: 0,
@@ -266,8 +273,12 @@
       if (livePack && typeof livePack === "object") {
         rebuildEngine(livePack);
       }
-      if (Date.now() - lastUpdated > AUTO_UPDATE_INTERVAL_MS) {
-        refreshAllLists().catch(() => {});
+      if (Date.now() - lastUpdated > AUTO_UPDATE_INTERVAL_MS && !initialUpdateTimer) {
+        // Defer background refresh so cold start never stalls active webRequest handling.
+        initialUpdateTimer = setTimeout(() => {
+          initialUpdateTimer = null;
+          refreshAllLists().catch(() => {});
+        }, INITIAL_UPDATE_DELAY_MS);
       }
     }).catch(() => {});
 
@@ -326,34 +337,37 @@
       const enabledLists = Shield.FILTER_LISTS.filter((list) => !disabled.has(list.id));
 
       const nextMeta = { ...listMeta };
-      const results = await Promise.all(
-        enabledLists.map(async (list) => {
-          try {
-            const text = await fetchListWithTimeout(list.url);
-            const parsed = Shield.parseListText(text, list.format, list.category);
-            const count =
-              (parsed.blockDomains ? parsed.blockDomains.length : 0) +
-              (parsed.allowDomains ? parsed.allowDomains.length : 0) +
-              (parsed.patterns ? parsed.patterns.length : 0) +
-              (parsed.cosmeticGeneric ? parsed.cosmeticGeneric.length : 0);
-            nextMeta[list.id] = {
-              ok: true,
-              ruleCount: count,
-              updatedAt: Date.now(),
-              error: ""
-            };
-            return { list, parsed, ok: true };
-          } catch (err) {
-            nextMeta[list.id] = {
-              ok: false,
-              ruleCount: nextMeta[list.id] ? nextMeta[list.id].ruleCount || 0 : 0,
-              updatedAt: nextMeta[list.id] ? nextMeta[list.id].updatedAt || 0 : 0,
-              error: err && err.message ? String(err.message) : "Fetch failed"
-            };
-            return { list, parsed: null, ok: false };
-          }
-        })
-      );
+      const results = [];
+      for (const list of enabledLists) {
+        try {
+          const text = await fetchListWithTimeout(list.url);
+          await yieldToEventLoop();
+          const parsed = typeof Shield.parseListTextAsync === "function"
+            ? await Shield.parseListTextAsync(text, list.format, list.category, 5000)
+            : Shield.parseListText(text, list.format, list.category);
+          const count =
+            (parsed.blockDomains ? parsed.blockDomains.length : 0) +
+            (parsed.allowDomains ? parsed.allowDomains.length : 0) +
+            (parsed.patterns ? parsed.patterns.length : 0) +
+            (parsed.cosmeticGeneric ? parsed.cosmeticGeneric.length : 0);
+          nextMeta[list.id] = {
+            ok: true,
+            ruleCount: count,
+            updatedAt: Date.now(),
+            error: ""
+          };
+          results.push({ list, parsed, ok: true });
+        } catch (err) {
+          nextMeta[list.id] = {
+            ok: false,
+            ruleCount: nextMeta[list.id] ? nextMeta[list.id].ruleCount || 0 : 0,
+            updatedAt: nextMeta[list.id] ? nextMeta[list.id].updatedAt || 0 : 0,
+            error: err && err.message ? String(err.message) : "Fetch failed"
+          };
+          results.push({ list, parsed: null, ok: false });
+        }
+        await yieldToEventLoop();
+      }
 
       let succeeded = 0;
       const domainsByCat = {
@@ -392,6 +406,9 @@
             if (patternSeen.has(key)) continue;
             patternSeen.add(key);
             patterns.push(pat);
+            if ((i & (MERGE_YIELD_EVERY - 1)) === MERGE_YIELD_EVERY - 1) {
+              await yieldToEventLoop();
+            }
           }
         }
 
@@ -413,6 +430,7 @@
             addAllToSet(set, sels);
           }
         }
+        await yieldToEventLoop();
       }
 
       listMeta = nextMeta;
@@ -432,18 +450,28 @@
         cosmeticSite[host] = Array.from(set);
       }
 
+      const pruneFn = typeof Shield.pruneSubdomainsAsync === "function"
+        ? Shield.pruneSubdomainsAsync
+        : async (s) => Shield.pruneSubdomains(s);
+      const adsDomains = Array.from(await pruneFn(domainsByCat.ads));
+      const trackerDomains = Array.from(await pruneFn(domainsByCat.trackers));
+      const malwareDomains = Array.from(await pruneFn(domainsByCat.malware));
+      const annoyanceDomains = Array.from(await pruneFn(domainsByCat.annoyances));
+      const allowDomains = Array.from(await pruneFn(allowDomainSet));
+      await yieldToEventLoop();
+
       const now = Date.now();
       const compiledPack = {
         version: 1,
         updatedAt: now,
         listsLoaded: succeeded,
         domains: {
-          ads: Array.from(Shield.pruneSubdomains(domainsByCat.ads)),
-          trackers: Array.from(Shield.pruneSubdomains(domainsByCat.trackers)),
-          malware: Array.from(Shield.pruneSubdomains(domainsByCat.malware)),
-          annoyances: Array.from(Shield.pruneSubdomains(domainsByCat.annoyances))
+          ads: adsDomains,
+          trackers: trackerDomains,
+          malware: malwareDomains,
+          annoyances: annoyanceDomains
         },
-        allowDomains: Array.from(Shield.pruneSubdomains(allowDomainSet)),
+        allowDomains,
         patterns,
         cosmeticGeneric: Array.from(cosmeticGenericSet),
         cosmeticSite

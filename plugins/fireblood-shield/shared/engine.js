@@ -303,6 +303,30 @@
     return true;
   }
 
+  const MAX_TOKEN_SCAN_LEN = 512;
+
+  const CRITICAL_DOMAIN_PROTECT = new Set([
+    "music.youtube.com",
+    "googlevideo.com",
+    "i.ytimg.com",
+    "s.ytimg.com",
+    "accounts.google.com",
+    "jnn-pa.googleapis.com",
+    "gemini.google.com",
+    "drive.proton.me",
+    "github.githubassets.com",
+  ]);
+
+  function isProtectedDomain(host) {
+    if (!host) return false;
+    if (CRITICAL_DOMAIN_PROTECT.has(host)) return true;
+    return isHostEqualOrSub(host, "googlevideo.com");
+  }
+
+  function yieldTick() {
+    return new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
   function pruneSubdomains(domainInput) {
     const src = domainInput instanceof Set ? domainInput : new Set(domainInput || []);
     const result = new Set();
@@ -321,6 +345,34 @@
       }
       if (!covered) {
         result.add(dom);
+      }
+    }
+    return result;
+  }
+
+  async function pruneSubdomainsAsync(domainInput, chunkSize) {
+    const src = domainInput instanceof Set ? domainInput : new Set(domainInput || []);
+    const result = new Set();
+    const limit = chunkSize > 0 ? chunkSize : 10000;
+    let processed = 0;
+    for (const raw of src) {
+      const dom = normalizeHost(raw);
+      if (dom) {
+        let covered = false;
+        let dot = dom.indexOf(".");
+        while (dot !== -1) {
+          const parent = dom.slice(dot + 1);
+          if (src.has(parent) && parent.includes(".")) {
+            covered = true;
+            break;
+          }
+          dot = dom.indexOf(".", dot + 1);
+        }
+        if (!covered) result.add(dom);
+      }
+      processed += 1;
+      if (processed % limit === 0) {
+        await yieldTick();
       }
     }
     return result;
@@ -428,22 +480,9 @@
     return out;
   }
 
-  function parseListText(text, format, category) {
-    const blockDomains = [];
-    const allowDomains = [];
-    const patterns = [];
-    const cosmeticGeneric = [];
-    const cosmeticSite = Object.create(null);
-
-    if (typeof text !== "string" || !text) {
-      return { blockDomains, allowDomains, patterns, cosmeticGeneric, cosmeticSite };
-    }
-
-    const cat = CAT_BITS[category] !== undefined ? category : "ads";
-    const isUnbreak = cat === "unbreak";
-    const lines = text.split(/\r?\n/);
-
-    for (let i = 0; i < lines.length; i++) {
+  function parseListLineRange(lines, start, end, format, cat, isUnbreak, out) {
+    const { blockDomains, allowDomains, patterns, cosmeticGeneric, cosmeticSite } = out;
+    for (let i = start; i < end; i++) {
       let line = lines[i].trim();
       if (!line) continue;
 
@@ -575,8 +614,45 @@
       if (isAllow) entry.allow = true;
       patterns.push(entry);
     }
+  }
 
-    return { blockDomains, allowDomains, patterns, cosmeticGeneric, cosmeticSite };
+  function parseListText(text, format, category) {
+    const out = {
+      blockDomains: [],
+      allowDomains: [],
+      patterns: [],
+      cosmeticGeneric: [],
+      cosmeticSite: Object.create(null),
+    };
+    if (typeof text !== "string" || !text) return out;
+    const cat = CAT_BITS[category] !== undefined ? category : "ads";
+    const isUnbreak = cat === "unbreak";
+    const lines = text.split(/\r?\n/);
+    parseListLineRange(lines, 0, lines.length, format, cat, isUnbreak, out);
+    return out;
+  }
+
+  async function parseListTextAsync(text, format, category, chunkSize) {
+    const out = {
+      blockDomains: [],
+      allowDomains: [],
+      patterns: [],
+      cosmeticGeneric: [],
+      cosmeticSite: Object.create(null),
+    };
+    if (typeof text !== "string" || !text) return out;
+    const cat = CAT_BITS[category] !== undefined ? category : "ads";
+    const isUnbreak = cat === "unbreak";
+    const lines = text.split(/\r?\n/);
+    const step = chunkSize > 0 ? chunkSize : 5000;
+    for (let i = 0; i < lines.length; i += step) {
+      const end = Math.min(i + step, lines.length);
+      parseListLineRange(lines, i, end, format, cat, isUnbreak, out);
+      if (end < lines.length) {
+        await yieldTick();
+      }
+    }
+    return out;
   }
 
   function extractIndexToken(rawPattern) {
@@ -757,8 +833,10 @@
     const allowPatterns = [];
     const patternTokenIndex = new Map();
     const shortBlockPatterns = [];
+    const anchorBlockMap = new Map();
     const allowTokenIndex = new Map();
     const shortAllowPatterns = [];
+    const anchorAllowMap = new Map();
     const cosmeticGeneric = [];
     const cosmeticGenericAnnoyances = [];
     const cosmeticSite = new Map();
@@ -778,13 +856,21 @@
       if (!compiled) return;
       const isAllow = compiled.allow;
       const list = isAllow ? allowPatterns : blockPatterns;
-      const index = isAllow ? allowTokenIndex : patternTokenIndex;
-      const shortList = isAllow ? shortAllowPatterns : shortBlockPatterns;
       const idx = list.length;
       list.push(compiled);
-      const tok = compiled.anchorHost
-        ? compiled.anchorHost.slice(0, 4)
-        : extractIndexToken(compiled.p);
+      if (compiled.anchorHost) {
+        const hostMap = isAllow ? anchorAllowMap : anchorBlockMap;
+        let bucket = hostMap.get(compiled.anchorHost);
+        if (!bucket) {
+          bucket = [];
+          hostMap.set(compiled.anchorHost, bucket);
+        }
+        bucket.push(idx);
+        return;
+      }
+      const index = isAllow ? allowTokenIndex : patternTokenIndex;
+      const shortList = isAllow ? shortAllowPatterns : shortBlockPatterns;
+      const tok = extractIndexToken(compiled.p);
       if (tok && tok.length === 4) {
         let bucket = index.get(tok);
         if (!bucket) {
@@ -898,8 +984,10 @@
       allowPatterns,
       patternTokenIndex,
       shortBlockPatterns,
+      anchorBlockMap,
       allowTokenIndex,
       shortAllowPatterns,
+      anchorAllowMap,
       _seenBlock: new Int32Array(blockPatterns.length),
       _seenAllow: new Int32Array(allowPatterns.length),
       _seenGen: 0,
@@ -1020,9 +1108,31 @@
     if (allowPatterns.length > 0) {
       const seenAllow = engine._seenAllow;
       if (seenAllow && activeGen === 1) seenAllow.fill(0);
+
+      const anchorAllowMap = engine.anchorAllowMap;
+      if (host && anchorAllowMap && anchorAllowMap.size > 0) {
+        let candidate = host;
+        for (;;) {
+          const bucket = anchorAllowMap.get(candidate);
+          if (bucket) {
+            for (let j = 0; j < bucket.length; j++) {
+              const pat = allowPatterns[bucket[j]];
+              if (pat.thirdPartyOnly && !isThirdParty) continue;
+              if (pat.typesMask !== 0 && reqTypeBit !== 0 && (pat.typesMask & reqTypeBit) === 0) continue;
+              return { action: "allow", category: "", rule: "@@" + pat.p };
+            }
+          }
+          const dot = candidate.indexOf(".");
+          if (dot === -1) break;
+          candidate = candidate.slice(dot + 1);
+          if (!candidate.includes(".")) break;
+        }
+      }
+
       const allowIdx = engine.allowTokenIndex;
-      if (allowIdx && allowIdx.size > 0 && urlLower.length >= 4) {
-        for (let i = 0; i <= urlLower.length - 4; i++) {
+      const allowScanEnd = Math.min(urlLower.length - 4, MAX_TOKEN_SCAN_LEN);
+      if (allowIdx && allowIdx.size > 0 && allowScanEnd >= 0) {
+        for (let i = 0; i <= allowScanEnd; i++) {
           const bucket = allowIdx.get(urlLower.slice(i, i + 4));
           if (!bucket) continue;
           for (let j = 0; j < bucket.length; j++) {
@@ -1054,7 +1164,7 @@
     }
 
     // 2. O(labels) domain suffix lookup.
-    if (host) {
+    if (host && !isProtectedDomain(host)) {
       const hit = lookupDomainMap(host, engine.domainMap);
       if (hit) {
         const matchedMask = hit.mask & effectiveMask;
@@ -1071,7 +1181,7 @@
       }
     }
 
-    // 3. Token-indexed URL pattern matching (zero-allocation generation array).
+    // 3. Host-anchored & token-indexed URL pattern matching (zero-allocation generation array).
     const blockPatterns = engine.blockPatterns;
     const tokenIndex = engine.patternTokenIndex;
     const seenBlock = engine._seenBlock;
@@ -1099,8 +1209,27 @@
       return null;
     }
 
-    if (tokenIndex && tokenIndex.size > 0 && urlLower.length >= 4) {
-      for (let i = 0; i <= urlLower.length - 4; i++) {
+    const anchorBlockMap = engine.anchorBlockMap;
+    if (host && !isProtectedDomain(host) && anchorBlockMap && anchorBlockMap.size > 0) {
+      let candidate = host;
+      for (;;) {
+        const bucket = anchorBlockMap.get(candidate);
+        if (bucket) {
+          for (let j = 0; j < bucket.length; j++) {
+            const res = checkIdx(bucket[j]);
+            if (res) return res;
+          }
+        }
+        const dot = candidate.indexOf(".");
+        if (dot === -1) break;
+        candidate = candidate.slice(dot + 1);
+        if (!candidate.includes(".")) break;
+      }
+    }
+
+    const blockScanEnd = Math.min(urlLower.length - 4, MAX_TOKEN_SCAN_LEN);
+    if (tokenIndex && tokenIndex.size > 0 && blockScanEnd >= 0) {
+      for (let i = 0; i <= blockScanEnd; i++) {
         const bucket = tokenIndex.get(urlLower.slice(i, i + 4));
         if (!bucket) continue;
         for (let j = 0; j < bucket.length; j++) {
@@ -1171,7 +1300,9 @@
     DEFAULT_SETTINGS,
     normalizeSettings,
     parseListText,
+    parseListTextAsync,
     pruneSubdomains,
+    pruneSubdomainsAsync,
     buildEngine,
     matchRequest,
     getCosmeticCss,

@@ -314,13 +314,29 @@
   }
 
   // Layer C: Address bar & share-input hygiene on load / SPA navigation / dialog opens
-  let shareScanRaf = null;
+  const SHARE_SCAN_DEBOUNCE_MS = 300;
+  let shareScanTimer = null;
   function scheduleShareScan() {
-    if (shareScanRaf !== null) return;
-    shareScanRaf = requestAnimationFrame(() => {
-      shareScanRaf = null;
+    if (shareScanTimer !== null) return;
+    shareScanTimer = setTimeout(() => {
+      shareScanTimer = null;
       scanShareInputs();
-    });
+    }, SHARE_SCAN_DEBOUNCE_MS);
+  }
+
+  function hasRelevantShareMutation(mutations) {
+    for (let i = 0; i < mutations.length; i++) {
+      const m = mutations[i];
+      if (m.type === "attributes" && m.target && m.target.tagName === "INPUT") {
+        return true;
+      }
+      if (m.type === "childList" && m.addedNodes && m.addedNodes.length > 0) {
+        for (let j = 0; j < m.addedNodes.length; j++) {
+          if (m.addedNodes[j].nodeType === 1) return true;
+        }
+      }
+    }
+    return false;
   }
 
   document.addEventListener("DOMContentLoaded", () => {
@@ -331,7 +347,9 @@
       for (const a of pings) a.removeAttribute("ping");
     }
     if (document.body) {
-      const obs = new MutationObserver(scheduleShareScan);
+      const obs = new MutationObserver((mutations) => {
+        if (hasRelevantShareMutation(mutations)) scheduleShareScan();
+      });
       obs.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["value"] });
     }
   }, { once: true });

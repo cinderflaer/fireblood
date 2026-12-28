@@ -200,3 +200,38 @@ test("static security hygiene: zero innerHTML, eval, new Function, or remote CDN
     }
   }
 });
+
+test("FirebloodSlowedEngine stays strictly lazy when enabled is false", () => {
+  let audioCtxCreated = 0;
+  let listenersAdded = 0;
+  let rateWrites = 0;
+  const fakeVideo = {
+    _rate: 1.0,
+    preservesPitch: true,
+    get playbackRate() { return this._rate; },
+    set playbackRate(v) { rateWrites += 1; this._rate = v; },
+    addEventListener() { listenersAdded += 1; },
+    removeEventListener() {},
+  };
+  class FakeAudioContext {
+    constructor() { audioCtxCreated += 1; }
+  }
+  const origDoc = globalThis.document;
+  const origAC = globalThis.AudioContext;
+  try {
+    globalThis.document = { querySelector: () => fakeVideo };
+    globalThis.AudioContext = FakeAudioContext;
+    delete require.cache[require.resolve(path.join(PLUGIN_ROOT, "audio", "engine.js"))];
+    require(path.join(PLUGIN_ROOT, "audio", "engine.js"));
+    const eng = new globalThis.FirebloodSlowedEngine();
+    eng.applyParams({ enabled: false, speed: 0.85 }, true);
+    assert.equal(audioCtxCreated, 0, "AudioContext must not be created when disabled");
+    assert.equal(listenersAdded, 0, "media listeners must not be attached when disabled");
+    assert.equal(rateWrites, 0, "playbackRate must not be touched when disabled and unattached");
+    assert.equal(eng.getStatus().attached, false);
+  } finally {
+    globalThis.document = origDoc;
+    if (origAC === undefined) delete globalThis.AudioContext;
+    else globalThis.AudioContext = origAC;
+  }
+});

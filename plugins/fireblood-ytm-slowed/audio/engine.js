@@ -304,10 +304,15 @@
     applyParams(nextParams, forceImmediate) {
       this.params = Presets ? Presets.sanitizeParams(nextParams) : { ...nextParams };
 
+      // Strictly lazy-attach: when disabled and not yet attached, leave <video> & AudioContext untouched.
+      if (!this.params.enabled && (!this.ctx || !this.nodes)) {
+        return;
+      }
+
       // Apply playbackRate & pitch preservation immediately even before AudioContext is unlocked.
       this.applyMediaPlaybackRate();
 
-      if (!this.ensureAttached() && this.params.enabled) {
+      if (this.params.enabled && !this.ensureAttached()) {
         return;
       }
       if (!this.ctx || !this.nodes) return;

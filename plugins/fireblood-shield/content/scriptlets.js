@@ -5,7 +5,21 @@
   const isYouTube = HOST === "youtube.com" || HOST.endsWith(".youtube.com");
   const AD_KEYS = ["adPlacements", "playerAds", "adSlots", "adBreakHeartbeatParams"];
 
-  function pruneAdKeysInObject(obj) {
+  function createPageEmptyArray(win) {
+    if (win && typeof cloneInto === "function") {
+      try {
+        return cloneInto([], win);
+      } catch (_) {
+        // Fallback below
+      }
+    }
+    if (win && typeof win.Array === "function") {
+      return new win.Array();
+    }
+    return [];
+  }
+
+  function pruneAdKeysInObject(obj, win) {
     if (!obj || typeof obj !== "object") return false;
     let changed = false;
     for (let i = 0; i < AD_KEYS.length; i++) {
@@ -15,7 +29,7 @@
           if (key === "adBreakHeartbeatParams") {
             delete obj[key];
           } else {
-            obj[key] = [];
+            obj[key] = createPageEmptyArray(win);
           }
           changed = true;
         } catch (_) {
@@ -84,13 +98,13 @@
     try {
       let current = win.ytInitialPlayerResponse;
       if (current && typeof current === "object") {
-        pruneAdKeysInObject(current);
+        pruneAdKeysInObject(current, win);
       }
       Object.defineProperty(win, "ytInitialPlayerResponse", {
         get: exportFunction(() => current, win),
         set: exportFunction((val) => {
           if (val && typeof val === "object") {
-            pruneAdKeysInObject(val);
+            pruneAdKeysInObject(val, win);
           }
           current = val;
         }, win),
@@ -127,15 +141,19 @@
             if (!resp || !resp.ok || typeof resp.clone !== "function") return resp;
             return resp.clone().json().then(
               exportFunction((data) => {
-                if (pruneAdKeysInObject(data)) {
-                  const body = JSON.stringify(data);
-                  const headers = new win.Headers(resp.headers);
-                  headers.delete("content-length");
-                  return new win.Response(body, {
-                    status: resp.status,
-                    statusText: resp.statusText,
-                    headers
-                  });
+                try {
+                  if (pruneAdKeysInObject(data, win)) {
+                    const body = JSON.stringify(data);
+                    const headers = new win.Headers(resp.headers);
+                    headers.delete("content-length");
+                    const respInit = typeof cloneInto === "function"
+                      ? cloneInto({ status: resp.status, statusText: resp.statusText }, win)
+                      : { status: resp.status, statusText: resp.statusText };
+                    respInit.headers = headers;
+                    return new win.Response(body, respInit);
+                  }
+                } catch (_) {
+                  return resp;
                 }
                 return resp;
               }, win),
@@ -149,7 +167,7 @@
     };
 
     try {
-      win.fetch = exportFunction(wrappedFetch, win);
+      exportFunction(wrappedFetch, win, { defineAs: "fetch" });
     } catch (_) {
       // Ignore if read-only
     }

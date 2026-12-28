@@ -250,3 +250,75 @@ test("lookup performance stays fast (< 2ms avg per 100 checks)", () => {
   const per100 = (elapsedMs / iterations) * 100;
   assert.ok(per100 < 2.0, `expected <2ms per 100 checks, got ${per100.toFixed(3)}ms`);
 });
+
+test("parseListTextAsync and pruneSubdomainsAsync match sync output", async () => {
+  const sample = [
+    "! comment",
+    "||ads.example.com^",
+    "||tp.example.org^$third-party,script",
+    "@@||safe.example.com^",
+    "/banner-ad-script.js",
+    "###global-ad",
+    "news.example.com##.promo",
+    "||other.example.net^",
+  ].join("\n");
+  const syncParsed = Shield.parseListText(sample, "abp", "ads");
+  const asyncParsed = await Shield.parseListTextAsync(sample, "abp", "ads", 2);
+  assert.deepEqual(asyncParsed, syncParsed);
+
+  const domains = ["a.com", "sub.a.com", "deep.sub.a.com", "b.org", "x.b.org"];
+  assert.deepEqual(
+    Array.from(await Shield.pruneSubdomainsAsync(domains, 2)).sort(),
+    Array.from(Shield.pruneSubdomains(domains)).sort()
+  );
+});
+
+test("critical media/auth hosts are protected from accidental domain blocks while ad URL patterns still block", () => {
+  const eng = Shield.buildEngine({
+    domains: {
+      ads: ["googlevideo.com", "music.youtube.com", "i.ytimg.com", "accounts.google.com", "gemini.google.com"],
+    },
+    patterns: [
+      { p: "||tracker-tp.example.com^", tp: true, types: ["script"], cat: "trackers" },
+      { p: "/api/stats/ads", cat: "ads" },
+    ],
+  });
+  const critical = [
+    ["https://rr1---sn-4g5e6nze.googlevideo.com/videoplayback?sig=" + "a".repeat(1200), "rr1---sn-4g5e6nze.googlevideo.com", "music.youtube.com", "xmlhttprequest"],
+    ["https://music.youtube.com/youtubei/v1/player?key=abc", "music.youtube.com", "music.youtube.com", "xmlhttprequest"],
+    ["https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg", "i.ytimg.com", "music.youtube.com", "image"],
+    ["https://accounts.google.com/ServiceLogin", "accounts.google.com", "music.youtube.com", "sub_frame"],
+    ["https://gemini.google.com/app", "gemini.google.com", "gemini.google.com", "main_frame"],
+  ];
+  for (const [url, host, initiatorHost, type] of critical) {
+    const res = Shield.matchRequest(eng, { url, host, initiatorHost, type, isThirdParty: host !== initiatorHost }, defaultSettings);
+    assert.notEqual(res.action, "block", `unexpected block for critical host ${url}: ${JSON.stringify(res)}`);
+  }
+  const adPat = Shield.matchRequest(
+    eng,
+    { url: "https://music.youtube.com/api/stats/ads?adformat=1", host: "music.youtube.com", initiatorHost: "music.youtube.com", type: "xmlhttprequest", isThirdParty: false },
+    defaultSettings
+  );
+  assert.equal(adPat.action, "block");
+  const tpAnchor = Shield.matchRequest(
+    eng,
+    { url: "https://sub.tracker-tp.example.com/pixel.js", host: "sub.tracker-tp.example.com", initiatorHost: "news.example", type: "script", isThirdParty: true },
+    defaultSettings
+  );
+  assert.equal(tpAnchor.action, "block");
+});
+
+test("scriptlets.js uses Xray-safe cloneInto and exportFunction defineAs", () => {
+  const src = fs.readFileSync(path.join(__dirname, "../content/scriptlets.js"), "utf8");
+  assert.ok(!src.includes("obj[key] = [];"), "must not assign raw content-script array to page object");
+  assert.ok(src.includes("cloneInto([], win)"), "must clone empty array into page compartment");
+  assert.ok(src.includes('exportFunction(wrappedFetch, win, { defineAs: "fetch" })'), "must export fetch with defineAs");
+  assert.ok(src.includes("cloneInto({ status: resp.status, statusText: resp.statusText }, win)"), "must clone Response init into page compartment");
+});
+
+test("background.js defers initial refresh and parses sequentially", () => {
+  const src = fs.readFileSync(path.join(__dirname, "../background/background.js"), "utf8");
+  assert.ok(src.includes("INITIAL_UPDATE_DELAY_MS"), "must defer cold-start refresh");
+  assert.ok(src.includes("parseListTextAsync"), "must use async chunked list parser");
+  assert.ok(src.includes("pruneSubdomainsAsync"), "must use async chunked subdomain pruning");
+});
