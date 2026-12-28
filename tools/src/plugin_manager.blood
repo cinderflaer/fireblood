@@ -1,0 +1,858 @@
+namespace fireblood_tools
+
+// Unified Dual Plugin Manager (`fireblood plugin` / `fireblood-tool plugin`).
+// Supports BOTH standard Firefox WebExtensions (`.xpi`) and native Pure-Blood
+// WASM32 plugins (package dirs OR single-file `/// @plugin` `.blood` files with
+// `ink`-rendered toolbar popups).
+
+pub const BLOOD_PLUGIN_MARKER: str = "blood-plugin.json"
+
+priv fn sanitize_pkg_ident(raw: str) -> str {
+    let base = if raw.contains("@") {
+        let parts = raw.split("@")
+        parts[0u64].clone()
+    } else {
+        raw.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..base.len() {
+        let c = base.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+        if ok {
+            out.push_byte(c)
+        } else if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else if c == '-' || c == '.' {
+            out.push_byte('_')
+        }
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => "blood_plugin" }
+    if s.is_empty() {
+        "blood_plugin"
+    } else if s.byte(0u64) >= '0' && s.byte(0u64) <= '9' {
+        "p_${s}"
+    } else {
+        s
+    }
+}
+
+priv fn push_csv_items(mut out: Vec<str>, raw: str) {
+    let parts = raw.split(",")
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        if !item.is_empty() && !out.contains(item) {
+            out.push(item)
+        }
+    }
+}
+
+pub fn parse_single_file_plugin_header(src: str) -> Result<InjectManifest, str> {
+    let id = ""
+    let name = ""
+    let version = "0.1.0"
+    let description = "Single-file Pure-Blood plugin for Octopus"
+    let matches: Vec<str> = Vec.new()
+    let run_at = "document_idle"
+    let net = false
+    let popup = false
+    let permissions: Vec<str> = Vec.new()
+    let entry = ""
+
+    let lines = src.lines()
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if !t.starts_with("/// @plugin ") {
+            if !t.is_empty() && !t.starts_with("//") {
+                break
+            }
+            continue
+        }
+        let body = t[12u64..t.len()].trim()
+        let colon = body.find(":") catch { NotFound { .. } => continue }
+        let key = body[0u64..colon].trim()
+        let val = body[colon + 1u64..body.len()].trim()
+        if key == "id" {
+            id = val.clone()
+        } else if key == "name" {
+            name = val.clone()
+        } else if key == "version" {
+            version = val.clone()
+        } else if key == "description" {
+            description = val.clone()
+        } else if key == "match" || key == "matches" {
+            push_csv_items(mut matches, val)
+        } else if key == "run_at" {
+            run_at = val.clone()
+        } else if key == "net" {
+            net = val == "true"
+        } else if key == "popup" {
+            popup = val == "true"
+        } else if key == "permissions" {
+            push_csv_items(mut permissions, val)
+        } else if key == "entry" {
+            entry = val.clone()
+        }
+    }
+
+    if id.is_empty() {
+        return .Err("single-file .blood plugin missing header: /// @plugin id: <id>")
+    }
+    if !is_valid_plugin_id(id) {
+        return .Err("invalid plugin id '${id}' (allowed: [A-Za-z0-9._@-], no '..' or leading '.')")
+    }
+    if !is_valid_entry_ident(entry) {
+        return .Err("invalid entry '${entry}' (allowed: [A-Za-z0-9_.])")
+    }
+    if name.is_empty() {
+        name = id.clone()
+    }
+    if matches.is_empty() {
+        matches.push("*://*/*")
+    }
+    .Ok(InjectManifest {
+        id,
+        name,
+        version,
+        description,
+        matches,
+        run_at,
+        net,
+        popup,
+        permissions,
+        entry,
+    })
+}
+
+priv fn render_blood_plugin_marker_json(m: InjectManifest, source_kind: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let gecko_id = if m.id.contains("@") { m.id.clone() } else { "${m.id}@fireblood.local" }
+    b.push_str("{\n")
+    b.push_str("  \"engine\": \"blood\",\n")
+    b.push_str("  \"id\": ")
+    push_json_escaped(mut b, gecko_id)
+    b.push_str(",\n  \"name\": ")
+    push_json_escaped(mut b, m.name)
+    b.push_str(",\n  \"version\": ")
+    push_json_escaped(mut b, m.version)
+    b.push_str(",\n  \"popup\": ")
+    b.push_str(if m.popup { "true" } else { "false" })
+    b.push_str(",\n  \"source_kind\": ")
+    push_json_escaped(mut b, source_kind)
+    b.push_str("\n}\n")
+    b.to_str() catch { std.Malformed { .. } => "{\"engine\":\"blood\"}\n" }
+}
+
+priv fn read_u16_le(data: [u8], off: u64) -> u16 {
+    if off + 2u64 > data.len() {
+        return 0u16
+    }
+    data[off].to_u16() | (data[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    if off + 4u64 > data.len() {
+        return 0u32
+    }
+    data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+pub fn zip_read_stored_entry_text(data: [u8], target_name: str) -> Option<str> {
+    let pos: u64 = 0u64
+    let n = data.len()
+    let target_bytes = std.bytes.of_str(target_name)
+    while pos + 30u64 <= n {
+        let sig = read_u32_le(data, pos)
+        if sig != 0x04034B50u32 {
+            break
+        }
+        let method = read_u16_le(data, pos + 8u64)
+        let comp_size = read_u32_le(data, pos + 18u64).to_u64()
+        let name_len = read_u16_le(data, pos + 26u64).to_u64()
+        let extra_len = read_u16_le(data, pos + 28u64).to_u64()
+        let name_off = pos + 30u64
+        let data_off = name_off + name_len + extra_len
+        if data_off > n || comp_size > n - data_off {
+            break
+        }
+        if name_len == target_bytes.len() {
+            let eq = for i in 0..name_len {
+                if data[name_off + i] != target_bytes[i] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if eq && method == 0u16 {
+                let slice = data[data_off..data_off + comp_size]
+                let s = std.text.from_utf8_slice(slice) catch {
+                    std.Malformed { .. } => return .None
+                }
+                return .Some(s)
+            }
+        }
+        pos = data_off + comp_size
+    }
+    .None
+}
+
+priv fn json_extract_str_field(json: str, key: str) -> str {
+    let needle = "\"${key}\""
+    let kpos = json.find(needle) catch { NotFound { .. } => return "" }
+    let colon = json.find_from(":", kpos + needle.len()) catch { NotFound { .. } => return "" }
+    let q1 = json.find_from("\"", colon + 1u64) catch { NotFound { .. } => return "" }
+    let out = std.bytes.Bytes.new()
+    let i = q1 + 1u64
+    let n = json.len()
+    while i < n {
+        let c = json.byte(i)
+        if c == '\\' && i + 1u64 < n {
+            let next = json.byte(i + 1u64)
+            out.push_byte(next)
+            i += 2u64
+            continue
+        }
+        if c == '"' {
+            break
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => "<malformed-utf8>"
+    }
+}
+
+priv fn find_octopus_repo_root(hint: str) -> str needs { std.sys.Fs } {
+    if !hint.is_empty() {
+        let ok = std.sys.Fs.exists(std.path.join(hint, "ink/src/lib.blood")) catch { std.sys.IoError { .. } => false }
+        if ok {
+            return hint.clone()
+        }
+    }
+    let cwd_ok = std.sys.Fs.exists("ink/src/lib.blood") catch { std.sys.IoError { .. } => false }
+    if cwd_ok {
+        return std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
+    }
+    let self_exe = std.sys.Fs.resolve("/proc/self/exe") catch { std.sys.IoError { .. } => return "." }
+    let p1 = std.path.parent(self_exe) catch { NotFound { .. } => return "." }
+    let p2 = std.path.parent(p1) catch { NotFound { .. } => return "." }
+    let p2_ok = std.sys.Fs.exists(std.path.join(p2, "ink/src/lib.blood")) catch { std.sys.IoError { .. } => false }
+    if p2_ok {
+        return p2
+    }
+    "."
+}
+
+priv fn render_single_file_workspace_blood(pkg_dir: str) -> str {
+    """
+Workspace {
+    toolchain: "0.0.26"
+    members: [
+        "ink",
+        "sdk",
+        "${pkg_dir}",
+    ]
+}
+"""
+}
+
+priv fn render_single_file_pkg_blood(pkg_name: str, needs_ink: bool) -> str {
+    let ink_dep = if needs_ink { "\n        Dep { name: \"ink\" }," } else { "" }
+    """
+Package {
+    name: "${pkg_name}"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "fb_inject", allow_ffi: true },${ink_dep}
+    ]
+    ffi: Ffi {
+        symbols: ["fb_*"]
+    }
+}
+"""
+}
+
+pub fn build_single_file_blood_plugin(
+    src_file: str,
+    out_xpi: str,
+    repo_root_hint: str,
+) -> Result<InjectManifest, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let abs_src = std.sys.Fs.resolve(src_file) catch {
+        std.sys.IoError { .. } => return .Err("failed to resolve source file: ${src_file}")
+    }
+    let src_text = std.sys.Fs.read_text(abs_src) catch {
+        std.sys.IoError { .. } => return .Err("failed to read source file: ${abs_src}")
+        std.Malformed { .. } => return .Err("source file is not valid UTF-8: ${abs_src}")
+    }
+    let m = parse_single_file_plugin_header(src_text)?
+    let repo_root = find_octopus_repo_root(repo_root_hint)
+    let sdk_src = std.path.join(repo_root, "inject/sdk/src/lib.blood")
+    let sdk_pkg = std.path.join(repo_root, "inject/sdk/package.blood")
+    let ink_src = std.path.join(repo_root, "ink/src/lib.blood")
+    let ink_pkg = std.path.join(repo_root, "ink/package.blood")
+    let has_sdk = std.sys.Fs.exists(sdk_src) catch { std.sys.IoError { .. } => false }
+    let has_ink = std.sys.Fs.exists(ink_src) catch { std.sys.IoError { .. } => false }
+    if !has_sdk || !has_ink {
+        return .Err("missing local inject/sdk or ink library under ${repo_root}")
+    }
+
+    let pkg_name = sanitize_pkg_ident(m.id)
+    let tmp = std.r#test.TempDir.with_prefix("octopus-blood-plugin-") catch {
+        std.sys.IoError { .. } => return .Err("failed to create temp build directory")
+    }
+    let stage = tmp.path().clone()
+    let build_res: Result<InjectManifest, str> = try {
+        let sdk_dir = std.path.join(stage, "sdk/src")
+        let ink_dir = std.path.join(stage, "ink/src")
+        let plug_dir = std.path.join(stage, "plugin/src")
+        let rt_dir = std.path.join(stage, "runtime")
+        let pop_dir = std.path.join(stage, "popup")
+        std.sys.Fs.make_dir_all(sdk_dir)?
+        std.sys.Fs.make_dir_all(ink_dir)?
+        std.sys.Fs.make_dir_all(plug_dir)?
+        std.sys.Fs.make_dir_all(rt_dir)?
+        std.sys.Fs.make_dir_all(pop_dir)?
+
+        let _ = std.sys.Fs.copy_file(sdk_pkg, std.path.join(stage, "sdk/package.blood"))?
+        let _ = std.sys.Fs.copy_file(sdk_src, std.path.join(sdk_dir, "lib.blood"))?
+        let _ = std.sys.Fs.copy_file(ink_pkg, std.path.join(stage, "ink/package.blood"))?
+        let _ = std.sys.Fs.copy_file(ink_src, std.path.join(ink_dir, "lib.blood"))?
+        let _ = std.sys.Fs.copy_file(abs_src, std.path.join(plug_dir, "lib.blood"))?
+
+        let needs_ink = m.popup || src_text.contains("ink.")
+        std.sys.write_text(std.path.join(stage, "workspace.blood"), render_single_file_workspace_blood("plugin"))?
+        std.sys.write_text(std.path.join(stage, "plugin/package.blood"), render_single_file_pkg_blood(pkg_name, needs_ink))?
+
+        let cc = detect_unwrapped_clang()
+        let wasm_ld = detect_wasm_ld()
+        let wasm_ld_wrap = std.path.join(stage, "wasm-ld-wrap.sh")
+        let wrap_script = "#!/bin/sh\nexec ${shell_quote_posix(wasm_ld)} --allow-undefined --export-memory \"$@\"\n"
+        std.sys.write_text(wasm_ld_wrap, wrap_script)?
+        let ch = std.sys.command("chmod")
+        ch.args.push("755")
+        ch.args.push(wasm_ld_wrap.clone())
+        let _ = std.sys.Process.run(ch)?
+
+        let wasm_out = std.path.join(stage, "plugin.wasm")
+        let c = std.sys.command("env")
+        c.cwd = stage.clone()
+        c.args.push("BLOOD_CC=${cc}")
+        c.args.push("BLOOD_WASM_LD=${wasm_ld_wrap}")
+        c.args.push("blood")
+        c.args.push("build")
+        if !m.entry.is_empty() {
+            c.args.push(m.entry.clone())
+        } else {
+            c.args.push("${pkg_name}.fb_plugin_init")
+        }
+        c.args.push("--target")
+        c.args.push("wasm32-unknown-unknown")
+        c.args.push("--emit")
+        c.args.push("cdylib")
+        c.args.push("--release")
+        c.args.push("-o")
+        c.args.push(wasm_out.clone())
+        let _ = std.sys.Process.run(c)?
+
+        let wasm_bytes = std.sys.Fs.read(wasm_out)?
+        if wasm_bytes.len() < 8u64 || wasm_bytes[0u64] != 0u8 || wasm_bytes[1u64] != 'a' || wasm_bytes[2u64] != 's' || wasm_bytes[3u64] != 'm' {
+            .Err("compiled output is not a valid WebAssembly module")
+        } else {
+            let parent = std.path.parent(out_xpi) catch { NotFound { .. } => "." }
+            if !parent.is_empty() && parent != "." {
+                std.sys.Fs.make_dir_all(parent)?
+            }
+
+            let items: Vec<ZipItem> = Vec.new()
+            items.push(ZipItem {
+                arc_name: "manifest.json",
+                disk_path: "",
+                inline_text: .Some(render_inject_manifest_json(m)),
+            })
+            items.push(ZipItem {
+                arc_name: BLOOD_PLUGIN_MARKER,
+                disk_path: "",
+                inline_text: .Some(render_blood_plugin_marker_json(m, "single-file")),
+            })
+            items.push(ZipItem {
+                arc_name: "plugin.wasm",
+                disk_path: wasm_out,
+                inline_text: .None,
+            })
+            items.push(ZipItem {
+                arc_name: "runtime/fb-blood-runtime.js",
+                disk_path: "",
+                inline_text: .Some(render_blood_content_runtime_js()),
+            })
+            if m.net || m.popup {
+                items.push(ZipItem {
+                    arc_name: "runtime/fb-blood-bg.js",
+                    disk_path: "",
+                    inline_text: .Some(render_blood_bg_runtime_js()),
+                })
+            }
+            if m.popup {
+                items.push(ZipItem {
+                    arc_name: "popup/popup.html",
+                    disk_path: "",
+                    inline_text: .Some(render_blood_popup_shell_html(m.name)),
+                })
+                items.push(ZipItem {
+                    arc_name: "popup/popup.css",
+                    disk_path: "",
+                    inline_text: .Some(render_blood_popup_shell_css()),
+                })
+                items.push(ZipItem {
+                    arc_name: "popup/fb-blood-popup.js",
+                    disk_path: "",
+                    inline_text: .Some(render_blood_popup_runtime_js()),
+                })
+            }
+            write_zip_stored_items(out_xpi, items.view_of())?
+            .Ok(m)
+        }
+    } catch {
+        std.sys.Nonzero { output } => .Err("single-file blood wasm build failed: ${output.stderr}")
+        std.sys.IoError { path, .. } => .Err("io error while building single-file plugin (${path})")
+    }
+    let close_ok = try {
+        tmp.close()?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = close_ok
+    build_res
+}
+
+pub fn render_single_file_scaffold(id: str, name: str, match_pat: str, with_popup: bool, with_net: bool) -> str {
+    let popup_str = if with_popup { "true" } else { "false" }
+    let net_str = if with_net { "true" } else { "false" }
+    let ns = sanitize_pkg_ident(id)
+    let popup_fn = if with_popup {
+        """
+
+@export("fb_render_popup")
+pub fn fb_render_popup() -> i32 {
+    provide { fb_inject.FbHost } {
+        let card = ink.with_el(ink.section_el("card"), ink.heading("1", "title", "${name}"))
+        let btn = ink.with_action(ink.button("btn", "Ping"), "ping")
+        let card = ink.with_el(move card, move btn)
+        let s = ink.sheet_new()
+        ink.sheet_rule(mut s, ".card", [ink.d("padding", "12px"), ink.d("background", ink.SURFACE)])
+        let _ = fb_inject.popup_mount(ink.render_el(card), ink.sheet_render(s))
+        0
+    }
+}
+"""
+    } else {
+        ""
+    }
+    """
+/// @plugin id: ${id}
+/// @plugin name: ${name}
+/// @plugin version: 0.1.0
+/// @plugin description: Pure-Blood WASM plugin for Octopus
+/// @plugin match: ${match_pat}
+/// @plugin popup: ${popup_str}
+/// @plugin net: ${net_str}
+/// @plugin permissions: storage, tabs
+namespace ${ns}
+
+@export("fb_plugin_init")
+pub fn fb_plugin_init() -> i32 {
+    provide { fb_inject.FbHost } {
+        fb_inject.log_info("${name} initialized")
+        0
+    }
+}
+${popup_fn}
+"""
+}
+
+pub fn run_plugin_list(profile_override: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let profile_dir = if profile_override.is_empty() { default_profile_dir_tools() } else { profile_override.clone() }
+    let ext_dir = std.path.join(profile_dir, "extensions")
+    let has_ext = std.sys.Fs.exists(ext_dir) catch { std.sys.IoError { .. } => false }
+    writeln_stdout("ID | ENGINE | NAME | VERSION | SOURCE")?
+    if has_ext {
+        let entries = std.sys.Fs.list(ext_dir)?
+        for i in 0..entries.len() {
+            let fname = entries[i].name
+            if !fname.ends_with(".xpi") {
+                continue
+            }
+            let full = std.path.join(ext_dir, fname)
+            let bytes = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => Vec.new() }
+            let is_blood = zip_bytes_contains_entry(bytes.view_of(), "plugin.wasm")
+                || zip_bytes_contains_entry(bytes.view_of(), BLOOD_PLUGIN_MARKER)
+            let engine = if is_blood { "blood" } else { "firefox-xpi" }
+            let marker = zip_read_stored_entry_text(bytes.view_of(), BLOOD_PLUGIN_MARKER)
+            let mf = zip_read_stored_entry_text(bytes.view_of(), "manifest.json")
+            let id = fname[0u64..fname.len() - 4u64].clone()
+            let p_name = if marker is .Some(mj) {
+                let n = json_extract_str_field(mj, "name")
+                if n.is_empty() { id.clone() } else { n }
+            } else if mf is .Some(j) {
+                let n = json_extract_str_field(j, "name")
+                if n.is_empty() { id.clone() } else { n }
+            } else {
+                id.clone()
+            }
+            let p_ver = if marker is .Some(mj) {
+                let v = json_extract_str_field(mj, "version")
+                if v.is_empty() { "-" } else { v }
+            } else if mf is .Some(j) {
+                let v = json_extract_str_field(j, "version")
+                if v.is_empty() { "-" } else { v }
+            } else {
+                "-"
+            }
+            writeln_stdout("${id} | ${engine} | ${p_name} | ${p_ver} | ${full}")?
+        }
+    }
+    0u8
+}
+
+pub fn run_plugin_install(target: str, profile_override: str, root_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let profile_dir = if profile_override.is_empty() { default_profile_dir_tools() } else { profile_override.clone() }
+    let ext_dir = std.path.join(profile_dir, "extensions")
+    let blood_dir = std.path.join(profile_dir, "blood-plugins")
+    std.sys.Fs.make_dir_all(ext_dir)?
+
+    if target.ends_with(".blood") {
+        std.sys.Fs.make_dir_all(blood_dir)?
+        let src_text = std.sys.Fs.read_text(target)?
+        let m = match parse_single_file_plugin_header(src_text) {
+            .Ok(v) => v
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error: ${e}")
+                return 1u8
+            }
+        }
+        let gecko_id = if m.id.contains("@") { m.id.clone() } else { "${m.id}@fireblood.local" }
+        let out_xpi = std.path.join(ext_dir, "${gecko_id}.xpi")
+        match build_single_file_blood_plugin(target, out_xpi, root_dir) {
+            .Ok(_) => ()
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error: ${e}")
+                return 1u8
+            }
+        }
+        let src_dst = std.path.join(blood_dir, "${gecko_id}.blood")
+        let _ = std.sys.Fs.copy_file(target, src_dst)?
+        writeln_stdout("OK: installed single-file Blood plugin ${gecko_id} -> ${out_xpi}")?
+        return 0u8
+    }
+
+    if target.ends_with(".xpi") {
+        let bytes = std.sys.Fs.read(target)?
+        if bytes.len() < 30u64 || read_u32_le(bytes.view_of(), 0u64) != 0x04034B50u32 {
+            std.sys.Stdio.eprintln("error: not a valid ZIP/XPI archive: ${target}")
+            return 1u8
+        }
+        let parts = target.split("/")
+        let leaf = parts[parts.len() - 1u64].clone()
+        let ext_id = if zip_read_stored_entry_text(bytes.view_of(), "manifest.json") is .Some(mf) {
+            let gid = json_extract_str_field(mf, "id")
+            if !gid.is_empty() && is_valid_plugin_id(gid) { "${gid}.xpi" } else { leaf }
+        } else {
+            leaf
+        }
+        let dst = std.path.join(ext_dir, ext_id)
+        let copied = std.sys.Fs.copy_file(target, dst)?
+        writeln_stdout("OK: installed Firefox XPI -> ${dst} (${copied}B)")?
+        return 0u8
+    }
+
+    let has_toml = std.sys.Fs.exists(std.path.join(target, "plugin.toml")) catch { std.sys.IoError { .. } => false }
+    if has_toml {
+        return run_inject_install(target, profile_dir)?
+    }
+    let has_manifest = std.sys.Fs.exists(std.path.join(target, "manifest.json")) catch { std.sys.IoError { .. } => false }
+    if has_manifest {
+        let parts = target.split("/")
+        let leaf = parts[parts.len() - 1u64].clone()
+        let out_xpi = std.path.join(ext_dir, "${leaf}.xpi")
+        match package_plugin_dir(target, out_xpi) {
+            .Ok(n) => {
+                writeln_stdout("OK: packaged and installed WebExtension ${out_xpi} (${n} files)")?
+                return 0u8
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error: ${e}")
+                return 1u8
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("error: unrecognized plugin target (expected .blood, .xpi, or dir with plugin.toml/manifest.json): ${target}")
+    1u8
+}
+
+pub fn run_plugin_remove(id_arg: str, profile_override: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !is_valid_plugin_id(id_arg) {
+        std.sys.Stdio.eprintln("error: invalid plugin id: ${id_arg}")
+        return 2u8
+    }
+    let profile_dir = if profile_override.is_empty() { default_profile_dir_tools() } else { profile_override.clone() }
+    let xpi_path = std.path.join(std.path.join(profile_dir, "extensions"), "${id_arg}.xpi")
+    let blood_path = std.path.join(std.path.join(profile_dir, "blood-plugins"), "${id_arg}.blood")
+    let removed: u64 = 0u64
+    if (std.sys.Fs.exists(xpi_path) catch { std.sys.IoError { .. } => false }) {
+        let _ = std.sys.Fs.remove(xpi_path)?
+        writeln_stdout("OK: removed ${xpi_path}")?
+        removed += 1u64
+    }
+    if (std.sys.Fs.exists(blood_path) catch { std.sys.IoError { .. } => false }) {
+        let _ = std.sys.Fs.remove(blood_path)?
+        writeln_stdout("OK: removed ${blood_path}")?
+        removed += 1u64
+    }
+    if removed == 0u64 {
+        std.sys.Stdio.eprintln("error: plugin not found: ${id_arg}")
+        return 1u8
+    }
+    0u8
+}
+
+pub fn run_plugin_init(target: str, name_arg: str, match_arg: str, with_popup: bool, with_net: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let match_pat = if match_arg.is_empty() { "https://*/*" } else { match_arg.clone() }
+    if target.ends_with(".blood") {
+        let parts = target.split("/")
+        let leaf = parts[parts.len() - 1u64]
+        let base = leaf[0u64..leaf.len() - 6u64].clone()
+        let id = "${base}@octopus.local"
+        let display = if name_arg.is_empty() { base.clone() } else { name_arg.clone() }
+        let parent = std.path.parent(target) catch { NotFound { .. } => "." }
+        if !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        std.sys.write_text(target, render_single_file_scaffold(id, display, match_pat, with_popup, with_net))?
+        writeln_stdout("OK: created single-file Blood plugin ${target}")?
+        return 0u8
+    }
+    run_inject_init(target, name_arg, match_pat)?
+}
+
+pub fn run_plugin_sync(profile_override: str, root_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let profile_dir = if profile_override.is_empty() { default_profile_dir_tools() } else { profile_override.clone() }
+    let blood_dir = std.path.join(profile_dir, "blood-plugins")
+    let ext_dir = std.path.join(profile_dir, "extensions")
+    let has_dir = std.sys.Fs.exists(blood_dir) catch { std.sys.IoError { .. } => false }
+    if !has_dir {
+        writeln_stdout("No blood-plugins directory at ${blood_dir}; nothing to sync.")?
+        return 0u8
+    }
+    std.sys.Fs.make_dir_all(ext_dir)?
+    let entries = std.sys.Fs.list(blood_dir)?
+    let compiled: u64 = 0u64
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if !name.ends_with(".blood") {
+            continue
+        }
+        let src_path = std.path.join(blood_dir, name)
+        let src_text = std.sys.Fs.read_text(src_path)?
+        let m = match parse_single_file_plugin_header(src_text) {
+            .Ok(v) => v
+            .Err(e) => {
+                std.sys.Stdio.eprintln("warn: skipping ${name}: ${e}")
+                continue
+            }
+        }
+        let gecko_id = if m.id.contains("@") { m.id.clone() } else { "${m.id}@fireblood.local" }
+        let out_xpi = std.path.join(ext_dir, "${gecko_id}.xpi")
+        match build_single_file_blood_plugin(src_path, out_xpi, root_dir) {
+            .Ok(_) => {
+                writeln_stdout("OK: synced ${gecko_id} -> ${out_xpi}")?
+                compiled += 1u64
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error: failed to sync ${name}: ${e}")
+                return 1u8
+            }
+        }
+    }
+    writeln_stdout("Synced ${compiled} single-file Blood plugin(s).")?
+    0u8
+}
+
+pub fn run_plugin_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if args.is_empty() || args[0u64] == "-h" || args[0u64] == "--help" {
+        writeln_stdout("Usage:")?
+        writeln_stdout("  fireblood plugin list [--profile DIR]")?
+        writeln_stdout("  fireblood plugin install <path.blood|path.xpi|dir> [--profile DIR] [--root DIR]")?
+        writeln_stdout("  fireblood plugin remove <id> [--profile DIR]")?
+        writeln_stdout("  fireblood plugin init <name.blood|dir> [--name NAME] [--match PAT] [--popup] [--net]")?
+        writeln_stdout("  fireblood plugin sync [--profile DIR] [--root DIR]")?
+        return 0u8
+    }
+    let sub = args[0u64]
+    let profile = ""
+    let root_dir = ""
+    if sub == "list" {
+        let i: u64 = 1u64
+        while i < args.len() {
+            if args[i] == "--profile" && i + 1u64 < args.len() {
+                profile = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        return run_plugin_list(profile)?
+    }
+    if sub == "install" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("usage: fireblood plugin install <path.blood|path.xpi|dir> [--profile DIR] [--root DIR]")
+            return 2u8
+        }
+        let target = args[1u64].clone()
+        let i: u64 = 2u64
+        while i < args.len() {
+            if args[i] == "--profile" && i + 1u64 < args.len() {
+                profile = args[i + 1u64].clone()
+                i += 2u64
+            } else if args[i] == "--root" && i + 1u64 < args.len() {
+                root_dir = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        return run_plugin_install(target, profile, root_dir)?
+    }
+    if sub == "remove" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("usage: fireblood plugin remove <id> [--profile DIR]")
+            return 2u8
+        }
+        let id = args[1u64].clone()
+        let i: u64 = 2u64
+        while i < args.len() {
+            if args[i] == "--profile" && i + 1u64 < args.len() {
+                profile = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        return run_plugin_remove(id, profile)?
+    }
+    if sub == "init" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("usage: fireblood plugin init <name.blood|dir> [--name NAME] [--match PAT] [--popup] [--net]")
+            return 2u8
+        }
+        let target = args[1u64].clone()
+        let name = ""
+        let match_pat = ""
+        let with_popup = false
+        let with_net = false
+        let i: u64 = 2u64
+        while i < args.len() {
+            if args[i] == "--name" && i + 1u64 < args.len() {
+                name = args[i + 1u64].clone()
+                i += 2u64
+            } else if args[i] == "--match" && i + 1u64 < args.len() {
+                match_pat = args[i + 1u64].clone()
+                i += 2u64
+            } else if args[i] == "--popup" {
+                with_popup = true
+                i += 1u64
+            } else if args[i] == "--net" {
+                with_net = true
+                i += 1u64
+            } else {
+                i += 1u64
+            }
+        }
+        return run_plugin_init(target, name, match_pat, with_popup, with_net)?
+    }
+    if sub == "sync" {
+        let i: u64 = 1u64
+        while i < args.len() {
+            if args[i] == "--profile" && i + 1u64 < args.len() {
+                profile = args[i + 1u64].clone()
+                i += 2u64
+            } else if args[i] == "--root" && i + 1u64 < args.len() {
+                root_dir = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        return run_plugin_sync(profile, root_dir)?
+    }
+    std.sys.Stdio.eprintln("error: unknown plugin subcommand: ${sub}")
+    2u8
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------
+
+test "parse_single_file_plugin_header parses @plugin metadata and popup flag" {
+    let src = """
+/// @plugin id: octo-quick-notes@octopus.local
+/// @plugin name: Octo Quick Notes
+/// @plugin version: 0.1.0
+/// @plugin description: Quick notes
+/// @plugin match: https://*/*, http://localhost/*
+/// @plugin popup: true
+/// @plugin net: false
+/// @plugin permissions: storage, tabs
+
+namespace octo_quick_notes
+"""
+    let m = match parse_single_file_plugin_header(src) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(m.id == "octo-quick-notes@octopus.local")
+    assert(m.name == "Octo Quick Notes")
+    assert(m.popup)
+    assert(!m.net)
+    assert(m.matches.len() == 2u64)
+    assert(m.permissions.len() == 2u64)
+    let json = render_inject_manifest_json(m)
+    assert(json.contains("\"default_popup\": \"popup/popup.html\""))
+    assert(json.contains("\"runtime/fb-blood-bg.js\""))
+}
+
+test "zip_read_stored_entry_text extracts stored entries and popup shell renders cleanly" {
+    let html = render_blood_popup_shell_html("Test Notes")
+    let css = render_blood_popup_shell_css()
+    assert(html.contains("id=\"ink-root\""))
+    assert(html.contains("<script src=\"fb-blood-popup.js\"></script>"))
+    assert(ink.validate_css_braces(css))
+
+    let buf = std.bytes.Bytes.new()
+    let payload = "{\"engine\":\"blood\",\"name\":\"Demo\"}"
+    let name = "blood-plugin.json"
+    buf.push_u32_le(0x04034B50u32)
+    buf.push_u16_le(20u16)
+    buf.push_u16_le(0u16)
+    buf.push_u16_le(0u16)
+    buf.push_u16_le(0u16)
+    buf.push_u16_le(0u16)
+    buf.push_u32_le(0u32)
+    buf.push_u32_le(payload.len().to_u32())
+    buf.push_u32_le(payload.len().to_u32())
+    buf.push_u16_le(name.len().to_u16())
+    buf.push_u16_le(0u16)
+    buf.push_str(name)
+    buf.push_str(payload)
+    let got = zip_read_stored_entry_text(buf.view_of(), "blood-plugin.json")
+    assert(got is .Some(_))
+    if got is .Some(s) {
+        assert(json_extract_str_field(s, "engine") == "blood")
+        assert(json_extract_str_field(s, "name") == "Demo")
+    }
+}
