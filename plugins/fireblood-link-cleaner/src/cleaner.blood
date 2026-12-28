@@ -1,0 +1,952 @@
+namespace octo_link_cleaner
+
+// Pure-Blood URL cleaning engine for Octopus Link Cleaner.
+// Strips tracking query parameters using AdGuard TrackParam rules + built-in
+// fallback sets, unwraps known redirectors recursively (bounded depth,
+// http/https schemes only), and respects OAuth/login & user allowlists.
+
+pub const MAX_REDIRECT_DEPTH: u64 = 5u64
+pub const MAX_PCT_DECODE_PASSES: u64 = 2u64
+
+pub struct CleanResult {
+    pub url: str,
+    pub changed: bool,
+    pub removed_count: u64,
+    pub unwrapped_count: u64,
+}
+
+pub struct UrlParts {
+    pub scheme: str,
+    pub authority: str,
+    pub host: str,
+    pub path: str,
+    pub query: str,
+    pub fragment: str,
+}
+
+pub struct RuleSet {
+    pub general_params: Set<str>,
+    pub site_params: Map<str, Set<str>>,
+    pub allowlist_domains: Set<str>,
+    pub provider_count: u64,
+    pub adguard_site_count: u64,
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn has_control_chars(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_i32()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a' + 10u8).to_i32()
+    } else if b >= 'A' && b <= 'F' {
+        (b - 'A' + 10u8).to_i32()
+    } else {
+        -1
+    }
+}
+
+pub fn pct_decode_once(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '%' && i + 2u64 < n {
+            let hi = hex_val(s.byte(i + 1u64))
+            let lo = hex_val(s.byte(i + 2u64))
+            if hi >= 0 && lo >= 0 {
+                out.push_byte(((hi << 4) | lo).to_u8())
+                i += 3u64
+                continue
+            }
+        } else if b == '+' {
+            out.push_byte(' ')
+            i += 1u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn parse_http_url(raw: str) -> Option<UrlParts> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || has_control_chars(trimmed) {
+        return .None
+    }
+    let lower = ascii_lower(trimmed)
+    let scheme = ""
+    let rest_start: u64 = 0u64
+    if lower.starts_with("https://") {
+        scheme = "https"
+        rest_start = 8u64
+    } else if lower.starts_with("http://") {
+        scheme = "http"
+        rest_start = 7u64
+    } else {
+        return .None
+    }
+
+    let n = trimmed.len()
+    let frag_pos = n
+    let i = rest_start
+    while i < n {
+        if trimmed.byte(i) == '#' {
+            frag_pos = i
+            break
+        }
+        i += 1u64
+    }
+    let fragment = if frag_pos < n { trimmed[frag_pos + 1u64..n].clone() } else { "" }
+
+    let query_pos = frag_pos
+    let j = rest_start
+    while j < frag_pos {
+        if trimmed.byte(j) == '?' {
+            query_pos = j
+            break
+        }
+        j += 1u64
+    }
+    let query = if query_pos < frag_pos { trimmed[query_pos + 1u64..frag_pos].clone() } else { "" }
+
+    let path_pos = query_pos
+    let k = rest_start
+    while k < query_pos {
+        if trimmed.byte(k) == '/' {
+            path_pos = k
+            break
+        }
+        k += 1u64
+    }
+    let authority = trimmed[rest_start..path_pos].clone()
+    if authority.is_empty() {
+        return .None
+    }
+    let path = if path_pos < query_pos { trimmed[path_pos..query_pos].clone() } else { "/" }
+
+    let auth_lower = ascii_lower(authority)
+    let host_end = auth_lower.len()
+    let h = 0u64
+    if auth_lower.starts_with("[") {
+        let close = auth_lower.find("]") catch { NotFound { .. } => auth_lower.len() }
+        host_end = if close < auth_lower.len() { close + 1u64 } else { auth_lower.len() }
+    } else {
+        while h < auth_lower.len() {
+            if auth_lower.byte(h) == ':' {
+                host_end = h
+                break
+            }
+            h += 1u64
+        }
+    }
+    let host = auth_lower[0u64..host_end].clone()
+    if host.is_empty() {
+        return .None
+    }
+
+    .Some(UrlParts {
+        scheme,
+        authority,
+        host,
+        path,
+        query,
+        fragment,
+    })
+}
+
+pub fn parse_host_from_url(raw: str) -> str {
+    if parse_http_url(raw) is .Some(p) {
+        p.host
+    } else {
+        ""
+    }
+}
+
+pub fn rebuild_url(p: UrlParts, query: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(p.scheme)
+    out.push_str("://")
+    out.push_str(p.authority)
+    out.push_str(p.path)
+    if !query.is_empty() {
+        out.push_byte('?')
+        out.push_str(query)
+    }
+    if !p.fragment.is_empty() {
+        out.push_byte('#')
+        out.push_str(p.fragment)
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => "https://${p.authority}${p.path}"
+    }
+}
+
+pub fn host_matches(hostname: str, domain: str) -> bool {
+    let h = ascii_lower(hostname.trim())
+    let d = ascii_lower(domain.trim())
+    if h.is_empty() || d.is_empty() {
+        return false
+    }
+    if h == d {
+        return true
+    }
+    h.ends_with(".${d}")
+}
+
+pub fn csv_contains_domain(csv: str, domain: str) -> bool {
+    let target = ascii_lower(domain.trim())
+    if target.is_empty() || csv.trim().is_empty() {
+        return false
+    }
+    let parts = csv.split(",")
+    for i in 0..parts.len() {
+        let item = ascii_lower(parts[i].trim())
+        if !item.is_empty() && item == target {
+            return true
+        }
+    }
+    false
+}
+
+pub fn toggle_domain_in_csv(csv: str, domain: str) -> str {
+    let target = ascii_lower(domain.trim())
+    if target.is_empty() {
+        return csv.trim().clone()
+    }
+    let kept: Vec<str> = Vec.new()
+    let found = false
+    if !csv.trim().is_empty() {
+        let parts = csv.split(",")
+        for i in 0..parts.len() {
+            let item = ascii_lower(parts[i].trim())
+            if item.is_empty() {
+                continue
+            }
+            if item == target {
+                found = true
+            } else {
+                kept.push(item)
+            }
+        }
+    }
+    if !found {
+        kept.push(target)
+    }
+    std.text.join(kept, ",")
+}
+
+priv fn is_core_allowlist_domain(host: str) -> bool {
+    host_matches(host, "accounts.google.com")
+        || host_matches(host, "login.microsoftonline.com")
+        || host_matches(host, "appleid.apple.com")
+        || host_matches(host, "auth0.com")
+        || host_matches(host, "login.yahoo.com")
+        || host_matches(host, "id.atlassian.com")
+}
+
+priv fn path_has_auth_segment(path_and_query: str) -> bool {
+    let low = ascii_lower(path_and_query)
+    if low.contains("/oauth") || low.contains("/saml") {
+        return true
+    }
+    let segs = ["/auth", "/login", "/signin", "/sso", "/callback", "/checkout", "/verify"]
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        let pos = low.find(seg) catch { NotFound { .. } => continue }
+        let after = pos + seg.len()
+        if after >= low.len() {
+            return true
+        }
+        let ch = low.byte(after)
+        if ch == '/' || ch == '?' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_allowlisted(p: UrlParts, rules: RuleSet, whitelist_csv: str) -> bool {
+    if !whitelist_csv.trim().is_empty() {
+        let parts = whitelist_csv.split(",")
+        for i in 0..parts.len() {
+            let d = parts[i].trim()
+            if !d.is_empty() && host_matches(p.host, d) {
+                return true
+            }
+        }
+    }
+    if is_core_allowlist_domain(p.host) {
+        return true
+    }
+    let allowed_items = rules.allowlist_domains.items_view()
+    for i in 0..allowed_items.len() {
+        if host_matches(p.host, allowed_items[i]) {
+            return true
+        }
+    }
+    let pq = if p.query.is_empty() { p.path.clone() } else { "${p.path}?${p.query}" }
+    path_has_auth_segment(pq)
+}
+
+priv fn query_get(query: str, target_key: str) -> Option<str> {
+    if query.is_empty() {
+        return .None
+    }
+    let pairs = query.split("&")
+    let target_low = ascii_lower(target_key)
+    for i in 0..pairs.len() {
+        let pair = pairs[i]
+        if pair.is_empty() {
+            continue
+        }
+        let eq = pair.find("=") catch { NotFound { .. } => continue }
+        let k = ascii_lower(pair[0u64..eq].clone())
+        if k == target_low {
+            return .Some(pair[eq + 1u64..pair.len()].clone())
+        }
+    }
+    .None
+}
+
+priv fn try_decode_http_candidate(raw: str) -> Option<str> {
+    let candidate = raw.trim().clone()
+    if parse_http_url(candidate) is .Some(_) {
+        return .Some(candidate)
+    }
+    for _pass in 0..MAX_PCT_DECODE_PASSES {
+        let decoded = pct_decode_once(candidate)
+        if decoded == candidate {
+            break
+        }
+        candidate = decoded
+        if parse_http_url(candidate) is .Some(_) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+priv fn is_google_host(host: str) -> bool {
+    if host == "google.com" || host.ends_with(".google.com") {
+        return true
+    }
+    if host.starts_with("google.") {
+        return true
+    }
+    host.contains(".google.")
+}
+
+priv fn try_unwrap_once(p: UrlParts) -> Option<str> {
+    let h = p.host
+    if is_google_host(h) && p.path.starts_with("/url") {
+        if query_get(p.query, "q") is .Some(v) {
+            if try_decode_http_candidate(v) is .Some(u) { return .Some(u) }
+        }
+        if query_get(p.query, "url") is .Some(v) {
+            if try_decode_http_candidate(v) is .Some(u) { return .Some(u) }
+        }
+    }
+    if host_matches(h, "youtube.com") && p.path.starts_with("/redirect") {
+        if query_get(p.query, "q") is .Some(v) {
+            if try_decode_http_candidate(v) is .Some(u) { return .Some(u) }
+        }
+    }
+    if host_matches(h, "l.facebook.com") && p.path.starts_with("/l.php") {
+        if query_get(p.query, "u") is .Some(v) {
+            if try_decode_http_candidate(v) is .Some(u) { return .Some(u) }
+        }
+    }
+    if host_matches(h, "l.instagram.com") {
+        if query_get(p.query, "u") is .Some(v) {
+            if try_decode_http_candidate(v) is .Some(u) { return .Some(u) }
+        }
+    }
+    if host_matches(h, "out.reddit.com") {
+        if query_get(p.query, "url") is .Some(v) {
+            if try_decode_http_candidate(v) is .Some(u) { return .Some(u) }
+        }
+    }
+    if host_matches(h, "steamcommunity.com") && p.path.starts_with("/linkfilter") {
+        if query_get(p.query, "u") is .Some(v) {
+            if try_decode_http_candidate(v) is .Some(u) { return .Some(u) }
+        }
+        if query_get(p.query, "url") is .Some(v) {
+            if try_decode_http_candidate(v) is .Some(u) { return .Some(u) }
+        }
+    }
+    if host_matches(h, "safelinks.protection.outlook.com") {
+        if query_get(p.query, "url") is .Some(v) {
+            if try_decode_http_candidate(v) is .Some(u) { return .Some(u) }
+        }
+    }
+    if host_matches(h, "vk.com") && p.path.starts_with("/away.php") {
+        if query_get(p.query, "to") is .Some(v) {
+            if try_decode_http_candidate(v) is .Some(u) { return .Some(u) }
+        }
+    }
+    if host_matches(h, "link.zhihu.com") {
+        if query_get(p.query, "target") is .Some(v) {
+            if try_decode_http_candidate(v) is .Some(u) { return .Some(u) }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Minimal zero-dependency JSON helpers for adguard-extra.json & clearurls.min.json
+// ---------------------------------------------------------------------------
+
+priv fn js_skip_ws(src: str, pos: u64) -> u64 {
+    let i = pos
+    let n = src.len()
+    while i < n {
+        let c = src.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn js_read_string(src: str, pos: u64) -> Option<(str, u64)> {
+    let i = js_skip_ws(src, pos)
+    let n = src.len()
+    if i >= n || src.byte(i) != '"' {
+        return .None
+    }
+    i += 1u64
+    let out = std.bytes.Bytes.new()
+    while i < n {
+        let c = src.byte(i)
+        if c == '\\' && i + 1u64 < n {
+            out.push_byte(src.byte(i + 1u64))
+            i += 2u64
+            continue
+        }
+        if c == '"' {
+            let s = out.to_str() catch { std.Malformed { .. } => return .None }
+            return .Some((s, i + 1u64))
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    .None
+}
+
+priv fn js_skip_value(src: str, pos: u64) -> u64 {
+    let i = js_skip_ws(src, pos)
+    let n = src.len()
+    if i >= n { return n }
+    let c = src.byte(i)
+    if c == '"' {
+        if js_read_string(src, i) is .Some((_, next)) { return next }
+        return n
+    }
+    if c == '{' || c == '[' {
+        let close = if c == '{' { '}' } else { ']' }
+        let depth: u64 = 1u64
+        i += 1u64
+        while i < n && depth > 0u64 {
+            let ch = src.byte(i)
+            if ch == '"' {
+                if js_read_string(src, i) is .Some((_, next)) {
+                    i = next
+                    continue
+                }
+                return n
+            }
+            if ch == c {
+                depth += 1u64
+            } else if ch == close {
+                depth -= 1u64
+            }
+            i += 1u64
+        }
+        return i
+    }
+    while i < n {
+        let ch = src.byte(i)
+        if ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            break
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv fn js_read_lower_str_set(src: str, pos: u64) -> (Set<str>, u64) {
+    let out: Set<str> = Set.new()
+    let i = js_skip_ws(src, pos)
+    let n = src.len()
+    if i >= n || src.byte(i) != '[' {
+        return (out, js_skip_value(src, i))
+    }
+    i += 1u64
+    while i < n {
+        i = js_skip_ws(src, i)
+        if i >= n { break }
+        if src.byte(i) == ']' { return (out, i + 1u64) }
+        if js_read_string(src, i) is .Some((s, next)) {
+            if !s.is_empty() {
+                let _ = out.insert(ascii_lower(s))
+            }
+            i = js_skip_ws(src, next)
+            if i < n && src.byte(i) == ',' {
+                i += 1u64
+            } else if i < n && src.byte(i) == ']' {
+                return (out, i + 1u64)
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    (out, i)
+}
+
+priv fn insert_fallback_rules(mut rules: RuleSet) {
+    let general = [
+        "fbclid", "gclid", "gclsrc", "dclid", "msclkid", "ttclid", "twclid",
+        "mc_cid", "mc_eid", "igshid", "igsh", "_ga", "_gl", "_hsenc", "_hsmi",
+        "__hsfp", "__hssc", "__hstc", "mkt_tok", "yclid", "ysclid", "zanpid",
+        "epik", "wbraid", "gbraid", "gad_source", "gad_campaignid", "srsltid",
+        "share_id", "usqp", "rb_clickid", "rdt_cid", "irclickid", "cjevent",
+    ]
+    for i in 0..general.len() {
+        let _ = rules.general_params.insert(general[i].clone())
+    }
+    let yt: Set<str> = Set.new()
+    let _ = yt.insert("si")
+    let _ = yt.insert("feature")
+    let _ = yt.insert("pp")
+    let _ = yt.insert("ab_channel")
+    let _ = yt.insert("kw")
+    let _ = yt.insert("lc")
+    rules.site_params.insert("youtube.com", yt)
+
+    let ytb: Set<str> = Set.new()
+    let _ = ytb.insert("si")
+    let _ = ytb.insert("feature")
+    let _ = ytb.insert("is")
+    rules.site_params.insert("youtu.be", ytb)
+
+    let ytm: Set<str> = Set.new()
+    let _ = ytm.insert("si")
+    let _ = ytm.insert("feature")
+    rules.site_params.insert("music.youtube.com", ytm)
+
+    let sp: Set<str> = Set.new()
+    let _ = sp.insert("si")
+    let _ = sp.insert("nd")
+    let _ = sp.insert("context")
+    let _ = sp.insert("dlsi")
+    let _ = sp.insert("pt")
+    let _ = sp.insert("go")
+    let _ = sp.insert("sp_cid")
+    rules.site_params.insert("spotify.com", sp)
+
+    let xset: Set<str> = Set.new()
+    let _ = xset.insert("s")
+    let _ = xset.insert("t")
+    let _ = xset.insert("ref_src")
+    let _ = xset.insert("ref_url")
+    let _ = xset.insert("mx")
+    rules.site_params.insert("x.com", xset)
+
+    let twset: Set<str> = Set.new()
+    let _ = twset.insert("s")
+    let _ = twset.insert("t")
+    let _ = twset.insert("ref_src")
+    let _ = twset.insert("ref_url")
+    rules.site_params.insert("twitter.com", twset)
+
+    let ttset: Set<str> = Set.new()
+    let _ = ttset.insert("is_from_webapp")
+    let _ = ttset.insert("sender_device")
+    let _ = ttset.insert("_r")
+    let _ = ttset.insert("_d")
+    let _ = ttset.insert("_t")
+    let _ = ttset.insert("checksum")
+    rules.site_params.insert("tiktok.com", ttset)
+
+    let rdset: Set<str> = Set.new()
+    let _ = rdset.insert("share_id")
+    let _ = rdset.insert("context")
+    let _ = rdset.insert("ref")
+    let _ = rdset.insert("ref_source")
+    let _ = rdset.insert("ref_campaign")
+    let _ = rdset.insert("rdt")
+    rules.site_params.insert("reddit.com", rdset)
+
+    let amz: Set<str> = Set.new()
+    let _ = amz.insert("tag")
+    let _ = amz.insert("qid")
+    let _ = amz.insert("sr")
+    let _ = amz.insert("ref_")
+    let _ = amz.insert("crid")
+    let _ = amz.insert("sprefix")
+    let _ = amz.insert("dib")
+    let _ = amz.insert("dib_tag")
+    let _ = amz.insert("linkcode")
+    let _ = amz.insert("linkid")
+    let _ = amz.insert("ascsubtag")
+    rules.site_params.insert("amazon.com", amz)
+}
+
+pub fn default_rules() -> RuleSet {
+    let rules = RuleSet {
+        general_params: Set.new(),
+        site_params: Map.new(),
+        allowlist_domains: Set.new(),
+        provider_count: 0u64,
+        adguard_site_count: 0u64,
+    }
+    insert_fallback_rules(mut rules)
+    rules.adguard_site_count = rules.site_params.len()
+    rules
+}
+
+priv fn parse_adguard_site_rules(src: str, pos: u64, mut rules: RuleSet) -> u64 {
+    let i = js_skip_ws(src, pos)
+    let n = src.len()
+    if i >= n || src.byte(i) != '{' {
+        return js_skip_value(src, i)
+    }
+    i += 1u64
+    while i < n {
+        i = js_skip_ws(src, i)
+        if i >= n { break }
+        if src.byte(i) == '}' { return i + 1u64 }
+        let .Some((domain, after_d)) = js_read_string(src, i) else { break }
+        i = js_skip_ws(src, after_d)
+        if i >= n || src.byte(i) != ':' { break }
+        i = js_skip_ws(src, i + 1u64)
+        if i < n && src.byte(i) == '{' {
+            i += 1u64
+            let d_low = ascii_lower(domain)
+            let pset: Set<str> = Set.new()
+            while i < n {
+                i = js_skip_ws(src, i)
+                if i >= n { break }
+                if src.byte(i) == '}' {
+                    i += 1u64
+                    break
+                }
+                let .Some((rk, after_rk)) = js_read_string(src, i) else { break }
+                i = js_skip_ws(src, after_rk)
+                if i >= n || src.byte(i) != ':' { break }
+                if rk == "params" {
+                    let (parsed_set, nxt) = js_read_lower_str_set(src, i + 1u64)
+                    let pv = parsed_set.items_view()
+                    for pi in 0..pv.len() {
+                        let _ = pset.insert(pv[pi].clone())
+                    }
+                    i = nxt
+                } else {
+                    i = js_skip_value(src, i + 1u64)
+                }
+                i = js_skip_ws(src, i)
+                if i < n && src.byte(i) == ',' { i += 1u64 }
+            }
+            if !pset.is_empty() {
+                rules.site_params.insert(d_low, pset)
+            }
+        } else {
+            i = js_skip_value(src, i)
+        }
+        i = js_skip_ws(src, i)
+        if i < n && src.byte(i) == ',' { i += 1u64 }
+    }
+    i
+}
+
+pub fn load_adguard_json(adguard_json: str, mut rules: RuleSet) {
+    let i = js_skip_ws(adguard_json, 0u64)
+    let n = adguard_json.len()
+    if i >= n || adguard_json.byte(i) != '{' {
+        return
+    }
+    i += 1u64
+    while i < n {
+        i = js_skip_ws(adguard_json, i)
+        if i >= n || adguard_json.byte(i) == '}' { break }
+        let .Some((k, after_k)) = js_read_string(adguard_json, i) else { break }
+        i = js_skip_ws(adguard_json, after_k)
+        if i >= n || adguard_json.byte(i) != ':' { break }
+        if k == "generalParams" {
+            let (gset, nxt) = js_read_lower_str_set(adguard_json, i + 1u64)
+            let gv = gset.items_view()
+            for gi in 0..gv.len() {
+                let _ = rules.general_params.insert(gv[gi].clone())
+            }
+            i = nxt
+        } else if k == "allowlistDomains" {
+            let (aset, nxt) = js_read_lower_str_set(adguard_json, i + 1u64)
+            let av = aset.items_view()
+            for ai in 0..av.len() {
+                let _ = rules.allowlist_domains.insert(av[ai].clone())
+            }
+            i = nxt
+        } else if k == "siteRules" {
+            i = parse_adguard_site_rules(adguard_json, i + 1u64, mut rules)
+        } else {
+            i = js_skip_value(adguard_json, i + 1u64)
+        }
+        i = js_skip_ws(adguard_json, i)
+        if i < n && adguard_json.byte(i) == ',' { i += 1u64 }
+    }
+    rules.adguard_site_count = rules.site_params.len()
+}
+
+pub fn count_clearurls_providers(clearurls_json: str) -> u64 {
+    let i = js_skip_ws(clearurls_json, 0u64)
+    let n = clearurls_json.len()
+    if i >= n || clearurls_json.byte(i) != '{' {
+        return 0u64
+    }
+    i += 1u64
+    while i < n {
+        i = js_skip_ws(clearurls_json, i)
+        if i >= n || clearurls_json.byte(i) == '}' { break }
+        let .Some((k, after_k)) = js_read_string(clearurls_json, i) else { break }
+        i = js_skip_ws(clearurls_json, after_k)
+        if i >= n || clearurls_json.byte(i) != ':' { break }
+        if k == "providers" {
+            let j = js_skip_ws(clearurls_json, i + 1u64)
+            if j >= n || clearurls_json.byte(j) != '{' { return 0u64 }
+            j += 1u64
+            let count: u64 = 0u64
+            while j < n {
+                j = js_skip_ws(clearurls_json, j)
+                if j >= n || clearurls_json.byte(j) == '}' { return count }
+                let .Some((_pname, after_p)) = js_read_string(clearurls_json, j) else { return count }
+                count += 1u64
+                j = js_skip_ws(clearurls_json, after_p)
+                if j >= n || clearurls_json.byte(j) != ':' { return count }
+                j = js_skip_ws(clearurls_json, js_skip_value(clearurls_json, j + 1u64))
+                if j < n && clearurls_json.byte(j) == ',' { j += 1u64 }
+            }
+            return count
+        } else {
+            i = js_skip_value(clearurls_json, i + 1u64)
+        }
+        i = js_skip_ws(clearurls_json, i)
+        if i < n && clearurls_json.byte(i) == ',' { i += 1u64 }
+    }
+    0u64
+}
+
+priv fn is_tracking_prefix(key_lower: str) -> bool {
+    key_lower.starts_with("utm_")
+        || key_lower.starts_with("mtm_")
+        || key_lower.starts_with("pk_")
+        || key_lower.starts_with("hsa_")
+        || key_lower.starts_with("pd_rd_")
+        || key_lower.starts_with("pf_rd_")
+        || key_lower.starts_with("at_custom")
+        || key_lower.starts_with("cm_mmc")
+}
+
+priv fn is_site_tracking_param(host: str, key_lower: str, rules: RuleSet) -> bool {
+    let parts = host.split(".")
+    let n = parts.len()
+    if n < 2u64 {
+        return false
+    }
+    for start in 0..(n - 1u64) {
+        let segs = parts.slice(start, n)
+        let candidate = std.text.join(segs, ".")
+        if rules.site_params.get_view(candidate) is .Some(pset) {
+            if pset.contains(key_lower) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_tracking_param(host: str, key_lower: str, rules: RuleSet) -> bool {
+    if rules.general_params.contains(key_lower) {
+        return true
+    }
+    if is_tracking_prefix(key_lower) {
+        return true
+    }
+    is_site_tracking_param(host, key_lower, rules)
+}
+
+pub fn clean_url(
+    raw_url: str,
+    rules: RuleSet,
+    whitelist_csv: str,
+    enabled: bool,
+    unwrap_redirects: bool,
+) -> CleanResult {
+    if !enabled {
+        return CleanResult { url: raw_url.clone(), changed: false, removed_count: 0u64, unwrapped_count: 0u64 }
+    }
+    let .Some(parsed) = parse_http_url(raw_url) else {
+        return CleanResult { url: raw_url.clone(), changed: false, removed_count: 0u64, unwrapped_count: 0u64 }
+    }
+    let original_href = rebuild_url(parsed, parsed.query)
+    if is_allowlisted(parsed, rules, whitelist_csv) {
+        return CleanResult { url: original_href, changed: false, removed_count: 0u64, unwrapped_count: 0u64 }
+    }
+
+    let unwrapped_count: u64 = 0u64
+    let cur = parsed
+    if unwrap_redirects {
+        for _depth in 0..MAX_REDIRECT_DEPTH {
+            let .Some(next_raw) = try_unwrap_once(cur) else { break }
+            let .Some(next_parsed) = parse_http_url(next_raw) else { break }
+            let cur_href = rebuild_url(cur, cur.query)
+            let next_href = rebuild_url(next_parsed, next_parsed.query)
+            if next_href == cur_href {
+                break
+            }
+            cur = next_parsed
+            unwrapped_count += 1u64
+            if is_allowlisted(cur, rules, whitelist_csv) {
+                return CleanResult {
+                    url: next_href.clone(),
+                    changed: next_href != original_href,
+                    removed_count: 0u64,
+                    unwrapped_count,
+                }
+            }
+        }
+    }
+
+    let removed_count: u64 = 0u64
+    let kept_pairs: Vec<str> = Vec.new()
+    if !cur.query.is_empty() {
+        let pairs = cur.query.split("&")
+        for i in 0..pairs.len() {
+            let pair = pairs[i]
+            if pair.is_empty() {
+                continue
+            }
+            let eq = pair.find("=") catch { NotFound { .. } => pair.len() }
+            let key_raw = pair[0u64..eq].clone()
+            let key_low = ascii_lower(key_raw)
+            if is_tracking_param(cur.host, key_low, rules) {
+                removed_count += 1u64
+            } else {
+                kept_pairs.push(pair.clone())
+            }
+        }
+    }
+
+    let new_query = std.text.join(kept_pairs, "&")
+    let final_url = rebuild_url(cur, new_query)
+    CleanResult {
+        url: final_url.clone(),
+        changed: final_url != original_href,
+        removed_count,
+        unwrapped_count,
+    }
+}
+
+test "cleans tracking params across major sites" {
+    let rules = default_rules()
+    let yt = clean_url("https://www.youtube.com/watch?v=abc123&si=xyz&pp=ygU&feature=shared", rules, "", true, true)
+    assert(yt.changed)
+    assert(yt.url == "https://www.youtube.com/watch?v=abc123")
+    assert(yt.removed_count == 3u64)
+
+    let ytm = clean_url("https://music.youtube.com/watch?v=song9&si=secret", rules, "", true, true)
+    assert(ytm.url == "https://music.youtube.com/watch?v=song9")
+
+    let sp = clean_url("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC?si=abcdef&nd=1&context=spotify", rules, "", true, true)
+    assert(sp.url == "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC")
+
+    let tw = clean_url("https://x.com/user/status/123456?s=20&t=abc&ref_src=twsrc", rules, "", true, true)
+    assert(tw.url == "https://x.com/user/status/123456")
+
+    let tt = clean_url("https://www.tiktok.com/@user/video/999?is_from_webapp=1&sender_device=pc&_r=1", rules, "", true, true)
+    assert(tt.url == "https://www.tiktok.com/@user/video/999")
+
+    let rd = clean_url("https://www.reddit.com/r/linux/comments/abc/title/?share_id=xyz&utm_source=share", rules, "", true, true)
+    assert(rd.url == "https://www.reddit.com/r/linux/comments/abc/title/")
+
+    let amz = clean_url("https://www.amazon.com/dp/B08XYZ?qid=123&tag=mytag-20&pd_rd_w=abc", rules, "", true, true)
+    assert(amz.changed)
+    assert(amz.url == "https://www.amazon.com/dp/B08XYZ")
+}
+
+test "unwraps nested redirects and blocks unsafe schemes" {
+    let rules = default_rules()
+    let g = clean_url("https://www.google.com/url?q=https%3A%2F%2Fexample.com%2F%3Futm_source%3Dx", rules, "", true, true)
+    assert(g.url == "https://example.com/")
+    assert(g.unwrapped_count == 1u64)
+
+    let nested = clean_url("https://l.facebook.com/l.php?u=https%3A%2F%2Fwww.youtube.com%2Fredirect%3Fq%3Dhttps%253A%252F%252Fexample.org%252F%253Ffbclid%253D999", rules, "", true, true)
+    assert(nested.url == "https://example.org/")
+    assert(nested.unwrapped_count == 2u64)
+
+    let js = clean_url("https://www.google.com/url?q=javascript%3Aalert(1)", rules, "", true, true)
+    assert(js.url.starts_with("https://www.google.com/"))
+
+    let data = clean_url("https://l.facebook.com/l.php?u=data%3Atext%2Fhtml%2C1", rules, "", true, true)
+    assert(data.url.starts_with("https://l.facebook.com/"))
+}
+
+test "allowlists oauth and user domains" {
+    let rules = default_rules()
+    let oauth = "https://accounts.google.com/o/oauth2/auth?client_id=123&state=xyz&utm_source=keep"
+    assert(!clean_url(oauth, rules, "", true, true).changed)
+
+    let gh = "https://github.com/login/oauth/authorize?client_id=abc&state=s1&utm_source=x"
+    assert(!clean_url(gh, rules, "", true, true).changed)
+
+    let wl = clean_url("https://www.youtube.com/watch?v=abc&si=xyz", rules, "youtube.com,example.org", true, true)
+    assert(!wl.changed)
+
+    assert(csv_contains_domain("youtube.com,example.org", "youtube.com"))
+    let toggled = toggle_domain_in_csv("youtube.com,example.org", "youtube.com")
+    assert(toggled == "example.org")
+    let toggled2 = toggle_domain_in_csv(toggled, "github.com")
+    assert(toggled2 == "example.org,github.com")
+}
+
+test "parses adguard json and clearurls provider count" {
+    let rules = default_rules()
+    let ag = "{\"generalParams\":[\"custom_trk\"],\"siteRules\":{\"demo.test\":{\"params\":[\"foo_id\"]}},\"allowlistDomains\":[\"safe.test\"]}"
+    load_adguard_json(ag, mut rules)
+    let r1 = clean_url("https://demo.test/page?foo_id=9&keep=1&custom_trk=2", rules, "", true, true)
+    assert(r1.url == "https://demo.test/page?keep=1")
+    let r2 = clean_url("https://safe.test/page?custom_trk=2", rules, "", true, true)
+    assert(!r2.changed)
+    let cu = "{\"providers\":{\"amazon\":{},\"youtube\":{},\"reddit\":{}}}"
+    assert(count_clearurls_providers(cu) == 3u64)
+}

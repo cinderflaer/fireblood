@@ -1,0 +1,271 @@
+namespace octo_link_cleaner
+
+// WASM entry points for Octopus Link Cleaner (Pure-Blood multi-file plugin).
+
+priv const KEY_ENABLED: str = "lc_enabled"
+priv const KEY_UNWRAP: str = "lc_unwrap"
+priv const KEY_NAV: str = "lc_nav"
+priv const KEY_WHITELIST: str = "lc_whitelist"
+priv const KEY_MANUAL_URL: str = "lc_manual_url"
+priv const KEY_MANUAL_STATUS: str = "lc_manual_status"
+priv const KEY_STAT_CLEANED: str = "lc_stat_cleaned"
+priv const KEY_STAT_PARAMS: str = "lc_stat_params"
+priv const KEY_STAT_UNWRAPPED: str = "lc_stat_unwrapped"
+
+priv fn read_bool(key: str, default_val: bool) -> bool needs { fb_inject.FbHost } {
+    if fb_inject.storage_get(key) is .Some(raw) {
+        let v = raw.trim()
+        if v == "0" || v == "false" {
+            false
+        } else if v == "1" || v == "true" {
+            true
+        } else {
+            default_val
+        }
+    } else {
+        default_val
+    }
+}
+
+priv fn read_u64(key: str) -> u64 needs { fb_inject.FbHost } {
+    if fb_inject.storage_get(key) is .Some(raw) {
+        std.num.parse_u64(raw.trim()) catch {
+            std.Malformed { .. } => 0u64
+            std.Overflow { .. } => 0u64
+        }
+    } else {
+        0u64
+    }
+}
+
+priv fn read_str(key: str) -> str needs { fb_inject.FbHost } {
+    if fb_inject.storage_get(key) is .Some(raw) {
+        raw
+    } else {
+        ""
+    }
+}
+
+priv fn load_rules() -> RuleSet needs { fb_inject.FbHost } {
+    let rules = default_rules()
+    if fb_inject.asset_read("rules/adguard-extra.json") is .Some(ag) {
+        load_adguard_json(ag, mut rules)
+    }
+    if fb_inject.asset_read("rules/clearurls.min.json") is .Some(cu) {
+        rules.provider_count = count_clearurls_providers(cu)
+    }
+    rules
+}
+
+priv fn update_badge(cleaned: u64, enabled: bool) needs { fb_inject.FbHost } {
+    if !enabled || cleaned == 0u64 {
+        let _ = fb_inject.badge_set("", ink.CRIMSON)
+        return
+    }
+    let label = if cleaned > 99u64 { "99+" } else { "${cleaned}" }
+    let _ = fb_inject.badge_set(label, ink.CRIMSON)
+}
+
+priv fn render_current_popup() -> i32 needs { fb_inject.FbHost } {
+    let enabled = read_bool(KEY_ENABLED, true)
+    let unwrap_on = read_bool(KEY_UNWRAP, true)
+    let nav_on = read_bool(KEY_NAV, true)
+    let wl = read_str(KEY_WHITELIST)
+    let active_url = fb_inject.active_tab_url()
+    let active_host = parse_host_from_url(active_url)
+    let paused = if active_host.is_empty() { false } else { csv_contains_domain(wl, active_host) }
+    let params_count = read_u64(KEY_STAT_PARAMS)
+    let unwrapped_count = read_u64(KEY_STAT_UNWRAPPED)
+    let cleaned_count = read_u64(KEY_STAT_CLEANED)
+    let manual_url = read_str(KEY_MANUAL_URL)
+    let manual_status = read_str(KEY_MANUAL_STATUS)
+    let rules = load_rules()
+    let html = build_popup_html(
+        enabled,
+        unwrap_on,
+        nav_on,
+        active_host,
+        paused,
+        params_count,
+        unwrapped_count,
+        cleaned_count,
+        manual_url,
+        manual_status,
+        rules.provider_count,
+        rules.adguard_site_count,
+    )
+    let _ = fb_inject.popup_mount(html, build_popup_css())
+    0
+}
+
+@export("fb_plugin_init")
+pub fn fb_plugin_init() -> i32 {
+    provide { fb_inject.FbHost } {
+        let enabled = read_bool(KEY_ENABLED, true)
+        let cleaned = read_u64(KEY_STAT_CLEANED)
+        update_badge(cleaned, enabled)
+        fb_inject.log_info("Octopus Link Cleaner initialized")
+        0
+    }
+}
+
+@export("fb_on_request_ex")
+pub fn fb_on_request_ex(url: [u8], req_type: [u8], _initiator: [u8], mut out: [u8]) -> i32 {
+    provide { fb_inject.FbHost } {
+        let enabled = read_bool(KEY_ENABLED, true)
+        if !enabled {
+            return fb_inject.REQ_ALLOW
+        }
+        if fb_inject.slice_eq_ascii_ci(req_type, std.bytes.of_str("ping").view_of()) {
+            let cleaned = read_u64(KEY_STAT_CLEANED) + 1u64
+            let _ = fb_inject.storage_set(KEY_STAT_CLEANED, "${cleaned}")
+            update_badge(cleaned, true)
+            return fb_inject.REQ_BLOCK
+        }
+        if !read_bool(KEY_NAV, true) {
+            return fb_inject.REQ_ALLOW
+        }
+        let is_main = fb_inject.slice_eq_ascii_ci(req_type, std.bytes.of_str("main_frame").view_of())
+        let is_sub = fb_inject.slice_eq_ascii_ci(req_type, std.bytes.of_str("sub_frame").view_of())
+        if !is_main && !is_sub {
+            return fb_inject.REQ_ALLOW
+        }
+        let url_str = std.text.from_utf8_slice(url) catch {
+            std.Malformed { .. } => return fb_inject.REQ_ALLOW
+        }
+        let rules = load_rules()
+        let wl = read_str(KEY_WHITELIST)
+        let unwrap_on = read_bool(KEY_UNWRAP, true)
+        let res = clean_url(url_str, rules, wl, true, unwrap_on)
+        if !res.changed {
+            return fb_inject.REQ_ALLOW
+        }
+        let out_bytes = std.bytes.of_str(res.url)
+        if fb_inject.write_slice(mut out, 0u64, out_bytes.view_of()) is .Some(written) {
+            let cleaned = read_u64(KEY_STAT_CLEANED) + 1u64
+            let params = read_u64(KEY_STAT_PARAMS) + res.removed_count
+            let unwrapped = read_u64(KEY_STAT_UNWRAPPED) + res.unwrapped_count
+            let _ = fb_inject.storage_set(KEY_STAT_CLEANED, "${cleaned}")
+            let _ = fb_inject.storage_set(KEY_STAT_PARAMS, "${params}")
+            let _ = fb_inject.storage_set(KEY_STAT_UNWRAPPED, "${unwrapped}")
+            update_badge(cleaned, true)
+            written.to_i32()
+        } else {
+            fb_inject.REQ_ALLOW
+        }
+    }
+}
+
+@export("fb_on_dom_ready")
+pub fn fb_on_dom_ready() -> i32 {
+    provide { fb_inject.FbHost } {
+        0
+    }
+}
+
+@export("fb_render_popup")
+pub fn fb_render_popup() -> i32 {
+    provide { fb_inject.FbHost } {
+        render_current_popup()
+    }
+}
+
+@export("fb_on_popup_input")
+pub fn fb_on_popup_input(id: [u8], val: [u8]) -> i32 {
+    provide { fb_inject.FbHost } {
+        if fb_inject.slice_eq_ascii_ci(id, std.bytes.of_str("manual_url").view_of()) {
+            let s = std.text.from_utf8_slice(val) catch {
+                std.Malformed { .. } => {
+                    fb_inject.log_warn("manual_url input contained invalid UTF-8")
+                    return 0
+                }
+            }
+            let _ = fb_inject.storage_set(KEY_MANUAL_URL, s)
+            return 1
+        }
+        0
+    }
+}
+
+@export("fb_on_popup_action")
+pub fn fb_on_popup_action(action: [u8]) -> i32 {
+    provide { fb_inject.FbHost } {
+        if fb_inject.slice_eq_ascii_ci(action, std.bytes.of_str("toggle_enabled").view_of()) {
+            let next = !read_bool(KEY_ENABLED, true)
+            let _ = fb_inject.storage_set(KEY_ENABLED, if next { "1" } else { "0" })
+            update_badge(read_u64(KEY_STAT_CLEANED), next)
+            let _ = render_current_popup()
+            return 1
+        }
+        if fb_inject.slice_eq_ascii_ci(action, std.bytes.of_str("toggle_unwrap").view_of()) {
+            let next = !read_bool(KEY_UNWRAP, true)
+            let _ = fb_inject.storage_set(KEY_UNWRAP, if next { "1" } else { "0" })
+            let _ = render_current_popup()
+            return 1
+        }
+        if fb_inject.slice_eq_ascii_ci(action, std.bytes.of_str("toggle_nav").view_of()) {
+            let next = !read_bool(KEY_NAV, true)
+            let _ = fb_inject.storage_set(KEY_NAV, if next { "1" } else { "0" })
+            let _ = render_current_popup()
+            return 1
+        }
+        if fb_inject.slice_eq_ascii_ci(action, std.bytes.of_str("toggle_site").view_of()) {
+            let host = parse_host_from_url(fb_inject.active_tab_url())
+            if !host.is_empty() {
+                let wl = toggle_domain_in_csv(read_str(KEY_WHITELIST), host)
+                let _ = fb_inject.storage_set(KEY_WHITELIST, wl)
+            }
+            let _ = render_current_popup()
+            return 1
+        }
+        if fb_inject.slice_eq_ascii_ci(action, std.bytes.of_str("clean_manual").view_of()) {
+            let raw = read_str(KEY_MANUAL_URL).trim().clone()
+            if raw.is_empty() {
+                let _ = fb_inject.storage_set(KEY_MANUAL_STATUS, "Paste a URL first.")
+                let _ = fb_inject.popup_set_text("lc-manual-result", "Paste a URL first.")
+                return 1
+            }
+            let rules = load_rules()
+            let res = clean_url(raw, rules, "", true, true)
+            let _ = fb_inject.clipboard_write(res.url)
+            let _ = fb_inject.storage_set(KEY_MANUAL_URL, res.url)
+            let msg = if res.changed {
+                "Copied clean URL (-${res.removed_count} params, ${res.unwrapped_count} unwrapped)"
+            } else {
+                "Already clean (copied)"
+            }
+            let _ = fb_inject.storage_set(KEY_MANUAL_STATUS, msg)
+            let _ = render_current_popup()
+            return 1
+        }
+        if fb_inject.slice_eq_ascii_ci(action, std.bytes.of_str("reset_stats").view_of()) {
+            let _ = fb_inject.storage_set(KEY_STAT_CLEANED, "0")
+            let _ = fb_inject.storage_set(KEY_STAT_PARAMS, "0")
+            let _ = fb_inject.storage_set(KEY_STAT_UNWRAPPED, "0")
+            update_badge(0u64, read_bool(KEY_ENABLED, true))
+            let _ = render_current_popup()
+            return 1
+        }
+        0
+    }
+}
+
+@export("fb_on_message")
+pub fn fb_on_message(req: [u8], mut out: [u8]) -> i32 {
+    provide { fb_inject.FbHost } {
+        let req_str = std.text.from_utf8_slice(req) catch {
+            std.Malformed { .. } => return 0
+        }
+        if req_str.starts_with("clean:") {
+            let raw = req_str[6u64..req_str.len()].clone()
+            let rules = load_rules()
+            let wl = read_str(KEY_WHITELIST)
+            let res = clean_url(raw, rules, wl, true, read_bool(KEY_UNWRAP, true))
+            let b = std.bytes.of_str(res.url)
+            if fb_inject.write_slice(mut out, 0u64, b.view_of()) is .Some(n) {
+                return n.to_i32()
+            }
+        }
+        0
+    }
+}
