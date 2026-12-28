@@ -1,10 +1,10 @@
-# Fireblood Agent Skills
+# Octopus Agent Skills
 
-Standalone Agent Skills for **Fireblood**, starting with the **Code-Mode Browser-Use MCP (`fireblood-mcp`)**.
+Standalone Agent Skills for **Octopus**, starting with the **Code-Mode Browser-Use MCP (`fireblood-mcp`)**.
 
 ## Available Skills
 
-- [`fireblood-mcp/`](./fireblood-mcp/SKILL.md): Guidance, `fb.*` JavaScript SDK reference, multi-step Code-Mode recipes, and setup configs for the Pure-Blood `fireblood-mcp` stdio server (works with Fireblood and Firefox).
+- [`fireblood-mcp/`](./fireblood-mcp/SKILL.md): Guidance, `fb.*` JavaScript SDK reference, multi-step Code-Mode recipes, and setup configs for the Pure-Blood `fireblood-mcp` stdio server (works with Octopus and Firefox).
 
 ## Install
 

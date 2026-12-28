@@ -4,7 +4,7 @@ Every number below comes from measured runs on Linux `x86_64` with Gecko 153.
 
 ## Accounting: `PSS` vs `RSS` vs `SwapPss`
 
-Memory reclaimers that report only `RSS` hide swapped pages and double-count shared libraries like `libxul.so`. Fireblood reads `/proc/<pid>/smaps_rollup` across every browser process and reports:
+Memory reclaimers that report only `RSS` hide swapped pages and double-count shared libraries like `libxul.so`. Octopus reads `/proc/<pid>/smaps_rollup` across every browser process and reports:
 
 - **`PSS` (Proportional Set Size):** private RAM plus shared pages divided by sharing count. Physical RAM footprint.
 - **`RSS` (Resident Set Size):** total resident pages including full shared mappings (overcounts across Fission processes).
@@ -79,7 +79,7 @@ LD_PRELOAD=./target/libbloodalloc.so ./target/fireblood-torture --quick   # 500 
 
 ### Stage 4F: Real GUI Browser (`20/20` `YT.Player` Muted YouTube Embeds, VA-API, Zero Crashes)
 
-Source: `results/youtube20-20261226-223240/summary.{tsv,json}`. Both `preload` and `fireblood` set `FIREBLOOD_MOZ_DIRTY_MODIFIER=-6`; `fireblood` adds `FIREBLOOD_SIGUSR2_ADVISE=smart-pageout`, `--target-mb 500`, `--grace-secs 15`, `--busy-ticks 0`, `--cooldown-secs 6`, `--arm-wait-secs 2`, `--reap-parent`, `profiles/fireblood-user.js`, and the Fireblood red theme.
+Source: `results/youtube20-20261226-223240/summary.{tsv,json}`. Both `preload` and `fireblood` set `FIREBLOOD_MOZ_DIRTY_MODIFIER=-6`; `fireblood` adds `FIREBLOOD_SIGUSR2_ADVISE=smart-pageout`, `--target-mb 500`, `--grace-secs 15`, `--busy-ticks 0`, `--cooldown-secs 6`, `--arm-wait-secs 2`, `--reap-parent`, `profiles/fireblood-user.js`, and the Octopus red theme.
 
 | Config | Procs | Ready / Playing (T+20s -> T+45s -> T+75s) | Playing Med / p95 (T+75s) | T+20s PSS / Total (MiB) | T+45s PSS / Total (MiB) | T+75s PSS / Total (MiB) | vs Stock @T+75s PSS (RSS) |
 | --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: |

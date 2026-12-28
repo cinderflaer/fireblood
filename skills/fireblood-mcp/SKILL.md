@@ -1,15 +1,15 @@
 ---
 name: fireblood-mcp
-description: Control Fireblood or Firefox via the fireblood-mcp Code-Mode Browser-Use MCP server. Use for live JS-rendered pages, authenticated dashboards, interactive web forms, SPAs, multi-tab comparisons, DOM snapshots, and screenshots.
+description: Control Octopus or Firefox via the fireblood-mcp Code-Mode Browser-Use MCP server. Use for live JS-rendered pages, authenticated dashboards, interactive web forms, SPAs, multi-tab comparisons, DOM snapshots, and screenshots.
 ---
 
-# Fireblood Code-Mode Browser-Use MCP (`fireblood-mcp`)
+# Octopus Code-Mode Browser-Use MCP (`fireblood-mcp`)
 
-`fireblood-mcp` is a zero-FFI, Pure-Blood JSON-RPC 2.0 stdio MCP server (`MCP_VERSION = 0.1.8`) that drives Fireblood or Firefox over Gecko Marionette v3. It exposes 4 tools and an injected `fb.*` JavaScript SDK so you can run multi-step workflows in a single round-trip.
+`fireblood-mcp` is a zero-FFI, Pure-Blood JSON-RPC 2.0 stdio MCP server (`MCP_VERSION = 0.1.8`) that drives Octopus or Firefox over Gecko Marionette v3. It exposes 4 tools and an injected `fb.*` JavaScript SDK so you can run multi-step workflows in a single round-trip.
 
 ## When to Use `fireblood-mcp` vs Static Fetch
 
-- **Use `fireblood-mcp`** for JS-rendered SPAs, authenticated apps (reusing live Fireblood/Firefox logins), interactive forms (React/Next.js controlled inputs, `<select>`, `contenteditable`), infinite-scroll feeds, multi-tab comparisons, or visual screenshots.
+- **Use `fireblood-mcp`** for JS-rendered SPAs, authenticated apps (reusing live Octopus/Firefox logins), interactive forms (React/Next.js controlled inputs, `<select>`, `contenteditable`), infinite-scroll feeds, multi-tab comparisons, or visual screenshots.
 - **Use static web search or `curl`** for plain documentation pages, public JSON APIs, raw files, or factual lookups that do not need a browser engine.
 
 ## Core Code-Mode Principle

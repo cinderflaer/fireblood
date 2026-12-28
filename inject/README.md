@@ -1,6 +1,6 @@
-# Fireblood Blood Inject Engine
+# Octopus Blood Inject Engine
 
-Write browser plugins and page injectors in **Pure Blood (`v0.0.25`)**, compile them directly to **WebAssembly (`wasm32-unknown-unknown --emit cdylib`)**, and run them inside Fireblood via a generic WASM host runtime — zero author JavaScript required.
+Write browser plugins and page injectors in **Pure Blood (`v0.0.25`)**, compile them directly to **WebAssembly (`wasm32-unknown-unknown --emit cdylib`)**, and run them inside Octopus via a generic WASM host runtime — zero author JavaScript required.
 
 ## Quick Start
 
@@ -8,10 +8,10 @@ Write browser plugins and page injectors in **Pure Blood (`v0.0.25`)**, compile 
 # 1. Scaffold a Pure-Blood browser plugin
 fireblood inject init my-plugin --name my-plugin --match "https://example.com/*"
 
-# 2. Compile .blood -> plugin.wasm and bundle a Fireblood .xpi
+# 2. Compile .blood -> plugin.wasm and bundle an Octopus .xpi
 fireblood inject build my-plugin -o my-plugin.xpi
 
-# 3. Install into your active Fireblood profile (uses ~/.fireblood/default or --profile)
+# 3. Install into your active Octopus profile (uses ~/.fireblood/default or --profile)
 fireblood inject install my-plugin
 
 # 4. List installed Pure-Blood WASM plugins

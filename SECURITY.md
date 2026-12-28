@@ -2,7 +2,7 @@
 
 ## Reporting a Vulnerability
 
-Please report security vulnerabilities privately via [GitHub Security Advisories](https://github.com/cinderflaer/Fireblood/security/advisories/new). Do not open public issues for undisclosed vulnerabilities.
+Please report security vulnerabilities privately via [GitHub Security Advisories](https://github.com/cinderflaer/octopus/security/advisories/new). Do not open public issues for undisclosed vulnerabilities.
 
 Include:
 - Affected component and commit or release version
@@ -11,7 +11,7 @@ Include:
 
 ## Native, FFI, and Process Execution Boundaries
 
-Fireblood minimizes unsafe code and shell usage, with the following essential native boundaries:
+Octopus minimizes unsafe code and shell usage, with the following essential native boundaries:
 
 - **Memory Allocator (`alloc/`):** `LD_PRELOAD` slab allocator exposing C symbols (`mmap`, `munmap`, `madvise`, `sigaction`, `pthread_atfork`, `dlsym`, `fb_*`) with a small LLVM IR ABI shim (`abi_rt.ll`).
 - **Gecko C-ABI (`gecko/cabi/`, `gecko/surface_cache/`, `gecko/cache2_slab/`):** Exposes `fb_*` symbols over memory-mapped surface and disk cache slabs for Gecko integration (`cabi_rt.ll`).

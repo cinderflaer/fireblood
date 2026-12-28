@@ -1,4 +1,4 @@
-# Fireblood Agent Notes & Tracked Follow-Ups
+# Octopus Agent Notes & Tracked Follow-Ups
 
 ## Tracked Mandatory Test & Fix Follow-Ups
 
@@ -9,7 +9,7 @@
    - Verify real `fireblood-dl-host` downloads progress past `queued 0%` immediately and complete cleanly (cached `/nix/store/*-yt-dlp-*/bin/yt-dlp` fast-path + no stderr pipe deadlock).
    - Verify YouTube Share `?si=` link stripping in `fireblood-link-cleaner@fireblood.local`.
    - Verify YouTube Music `Music tweaks` (`fireblood-ytm-slowed@fireblood.local`) and Downloader button placement in `ytmusic-player-bar`.
-   - Verify `Fireblood Shield` (`fireblood-shield@fireblood.local`) 16-list blocking + `fireblood shield update` (`~/.fireblood/shield/engine-rules.txt`) + YouTube/YTM ad defusal.
+   - Verify `Octopus Shield` (`fireblood-shield@fireblood.local`) 16-list blocking + `fireblood shield update` (`~/.fireblood/shield/engine-rules.txt`) + YouTube/YTM ad defusal.
 
 ## Mandatory Gates Before Commit / Release
 
@@ -24,5 +24,5 @@
 
 ## UI Standard
 
-- **Toolbar popups:** Match exact Fireblood chrome palette (`#1c1b22` frame, `#2b2a33` surface, `#383742` hover, `#42414d` selected, `#4a4957` border, `#fbfbfe` text, `#cfcfd8` muted, `#dc1126` accent, `#ff472e` hover).
+- **Toolbar popups:** Match exact Octopus chrome palette (`#1c1b22` frame, `#2b2a33` surface, `#383742` hover, `#42414d` selected, `#4a4957` border, `#fbfbfe` text, `#cfcfd8` muted, `#dc1126` accent, `#ff472e` hover).
 - **In-page widgets:** Match the exact host website's native design tokens, spacing, and typography.

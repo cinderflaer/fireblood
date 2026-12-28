@@ -1,6 +1,8 @@
 # Building & Releasing
 
-Fireblood builds through a **Pure-Blood `v0.0.25`** pipeline (`tools/`, `fireblood-tool`) with zero Python build scripts, zero shell wrappers, and zero `.c`/`.h` helper files.
+Octopus builds through a **Pure-Blood `v0.0.25`** pipeline (`tools/`, `fireblood-tool`) with zero Python build scripts, zero shell wrappers, and zero `.c`/`.h` helper files.
+
+> *Formerly Fireblood — internal CLI, package, extension ID, and profile paths remain `fireblood*` for backwards compatibility.*
 
 ## Toolchain
 
@@ -39,7 +41,7 @@ Build targets supported by `fireblood-tool build <mode>`:
 
 `build all` builds the launcher, allocator, and tools, not the browser. Without a runtime, `./target/fireblood` exits with `failed to exec fireblood-browser`. Provide one of:
 
-- **Prebuilt Gargoyle runtime:** `gargoyle-<ver>-linux-x86_64.tar.xz` from [GitHub Releases](https://github.com/cinderflaer/fireblood/releases). The `0.1.15` build needs glibc `2.44` or newer, so it does not start on Ubuntu 24.04 (glibc `2.39`).
+- **Prebuilt Gargoyle runtime:** `gargoyle-<ver>-linux-x86_64.tar.xz` from [GitHub Releases](https://github.com/cinderflaer/octopus/releases). The `0.1.15` build needs glibc `2.44` or newer, so it does not start on Ubuntu 24.04 (glibc `2.39`).
 - **Official Firefox build from Mozilla:** works on older distributions, but lacks the runtime patches (branding, smart cache, and DNS modules).
 
 ```sh
@@ -105,7 +107,7 @@ paru -S fireblood-bin
 
 ## NixOS Module Integration
 
-Fireblood resolves its runtime binary in order (`daemon/src/launcher.blood`):
+Octopus resolves its runtime binary in order (`daemon/src/launcher.blood`):
 1. `$FIREBLOOD_BROWSER_BIN` (if set and non-empty).
 2. `/run/current-system/sw/lib/fireblood-runtime/bin/fireblood-browser` (NixOS system package path).
 3. `fireblood-browser` on `$PATH`.

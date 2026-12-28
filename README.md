@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/fireblood-header.svg" alt="Fireblood" width="100%">
+  <img src="docs/assets/fireblood-header.svg" alt="Octopus" width="100%">
 </p>
 
 <p align="center">
@@ -11,7 +11,7 @@
   <a href="/LICENSE"><img src="https://img.shields.io/badge/License-MIT-3a7ca5?style=flat-square" alt="MIT License"></a>
   <a href="#build-from-source"><img src="https://img.shields.io/badge/Build-Zero%20Python%20%C2%B7%20Zero%20Shell-2f855a?style=flat-square" alt="Zero Python Zero Shell"></a>
   <a href="https://aur.archlinux.org/packages/fireblood-bin"><img src="https://img.shields.io/badge/AUR-fireblood--bin-1793d1?style=flat-square" alt="AUR fireblood-bin"></a>
-  <a href="https://github.com/cinderflaer/fireblood/releases"><img src="https://img.shields.io/badge/Platform-Linux%20x86__64%20%7C%20Windows%20x64-4a5568?style=flat-square" alt="Linux x86_64 and Windows x64"></a>
+  <a href="https://github.com/cinderflaer/octopus/releases"><img src="https://img.shields.io/badge/Platform-Linux%20x86__64%20%7C%20Windows%20x64-4a5568?style=flat-square" alt="Linux x86_64 and Windows x64"></a>
 </p>
 
 <p align="center">
@@ -20,12 +20,14 @@
   <a href="#architecture">Architecture</a> ·
   <a href="#smart-cache--code-mode-mcp">Smart Cache &amp; MCP</a> ·
   <a href="#documentation--agent-skills">Docs &amp; Skills</a> ·
-  <a href="https://github.com/cinderflaer/fireblood/releases">Releases</a>
+  <a href="https://github.com/cinderflaer/octopus/releases">Releases</a>
 </p>
 
 <br>
 
-Fireblood is a low-RAM browser runtime, drop-in `LD_PRELOAD` allocator, working-set reaper daemon, universal bounded preconnect/hover-preload/audio-skip cache engine, and **Code-Mode Browser-Use MCP server** for Gecko/Fission. All six packages (`50` source and test `.blood` files, `57` total `.blood` files) compile with **Pure Blood `v0.0.25`** with zero Gecko C++ rebuilds, zero `.c`/`.h` helpers, zero Python, and zero Shell scripts.
+Octopus is a low-RAM browser runtime, drop-in `LD_PRELOAD` allocator, working-set reaper daemon, universal bounded preconnect/hover-preload/audio-skip cache engine, and **Code-Mode Browser-Use MCP server** for Gecko/Fission. All six packages (`50` source and test `.blood` files, `57` total `.blood` files) compile with **Pure Blood `v0.0.25`** with zero Gecko C++ rebuilds, zero `.c`/`.h` helpers, zero Python, and zero Shell scripts.
+
+> *Formerly Fireblood — internal CLI, package, extension ID, and profile paths remain `fireblood*` for backwards compatibility.*
 
 > **Status:** `v0.1.9` ships `51/51` passing Linux workspace tests, `5/5` native Windows tests, and `0` `blood lint` findings across all six packages. Verification runs inside disposable [`vsection v0.0.4`](https://github.com/cinderflaer/Vsection) rootless FHS sandboxes via [`/system.conf`](/system.conf), and [`/.github/workflows/release.yml`](/.github/workflows/release.yml) builds Linux tarballs plus Windows Inno Setup `.exe` installers.
 
@@ -56,7 +58,7 @@ Fireblood is a low-RAM browser runtime, drop-in `LD_PRELOAD` allocator, working-
 
 ### Install Prebuilt Releases
 
-Download SHA-256-verified releases from [GitHub Releases](https://github.com/cinderflaer/fireblood/releases):
+Download SHA-256-verified releases from [GitHub Releases](https://github.com/cinderflaer/octopus/releases):
 
 <table>
   <thead>
@@ -91,7 +93,7 @@ Download SHA-256-verified releases from [GitHub Releases](https://github.com/cin
 </table>
 
 ```sh
-# Launch Fireblood (extracts embedded libbloodalloc.so, theme, and profile on first run)
+# Launch Octopus (extracts embedded libbloodalloc.so, theme, and profile on first run)
 ./fireblood
 
 # Show per-process PSS, RSS, and SwapPss telemetry across the browser tree
@@ -105,7 +107,7 @@ Download SHA-256-verified releases from [GitHub Releases](https://github.com/cin
 ./fireblood plugins install
 ./fireblood plugins status
 
-# Fetch & compile the 16 Fireblood Shield lists into ~/.fireblood/shield/engine-rules.txt
+# Fetch & compile the 16 Octopus Shield lists into ~/.fireblood/shield/engine-rules.txt
 ./fireblood shield update
 ./fireblood shield status
 ```
@@ -117,8 +119,8 @@ Download SHA-256-verified releases from [GitHub Releases](https://github.com/cin
 Requires Blood `v0.0.25`, `clang`, `lld`, and `llvm` (`nix develop` or [`vsection`](https://github.com/cinderflaer/Vsection)):
 
 ```sh
-git clone https://github.com/cinderflaer/fireblood.git
-cd fireblood
+git clone https://github.com/cinderflaer/octopus.git
+cd octopus
 
 # Build the Pure-Blood build, smoke, and benchmark runner
 blood build fireblood_tools.main --release --opt 3 -o target/fireblood-tool
@@ -170,7 +172,7 @@ ln -sfn "$PWD/skills/fireblood-mcp" "$HOME/.gemini/config/skills/fireblood-mcp"
 ## Benchmarks
 
 <p align="center">
-  <img src="docs/assets/fireblood-benchmarks.svg" alt="Fireblood verified memory benchmarks on Linux x86_64" width="100%">
+  <img src="docs/assets/fireblood-benchmarks.svg" alt="Octopus verified memory benchmarks on Linux x86_64" width="100%">
 </p>
 
 All memory figures come from `/proc/<pid>/smaps_rollup` on Linux `x86_64`. `Total` reports `PSS + SwapPss` side by side with `PSS`. Gecko links `mozjemalloc` statically with `BIND_NOW`, so `libxul.so` stays on `mozjemalloc` (zero cross-allocator frees) while `libbloodalloc.so` tunes Gecko through the weak symbol `moz_set_max_dirty_page_modifier` and intercepts dynamic allocations in helper workloads.
@@ -223,7 +225,7 @@ At `T+75s`, `PSS + SwapPss` sits at `2,156.61 MiB` (`-30.7%` / `-956.41 MiB` bel
 ## Architecture
 
 <p align="center">
-  <img src="docs/assets/fireblood-architecture.svg" alt="Fireblood six-package Pure Blood architecture" width="100%">
+  <img src="docs/assets/fireblood-architecture.svg" alt="Octopus six-package Pure Blood architecture" width="100%">
 </p>
 
 | Package | Output | Responsibilities |
@@ -240,10 +242,10 @@ At `T+75s`, `PSS + SwapPss` sits at `2,156.61 MiB` (`-30.7%` / `-956.41 MiB` bel
 ## Smart Cache & Code-Mode MCP
 
 <p align="center">
-  <img src="docs/assets/fireblood-cache-mcp.svg" alt="Fireblood bounded smart cache and Code-Mode MCP pipeline" width="100%">
+  <img src="docs/assets/fireblood-cache-mcp.svg" alt="Octopus bounded smart cache and Code-Mode MCP pipeline" width="100%">
 </p>
 
-Fireblood pairs native zero-extension `FirebloodCache` modules with strict memory/disk limits (details in [`/docs/caching.md`](/docs/caching.md)) and ships a standalone Pure-Blood MCP server (`fireblood-mcp`, details in [`/docs/mcp-guide.md`](/docs/mcp-guide.md)) that automates authenticated sessions without Node, Python, or Playwright.
+Octopus pairs native zero-extension `FirebloodCache` modules with strict memory/disk limits (details in [`/docs/caching.md`](/docs/caching.md)) and ships a standalone Pure-Blood MCP server (`fireblood-mcp`, details in [`/docs/mcp-guide.md`](/docs/mcp-guide.md)) that automates authenticated sessions without Node, Python, or Playwright.
 
 ---
 

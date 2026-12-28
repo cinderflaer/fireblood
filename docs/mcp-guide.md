@@ -1,6 +1,6 @@
 # `fireblood-mcp` Guide (Code-Mode Browser-Use MCP)
 
-`fireblood-mcp` is a standalone **Pure-Blood `v0.0.25`** MCP server (JSON-RPC 2.0 over stdio) that drives Fireblood or Firefox over **Gecko Marionette v3 TCP** with zero Node.js, zero Python, zero Playwright, and zero FFI.
+`fireblood-mcp` is a standalone **Pure-Blood `v0.0.25`** MCP server (JSON-RPC 2.0 over stdio) that drives Octopus or Firefox over **Gecko Marionette v3 TCP** with zero Node.js, zero Python, zero Playwright, and zero FFI.
 
 ## Why Code Mode Replaces 30-Tool Bloat
 
@@ -38,7 +38,7 @@ Start, inspect, manage tabs, or close the browser session.
 | --- | --- | --- | --- |
 | `action` | `string` (required) | none | `"start"`, `"status"`, `"close"`, `"tabs"`, `"new_tab"`, `"switch_tab"`, `"close_tab"`. |
 | `headless` | `boolean` | `true` | `true` = low-RAM headless mode; `false` = visible window. |
-| `use_cookies` | `boolean` | `true` | Clone live Fireblood/Firefox cookies and auth state into the ephemeral profile. |
+| `use_cookies` | `boolean` | `true` | Clone live Octopus/Firefox cookies and auth state into the ephemeral profile. |
 | `storage_domains` | `string[]` | `[]` | Optional domain substrings whose `storage/default/` dirs copy into the session. |
 | `profile_dir` | `string` | auto | Explicit source profile path. |
 | `handle` | `string` | none | Tab/window handle for `switch_tab`. |
@@ -115,7 +115,7 @@ fireblood-mcp --self-test [URL] [--visible]
 
 | Environment Variable | Purpose |
 | --- | --- |
-| `FIREBLOOD_MCP_BROWSER` | Override browser binary path (auto-discovers Fireblood, Firefox, or Waterfox when unset). |
+| `FIREBLOOD_MCP_BROWSER` | Override browser binary path (auto-discovers Octopus, Firefox, or Waterfox when unset). |
 | `FIREBLOOD_MCP_PROFILE` | Override default source profile directory for live cookie cloning. |
 | `FIREBLOOD_ALLOC_SO` | Explicit path to `libbloodalloc.so` (if overriding runtime lookup). |
 

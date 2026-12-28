@@ -1,6 +1,6 @@
-# Fireblood Documentation
+# Octopus Documentation
 
-Technical documentation for **Fireblood**: a standalone low-RAM browser runtime, drop-in allocator, working-set reaper daemon, and Code-Mode Browser-Use MCP server for Gecko/Fission in **Pure Blood `v0.0.25`**.
+Technical documentation for **Octopus**: a standalone low-RAM browser runtime, drop-in allocator, working-set reaper daemon, and Code-Mode Browser-Use MCP server for Gecko/Fission in **Pure Blood `v0.0.25`**.
 
 The repository compiles with zero C++ browser rebuilds, zero `.c`/`.h` helper files, zero Python scripts, and zero Shell wrappers.
 
@@ -31,7 +31,7 @@ blood build fireblood_tools.main --release --opt 3 -o target/fireblood-tool
 ./target/fireblood-tool smoke
 ```
 
-Launch Fireblood (single binary embedding `libbloodalloc.so`, theme CSS/SVG, and `fireblood-user.js`):
+Launch Octopus (single binary embedding `libbloodalloc.so`, theme CSS/SVG, and `fireblood-user.js`):
 
 ```sh
 ./target/fireblood

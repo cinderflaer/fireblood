@@ -1,13 +1,13 @@
-# Fireblood Plugins
+# Octopus Plugins
 
-First-party WebExtension plugins bundled with Fireblood (Manifest V2, zero telemetry, zero remote scripts, zero `eval`):
+First-party WebExtension plugins bundled with Octopus (Manifest V2, zero telemetry, zero remote scripts, zero `eval`):
 
 | Plugin | Directory | Extension ID | XPI Filename |
 |---|---|---|---|
-| **Fireblood Media Downloader** | `plugins/fireblood-downloader/` | `fireblood-downloader@fireblood.local` | `fireblood-downloader@fireblood.local.xpi` |
+| **Octopus Media Downloader** | `plugins/fireblood-downloader/` | `fireblood-downloader@fireblood.local` | `fireblood-downloader@fireblood.local.xpi` |
 | **Music tweaks** | `plugins/fireblood-ytm-slowed/` | `fireblood-ytm-slowed@fireblood.local` | `fireblood-ytm-slowed@fireblood.local.xpi` |
-| **Fireblood Link Cleaner** | `plugins/fireblood-link-cleaner/` | `fireblood-link-cleaner@fireblood.local` | `fireblood-link-cleaner@fireblood.local.xpi` |
-| **Fireblood Shield** | `plugins/fireblood-shield/` | `fireblood-shield@fireblood.local` | `fireblood-shield@fireblood.local.xpi` |
+| **Octopus Link Cleaner** | `plugins/fireblood-link-cleaner/` | `fireblood-link-cleaner@fireblood.local` | `fireblood-link-cleaner@fireblood.local.xpi` |
+| **Octopus Shield** | `plugins/fireblood-shield/` | `fireblood-shield@fireblood.local` | `fireblood-shield@fireblood.local.xpi` |
 
 ## Packaging & Installation
 
@@ -24,7 +24,7 @@ fireblood plugins list
 fireblood plugins status
 fireblood plugins uninstall
 
-# Update, inspect, or report stats for Fireblood Shield engine rules (~/.fireblood/shield/engine-rules.txt)
+# Update, inspect, or report stats for Octopus Shield engine rules (~/.fireblood/shield/engine-rules.txt)
 fireblood shield update
 fireblood shield status
 fireblood shield stats

@@ -1,6 +1,6 @@
 # Caching, Prebuffering & Anti-Pileup Hardening
 
-Fireblood pairs multi-tier caching for fast page loads and gapless media skips with hard **v0.1.7 anti-pileup ceilings** so long-lived browser sessions cap disk usage, DOM nodes, and RAM.
+Octopus pairs multi-tier caching for fast page loads and gapless media skips with hard **v0.1.7 anti-pileup ceilings** so long-lived browser sessions cap disk usage, DOM nodes, and RAM.
 
 ## Multi-Tier Cache Stack
 
