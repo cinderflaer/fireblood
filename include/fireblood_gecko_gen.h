@@ -283,6 +283,8 @@ _Static_assert(sizeof(fireblood_gecko_surface_cache_FbSurfaceStats) == 80, "fire
 _Static_assert(_Alignof(fireblood_gecko_surface_cache_FbSurfaceStats) == 8, "fireblood_gecko_surface_cache_FbSurfaceStats alignment mismatch");
 #endif
 
+extern int32_t fb_base64_decode(const uint8_t *src_ptr, uint64_t src_len, uint8_t *dst_ptr, uint64_t dst_cap, uint32_t flags, uint64_t *out_len);
+extern int32_t fb_base64_encode(const uint8_t *src_ptr, uint64_t src_len, uint8_t *dst_ptr, uint64_t dst_cap, uint32_t flags, uint64_t *out_len);
 extern int32_t fb_cache_close(uint64_t handle);
 extern int32_t fb_cache_delete(uint64_t handle, const uint8_t *key_ptr, size_t key_len);
 extern int32_t fb_cache_get(uint64_t handle, const uint8_t *key_ptr, size_t key_len, uint8_t *out_buf, size_t out_cap, uint64_t *out_len, uint64_t *out_meta_len);
@@ -320,14 +322,19 @@ extern int32_t fb_filter_stats(uint64_t handle, fireblood_gecko_url_filter_FbFil
 extern int32_t fb_hpack_close(uint64_t handle);
 extern int32_t fb_hpack_decode_block(uint64_t handle, const uint8_t *block_ptr, size_t block_len, uint8_t *out_text_ptr, size_t out_text_len, uint64_t *out_text_len_3, fireblood_gecko_hpack_FbHpackHeader *out_headers_ptr, size_t out_headers_len, uint64_t *out_header_count);
 extern int32_t fb_hpack_encode_header(uint64_t handle, const uint8_t *name_ptr, size_t name_len, const uint8_t *val_ptr, size_t val_len, uint32_t flags, uint8_t *out_buf_ptr, size_t out_buf_len, uint64_t *out_len);
+extern int32_t fb_hpack_huffman_decode(const uint8_t *src_ptr, uint64_t src_len, uint8_t *dst_ptr, uint64_t dst_cap, uint64_t *out_len);
+extern int32_t fb_hpack_huffman_encode(const uint8_t *src_ptr, uint64_t src_len, uint8_t *dst_ptr, uint64_t dst_cap, uint64_t *out_len);
+extern uint64_t fb_hpack_huffman_encoded_len(const uint8_t *src_ptr, uint64_t src_len);
 extern uint64_t fb_hpack_open(uint32_t max_table_bytes);
 extern int32_t fb_hpack_set_max_size(uint64_t handle, uint32_t max_table_bytes);
 extern int32_t fb_hpack_stats(uint64_t handle, fireblood_gecko_hpack_FbHpackStats *out);
 extern int32_t fb_parse_http_response_head(const uint8_t *input_ptr, size_t input_len, fireblood_gecko_http_url_FbHttpResponseHead *out_head, fireblood_gecko_http_url_FbHttpHeader *out_headers_ptr, size_t out_headers_len);
 extern int32_t fb_parse_mime(const uint8_t *input_ptr, size_t input_len, fireblood_gecko_http_url_FbParsedMime *out);
 extern int32_t fb_parse_url(const uint8_t *input_ptr, size_t input_len, fireblood_gecko_http_url_FbParsedUrl *out);
+extern int32_t fb_surf_compress(uint64_t handle, uint64_t *out_compressed_bytes);
 extern uint64_t fb_surf_create(uint32_t width, uint32_t height, uint32_t stride, uint32_t format, const uint8_t *rgba_ptr, size_t rgba_len);
 extern uint64_t fb_surf_create_in(uint64_t pool_id, uint32_t width, uint32_t height, uint32_t stride, uint32_t format, const uint8_t *rgba_ptr, size_t rgba_len);
+extern uint64_t fb_surf_create_no_evict(uint64_t pool_id, uint32_t width, uint32_t height, uint32_t stride, uint32_t format, const uint8_t *rgba_ptr, size_t rgba_len);
 extern int32_t fb_surf_destroy(uint64_t handle);
 extern uint64_t fb_surf_evict_idle(uint64_t now_ms, uint64_t idle_threshold_ms);
 extern uint64_t fb_surf_evict_idle_in(uint64_t pool_id, uint64_t now_ms, uint64_t idle_threshold_ms);

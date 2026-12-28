@@ -1,5 +1,5 @@
 {
-  description = "Fireblood — Pure Blood v0.0.25 low-RAM browser runtime, allocator & daemon (Linux x86_64)";
+  description = "Fireblood — Pure Blood v0.0.26 low-RAM browser runtime, allocator & daemon (Linux x86_64)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -24,9 +24,9 @@
         ];
 
         shellHook = ''
-          if [ -x "$HOME/.blood/toolchains/v0.0.25/blood" ]; then
-            export BLOOD="$HOME/.blood/toolchains/v0.0.25/blood"
-            export PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"
+          if [ -x "$HOME/.blood/toolchains/v0.0.26/blood" ]; then
+            export BLOOD="$HOME/.blood/toolchains/v0.0.26/blood"
+            export PATH="$HOME/.blood/toolchains/v0.0.26:$PATH"
           fi
         '';
       };

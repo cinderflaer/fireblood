@@ -14,7 +14,7 @@ Memory reclaimers that report only `RSS` hide swapped pages and double-count sha
 
 ## Reproducible Commands (`tools/` & `tests/torture/`)
 
-All benchmark and smoke harnesses compile from Pure Blood `v0.0.25`:
+All benchmark and smoke harnesses compile from Pure Blood `v0.0.26`:
 
 ```sh
 # Build all binaries and run Stage 3 smoke ladder (3a..3e)
@@ -52,7 +52,7 @@ LD_PRELOAD=./target/libbloodalloc.so ./target/fireblood-torture --quick   # 500 
 
 ### Stage 1–3: Tests, Microbenchmarks, Torture & `smart-pageout`
 
-- **Workspace Blood `v0.0.25` gates:** `blood check` OK, `blood lint --json` `0` findings, `blood test --release` **`50/50` passed (`refused=0`)**.
+- **Workspace Blood `v0.0.26` gates:** `blood check` OK, `blood lint --json` `0` findings, `blood test --release` **`137/137` passed (`refused=0`)**.
 - **Microbenchmarks (`%fs:0x10` TCache):**
   - `fixed_64B`: `132.07 Mops/s` (`7.6 ns/op`, glibc `212.82 Mops/s`).
   - `small_mix`: `115.28 Mops/s` (`8.7 ns/op`, glibc `198.32 Mops/s`).

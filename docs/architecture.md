@@ -1,6 +1,6 @@
 # Octopus Architecture
 
-Octopus reduces Gecko/Fission memory pressure and cuts navigation latency without maintaining a forked C++ browser tree. It layers a Pure-Blood `v0.0.25` allocator, a closed-loop memory reaper, a Pure-Blood runtime patcher, and a standalone MCP server over stock Gecko binaries.
+Octopus reduces Gecko/Fission memory pressure and cuts navigation latency without maintaining a forked C++ browser tree. It layers a Pure-Blood `v0.0.26` allocator, a closed-loop memory reaper, a Pure-Blood runtime patcher, and a standalone MCP server over stock Gecko binaries.
 
 ## Workspace Layout
 

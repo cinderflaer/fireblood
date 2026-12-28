@@ -1,6 +1,6 @@
 # Octopus Blood Inject Engine
 
-Write browser plugins and page injectors in **Pure Blood (`v0.0.25`)**, compile them directly to **WebAssembly (`wasm32-unknown-unknown --emit cdylib`)**, and run them inside Octopus via a generic WASM host runtime — zero author JavaScript required.
+Write browser plugins and page injectors in **Pure Blood (`v0.0.26`)**, compile them directly to **WebAssembly (`wasm32-unknown-unknown --emit cdylib`)**, and run them inside Octopus via a generic WASM host runtime — zero author JavaScript required.
 
 ## Quick Start
 
