@@ -23,8 +23,8 @@ test("manifest.json follows frozen MV2 Gecko contract", () => {
   assert.ok(manifest.web_accessible_resources.includes("audio/pitch-worklet.js"));
   assert.ok(manifest.web_accessible_resources.includes("icons/icon.svg"));
   assert.equal(manifest.commands["toggle-enabled"].suggested_key.default, "Alt+Shift+S");
-  assert.equal(manifest.commands["speed-down"].suggested_key.default, "Alt+Shift+[");
-  assert.equal(manifest.commands["speed-up"].suggested_key.default, "Alt+Shift+]");
+  assert.equal(manifest.commands["speed-down"].suggested_key.default, "Alt+Shift+Comma");
+  assert.equal(manifest.commands["speed-up"].suggested_key.default, "Alt+Shift+Period");
   assert.equal(manifest.commands["reset-normal"].suggested_key.default, "Alt+Shift+R");
 });
 
