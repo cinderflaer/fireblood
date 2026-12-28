@@ -20,12 +20,13 @@
         justify-content: center;
         gap: 6px;
         height: 36px;
-        padding: 0 14px;
+        padding: 0 16px;
         margin-left: 8px;
         border-radius: 18px;
         font-family: "Roboto", "Arial", sans-serif;
         font-size: 14px;
         font-weight: 500;
+        line-height: 36px;
         cursor: pointer;
         white-space: nowrap;
         flex-shrink: 0;
@@ -34,12 +35,12 @@
         transition: background 120ms ease;
       }
       .${BTN_CLASS}:hover { background: rgba(255, 255, 255, 0.2); }
-      .${BTN_CLASS}[data-theme="light"] {
+      .${BTN_CLASS}[data-theme="youtube-light"] {
         background: rgba(0, 0, 0, 0.05);
         color: #0f0f0f;
       }
-      .${BTN_CLASS}[data-theme="light"]:hover { background: rgba(0, 0, 0, 0.1); }
-      .${BTN_CLASS}:focus-visible { outline: 2px solid #e06142; outline-offset: 2px; }
+      .${BTN_CLASS}[data-theme="youtube-light"]:hover { background: rgba(0, 0, 0, 0.1); }
+      .${BTN_CLASS}:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
       .${BTN_CLASS}.fb-dl-yt-short {
         margin: 12px 0 0 0;
         padding: 0;
@@ -55,7 +56,7 @@
   }
 
   function currentTheme() {
-    return document.documentElement.hasAttribute("dark") ? "dark" : "light";
+    return document.documentElement.hasAttribute("dark") ? "youtube-dark" : "youtube-light";
   }
 
   function extractWatchContext(url) {
@@ -96,8 +97,8 @@
         onClick(btn);
       }
     }, kind === "short"
-      ? [UI.downloadIcon(20)]
-      : [UI.downloadIcon(16), UI.el("span", { text: "Download" })]);
+      ? [UI.downloadIcon(22)]
+      : [UI.downloadIcon(19), UI.el("span", { text: "Download" })]);
     return btn;
   }
 

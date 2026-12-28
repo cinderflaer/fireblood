@@ -38,7 +38,7 @@
 
   function detectXTheme() {
     const bg = getComputedStyle(document.body).backgroundColor || "";
-    if (bg.includes("255, 255, 255")) return "light";
+    if (bg.includes("255, 255, 255")) return "x-light";
     if (bg.includes("21, 32, 43")) return "dim";
     return "lights-out";
   }

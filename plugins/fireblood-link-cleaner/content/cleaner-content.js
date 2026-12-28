@@ -35,13 +35,13 @@
         align-items: center;
         gap: 8px;
         background: #1c1b22;
-        color: #f4f4f5;
-        border: 1px solid #2b2a33;
-        border-radius: 8px;
-        padding: 8px 12px;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+        color: #fbfbfe;
+        border: 1px solid #4a4957;
+        border-radius: 10px;
+        padding: 8px 13px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
         font-size: 12.5px;
-        box-shadow: 0 10px 26px rgba(0, 0, 0, 0.42);
+        box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
       }
       .fb-lc-dot {
         width: 7px;
@@ -151,76 +151,136 @@
     }
   }
 
+  function cleanShareInput(input) {
+    if (!input || !settings.enabled || !settings.cleanCopyShare || !compiled) return;
+    const val = input.value;
+    if (typeof val !== "string" || !val.includes("http")) return;
+    const res = LC.cleanUrlsInText(val, compiled, settings);
+    if (res.cleanedCount > 0 && res.text !== val) {
+      input.value = res.text;
+      if (input.hasAttribute("value")) input.setAttribute("value", res.text);
+      reportClean({
+        changed: true,
+        url: res.text.slice(0, 200),
+        removedParams: res.removedParams,
+        unwrappedCount: res.unwrappedCount
+      }, "share-input");
+    }
+  }
+
+  function scanShareInputs() {
+    if (!settings.enabled || !settings.cleanCopyShare || !compiled) return;
+    const inputs = document.querySelectorAll(
+      "input#share-url, yt-copy-link-renderer input, ytd-unified-share-panel-renderer input, input[readonly]"
+    );
+    for (const inp of inputs) {
+      cleanShareInput(inp);
+    }
+  }
+
+  function getDeepActiveElement() {
+    let active = document.activeElement;
+    while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+      active = active.shadowRoot.activeElement;
+    }
+    return active;
+  }
+
   function wrapPageApis() {
-    // Use Firefox wrappedJSObject + exportFunction (zero inline <script> injection, CSP-safe)
+    // Use Firefox wrappedJSObject + exportFunction on prototypes (CSP-safe, zero inline <script>)
     const canExport = typeof exportFunction === "function";
     const pageWin = typeof window !== "undefined" ? window.wrappedJSObject : null;
     if (!canExport || !pageWin) return;
 
+    // 1. Clipboard.prototype.writeText (catches modern navigator.clipboard.writeText)
     try {
-      const clip = pageWin.navigator && pageWin.navigator.clipboard;
-      if (clip && typeof clip.writeText === "function" && !clip.__fbLcWrapped) {
-        const origWrite = clip.writeText.bind(clip);
-        const wrappedWrite = exportFunction(function (text) {
+      const clipProto = pageWin.Clipboard && pageWin.Clipboard.prototype;
+      if (clipProto && typeof clipProto.writeText === "function" && !clipProto.__fbLcWrapped) {
+        const origWriteText = clipProto.writeText;
+        exportFunction(function (text) {
           const cleaned = cleanTextPayload(String(text || ""), "clipboard-api", true);
-          return origWrite(cleaned);
-        }, pageWin);
-        clip.writeText = wrappedWrite;
-        clip.__fbLcWrapped = true;
+          return origWriteText.call(this, cleaned);
+        }, clipProto, { defineAs: "writeText" });
+        clipProto.__fbLcWrapped = true;
       }
     } catch (_) {
-      // Graceful fallback
+      // Fallback to instance property
+      try {
+        const clip = pageWin.navigator && pageWin.navigator.clipboard;
+        if (clip && typeof clip.writeText === "function" && !clip.__fbLcWrapped) {
+          const origWrite = clip.writeText.bind(clip);
+          exportFunction(function (text) {
+            const cleaned = cleanTextPayload(String(text || ""), "clipboard-api", true);
+            return origWrite(cleaned);
+          }, clip, { defineAs: "writeText" });
+          clip.__fbLcWrapped = true;
+        }
+      } catch (_) {}
     }
 
+    // 2. DataTransfer.prototype.setData (catches site copy listeners calling e.clipboardData.setData)
     try {
-      const nav = pageWin.navigator;
-      if (nav && typeof nav.share === "function" && !nav.__fbLcShareWrapped) {
-        const origShare = nav.share.bind(nav);
-        const wrappedShare = exportFunction(function (data) {
+      const dtProto = pageWin.DataTransfer && pageWin.DataTransfer.prototype;
+      if (dtProto && typeof dtProto.setData === "function" && !dtProto.__fbLcWrapped) {
+        const origSetData = dtProto.setData;
+        exportFunction(function (format, data) {
+          const fmt = String(format || "").toLowerCase();
+          if ((fmt === "text/plain" || fmt === "text" || fmt === "text/uri-list") && typeof data === "string") {
+            const cleaned = cleanTextPayload(data, "clipboard-data", true);
+            return origSetData.call(this, format, cleaned);
+          }
+          return origSetData.call(this, format, data);
+        }, dtProto, { defineAs: "setData" });
+        dtProto.__fbLcWrapped = true;
+      }
+    } catch (_) {}
+
+    // 3. Navigator.prototype.share (Web Share API)
+    try {
+      const navProto = pageWin.Navigator && pageWin.Navigator.prototype;
+      if (navProto && typeof navProto.share === "function" && !navProto.__fbLcShareWrapped) {
+        const origShare = navProto.share;
+        exportFunction(function (data) {
           if (data && typeof data === "object") {
             const cloned = cloneInto({}, pageWin);
             if (typeof data.title === "string") cloned.title = data.title;
             if (typeof data.text === "string") cloned.text = cleanTextPayload(data.text, "share-api", true);
             if (typeof data.url === "string") cloned.url = cleanTextPayload(data.url, "share-api", true);
-            return origShare(cloned);
+            return origShare.call(this, cloned);
           }
-          return origShare(data);
-        }, pageWin);
-        nav.share = wrappedShare;
-        nav.__fbLcShareWrapped = true;
+          return origShare.call(this, data);
+        }, navProto, { defineAs: "share" });
+        navProto.__fbLcShareWrapped = true;
       }
-    } catch (_) {
-      // Graceful fallback
-    }
+    } catch (_) {}
 
+    // 4. History.prototype.pushState / replaceState (SPA address bar hygiene)
     try {
-      const hist = pageWin.history;
-      if (hist && typeof hist.pushState === "function" && !hist.__fbLcHistWrapped) {
-        const origPush = hist.pushState.bind(hist);
-        const origReplace = hist.replaceState.bind(hist);
-        hist.pushState = exportFunction(function (state, title, url) {
-          const out = origPush(state, title, url);
+      const histProto = pageWin.History && pageWin.History.prototype;
+      if (histProto && typeof histProto.pushState === "function" && !histProto.__fbLcHistWrapped) {
+        const origPush = histProto.pushState;
+        const origReplace = histProto.replaceState;
+        exportFunction(function (state, title, url) {
+          const out = origPush.call(this, state, title, url);
           cleanAddressBar();
           return out;
-        }, pageWin);
-        hist.replaceState = exportFunction(function (state, title, url) {
-          const out = origReplace(state, title, url);
+        }, histProto, { defineAs: "pushState" });
+        exportFunction(function (state, title, url) {
+          const out = origReplace.call(this, state, title, url);
           cleanAddressBar();
           return out;
-        }, pageWin);
-        hist.__fbLcHistWrapped = true;
+        }, histProto, { defineAs: "replaceState" });
+        histProto.__fbLcHistWrapped = true;
       }
-    } catch (_) {
-      // Graceful fallback
-    }
+    } catch (_) {}
   }
 
-  // Layer A: Capture copy events (selected links or share input values)
+  // Layer A: Capture copy events (selected links or share input values, including inside shadow DOM)
   document.addEventListener("copy", (e) => {
     if (!settings.enabled || !settings.cleanCopyShare || !compiled) return;
     if (!e.clipboardData) return;
     let raw = "";
-    const active = document.activeElement;
+    const active = getDeepActiveElement();
     if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA")) {
       const start = active.selectionStart;
       const end = active.selectionEnd;
@@ -241,24 +301,45 @@
     }
   }, true);
 
-  // Layer B: Clean anchors on click, middle-click, and context menu
+  // Layer B: Clean anchors on click, middle-click, and context menu + clean share boxes on click
   for (const evtName of ["click", "auxclick", "contextmenu"]) {
     document.addEventListener(evtName, (e) => {
       const target = e.target && e.target.closest ? e.target.closest("a[href]") : null;
       if (target) cleanAnchor(target, evtName);
+      if (evtName === "click") {
+        scanShareInputs();
+        setTimeout(scanShareInputs, 150);
+      }
     }, true);
   }
 
-  // Layer C: Address bar hygiene on load / SPA navigation
+  // Layer C: Address bar & share-input hygiene on load / SPA navigation / dialog opens
+  let shareScanRaf = null;
+  function scheduleShareScan() {
+    if (shareScanRaf !== null) return;
+    shareScanRaf = requestAnimationFrame(() => {
+      shareScanRaf = null;
+      scanShareInputs();
+    });
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
     cleanAddressBar();
+    scanShareInputs();
     if (settings.blockPings) {
       const pings = document.querySelectorAll("a[ping]");
       for (const a of pings) a.removeAttribute("ping");
     }
+    if (document.body) {
+      const obs = new MutationObserver(scheduleShareScan);
+      obs.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["value"] });
+    }
   }, { once: true });
   window.addEventListener("popstate", cleanAddressBar, { passive: true });
-  window.addEventListener("yt-navigate-finish", cleanAddressBar, { passive: true });
+  window.addEventListener("yt-navigate-finish", () => {
+    cleanAddressBar();
+    scheduleShareScan();
+  }, { passive: true });
 
   function applyBundle(bundle) {
     if (!bundle) return;
@@ -267,6 +348,7 @@
       compiled = LC.compileRules(bundle.clearUrlsRaw || { providers: {} }, bundle.adguardRaw || {});
     }
     cleanAddressBar();
+    scanShareInputs();
   }
 
   browser.runtime.onMessage.addListener((msg, _sender, sendResponse) => {

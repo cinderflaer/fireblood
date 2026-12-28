@@ -30,15 +30,16 @@
     return node;
   }
 
-  function svgIcon(paths, size) {
-    const s = size || 16;
+  function svgIcon(paths, size, strokeWidth) {
+    const s = size || 18;
+    const sw = strokeWidth || 1.6;
     const svg = document.createElementNS(SVG_NS, "svg");
     svg.setAttribute("viewBox", "0 0 24 24");
     svg.setAttribute("width", String(s));
     svg.setAttribute("height", String(s));
     svg.setAttribute("fill", "none");
     svg.setAttribute("stroke", "currentColor");
-    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-width", String(sw));
     svg.setAttribute("stroke-linecap", "round");
     svg.setAttribute("stroke-linejoin", "round");
     svg.setAttribute("aria-hidden", "true");
@@ -51,115 +52,207 @@
   }
 
   function downloadIcon(size) {
-    return svgIcon(["M12 4v12", "M7 11l5 5 5-5", "M5 20h14"], size);
+    return svgIcon(["M12 4v12", "M7 11.5l5 5 5-5", "M5 20h14"], size || 18, 1.55);
   }
 
   function closeIcon(size) {
-    return svgIcon(["M6 6l12 12", "M18 6L6 18"], size);
+    return svgIcon(["M6 6l12 12", "M18 6L6 18"], size || 16, 1.75);
   }
 
   function copyIcon(size) {
     return svgIcon([
       "M9 9h10v10H9z",
       "M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"
-    ], size);
+    ], size || 15, 1.6);
   }
 
   function folderIcon(size) {
-    return svgIcon(["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"], size);
+    return svgIcon(["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"], size || 15, 1.6);
+  }
+
+  function chevronIcon(open) {
+    return svgIcon([open ? "M6 15l6-6 6 6" : "M6 9l6 6 6-6"], 15, 1.75);
   }
 
   const POPOVER_CSS = `
     :host {
       all: initial;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+      font-family: "Roboto", "Arial", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       font-size: 13px;
       line-height: 1.4;
       color-scheme: dark;
     }
     *, *::before, *::after { box-sizing: border-box; }
 
+    /* Default: Native YouTube Dark Menu (#282828, white high-contrast pills) */
     .fb-panel {
-      --bg: #18181b;
-      --bg-subtle: #222226;
-      --bg-hover: #2a2a30;
-      --border: #2f2f36;
-      --text: #f4f4f5;
-      --muted: #a1a1aa;
-      --accent: #e06142;
-      --accent-hover: #e97559;
-      --accent-ink: #ffffff;
+      --bg: #282828;
+      --bg-subtle: rgba(255, 255, 255, 0.08);
+      --bg-hover: rgba(255, 255, 255, 0.14);
+      --border: rgba(255, 255, 255, 0.1);
+      --field-bg: #1c1c1c;
+      --text: #f1f1f1;
+      --muted: #aaaaaa;
+      --cta-bg: #f1f1f1;
+      --cta-hover: #d9d9d9;
+      --cta-ink: #0f0f0f;
+      --chip-active-bg: #f1f1f1;
+      --chip-active-ink: #0f0f0f;
+      --progress: #ff0033;
+      --focus: #f1f1f1;
+      --radius: 12px;
+      --cta-radius: 18px;
       --ok: #34d399;
       --warn: #f59e0b;
-      --err: #f87171;
+      --err: #ff6b6b;
       position: fixed;
       z-index: 2147483645;
-      width: 348px;
-      max-width: calc(100vw - 24px);
-      max-height: calc(100vh - 24px);
+      width: 336px;
+      max-width: calc(100vw - 32px);
+      max-height: calc(100vh - 32px);
       overflow-y: auto;
       background: var(--bg);
       color: var(--text);
       border: 1px solid var(--border);
-      border-radius: 12px;
-      box-shadow: 0 18px 44px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.32);
+      border-radius: var(--radius);
+      box-shadow: 0 4px 32px rgba(0, 0, 0, 0.56), 0 1px 4px rgba(0, 0, 0, 0.35);
       padding: 14px;
+      scrollbar-width: thin;
+      scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
     }
+
+    /* Native YouTube Light Menu */
+    .fb-panel[data-theme="youtube-light"],
     .fb-panel[data-theme="light"] {
       color-scheme: light;
       --bg: #ffffff;
-      --bg-subtle: #f4f4f5;
-      --bg-hover: #e4e4e7;
-      --border: #e4e4e7;
-      --text: #18181b;
-      --muted: #52525b;
-      --accent: #c84b2c;
-      --accent-hover: #b34023;
+      --bg-subtle: rgba(0, 0, 0, 0.05);
+      --bg-hover: rgba(0, 0, 0, 0.1);
+      --border: rgba(0, 0, 0, 0.1);
+      --field-bg: #f2f2f2;
+      --text: #0f0f0f;
+      --muted: #606060;
+      --cta-bg: #0f0f0f;
+      --cta-hover: #272727;
+      --cta-ink: #ffffff;
+      --chip-active-bg: #0f0f0f;
+      --chip-active-ink: #ffffff;
+      --progress: #ff0033;
+      --focus: #0f0f0f;
+      box-shadow: 0 4px 28px rgba(0, 0, 0, 0.16), 0 1px 4px rgba(0, 0, 0, 0.08);
     }
+
+    /* Native YouTube Music Menu (#212121) */
+    .fb-panel[data-theme="ytmusic"] {
+      --bg: #212121;
+      --bg-subtle: rgba(255, 255, 255, 0.08);
+      --bg-hover: rgba(255, 255, 255, 0.14);
+      --border: rgba(255, 255, 255, 0.1);
+      --field-bg: #181818;
+      --text: #ffffff;
+      --muted: #aaaaaa;
+      --cta-bg: #ffffff;
+      --cta-hover: #e5e5e5;
+      --cta-ink: #030303;
+      --chip-active-bg: #ffffff;
+      --chip-active-ink: #030303;
+      --progress: #ff0033;
+      --focus: #ffffff;
+      --radius: 12px;
+      --cta-radius: 18px;
+    }
+
+    /* Native Spotify Menu (#282828 + #1db954) */
+    .fb-panel[data-theme="spotify"] {
+      font-family: "CircularSp", "Helvetica Neue", Helvetica, Arial, sans-serif;
+      --bg: #282828;
+      --bg-subtle: rgba(255, 255, 255, 0.07);
+      --bg-hover: rgba(255, 255, 255, 0.13);
+      --border: rgba(255, 255, 255, 0.08);
+      --field-bg: #1e1e1e;
+      --text: #ffffff;
+      --muted: #b3b3b3;
+      --cta-bg: #1db954;
+      --cta-hover: #1ed760;
+      --cta-ink: #000000;
+      --chip-active-bg: #ffffff;
+      --chip-active-ink: #000000;
+      --progress: #1db954;
+      --focus: #1db954;
+      --radius: 8px;
+      --cta-radius: 999px;
+      box-shadow: 0 16px 24px rgba(0, 0, 0, 0.45), 0 6px 8px rgba(0, 0, 0, 0.25);
+    }
+
+    /* Native X / Twitter Dim */
     .fb-panel[data-theme="dim"] {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
       --bg: #15202b;
-      --bg-subtle: #1e2732;
-      --bg-hover: #273340;
+      --bg-subtle: rgba(255, 255, 255, 0.07);
+      --bg-hover: rgba(255, 255, 255, 0.12);
       --border: #38444d;
+      --field-bg: #1e2732;
       --text: #f7f9f9;
       --muted: #8b98a5;
-      --accent: #1d9bf0;
-      --accent-hover: #1a8cd8;
+      --cta-bg: #1d9bf0;
+      --cta-hover: #1a8cd8;
+      --cta-ink: #ffffff;
+      --chip-active-bg: #1d9bf0;
+      --chip-active-ink: #ffffff;
+      --progress: #1d9bf0;
+      --focus: #1d9bf0;
+      --radius: 16px;
+      --cta-radius: 999px;
+      box-shadow: rgba(136, 153, 166, 0.2) 0 0 15px, rgba(136, 153, 166, 0.15) 0 0 3px 1px;
     }
+
+    /* Native X / Twitter Lights Out */
     .fb-panel[data-theme="lights-out"] {
-      --bg: #0f0f10;
-      --bg-subtle: #18181b;
-      --bg-hover: #242428;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --bg: #000000;
+      --bg-subtle: #16181c;
+      --bg-hover: #1d1f23;
       --border: #2f3336;
+      --field-bg: #16181c;
       --text: #e7e9ea;
       --muted: #71767b;
-      --accent: #1d9bf0;
-      --accent-hover: #1a8cd8;
+      --cta-bg: #eff3f4;
+      --cta-hover: #d7dbdc;
+      --cta-ink: #0f1419;
+      --chip-active-bg: #1d9bf0;
+      --chip-active-ink: #ffffff;
+      --progress: #1d9bf0;
+      --focus: #1d9bf0;
+      --radius: 16px;
+      --cta-radius: 999px;
+      box-shadow: rgba(255, 255, 255, 0.2) 0 0 15px, rgba(255, 255, 255, 0.15) 0 0 3px 1px;
     }
-    .fb-panel[data-theme="spotify"] {
-      --bg: #181818;
-      --bg-subtle: #242424;
-      --bg-hover: #2e2e2e;
-      --border: #333333;
-      --text: #ffffff;
-      --muted: #a7a7a7;
-      --accent: #1db954;
-      --accent-hover: #1ed760;
-      --accent-ink: #07140b;
-    }
-    .fb-panel[data-theme="ytmusic"] {
-      --bg: #181818;
-      --bg-subtle: #242424;
-      --bg-hover: #303030;
-      --border: #323232;
-      --text: #f1f1f1;
-      --muted: #aaaaaa;
-      --accent: #e06142;
-      --accent-hover: #eb7355;
+
+    /* Native X / Twitter Light */
+    .fb-panel[data-theme="x-light"] {
+      color-scheme: light;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --bg: #ffffff;
+      --bg-subtle: #eff3f4;
+      --bg-hover: #e7e7e8;
+      --border: #eff3f4;
+      --field-bg: #f7f9f9;
+      --text: #0f1419;
+      --muted: #536471;
+      --cta-bg: #0f1419;
+      --cta-hover: #272c30;
+      --cta-ink: #ffffff;
+      --chip-active-bg: #1d9bf0;
+      --chip-active-ink: #ffffff;
+      --progress: #1d9bf0;
+      --focus: #1d9bf0;
+      --radius: 16px;
+      --cta-radius: 999px;
+      box-shadow: rgba(101, 119, 134, 0.2) 0 0 15px, rgba(101, 119, 134, 0.15) 0 0 3px 1px;
     }
 
     button:focus-visible, input:focus-visible, select:focus-visible {
-      outline: 2px solid var(--accent);
+      outline: 2px solid var(--focus);
       outline-offset: 2px;
     }
 
@@ -175,27 +268,28 @@
     .fb-meta-row {
       display: flex;
       align-items: center;
-      gap: 6px;
-      font-size: 11px;
+      gap: 5px;
+      font-size: 11.5px;
       color: var(--muted);
       margin-bottom: 2px;
     }
-    .fb-site { font-weight: 600; color: var(--text); }
+    .fb-site { font-weight: 500; color: var(--muted); }
     .fb-title {
-      font-size: 13px;
+      font-size: 13.5px;
       font-weight: 600;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+      color: var(--text);
     }
     .fb-icon-btn {
       appearance: none;
       border: 0;
       background: transparent;
       color: var(--muted);
-      width: 28px;
-      height: 28px;
-      border-radius: 6px;
+      width: 30px;
+      height: 30px;
+      border-radius: 50%;
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -212,53 +306,64 @@
       font-size: 11px;
       font-weight: 500;
       color: var(--muted);
-      margin-bottom: 5px;
+      margin-bottom: 6px;
     }
-    .fb-presets {
+
+    .fb-chips {
       display: flex;
       flex-wrap: wrap;
-      gap: 5px;
+      gap: 6px;
     }
     .fb-chip {
       appearance: none;
-      border: 1px solid var(--border);
+      border: 0;
       background: var(--bg-subtle);
       color: var(--text);
-      font-size: 11px;
+      font-size: 12px;
       font-weight: 500;
-      padding: 4px 8px;
-      border-radius: 6px;
+      height: 30px;
+      padding: 0 11px;
+      border-radius: 8px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
       cursor: pointer;
+      white-space: nowrap;
+      transition: background 120ms ease, color 120ms ease;
     }
     .fb-chip:hover { background: var(--bg-hover); }
     .fb-chip[aria-pressed="true"] {
-      border-color: var(--accent);
-      color: var(--accent);
+      background: var(--chip-active-bg);
+      color: var(--chip-active-ink);
     }
 
-    .fb-seg {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 4px;
-      background: var(--bg-subtle);
-      padding: 3px;
-      border-radius: 8px;
+    .fb-chip.pill {
+      border-radius: 999px;
+      height: 28px;
+      font-size: 11.5px;
+      padding: 0 10px;
     }
-    .fb-seg button {
+
+    .fb-adv-toggle {
       appearance: none;
+      width: 100%;
+      margin-top: 10px;
       border: 0;
+      border-top: 1px solid var(--border);
       background: transparent;
       color: var(--muted);
-      font-size: 11.5px;
+      font-size: 12px;
       font-weight: 500;
-      padding: 5px 6px;
-      border-radius: 6px;
+      padding: 9px 2px 2px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
       cursor: pointer;
     }
-    .fb-seg button[aria-pressed="true"] {
-      background: var(--bg);
-      color: var(--text);
-      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+    .fb-adv-toggle:hover { color: var(--text); }
+
+    .fb-adv-body {
+      padding-top: 4px;
     }
 
     .fb-grid {
@@ -266,20 +371,15 @@
       grid-template-columns: 1fr 1fr;
       gap: 8px;
     }
-    .fb-grid-3 {
-      display: grid;
-      grid-template-columns: 1fr 1fr 1fr;
-      gap: 6px;
-    }
     .fb-field { display: flex; flex-direction: column; min-width: 0; }
     .fb-select, .fb-input {
       appearance: none;
       width: 100%;
-      background: var(--bg-subtle);
+      background: var(--field-bg);
       color: var(--text);
       border: 1px solid var(--border);
-      border-radius: 7px;
-      padding: 6px 8px;
+      border-radius: 8px;
+      padding: 6px 9px;
       font-size: 12px;
       font-family: inherit;
     }
@@ -296,15 +396,16 @@
     }
     .fb-now-btn {
       appearance: none;
-      border: 1px solid var(--border);
+      border: 0;
       background: var(--bg-subtle);
-      color: var(--muted);
-      font-size: 11px;
-      padding: 6px 7px;
-      border-radius: 7px;
+      color: var(--text);
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 6px 8px;
+      border-radius: 8px;
       cursor: pointer;
     }
-    .fb-now-btn:hover { color: var(--text); background: var(--bg-hover); }
+    .fb-now-btn:hover { background: var(--bg-hover); }
 
     .fb-checks {
       display: flex;
@@ -315,13 +416,13 @@
     .fb-check {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
+      gap: 6px;
       font-size: 12px;
       color: var(--text);
       cursor: pointer;
     }
     .fb-check input {
-      accent-color: var(--accent);
+      accent-color: var(--progress);
       margin: 0;
     }
 
@@ -349,7 +450,7 @@
       font-variant-numeric: tabular-nums;
     }
     .fb-bar {
-      height: 6px;
+      height: 4px;
       border-radius: 99px;
       background: var(--border);
       overflow: hidden;
@@ -359,7 +460,7 @@
       width: 100%;
       transform-origin: left;
       transform: scaleX(0);
-      background: var(--accent);
+      background: var(--progress);
       transition: transform 150ms ease;
     }
 
@@ -372,13 +473,14 @@
     }
     .fb-btn {
       appearance: none;
-      border: 1px solid var(--border);
+      border: 0;
       background: var(--bg-subtle);
       color: var(--text);
-      font-size: 12.5px;
-      font-weight: 600;
-      padding: 8px 12px;
-      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 500;
+      height: 36px;
+      padding: 0 14px;
+      border-radius: var(--cta-radius);
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -386,15 +488,16 @@
       cursor: pointer;
       flex: 1;
       white-space: nowrap;
+      transition: background 120ms ease;
     }
     .fb-btn:hover { background: var(--bg-hover); }
     .fb-btn.primary {
-      background: var(--accent);
-      border-color: var(--accent);
-      color: var(--accent-ink);
+      background: var(--cta-bg);
+      color: var(--cta-ink);
+      font-weight: 600;
     }
-    .fb-btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
-    .fb-btn.compact { flex: 0 0 auto; padding: 8px 10px; }
+    .fb-btn.primary:hover { background: var(--cta-hover); }
+    .fb-btn.compact { flex: 0 0 auto; padding: 0 12px; }
     .fb-btn:disabled { opacity: 0.55; cursor: not-allowed; }
 
     .fb-toast {
@@ -402,13 +505,13 @@
       right: 18px;
       bottom: 18px;
       z-index: 2147483646;
-      background: #18181b;
-      color: #f4f4f5;
-      border: 1px solid #32323a;
-      border-radius: 8px;
-      padding: 9px 13px;
+      background: #212121;
+      color: #f1f1f1;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 10px;
+      padding: 9px 14px;
       font-size: 12.5px;
-      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.4);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
       max-width: 340px;
     }
   `;
@@ -454,19 +557,37 @@
   }
 
   function positionPanel(panel, anchorEl) {
+    const margin = 16;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
     const rect = anchorEl.getBoundingClientRect();
     const panelRect = panel.getBoundingClientRect();
-    const margin = 12;
-    let top = rect.bottom + 8;
-    let left = rect.right - panelRect.width;
+    const pw = panelRect.width || 336;
+    const ph = panelRect.height || 260;
 
-    if (left < margin) left = margin;
-    if (left + panelRect.width > window.innerWidth - margin) {
-      left = Math.max(margin, window.innerWidth - panelRect.width - margin);
+    // Prefer aligning popover cleanly under the anchor button; flip above only if below overflows
+    const spaceBelow = vh - rect.bottom - margin;
+    const spaceAbove = rect.top - margin;
+    let top;
+    if (spaceBelow >= ph + 8 || spaceBelow >= spaceAbove) {
+      top = Math.min(rect.bottom + 8, vh - ph - margin);
+    } else {
+      top = Math.max(margin, rect.top - ph - 8);
     }
-    if (top + panelRect.height > window.innerHeight - margin) {
-      top = Math.max(margin, rect.top - panelRect.height - 8);
+    if (top < margin) top = margin;
+
+    // Align horizontally to the anchor's left (or right if near viewport edge), strictly within margin
+    let left = rect.left;
+    if (left + pw > vw - margin) {
+      left = rect.right - pw;
     }
+    if (left + pw > vw - margin) {
+      left = vw - pw - margin;
+    }
+    if (left < margin) {
+      left = margin;
+    }
+
     panel.style.top = `${Math.round(top)}px`;
     panel.style.left = `${Math.round(left)}px`;
   }
@@ -488,9 +609,9 @@
   function siteDisplayName(site) {
     switch (site) {
       case "youtube": return "YouTube";
-      case "ytmusic": return "YT Music";
+      case "ytmusic": return "YouTube Music";
       case "spotify": return "Spotify";
-      case "twitter": return "X / Twitter";
+      case "twitter": return "X";
       default: return "Media";
     }
   }
@@ -522,31 +643,59 @@
       class: "fb-panel",
       role: "dialog",
       "aria-label": `${siteDisplayName(context.site)} download options`,
-      "data-theme": context.theme || "dark"
+      "data-theme": context.theme || "youtube-dark"
     });
 
     const meta = P.sanitizeMetaHint(context.metaHint);
     let activeJobId = null;
     let activeJob = null;
     let isSubmitting = false;
+    let showAdvanced = false;
 
-    const availableModes = context.site === "twitter"
+    const primaryModes = context.site === "twitter"
       ? [
           { id: "video_audio", label: "Video" },
           { id: "gif", label: "GIF" },
           { id: "all_media", label: "All Media" },
-          { id: "audio", label: "Audio" },
-          { id: "thumbnail", label: "Image" },
-          { id: "video_only", label: "Video Only" }
+          { id: "audio", label: "Audio" }
         ]
-      : [
-          { id: "video_audio", label: "Video+Audio" },
-          { id: "audio", label: "Audio" },
-          { id: "video_only", label: "Video" },
-          { id: "gif", label: "GIF" },
-          { id: "thumbnail", label: "Thumb" },
-          { id: "all_media", label: "All Media" }
-        ];
+      : context.site === "spotify" || context.site === "ytmusic"
+        ? [
+            { id: "audio", label: "Audio" },
+            { id: "video_audio", label: "Video" },
+            { id: "thumbnail", label: "Cover" }
+          ]
+        : [
+            { id: "video_audio", label: "Video" },
+            { id: "audio", label: "Audio" },
+            { id: "video_only", label: "Muted" },
+            { id: "thumbnail", label: "Thumbnail" }
+          ];
+
+    function makeSelect(labelText, current, options, onChange) {
+      const sel = el("select", {
+        class: "fb-select",
+        "aria-label": labelText,
+        onchange: (e) => onChange(e.target.value)
+      }, options.map(([val, text]) =>
+        el("option", { value: val, text, selected: String(current) === String(val) })
+      ));
+      return el("label", { class: "fb-field" }, [
+        el("span", { class: "fb-label", text: labelText }),
+        sel
+      ]);
+    }
+
+    function makeCheckbox(labelText, checked, onChange) {
+      return el("label", { class: "fb-check" }, [
+        el("input", {
+          type: "checkbox",
+          checked: Boolean(checked),
+          onchange: (e) => onChange(Boolean(e.target.checked))
+        }),
+        el("span", { text: labelText })
+      ]);
+    }
 
     function render() {
       while (panel.firstChild) panel.removeChild(panel.firstChild);
@@ -564,32 +713,16 @@
           class: "fb-icon-btn",
           "aria-label": "Close download panel",
           onclick: closePopover
-        }, [closeIcon(15)])
+        }, [closeIcon(16)])
       ]);
       panel.appendChild(header);
 
-      const presetRow = el("div", { class: "fb-section" }, [
-        el("span", { class: "fb-label", text: "Presets" }),
-        el("div", { class: "fb-presets" }, P.QUICK_PRESETS.map((preset) =>
+      // Mode chips
+      panel.appendChild(el("div", { class: "fb-section" }, [
+        el("div", { class: "fb-chips", role: "group", "aria-label": "Download mode" }, primaryModes.map((m) =>
           el("button", {
             type: "button",
             class: "fb-chip",
-            "aria-pressed": "false",
-            text: preset.label,
-            onclick: () => {
-              Object.assign(opts, P.normalizeDownloadOptions(Object.assign({}, opts, preset.patch)));
-              render();
-            }
-          })
-        ))
-      ]);
-      panel.appendChild(presetRow);
-
-      const modeRow = el("div", { class: "fb-section" }, [
-        el("span", { class: "fb-label", text: "Mode" }),
-        el("div", { class: "fb-seg", role: "group", "aria-label": "Download mode" }, availableModes.map((m) =>
-          el("button", {
-            type: "button",
             "aria-pressed": opts.mode === m.id ? "true" : "false",
             text: m.label,
             onclick: () => {
@@ -601,155 +734,248 @@
             }
           })
         ))
-      ]);
-      panel.appendChild(modeRow);
+      ]));
 
+      // Quick format & quality chips (compact, 1-click native look)
       if (opts.mode === "audio") {
-        const audioGrid = el("div", { class: "fb-section fb-grid" }, [
-          makeSelect("Format", opts.container, P.AUDIO_CONTAINERS.map((c) => [c, c.toUpperCase()]), (v) => {
-            opts.container = v;
-            if (v === "flac" || v === "wav") opts.audio_bitrate = "lossless";
-            render();
-          }),
-          makeSelect("Bitrate", opts.audio_bitrate, P.BITRATES.map((b) => [b, b === "lossless" ? "Lossless" : b]), (v) => {
-            opts.audio_bitrate = v;
-          })
-        ]);
-        panel.appendChild(audioGrid);
-      } else if (opts.mode === "video_audio" || opts.mode === "video_only") {
-        const videoGrid = el("div", { class: "fb-section fb-grid" }, [
-          makeSelect("Container", opts.container, P.VIDEO_CONTAINERS.map((c) => [c, c.toUpperCase()]), (v) => {
-            opts.container = v;
-          }),
-          makeSelect("Quality", opts.quality, P.QUALITIES.map((q) => [q, q === "best" ? "Best available" : `${q}p`]), (v) => {
-            opts.quality = v;
-          }),
-          makeSelect("FPS", opts.fps, [["auto", "Auto"], ["60", "60 fps"], ["30", "30 fps"]], (v) => {
-            opts.fps = v;
-          }),
-          makeSelect("Codec", opts.codec, [["auto", "Auto"], ["avc", "H.264 (AVC)"], ["vp9", "VP9"], ["av1", "AV1"]], (v) => {
-            opts.codec = v;
-          })
-        ]);
-        panel.appendChild(videoGrid);
-      }
-
-      if (opts.mode !== "thumbnail" && context.site !== "spotify") {
-        const getCurTime = () => {
-          const mediaEl = typeof context.getMediaElement === "function" ? context.getMediaElement() : null;
-          return mediaEl ? P.formatTime(mediaEl.currentTime || 0) : "00:00";
-        };
-        const startInput = el("input", {
-          type: "text",
-          class: "fb-input mono",
-          placeholder: "00:00",
-          value: opts.clip_start,
-          "aria-label": "Clip start time",
-          oninput: (e) => { opts.clip_start = e.target.value; }
-        });
-        const endInput = el("input", {
-          type: "text",
-          class: "fb-input mono",
-          placeholder: "end",
-          value: opts.clip_end,
-          "aria-label": "Clip end time",
-          oninput: (e) => { opts.clip_end = e.target.value; }
-        });
         panel.appendChild(el("div", { class: "fb-section" }, [
-          el("span", { class: "fb-label", text: "Trim / Clip" }),
-          el("div", { class: "fb-clip-row" }, [
-            startInput,
+          el("span", { class: "fb-label", text: "Format" }),
+          el("div", { class: "fb-chips" }, P.AUDIO_CONTAINERS.map((c) =>
             el("button", {
               type: "button",
-              class: "fb-now-btn",
-              text: "In",
-              title: "Set start to current playback time",
+              class: "fb-chip pill",
+              "aria-pressed": opts.container === c ? "true" : "false",
+              text: c.toUpperCase(),
               onclick: () => {
-                opts.clip_start = getCurTime();
-                startInput.value = opts.clip_start;
-              }
-            }),
-            endInput,
-            el("button", {
-              type: "button",
-              class: "fb-now-btn",
-              text: "Out",
-              title: "Set end to current playback time",
-              onclick: () => {
-                opts.clip_end = getCurTime();
-                endInput.value = opts.clip_end;
+                opts.container = c;
+                if (c === "flac" || c === "wav") opts.audio_bitrate = "lossless";
+                render();
               }
             })
+          ))
+        ]));
+      } else if (opts.mode === "video_audio" || opts.mode === "video_only") {
+        const quickQualities = [
+          ["best", "Best"],
+          ["2160", "4K"],
+          ["1080", "1080p"],
+          ["720", "720p"],
+          ["480", "480p"]
+        ];
+        panel.appendChild(el("div", { class: "fb-section" }, [
+          el("span", { class: "fb-label", text: "Quality & Format" }),
+          el("div", { class: "fb-chips" }, [
+            ...quickQualities.map(([q, lbl]) =>
+              el("button", {
+                type: "button",
+                class: "fb-chip pill",
+                "aria-pressed": opts.quality === q ? "true" : "false",
+                text: lbl,
+                onclick: () => { opts.quality = q; render(); }
+              })
+            ),
+            ...P.VIDEO_CONTAINERS.map((c) =>
+              el("button", {
+                type: "button",
+                class: "fb-chip pill",
+                "aria-pressed": opts.container === c ? "true" : "false",
+                text: c.toUpperCase(),
+                onclick: () => { opts.container = c; render(); }
+              })
+            )
           ])
         ]));
       }
 
-      const metaSection = el("div", { class: "fb-section fb-grid" }, [
-        makeSelect("Metadata", opts.metadata_mode, [
-          ["embed", "Embed tags"],
-          ["strip", "Strip all"],
-          ["scramble", "Scramble tags"]
-        ], (v) => { opts.metadata_mode = v; }),
-        makeSelect("Filename", opts.filename_template, [
-          ["title", "Title"],
-          ["artist_title", "Artist - Title"],
-          ["uploader_title", "Uploader - Title"],
-          ["date_title", "Date - Title"],
-          ["random", "Random ID"]
-        ], (v) => { opts.filename_template = v; })
-      ]);
-      panel.appendChild(metaSection);
-
-      const extras = el("div", { class: "fb-section" }, [
-        el("div", { class: "fb-checks" }, [
-          makeCheckbox("Thumbnail", opts.embed_thumbnail, (checked) => { opts.embed_thumbnail = checked; }),
-          makeCheckbox("Chapters", opts.embed_chapters, (checked) => { opts.embed_chapters = checked; }),
-          makeCheckbox("SponsorBlock", opts.sponsorblock_remove, (checked) => { opts.sponsorblock_remove = checked; }),
-          makeCheckbox("Subtitles", opts.embed_subtitles, (checked) => {
-            opts.embed_subtitles = checked;
-            render();
+      // Quick hygiene toggle row
+      const quickToggles = el("div", { class: "fb-section" }, [
+        el("div", { class: "fb-chips" }, [
+          el("button", {
+            type: "button",
+            class: "fb-chip pill",
+            "aria-pressed": opts.metadata_mode === "strip" ? "true" : "false",
+            text: "Clean / Strip Metadata",
+            onclick: () => {
+              opts.metadata_mode = opts.metadata_mode === "strip" ? "embed" : "strip";
+              opts.embed_thumbnail = opts.metadata_mode === "embed";
+              opts.embed_chapters = opts.metadata_mode === "embed";
+              render();
+            }
           }),
-          context.isPlaylist ? makeCheckbox("Playlist", opts.playlist_mode === "playlist", (checked) => {
-            opts.playlist_mode = checked ? "playlist" : "single";
+          context.isPlaylist ? el("button", {
+            type: "button",
+            class: "fb-chip pill",
+            "aria-pressed": opts.playlist_mode === "playlist" ? "true" : "false",
+            text: "Full Playlist",
+            onclick: () => {
+              opts.playlist_mode = opts.playlist_mode === "playlist" ? "single" : "playlist";
+              render();
+            }
           }) : null
         ])
       ]);
-      if (opts.embed_subtitles) {
-        extras.appendChild(el("div", { style: "margin-top:6px" }, [
-          el("input", {
-            type: "text",
-            class: "fb-input mono",
-            placeholder: "en,de",
-            value: opts.subtitle_langs,
-            "aria-label": "Subtitle languages",
-            oninput: (e) => { opts.subtitle_langs = e.target.value; }
-          })
-        ]));
-      }
-      panel.appendChild(extras);
+      panel.appendChild(quickToggles);
 
-      panel.appendChild(el("div", { class: "fb-section" }, [
-        el("div", { class: "fb-field" }, [
-          el("span", { class: "fb-label", text: "Subfolder (optional)" }),
-          el("input", {
-            type: "text",
-            class: "fb-input",
-            placeholder: "Music/Saved",
-            value: opts.subfolder,
-            oninput: (e) => { opts.subfolder = e.target.value; }
-          })
-        ])
+      // Expandable More Options drawer
+      panel.appendChild(el("button", {
+        type: "button",
+        class: "fb-adv-toggle",
+        "aria-expanded": showAdvanced ? "true" : "false",
+        onclick: () => {
+          showAdvanced = !showAdvanced;
+          render();
+        }
+      }, [
+        el("span", { text: showAdvanced ? "Hide advanced options" : "More options (clip, codec, metadata, subs…)" }),
+        chevronIcon(showAdvanced)
       ]));
 
-      if (context.site === "spotify" && !hostConnected) {
-        panel.appendChild(el("div", {
-          class: "fb-note",
-          text: "Native host is offline. Cover art saves directly, or copy the yt-dlp search command for audio matching."
-        }));
-      } else if (!hostConnected) {
+      if (showAdvanced) {
+        const adv = el("div", { class: "fb-adv-body" });
+
+        if (opts.mode === "audio") {
+          adv.appendChild(el("div", { class: "fb-section fb-grid" }, [
+            makeSelect("Bitrate", opts.audio_bitrate, P.BITRATES.map((b) => [b, b === "lossless" ? "Lossless" : b]), (v) => {
+              opts.audio_bitrate = v;
+            }),
+            makeSelect("Metadata", opts.metadata_mode, [
+              ["embed", "Embed tags"],
+              ["strip", "Strip all"],
+              ["scramble", "Scramble tags"]
+            ], (v) => { opts.metadata_mode = v; })
+          ]));
+        } else if (opts.mode === "video_audio" || opts.mode === "video_only") {
+          adv.appendChild(el("div", { class: "fb-section fb-grid" }, [
+            makeSelect("FPS", opts.fps, [["auto", "Auto"], ["60", "60 fps"], ["30", "30 fps"]], (v) => {
+              opts.fps = v;
+            }),
+            makeSelect("Codec", opts.codec, [["auto", "Auto"], ["avc", "H.264 (AVC)"], ["vp9", "VP9"], ["av1", "AV1"]], (v) => {
+              opts.codec = v;
+            })
+          ]));
+          adv.appendChild(el("div", { class: "fb-section fb-grid" }, [
+            makeSelect("Metadata", opts.metadata_mode, [
+              ["embed", "Embed tags"],
+              ["strip", "Strip all"],
+              ["scramble", "Scramble tags"]
+            ], (v) => { opts.metadata_mode = v; }),
+            makeSelect("Filename", opts.filename_template, [
+              ["title", "Title"],
+              ["artist_title", "Artist - Title"],
+              ["uploader_title", "Uploader - Title"],
+              ["date_title", "Date - Title"],
+              ["random", "Random ID"]
+            ], (v) => { opts.filename_template = v; })
+          ]));
+        }
+
+        if (opts.mode === "audio") {
+          adv.appendChild(el("div", { class: "fb-section" }, [
+            makeSelect("Filename", opts.filename_template, [
+              ["artist_title", "Artist - Title"],
+              ["title", "Title"],
+              ["uploader_title", "Uploader - Title"],
+              ["date_title", "Date - Title"],
+              ["random", "Random ID"]
+            ], (v) => { opts.filename_template = v; })
+          ]));
+        }
+
+        if (opts.mode !== "thumbnail" && context.site !== "spotify") {
+          const getCurTime = () => {
+            const mediaEl = typeof context.getMediaElement === "function" ? context.getMediaElement() : null;
+            return mediaEl ? P.formatTime(mediaEl.currentTime || 0) : "00:00";
+          };
+          const startInput = el("input", {
+            type: "text",
+            class: "fb-input mono",
+            placeholder: "00:00",
+            value: opts.clip_start,
+            "aria-label": "Clip start time",
+            oninput: (e) => { opts.clip_start = e.target.value; }
+          });
+          const endInput = el("input", {
+            type: "text",
+            class: "fb-input mono",
+            placeholder: "end",
+            value: opts.clip_end,
+            "aria-label": "Clip end time",
+            oninput: (e) => { opts.clip_end = e.target.value; }
+          });
+          adv.appendChild(el("div", { class: "fb-section" }, [
+            el("span", { class: "fb-label", text: "Trim / Clip" }),
+            el("div", { class: "fb-clip-row" }, [
+              startInput,
+              el("button", {
+                type: "button",
+                class: "fb-now-btn",
+                text: "In",
+                title: "Set start to current playback time",
+                onclick: () => {
+                  opts.clip_start = getCurTime();
+                  startInput.value = opts.clip_start;
+                }
+              }),
+              endInput,
+              el("button", {
+                type: "button",
+                class: "fb-now-btn",
+                text: "Out",
+                title: "Set end to current playback time",
+                onclick: () => {
+                  opts.clip_end = getCurTime();
+                  endInput.value = opts.clip_end;
+                }
+              })
+            ])
+          ]));
+        }
+
+        const extras = el("div", { class: "fb-section" }, [
+          el("div", { class: "fb-checks" }, [
+            makeCheckbox("Cover / Thumb", opts.embed_thumbnail, (checked) => { opts.embed_thumbnail = checked; }),
+            makeCheckbox("Chapters", opts.embed_chapters, (checked) => { opts.embed_chapters = checked; }),
+            context.site === "youtube" ? makeCheckbox("SponsorBlock", opts.sponsorblock_remove, (checked) => { opts.sponsorblock_remove = checked; }) : null,
+            makeCheckbox("Subtitles", opts.embed_subtitles, (checked) => {
+              opts.embed_subtitles = checked;
+              render();
+            })
+          ])
+        ]);
+        if (opts.embed_subtitles) {
+          extras.appendChild(el("div", { style: "margin-top:6px" }, [
+            el("input", {
+              type: "text",
+              class: "fb-input mono",
+              placeholder: "en,de",
+              value: opts.subtitle_langs,
+              "aria-label": "Subtitle languages",
+              oninput: (e) => { opts.subtitle_langs = e.target.value; }
+            })
+          ]));
+        }
+        adv.appendChild(extras);
+
+        adv.appendChild(el("div", { class: "fb-section" }, [
+          el("div", { class: "fb-field" }, [
+            el("span", { class: "fb-label", text: "Subfolder (optional)" }),
+            el("input", {
+              type: "text",
+              class: "fb-input",
+              placeholder: "Music/Saved",
+              value: opts.subfolder,
+              oninput: (e) => { opts.subfolder = e.target.value; }
+            })
+          ])
+        ]));
+
+        panel.appendChild(adv);
+      }
+
+      if (!hostConnected) {
         panel.appendChild(el("div", {
           class: "fb-note warn",
-          text: "Native host offline. Run fireblood plugins install for direct yt-dlp downloads, or copy the command below."
+          text: "Native host offline — copy the yt-dlp command or run fireblood plugins install."
         }));
       }
 
@@ -789,7 +1015,7 @@
           type: "button",
           class: "fb-btn primary",
           onclick: () => sendBg({ type: "FB_DL_OPEN_FOLDER", path: activeJob.output_path })
-        }, [folderIcon(14), el("span", { text: "Open Folder" })]));
+        }, [folderIcon(15), el("span", { text: "Open Folder" })]));
       } else if (hostConnected) {
         actions.appendChild(el("button", {
           type: "button",
@@ -808,7 +1034,7 @@
             if (res && res.ok) {
               activeJobId = res.jobId;
               activeJob = res.job;
-              showToast("Download queued");
+              showToast("Download started");
             } else if (res && res.command) {
               await copyText(res.command);
               showToast(res.error || "Copied fallback yt-dlp command");
@@ -817,7 +1043,19 @@
             }
             render();
           }
-        }, [downloadIcon(14), el("span", { text: isSubmitting ? "Starting..." : "Download" })]));
+        }, [downloadIcon(16), el("span", { text: isSubmitting ? "Starting..." : "Download" })]));
+
+        actions.appendChild(el("button", {
+          type: "button",
+          class: "fb-btn compact",
+          title: "Copy yt-dlp command",
+          "aria-label": "Copy yt-dlp command",
+          onclick: async () => {
+            const cmd = P.buildYtDlpCommand(context.url, opts, meta);
+            const ok = await copyText(cmd);
+            showToast(ok ? "Copied yt-dlp command" : "Clipboard blocked");
+          }
+        }, [copyIcon(15)]));
       } else {
         actions.appendChild(el("button", {
           type: "button",
@@ -827,14 +1065,14 @@
             const ok = await copyText(cmd);
             showToast(ok ? "Copied yt-dlp command" : "Clipboard blocked");
           }
-        }, [copyIcon(14), el("span", { text: "Copy yt-dlp" })]));
+        }, [copyIcon(15), el("span", { text: "Copy yt-dlp" })]));
       }
 
       if (directImageUrls.length > 0 && (!hostConnected || opts.mode === "thumbnail")) {
         actions.appendChild(el("button", {
           type: "button",
           class: "fb-btn compact",
-          text: directImageUrls.length > 1 ? `Save ${directImageUrls.length} Imgs` : "Save Img",
+          text: directImageUrls.length > 1 ? `Save ${directImageUrls.length}` : "Save Img",
           onclick: async () => {
             let count = 0;
             for (let i = 0; i < directImageUrls.length; i += 1) {
@@ -850,32 +1088,7 @@
       }
 
       panel.appendChild(actions);
-      positionPanel(panel, anchorEl);
-    }
-
-    function makeSelect(labelText, current, options, onChange) {
-      const sel = el("select", {
-        class: "fb-select",
-        "aria-label": labelText,
-        onchange: (e) => onChange(e.target.value)
-      }, options.map(([val, text]) =>
-        el("option", { value: val, text, selected: String(current) === String(val) })
-      ));
-      return el("label", { class: "fb-field" }, [
-        el("span", { class: "fb-label", text: labelText }),
-        sel
-      ]);
-    }
-
-    function makeCheckbox(labelText, checked, onChange) {
-      return el("label", { class: "fb-check" }, [
-        el("input", {
-          type: "checkbox",
-          checked: Boolean(checked),
-          onchange: (e) => onChange(Boolean(e.target.checked))
-        }),
-        el("span", { text: labelText })
-      ]);
+      requestAnimationFrame(() => positionPanel(panel, anchorEl));
     }
 
     const onKeyDown = (e) => {

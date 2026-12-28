@@ -13,6 +13,7 @@
   let compiled = null;
   let clearUrlsRaw = null;
   let adguardRaw = null;
+  let readyPromise = null;
 
   const stats = {
     totalParamsRemoved: 0,
@@ -99,7 +100,7 @@
     return false;
   }
 
-  function onBeforeRequest(details) {
+  function handleBeforeRequestSync(details) {
     if (!settings.enabled || !compiled) return {};
 
     if (details.type === "ping") {
@@ -120,6 +121,13 @@
 
     recordClean(details.tabId, res, details.type === "main_frame" ? "navigation" : "frame");
     return { redirectUrl: res.url };
+  }
+
+  function onBeforeRequest(details) {
+    if (!compiled && readyPromise) {
+      return readyPromise.then(() => handleBeforeRequestSync(details)).catch(() => ({}));
+    }
+    return handleBeforeRequestSync(details);
   }
 
   function writeClipboardFallback(tabId, text) {
@@ -253,30 +261,34 @@
 
     switch (msg.type) {
       case "FB_LC_GET_BUNDLE":
-        sendResponse({
-          ok: Boolean(compiled),
-          settings,
-          clearUrlsRaw,
-          adguardRaw
+        (readyPromise || Promise.resolve()).then(() => {
+          sendResponse({
+            ok: Boolean(compiled),
+            settings,
+            clearUrlsRaw,
+            adguardRaw
+          });
         });
-        return false;
+        return true;
 
       case "FB_LC_GET_STATE": {
-        const entry = tabId != null ? tabLogs.get(tabId) : null;
-        sendResponse({
-          ok: true,
-          settings,
-          stats: Object.assign({}, stats),
-          tabStats: entry ? { count: entry.count, recent: entry.recent.slice(0, 12) } : { count: 0, recent: [] },
-          counts: compiled
-            ? {
-                providers: compiled.providerCount,
-                adguardParams: compiled.adguardParamCount,
-                adguardSites: compiled.adguardSiteCount
-              }
-            : { providers: 0, adguardParams: 0, adguardSites: 0 }
+        (readyPromise || Promise.resolve()).then(() => {
+          const entry = tabId != null ? tabLogs.get(tabId) : null;
+          sendResponse({
+            ok: true,
+            settings,
+            stats: Object.assign({}, stats),
+            tabStats: entry ? { count: entry.count, recent: entry.recent.slice(0, 12) } : { count: 0, recent: [] },
+            counts: compiled
+              ? {
+                  providers: compiled.providerCount,
+                  adguardParams: compiled.adguardParamCount,
+                  adguardSites: compiled.adguardSiteCount
+                }
+              : { providers: 0, adguardParams: 0, adguardSites: 0 }
+          });
         });
-        return false;
+        return true;
       }
 
       case "FB_LC_SAVE_SETTINGS":
@@ -338,7 +350,7 @@
   );
 
   setupContextMenus();
-  loadBundledRules().then(() => {
+  readyPromise = loadBundledRules().then(() => {
     broadcastRulesAndSettings();
   });
 })();

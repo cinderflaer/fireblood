@@ -16,9 +16,10 @@
         appearance: none;
         border: 0;
         background: transparent;
-        color: #aaaaaa;
-        width: 36px;
-        height: 36px;
+        color: #909090;
+        width: 40px;
+        height: 40px;
+        padding: 8px;
         border-radius: 50%;
         display: inline-flex;
         align-items: center;
@@ -29,9 +30,9 @@
       }
       .${BTN_CLASS}:hover {
         color: #ffffff;
-        background: rgba(255, 255, 255, 0.12);
+        background: rgba(255, 255, 255, 0.1);
       }
-      .${BTN_CLASS}:focus-visible { outline: 2px solid #e06142; outline-offset: 2px; }
+      .${BTN_CLASS}:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }
       .${BTN_CLASS}.fb-dl-ytm-pill {
         width: auto;
         height: 36px;
@@ -99,14 +100,19 @@
       type: "button",
       class: BTN_CLASS,
       "aria-label": "Download track with Fireblood",
-      title: "Download track with Fireblood",
+      title: "Download",
       onclick: (e) => {
         e.preventDefault();
         e.stopPropagation();
         UI.openPopover(btn, extractPlayerContext());
       }
-    }, [UI.downloadIcon(18)]);
-    controls.insertBefore(btn, controls.firstChild);
+    }, [UI.downloadIcon(22)]);
+    const expandBtn = controls.querySelector(".toggle-player-page-button, tp-yt-paper-icon-button.toggle-player-page-button");
+    if (expandBtn && expandBtn.parentElement === controls) {
+      controls.insertBefore(btn, expandBtn);
+    } else {
+      controls.appendChild(btn);
+    }
   }
 
   function injectHeaderButton() {
