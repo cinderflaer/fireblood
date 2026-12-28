@@ -266,6 +266,11 @@ test("fast defaults, loopback browser_download bridge, sizing, and custom dark c
   assert.ok(bg.includes("browser.downloads.download("));
   assert.ok(bg.includes('conflictAction: "uniquify"'));
   assert.ok(bg.includes("browser.downloads.onChanged.addListener"));
+  assert.ok(bg.includes("function finalizeJob("));
+  assert.ok(bg.includes("job.history_recorded"));
+  assert.ok(bg.includes("Browser downloads API unavailable"));
+  assert.equal(P.sanitizeSubfolder("Wait.. what.mp3"), "Wait.. what.mp3");
+  assert.equal(P.sanitizeSubfolder("a/../b"), "");
 
   const yt = fs.readFileSync(path.join(pluginRoot, "content", "adapters", "youtube.js"), "utf8");
   assert.ok(yt.includes("box-sizing: border-box;"));

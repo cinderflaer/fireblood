@@ -303,11 +303,9 @@
     if (trimmed.startsWith("/") || trimmed.startsWith("\\") || /^[A-Za-z]:/.test(trimmed)) {
       return "";
     }
-    const parts = trimmed
-      .split(/[\\/]+/)
-      .map((seg) => seg.trim())
-      .filter((seg) => seg.length > 0 && seg !== "." && seg !== "..");
-    if (trimmed.includes("..")) return "";
+    const rawSegs = trimmed.split(/[\\/]+/).map((seg) => seg.trim());
+    if (rawSegs.some((seg) => seg === "..")) return "";
+    const parts = rawSegs.filter((seg) => seg.length > 0 && seg !== ".");
     return parts.map((seg) => seg.replace(/[<>:"|?*]/g, "_")).join("/");
   }
 

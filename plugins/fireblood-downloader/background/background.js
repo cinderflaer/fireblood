@@ -120,6 +120,24 @@
     storageSet({ [STORAGE_KEYS.history]: history });
   }
 
+  function releaseNativeDownload(job) {
+    if (job && job.browser_download_id != null && nativeDownloads.has(job.browser_download_id)) {
+      nativeDownloads.delete(job.browser_download_id);
+    }
+  }
+
+  function finalizeJob(job, patch) {
+    if (!job || job.history_recorded) return false;
+    job.history_recorded = true;
+    releaseNativeDownload(job);
+    Object.assign(job, patch, { updated_at: Date.now() });
+    pushHistory(Object.assign({}, job));
+    updateBadge();
+    broadcast({ type: "FB_DL_JOB_UPDATE", job: Object.assign({}, job) });
+    broadcast({ type: "FB_DL_STATE_UPDATE", state: getSnapshot() });
+    return true;
+  }
+
   function failAllPending(reason) {
     for (const [id, pending] of pendingRequests.entries()) {
       clearTimeout(pending.timer);
@@ -188,21 +206,26 @@
             saveAs: false
           }).then(
             (downloadId) => {
+              if (job.history_recorded) return;
               nativeDownloads.set(downloadId, id);
               job.browser_download_id = downloadId;
               job.updated_at = Date.now();
               broadcast({ type: "FB_DL_JOB_UPDATE", job: Object.assign({}, job) });
             },
             (err) => {
-              job.status = "error";
-              job.stage = "error";
-              job.error = err && err.message ? err.message : "Browser download failed";
-              job.updated_at = Date.now();
-              pushHistory(Object.assign({}, job));
-              updateBadge();
-              broadcast({ type: "FB_DL_JOB_UPDATE", job: Object.assign({}, job) });
+              finalizeJob(job, {
+                status: "error",
+                stage: "error",
+                error: err && err.message ? err.message : "Browser download failed"
+              });
             }
           );
+        } else {
+          finalizeJob(job, {
+            status: "error",
+            stage: "error",
+            error: "Browser downloads API unavailable"
+          });
         }
       } else if (msg.type === "progress") {
         job.status = msg.stage === "postprocessing" ? "postprocessing" : "downloading";
@@ -214,39 +237,30 @@
         updateBadge();
         broadcast({ type: "FB_DL_JOB_UPDATE", job: Object.assign({}, job) });
       } else if (msg.type === "complete") {
-        job.status = "complete";
-        job.percent = 100;
-        job.speed = "";
-        job.eta = "";
-        job.stage = "complete";
-        job.output_path = typeof msg.output_path === "string" ? msg.output_path : "";
-        job.size_bytes = Number(msg.size_bytes) || 0;
-        job.updated_at = Date.now();
-        pushHistory(Object.assign({}, job));
-        updateBadge();
-        broadcast({ type: "FB_DL_JOB_UPDATE", job: Object.assign({}, job) });
-        broadcast({ type: "FB_DL_STATE_UPDATE", state: getSnapshot() });
+        finalizeJob(job, {
+          status: "complete",
+          percent: 100,
+          speed: "",
+          eta: "",
+          stage: "complete",
+          output_path: typeof msg.output_path === "string" ? msg.output_path : "",
+          size_bytes: Number(msg.size_bytes) || 0
+        });
       } else if (msg.type === "cancelled") {
-        job.status = "cancelled";
-        job.speed = "";
-        job.eta = "";
-        job.stage = "cancelled";
-        job.updated_at = Date.now();
-        pushHistory(Object.assign({}, job));
-        updateBadge();
-        broadcast({ type: "FB_DL_JOB_UPDATE", job: Object.assign({}, job) });
-        broadcast({ type: "FB_DL_STATE_UPDATE", state: getSnapshot() });
+        finalizeJob(job, {
+          status: "cancelled",
+          speed: "",
+          eta: "",
+          stage: "cancelled"
+        });
       } else if (msg.type === "error") {
-        job.status = "error";
-        job.speed = "";
-        job.eta = "";
-        job.stage = "error";
-        job.error = typeof msg.error === "string" ? msg.error : "Download failed";
-        job.updated_at = Date.now();
-        pushHistory(Object.assign({}, job));
-        updateBadge();
-        broadcast({ type: "FB_DL_JOB_UPDATE", job: Object.assign({}, job) });
-        broadcast({ type: "FB_DL_STATE_UPDATE", state: getSnapshot() });
+        finalizeJob(job, {
+          status: "error",
+          speed: "",
+          eta: "",
+          stage: "error",
+          error: typeof msg.error === "string" ? msg.error : "Download failed"
+        });
       }
     }
   }
@@ -557,25 +571,21 @@
       const job = activeJobs.get(jobId);
       if (!job || !delta.state || !delta.state.current) return;
       if (delta.state.current === "complete") {
-        nativeDownloads.delete(delta.id);
-        job.status = "complete";
-        job.percent = 100;
-        job.stage = "complete";
-        job.updated_at = Date.now();
-        pushHistory(Object.assign({}, job));
-        updateBadge();
-        broadcast({ type: "FB_DL_JOB_UPDATE", job: Object.assign({}, job) });
-        broadcast({ type: "FB_DL_STATE_UPDATE", state: getSnapshot() });
+        finalizeJob(job, {
+          status: "complete",
+          percent: 100,
+          speed: "",
+          eta: "",
+          stage: "complete"
+        });
       } else if (delta.state.current === "interrupted") {
-        nativeDownloads.delete(delta.id);
-        job.status = "error";
-        job.stage = "error";
-        job.error = (delta.error && delta.error.current) || "Download interrupted";
-        job.updated_at = Date.now();
-        pushHistory(Object.assign({}, job));
-        updateBadge();
-        broadcast({ type: "FB_DL_JOB_UPDATE", job: Object.assign({}, job) });
-        broadcast({ type: "FB_DL_STATE_UPDATE", state: getSnapshot() });
+        finalizeJob(job, {
+          status: "error",
+          speed: "",
+          eta: "",
+          stage: "error",
+          error: (delta.error && delta.error.current) || "Download interrupted"
+        });
       }
     });
   }
