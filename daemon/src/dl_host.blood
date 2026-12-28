@@ -1083,6 +1083,71 @@ pub fn format_chunked_header(filename: str) -> str {
     "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"${safe}\"\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
 }
 
+pub fn format_fixed_length_header(filename: str, content_len: u64) -> str {
+    let safe = sanitize_download_filename(filename)
+    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"${safe}\"\r\nContent-Length: ${content_len}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+}
+
+pub fn estimate_media_bytes(mode: str, container: str, quality: str, duration_secs: u64, track_count: u64) -> u64 {
+    let secs = if (duration_secs > 0u64) { duration_secs } else if (track_count > 0u64) { track_count * 215u64 } else { 0u64 }
+    if (secs == 0u64) {
+        return 0u64
+    }
+    let bps: u64 = if (mode == "cover" || mode == "thumbnail") {
+        return 350_000u64
+    } else if (mode == "video_audio" || mode == "video" || container == "mp4" || container == "mkv" || container == "webm") {
+        if (quality == "720p" || quality == "720") {
+            220_000u64
+        } else if (quality == "480p" || quality == "480") {
+            110_000u64
+        } else {
+            480_000u64
+        }
+    } else if (container == "wav") {
+        176_400u64
+    } else if (container == "flac") {
+        115_000u64
+    } else if (container == "opus") {
+        20_000u64
+    } else if (container == "m4a") {
+        32_000u64
+    } else if (quality == "192k") {
+        24_000u64
+    } else if (quality == "128k") {
+        16_000u64
+    } else {
+        40_000u64
+    }
+    let overhead = if (track_count > 1u64) { track_count * 256u64 } else { 4096u64 }
+    secs * bps + overhead
+}
+
+priv fn parse_u64_digits_prefix(s: str) -> u64 {
+    let t = s.trim()
+    let val: u64 = 0u64
+    let seen = false
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if (b >= '0' && b <= '9') {
+            seen = true
+            val = val * 10u64 + (b - '0').to_u64()
+        } else if (b == '.') {
+            break
+        } else if (seen) {
+            break
+        }
+    }
+    val
+}
+
+pub fn parse_probe_size_line(line: str) -> (u64, u64, str) {
+    let parts = line.split("|")
+    let raw_sz = if (parts.len() > 0u64) { parse_u64_digits_prefix(parts[0]) } else { 0u64 }
+    let dur = if (parts.len() > 1u64) { parse_u64_digits_prefix(parts[1]) } else { 0u64 }
+    let title = if (parts.len() > 2u64) { parts[2].trim().clone() } else { "" }
+    (raw_sz, dur, title)
+}
+
 pub fn encode_http_chunk(data: [u8]) -> std.bytes.Bytes {
     let hex = "0123456789abcdef"
     let n = data.len()
@@ -1304,48 +1369,116 @@ priv fn handle_probe(req: DownloadRequest, tools: ToolAvailability) needs { std.
         write_nm_message(format_error_json(req.id, "yt-dlp not found in PATH"))
         return
     }
-    let args: Vec<str> = ["--dump-single-json", "--no-playlist", "--flat-playlist", "--", url]
-    let cmd = build_ytdlp_command(ytdlp_bin, args.view_of())
-    let out = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { .. } => {
-            write_nm_message(format_error_json(req.id, "failed to launch yt-dlp probe"))
+    let is_pl = req.playlist_mode == "playlist" || url.contains("/playlist?") || url.contains("/playlist/")
+    let title = req.meta_hint.title.clone()
+    let total_dur: u64 = 0u64
+    let pl_count: u64 = 0u64
+    let est_bytes: u64 = 0u64
+
+    if (is_pl) {
+        let args: Vec<str> = [
+            "--flat-playlist",
+            "--no-warnings",
+            "--no-color",
+            "--print",
+            "%(duration)s",
+            "--",
+            url,
+        ]
+        let cmd = build_ytdlp_command(ytdlp_bin, args.view_of())
+        let out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => {
+                write_nm_message(format_error_json(req.id, "failed to launch yt-dlp probe"))
+                return
+            }
+        }
+        let ok = match out.status {
+            .Code { code } => code == 0u8
+            _ => false
+        }
+        if (!ok) {
+            write_nm_message(format_error_json(req.id, "probe failed"))
             return
         }
+        let lines = out.stdout.split("\n")
+        for i in 0..lines.len() {
+            let l = lines[i].trim()
+            if (l.is_empty()) {
+                continue
+            }
+            pl_count += 1u64
+            let d = parse_u64_digits_prefix(l)
+            total_dur += if (d > 0u64) { d } else { 215u64 }
+        }
+        est_bytes = estimate_media_bytes(req.mode, req.container, req.quality, total_dur, pl_count)
+    } else {
+        let fmt = build_ytdlp_format_arg(req)
+        let args: Vec<str> = [
+            "--no-playlist",
+            "--no-warnings",
+            "--no-color",
+            "--no-check-formats",
+            "--extractor-args",
+            "youtube:skip=hls,dash",
+            "-f",
+            fmt,
+            "--print",
+            "%(filesize,filesize_approx)s|%(duration)s|%(title)s",
+            "--",
+            url,
+        ]
+        let cmd = build_ytdlp_command(ytdlp_bin, args.view_of())
+        let out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => {
+                write_nm_message(format_error_json(req.id, "failed to launch yt-dlp probe"))
+                return
+            }
+        }
+        let ok = match out.status {
+            .Code { code } => code == 0u8
+            _ => false
+        }
+        if (!ok) {
+            write_nm_message(format_error_json(req.id, "probe failed"))
+            return
+        }
+        let lines = out.stdout.split("\n")
+        let raw_sz: u64 = 0u64
+        for i in 0..lines.len() {
+            let l = lines[i].trim()
+            if (!l.is_empty()) {
+                let (sz_v, dur_v, t_v) = parse_probe_size_line(l)
+                raw_sz = sz_v
+                total_dur = dur_v
+                if (!t_v.is_empty()) {
+                    title = t_v
+                }
+                break
+            }
+        }
+        est_bytes = if (req.mode == "video_audio" || req.mode == "video_only") {
+            if (raw_sz > 0u64) { raw_sz } else { estimate_media_bytes(req.mode, req.container, req.quality, total_dur, 1u64) }
+        } else if (total_dur > 0u64) {
+            estimate_media_bytes(req.mode, req.container, req.quality, total_dur, 1u64)
+        } else {
+            raw_sz
+        }
     }
-    let ok = match out.status {
-        .Code { code } => code == 0u8
-        _ => false
-    }
-    if (!ok) {
-        write_nm_message(format_error_json(req.id, "probe failed"))
-        return
-    }
-    let bytes = std.bytes.of_str(out.stdout)
-    let c = std.json.Cursor.new(bytes.view_of())
-    let title = cursor_str_or(c, "title", "")
-    let uploader = cursor_str_or(c, "uploader", "")
-    let duration = c.i64_or("duration", 0) catch { std.json.Bad { .. } => 0 }
-    let thumb = cursor_str_or(c, "thumbnail", "")
-    let is_pl = cursor_str_or(c, "_type", "") == "playlist"
-    let pl_count = c.i64_or("playlist_count", 0) catch { std.json.Bad { .. } => 0 }
 
     let b = std.bytes.Bytes.new()
     b.push_str("{\"id\":")
     push_nm_json_str(mut b, req.id)
     b.push_str(",\"type\":\"probe_result\",\"ok\":true,\"title\":")
     push_nm_json_str(mut b, title)
-    b.push_str(",\"uploader\":")
-    push_nm_json_str(mut b, uploader)
     b.push_str(",\"duration\":")
-    b.push_i64(duration)
-    b.push_str(",\"thumbnail\":")
-    push_nm_json_str(mut b, thumb)
+    b.push_u64(total_dur)
     b.push_str(",\"is_playlist\":")
     b.push_str(if (is_pl) { "true" } else { "false" })
     b.push_str(",\"playlist_count\":")
-    b.push_i64(pl_count)
-    b.push_str(",\"qualities\":[\"2160p\",\"1440p\",\"1080p\",\"720p\",\"480p\",\"360p\"]")
-    b.push_str(",\"audio_formats\":[\"opus\",\"m4a\",\"mp3\",\"flac\",\"wav\"]}")
+    b.push_u64(pl_count)
+    b.push_str(",\"estimated_bytes\":")
+    b.push_u64(est_bytes)
+    b.push_str("}")
     let resp = b.to_str() catch { std.Malformed { .. } => format_error_json(req.id, "encode error") }
     write_nm_message(resp)
 }
@@ -1491,6 +1624,55 @@ priv fn dl_send_all_retry(fd: std.os.Fd, data: [u8]) -> bool needs { std.os.Libc
         }
     }
     true
+}
+
+priv fn dl_try_accept_only(
+    move listener_opt: Option<std.os.Fd>,
+    move client_opt: Option<std.os.Fd>,
+    expected_host: str,
+    token: str,
+) -> (Option<std.os.Fd>, Option<std.os.Fd>) needs { std.os.Libc, std.sys.Clock } {
+    if (client_opt.is_some()) {
+        return (move listener_opt, move client_opt)
+    }
+    match listener_opt {
+        .Some(lfd) => {
+            let accepted = try_accept_valid_client(lfd, expected_host, token)
+            match accepted {
+                .Some(cfd) => {
+                    dl_close_opt_fd(move client_opt)
+                    (.Some(move lfd), .Some(move cfd))
+                }
+                .None => (.Some(move lfd), move client_opt)
+            }
+        }
+        .None => (.None, move client_opt)
+    }
+}
+
+priv fn stream_file_raw(client: std.os.Fd, file_path: str) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let file_fd = std.os.open(file_path, 0, 0) catch {
+        std.os.Errno { .. } => return false
+    }
+    let buf: [u8; 65536] = [0; 65536]
+    let ok = true
+    while (true) {
+        let n = std.os.Fd.read(file_fd, mut buf) catch {
+            std.os.Errno { .. } => {
+                ok = false
+                break
+            }
+        }
+        if (n == 0) {
+            break
+        }
+        if (!dl_send_all_retry(client, buf[0..n])) {
+            ok = false
+            break
+        }
+    }
+    dl_close_fd_quiet(move file_fd)
+    ok
 }
 
 priv fn dl_try_accept_and_send_hdr(
@@ -1953,6 +2135,152 @@ priv struct DlZipCentral {
     local_offset: u32
 }
 
+priv fn stream_zip_track_to_client(
+    client: std.os.Fd,
+    tbl: [u32],
+    disk_path: str,
+    mut central: Vec<DlZipCentral>,
+    zip_offset: u64,
+    need_strip: bool,
+    need_fx: bool,
+    fx: AudioFx,
+) -> Result<(u64, u64), str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock } {
+    let eff_path = disk_path.clone()
+    if (need_strip || need_fx) {
+        let tmp_tp = postprocess_tmp_path(eff_path)
+        let ff_args = if (need_fx) {
+            build_ffmpeg_fx_args(eff_path, tmp_tp, fx, need_strip)
+        } else {
+            build_ffmpeg_strip_args(eff_path, tmp_tp)
+        }
+        let ff_cmd = std.sys.command("ffmpeg")
+        for fi in 0..ff_args.len() {
+            ff_cmd.args.push(ff_args[fi].clone())
+        }
+        let ff_ok = try {
+            let fo = std.sys.Process.run_status(ff_cmd)?
+            match fo.status {
+                .Code { code } => code == 0u8
+                _ => false
+            }
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if (ff_ok) {
+            let _ = try { std.sys.Fs.rename(tmp_tp, eff_path)?; true } catch { std.sys.IoError { .. } => false }
+        } else {
+            let _ = try { std.sys.Fs.remove(tmp_tp)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+
+    let file_buf = std.bytes.Bytes.new()
+    let read_ok = try {
+        std.sys.Fs.read_into(eff_path, mut file_buf)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if (!read_ok) {
+        return .Err("failed to read staged playlist track")
+    }
+    let arc_name = sanitize_download_filename(eff_path)
+    let data_view = file_buf.view_of()
+    let size_u32 = data_view.len().to_u32()
+    let crc = dl_crc32_with_table(tbl, data_view)
+    let name_bytes = std.bytes.of_str(arc_name)
+    let name_len = name_bytes.len().to_u16()
+    let dos_time: u16 = 0u16
+    let dos_date: u16 = 0x5C21u16
+
+    let hdr = std.bytes.Bytes.with_capacity(30u64 + name_bytes.len())
+    hdr.push_u32_le(0x04034B50u32)
+    hdr.push_u16_le(20u16)
+    hdr.push_u16_le(0u16)
+    hdr.push_u16_le(0u16)
+    hdr.push_u16_le(dos_time)
+    hdr.push_u16_le(dos_date)
+    hdr.push_u32_le(crc)
+    hdr.push_u32_le(size_u32)
+    hdr.push_u32_le(size_u32)
+    hdr.push_u16_le(name_len)
+    hdr.push_u16_le(0u16)
+    hdr.push_bytes(name_bytes.view_of())
+
+    let hdr_chunk = encode_http_chunk(hdr.view_of())
+    if (!dl_send_all_retry(client, hdr_chunk.view_of())) {
+        return .Err("browser disconnected while streaming zip header")
+    }
+    let pos: u64 = 0u64
+    let total = data_view.len()
+    while (pos < total) {
+        let end = if (pos + 65536u64 < total) { pos + 65536u64 } else { total }
+        let d_chunk = encode_http_chunk(data_view[pos..end])
+        if (!dl_send_all_retry(client, d_chunk.view_of())) {
+            return .Err("browser disconnected while streaming zip entry")
+        }
+        pos = end
+    }
+
+    central.push(DlZipCentral {
+        name: arc_name,
+        crc,
+        size: size_u32,
+        local_offset: zip_offset.to_u32(),
+    })
+    let next_offset = zip_offset + hdr.len() + total
+    let _ = try { std.sys.Fs.remove(eff_path)?; true } catch { std.sys.IoError { .. } => false }
+    .Ok((next_offset, total))
+}
+
+priv fn stream_zip_finish_to_client(
+    client: std.os.Fd,
+    central: [DlZipCentral],
+    cd_offset: u64,
+) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let dos_time: u16 = 0u16
+    let dos_date: u16 = 0x5C21u16
+    let cd_buf = std.bytes.Bytes.with_capacity(central.len() * 96u64 + 32u64)
+    for i in 0..central.len() {
+        let name_bytes = std.bytes.of_str(central[i].name)
+        let name_len = name_bytes.len().to_u16()
+        cd_buf.push_u32_le(0x02014B50u32)
+        cd_buf.push_u16_le(20u16)
+        cd_buf.push_u16_le(20u16)
+        cd_buf.push_u16_le(0u16)
+        cd_buf.push_u16_le(0u16)
+        cd_buf.push_u16_le(dos_time)
+        cd_buf.push_u16_le(dos_date)
+        cd_buf.push_u32_le(central[i].crc)
+        cd_buf.push_u32_le(central[i].size)
+        cd_buf.push_u32_le(central[i].size)
+        cd_buf.push_u16_le(name_len)
+        cd_buf.push_u16_le(0u16)
+        cd_buf.push_u16_le(0u16)
+        cd_buf.push_u16_le(0u16)
+        cd_buf.push_u16_le(0u16)
+        cd_buf.push_u32_le(0x81A40000u32)
+        cd_buf.push_u32_le(central[i].local_offset)
+        cd_buf.push_bytes(name_bytes.view_of())
+    }
+    let cd_size = cd_buf.len()
+    cd_buf.push_u32_le(0x06054B50u32)
+    cd_buf.push_u16_le(0u16)
+    cd_buf.push_u16_le(0u16)
+    let count_u16 = central.len().to_u16()
+    cd_buf.push_u16_le(count_u16)
+    cd_buf.push_u16_le(count_u16)
+    cd_buf.push_u32_le(cd_size.to_u32())
+    cd_buf.push_u32_le(cd_offset.to_u32())
+    cd_buf.push_u16_le(0u16)
+
+    let tail_chunk = encode_http_chunk(cd_buf.view_of())
+    if (!dl_send_all_retry(client, tail_chunk.view_of())) {
+        return false
+    }
+    let end_chunk = std.bytes.of_str("0\r\n\r\n")
+    dl_send_all_retry(client, end_chunk.view_of())
+}
+
 pub fn bundle_dir_to_zip_stored(dir_path: str, out_zip_path: str) -> Result<u64, str> needs { std.sys.Fs } {
     let entries = std.sys.Fs.list(dir_path) catch {
         std.sys.IoError { .. } => return .Err("failed to list playlist tracks directory")
@@ -2315,18 +2643,36 @@ priv fn handle_download(
     let client_opt: Option<std.os.Fd> = .None
     let stdout_eof = false
     let stderr_eof = false
+    let need_strip = req.metadata_mode == "strip" || req.metadata_mode == "scramble"
+    let need_fx = req.audio_fx.enabled
+    let live_zip = use_zip && use_loopback
+    let zip_tbl: Vec<u32> = if (live_zip) { dl_crc32_table() } else { Vec.new() }
+    let zip_central: Vec<DlZipCentral> = Vec.new()
+    let zip_offset: u64 = 0u64
+    let zip_stream_err = false
 
     while (!stdout_eof || !stderr_eof) {
         if (use_loopback && client_opt.is_none()) {
-            let (l_next, c_next) = dl_try_accept_and_send_hdr(
-                move listener_opt,
-                move client_opt,
-                expected_host,
-                token,
-                initial_name,
-            )
-            listener_opt = move l_next
-            client_opt = move c_next
+            if (live_zip) {
+                let (l_next, c_next) = dl_try_accept_and_send_hdr(
+                    move listener_opt,
+                    move client_opt,
+                    expected_host,
+                    token,
+                    initial_name,
+                )
+                listener_opt = move l_next
+                client_opt = move c_next
+            } else {
+                let (l_next, c_next) = dl_try_accept_only(
+                    move listener_opt,
+                    move client_opt,
+                    expected_host,
+                    token,
+                )
+                listener_opt = move l_next
+                client_opt = move c_next
+            }
         }
 
         if (!stdout_eof) {
@@ -2356,6 +2702,46 @@ priv fn handle_download(
                     pending = pending[nl + 1..pending.len()].clone()
                     if (line.starts_with("FB_OUTPUT_PATH:")) {
                         output_path = line[15..line.len()].trim()
+                        if (live_zip && !zip_stream_err && !output_path.is_empty()) {
+                            if (client_opt.is_none()) {
+                                let wi: u64 = 0u64
+                                while (wi < 200u64 && client_opt.is_none()) {
+                                    let (l_next, c_next) = dl_try_accept_and_send_hdr(
+                                        move listener_opt,
+                                        move client_opt,
+                                        expected_host,
+                                        token,
+                                        initial_name,
+                                    )
+                                    listener_opt = move l_next
+                                    client_opt = move c_next
+                                    if (client_opt.is_none()) {
+                                        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+                                    }
+                                    wi += 1u64
+                                }
+                            }
+                            match client_opt {
+                                .Some(cfd) => {
+                                    match stream_zip_track_to_client(cfd, zip_tbl.view_of(), output_path, mut zip_central, zip_offset, need_strip, need_fx, req.audio_fx) {
+                                        .Ok((next_off, _sz)) => {
+                                            zip_offset = next_off
+                                            let mb10 = (zip_offset * 10u64) / 1_048_576u64
+                                            let mb_w = mb10 / 10u64
+                                            let mb_f = mb10 % 10u64
+                                            write_nm_message(format_progress_json(req.id, 0.0, "${mb_w}.${mb_f} MB", "", "Track ${zip_central.len()} zipped"))
+                                        }
+                                        .Err(_) => {
+                                            zip_stream_err = true
+                                        }
+                                    }
+                                    client_opt = .Some(move cfd)
+                                }
+                                .None => {
+                                    client_opt = .None
+                                }
+                            }
+                        }
                     } else if (parse_ytdlp_progress_line(line) is .Some((pct, sp, eta))) {
                         write_nm_message(format_progress_json(req.id, pct, sp, eta, "downloading"))
                     }
@@ -2452,8 +2838,76 @@ priv fn handle_download(
         output_path = find_staged_file(stage_dir)
     }
     let final_path = output_path.clone()
-    let need_strip = req.metadata_mode == "strip" || req.metadata_mode == "scramble"
-    let need_fx = req.audio_fx.enabled
+    if (live_zip) {
+        if (client_opt.is_none()) {
+            let wi: u64 = 0u64
+            while (wi < 600u64 && client_opt.is_none()) {
+                let (l_next, c_next) = dl_try_accept_and_send_hdr(
+                    move listener_opt,
+                    move client_opt,
+                    expected_host,
+                    token,
+                    initial_name,
+                )
+                listener_opt = move l_next
+                client_opt = move c_next
+                if (client_opt.is_none()) {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+                }
+                wi += 1u64
+            }
+        }
+        // Flush any remaining tracks in tracks_dir that weren't streamed mid-loop.
+        let rem_entries = std.sys.Fs.list(tracks_dir) catch { std.sys.IoError { .. } => Vec.new() }
+        for ri in 0..rem_entries.len() {
+            let rn = rem_entries[ri].name
+            if (rn.ends_with(".part") || rn.ends_with(".ytdl") || rn.ends_with(".zip") || rn.ends_with(".tmp")) {
+                continue
+            }
+            let is_f = match rem_entries[ri].kind { .File => true, _ => false }
+            if (!is_f || zip_stream_err) {
+                continue
+            }
+            let rp = std.path.join(tracks_dir, rn)
+            match client_opt {
+                .Some(cfd) => {
+                    match stream_zip_track_to_client(cfd, zip_tbl.view_of(), rp, mut zip_central, zip_offset, need_strip, need_fx, req.audio_fx) {
+                        .Ok((next_off, _sz)) => {
+                            zip_offset = next_off
+                        }
+                        .Err(_) => {
+                            zip_stream_err = true
+                        }
+                    }
+                    client_opt = .Some(move cfd)
+                }
+                .None => {
+                    client_opt = .None
+                }
+            }
+        }
+        let finish_ok = if (!zip_stream_err && !zip_central.is_empty()) {
+            match client_opt {
+                .Some(cfd) => {
+                    let s_ok = stream_zip_finish_to_client(cfd, zip_central.view_of(), zip_offset)
+                    dl_close_fd_quiet(move cfd)
+                    s_ok
+                }
+                .None => false
+            }
+        } else {
+            dl_close_opt_fd(move client_opt)
+            false
+        }
+        dl_close_opt_listener(move listener_opt)
+        cleanup_stage_dir(stage_dir)
+        if (!finish_ok) {
+            write_nm_message(format_error_json(req.id, "playlist zip stream failed"))
+            return
+        }
+        write_nm_message(format_complete_json(req.id, dl_filename, zip_offset))
+        return
+    }
     if (use_zip) {
         if (need_strip || need_fx) {
             if (!tools.ffmpeg) {
@@ -2576,16 +3030,15 @@ priv fn handle_download(
     }
 
     if (use_loopback) {
+        let out_name = if (!final_path.is_empty()) { sanitize_download_filename(final_path) } else { initial_name.clone() }
         if (client_opt.is_none()) {
-            let out_name = if (!final_path.is_empty()) { sanitize_download_filename(final_path) } else { initial_name.clone() }
             let wait_iter: u64 = 0
             while (wait_iter < 1200 && client_opt.is_none()) {
-                let (l_next, c_next) = dl_try_accept_and_send_hdr(
+                let (l_next, c_next) = dl_try_accept_only(
                     move listener_opt,
                     move client_opt,
                     expected_host,
                     token,
-                    out_name,
                 )
                 listener_opt = move l_next
                 client_opt = move c_next
@@ -2599,7 +3052,13 @@ priv fn handle_download(
         let streamed = match client_opt {
             .Some(cfd) => {
                 let s_ok = if (!final_path.is_empty()) {
-                    stream_file_chunked(cfd, final_path)
+                    let hdr = format_fixed_length_header(out_name, sz)
+                    let hb = std.bytes.of_str(hdr)
+                    if (dl_send_all_retry(cfd, hb.view_of())) {
+                        stream_file_raw(cfd, final_path)
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 }
