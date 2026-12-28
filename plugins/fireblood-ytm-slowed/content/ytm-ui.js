@@ -57,11 +57,6 @@
         { tag: "path", attrs: { d: "M18 6L6 18M6 6l12 12" } }
       ], size);
     }
-    if (name === "download") {
-      return createSvg([
-        { tag: "path", attrs: { d: "M12 4v11m0 0l-4-4m4 4l4-4M5 19h14" } }
-      ], size);
-    }
     if (name === "copy") {
       return createSvg([
         { tag: "rect", attrs: { x: "9", y: "9", width: "10", height: "10", rx: "2" } },
@@ -585,8 +580,7 @@
         gap: 5px;
         flex-shrink: 0;
       }
-      .btn-secondary,
-      .btn-primary {
+      .btn-secondary {
         display: inline-flex;
         align-items: center;
         gap: 4px;
@@ -598,24 +592,13 @@
         cursor: pointer;
         border: 0;
         white-space: nowrap;
-        transition: background 120ms ease;
-      }
-      .btn-secondary {
         background: rgba(255, 255, 255, 0.1);
         color: #f1f1f1;
+        transition: background 120ms ease;
       }
       .btn-secondary:hover,
       .btn-secondary:focus-visible {
         background: rgba(255, 255, 255, 0.18);
-      }
-      .btn-primary {
-        background: #ffffff;
-        color: #030303;
-        font-weight: 600;
-      }
-      .btn-primary:hover,
-      .btn-primary:focus-visible {
-        background: #e5e5e5;
       }
       .toast {
         font-size: 11.5px;
@@ -1015,48 +998,7 @@
       }
     });
 
-    const dlBtn = el("button", "btn-primary");
-    dlBtn.type = "button";
-    dlBtn.append(makeIcon("download", 12), el("span", "", "Download"));
-    dlBtn.addEventListener("click", async () => {
-      if (dlBtn.disabled) return;
-      const meta = getTrackMeta();
-      if (!meta.url || (!meta.url.includes("watch?v=") && !meta.title)) {
-        showToast("Play a track first");
-        return;
-      }
-      dlBtn.disabled = true;
-      try {
-        const res = await sendBg({
-          type: "FB_SLOWED_EXPORT_DOWNLOAD",
-          url: meta.url,
-          meta_hint: {
-            title: meta.title,
-            artist: meta.artist,
-            album: meta.album,
-            thumbnail_url: meta.thumbnail_url
-          },
-          params: state
-        });
-        if (res.ok) {
-          showToast("Downloading in Fireblood Downloads");
-          setTimeout(() => setPopoverOpen(false), 750);
-        } else if (res.fallbackCommand) {
-          try {
-            await navigator.clipboard.writeText(res.fallbackCommand);
-            showToast("Downloader missing — copied FFmpeg command");
-          } catch {
-            showToast(res.error || "Downloader extension not installed");
-          }
-        } else {
-          showToast(res.error || "Download failed to start");
-        }
-      } finally {
-        dlBtn.disabled = false;
-      }
-    });
-
-    actionGroup.append(copyBtn, dlBtn);
+    actionGroup.append(copyBtn);
     footer.append(rememberLabel, actionGroup);
 
     const toast = el("div", "toast");

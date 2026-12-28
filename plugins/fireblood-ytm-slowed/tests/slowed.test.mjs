@@ -278,7 +278,8 @@ test("ytm-ui uses compact 3-tab popover, custom dark toggle switches, and 24px p
   assert.ok(uiSrc.includes('"fireblood:popover-open:downloader"'));
   assert.ok(uiSrc.includes('document.addEventListener("pointerdown"'));
   assert.ok(uiSrc.includes("ytmusic-player-queue-item[selected] a[href*='watch?v=']"));
-  assert.ok(uiSrc.includes("Downloading in Fireblood Downloads"));
+  assert.ok(!uiSrc.includes('"Download"'), "remixer popover must not render a redundant Download button");
+  assert.ok(!uiSrc.includes("FB_SLOWED_EXPORT_DOWNLOAD"), "remixer popover must not trigger downloads directly");
 
   const bgSrc = fs.readFileSync(path.join(PLUGIN_ROOT, "background", "background.js"), "utf8");
   assert.ok(bgSrc.includes("if (response && response.ok)"));
