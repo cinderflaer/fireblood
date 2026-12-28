@@ -51,8 +51,8 @@
     return svg;
   }
 
-  function downloadIcon(size) {
-    return svgIcon(["M12 4v12", "M7 11.5l5 5 5-5", "M5 20h14"], size || 18, 1.55);
+  function downloadIcon(size, strokeWidth) {
+    return svgIcon(["M12 3v13", "M6.5 11.5L12 17l5.5-5.5", "M4 21h16"], size || 20, strokeWidth || 1.85);
   }
 
   function closeIcon(size) {
@@ -416,14 +416,55 @@
     .fb-check {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
+      gap: 7px;
       font-size: 12px;
       color: var(--text);
       cursor: pointer;
+      user-select: none;
     }
-    .fb-check input {
-      accent-color: var(--progress);
+    .fb-check input[type="checkbox"] {
+      appearance: none;
+      -webkit-appearance: none;
+      position: relative;
+      width: 15px;
+      height: 15px;
       margin: 0;
+      border-radius: 4px;
+      border: 1px solid rgba(255, 255, 255, 0.24);
+      background: #2a2a2a;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+    .fb-check input[type="checkbox"]:hover {
+      border-color: rgba(255, 255, 255, 0.42);
+    }
+    .fb-check input[type="checkbox"]:checked {
+      background: var(--cta-bg);
+      border-color: var(--cta-bg);
+    }
+    .fb-check input[type="checkbox"]:checked::after {
+      content: "";
+      position: absolute;
+      left: 4px;
+      top: 1px;
+      width: 4px;
+      height: 8px;
+      border: solid var(--cta-ink);
+      border-width: 0 2px 2px 0;
+      transform: rotate(45deg);
+    }
+    .fb-panel[data-theme="youtube-light"] .fb-check input[type="checkbox"],
+    .fb-panel[data-theme="light"] .fb-check input[type="checkbox"],
+    .fb-panel[data-theme="x-light"] .fb-check input[type="checkbox"] {
+      background: #f2f2f2;
+      border-color: rgba(0, 0, 0, 0.26);
+    }
+    .fb-panel[data-theme="youtube-light"] .fb-check input[type="checkbox"]:checked,
+    .fb-panel[data-theme="light"] .fb-check input[type="checkbox"]:checked,
+    .fb-panel[data-theme="x-light"] .fb-check input[type="checkbox"]:checked {
+      background: var(--cta-bg);
+      border-color: var(--cta-bg);
     }
 
     .fb-note {
@@ -521,7 +562,7 @@
   let toastTimer = null;
   let toastHost = null;
 
-  function showToast(message) {
+  function showToast(message, durationMs) {
     if (toastTimer) {
       clearTimeout(toastTimer);
       toastTimer = null;
@@ -542,7 +583,7 @@
       }
       toastHost = null;
       toastTimer = null;
-    }, 3200);
+    }, durationMs || 3200);
   }
 
   function closePopover() {
@@ -1106,6 +1147,11 @@
       if (!msg || msg.type !== "FB_DL_JOB_UPDATE" || !msg.job) return;
       if (activeJobId && msg.job.id === activeJobId) {
         activeJob = msg.job;
+        if (msg.job.stage === "browser_download") {
+          closePopover();
+          showToast("Downloading in Fireblood Downloads", 1800);
+          return;
+        }
         render();
       }
     };

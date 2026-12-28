@@ -13,6 +13,7 @@
     style.id = STYLE_ID;
     style.textContent = `
       .${BTN_CLASS} {
+        box-sizing: border-box;
         appearance: none;
         border: 0;
         background: transparent;
@@ -27,6 +28,10 @@
         cursor: pointer;
         flex-shrink: 0;
         transition: color 120ms ease, background 120ms ease;
+      }
+      .${BTN_CLASS} svg {
+        display: block;
+        flex-shrink: 0;
       }
       .${BTN_CLASS}:hover {
         color: #ffffff;
@@ -106,7 +111,7 @@
         e.stopPropagation();
         UI.openPopover(btn, extractPlayerContext());
       }
-    }, [UI.downloadIcon(22)]);
+    }, [UI.downloadIcon(24, 1.85)]);
     const expandBtn = controls.querySelector(".toggle-player-page-button, tp-yt-paper-icon-button.toggle-player-page-button");
     if (expandBtn && expandBtn.parentElement === controls) {
       controls.insertBefore(btn, expandBtn);
@@ -149,7 +154,7 @@
           getMediaElement: () => document.querySelector("video")
         });
       }
-    }, [UI.downloadIcon(15), UI.el("span", { text: "Download" })]);
+    }, [UI.downloadIcon(16, 1.75), UI.el("span", { text: "Download" })]);
     header.appendChild(btn);
   }
 

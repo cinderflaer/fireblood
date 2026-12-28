@@ -255,3 +255,40 @@ test("security scan: zero innerHTML, eval, or new Function in plugin JS", () => 
     assert.ok(!/\bnew\s+Function\b/.test(src), `Found new Function in ${file}`);
   }
 });
+
+test("fast defaults, loopback browser_download bridge, sizing, and custom dark checkboxes", () => {
+  assert.equal(P.DEFAULT_OPTIONS.embed_thumbnail, false);
+  assert.equal(P.DEFAULT_OPTIONS.embed_chapters, false);
+
+  const bg = fs.readFileSync(path.join(pluginRoot, "background", "background.js"), "utf8");
+  assert.ok(bg.includes('msg.type === "browser_download"'));
+  assert.ok(bg.includes('parsed.hostname === "127.0.0.1"'));
+  assert.ok(bg.includes("browser.downloads.download("));
+  assert.ok(bg.includes('conflictAction: "uniquify"'));
+  assert.ok(bg.includes("browser.downloads.onChanged.addListener"));
+
+  const yt = fs.readFileSync(path.join(pluginRoot, "content", "adapters", "youtube.js"), "utf8");
+  assert.ok(yt.includes("box-sizing: border-box;"));
+  assert.ok(yt.includes("height: 36px;"));
+  assert.ok(yt.includes("padding: 0 16px;"));
+  assert.ok(yt.includes("border-radius: 18px;"));
+  assert.ok(yt.includes("UI.downloadIcon(20, 1.6)"));
+
+  const ytm = fs.readFileSync(path.join(pluginRoot, "content", "adapters", "ytmusic.js"), "utf8");
+  assert.ok(ytm.includes("width: 40px;"));
+  assert.ok(ytm.includes("height: 40px;"));
+  assert.ok(ytm.includes("UI.downloadIcon(24, 1.85)"));
+
+  const ui = fs.readFileSync(path.join(pluginRoot, "content", "common-ui.js"), "utf8");
+  assert.ok(ui.includes("M12 3v13"));
+  assert.ok(ui.includes("M4 21h16"));
+  assert.ok(ui.includes('msg.job.stage === "browser_download"'));
+  assert.ok(ui.includes("Downloading in Fireblood Downloads"));
+  assert.ok(ui.includes('input[type="checkbox"]'));
+  assert.ok(ui.includes("background: #2a2a2a;"));
+
+  const css = fs.readFileSync(path.join(pluginRoot, "popup", "popup.css"), "utf8");
+  assert.ok(css.includes('input[type="checkbox"]'));
+  assert.ok(css.includes("appearance: none;"));
+  assert.ok(css.includes("background: #2a2a2a;"));
+});

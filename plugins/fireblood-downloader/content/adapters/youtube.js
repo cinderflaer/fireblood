@@ -13,6 +13,7 @@
     style.id = STYLE_ID;
     style.textContent = `
       .${BTN_CLASS} {
+        box-sizing: border-box;
         appearance: none;
         border: 0;
         display: inline-flex;
@@ -21,18 +22,23 @@
         gap: 6px;
         height: 36px;
         padding: 0 16px;
-        margin-left: 8px;
+        margin: 0 0 0 8px;
         border-radius: 18px;
         font-family: "Roboto", "Arial", sans-serif;
         font-size: 14px;
         font-weight: 500;
         line-height: 36px;
+        vertical-align: middle;
         cursor: pointer;
         white-space: nowrap;
         flex-shrink: 0;
         background: rgba(255, 255, 255, 0.1);
         color: #f1f1f1;
         transition: background 120ms ease;
+      }
+      .${BTN_CLASS} svg {
+        display: block;
+        flex-shrink: 0;
       }
       .${BTN_CLASS}:hover { background: rgba(255, 255, 255, 0.2); }
       .${BTN_CLASS}[data-theme="youtube-light"] {
@@ -97,8 +103,8 @@
         onClick(btn);
       }
     }, kind === "short"
-      ? [UI.downloadIcon(22)]
-      : [UI.downloadIcon(19), UI.el("span", { text: "Download" })]);
+      ? [UI.downloadIcon(22, 1.85)]
+      : [UI.downloadIcon(20, 1.6), UI.el("span", { text: "Download" })]);
     return btn;
   }
 

@@ -14,8 +14,24 @@
 
   const pendingRequests = new Map();
   const activeJobs = new Map();
+  const nativeDownloads = new Map();
   let history = [];
   let defaults = P.normalizeDownloadOptions(P.DEFAULT_OPTIONS);
+
+  function isValidLoopbackDownloadUrl(rawUrl) {
+    if (typeof rawUrl !== "string") return false;
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch (_) {
+      return false;
+    }
+    return parsed.protocol === "http:" &&
+      parsed.hostname === "127.0.0.1" &&
+      Boolean(parsed.port) &&
+      parsed.pathname.startsWith("/dl/") &&
+      !parsed.pathname.includes("..");
+  }
 
   const hostState = {
     connected: false,
@@ -147,7 +163,48 @@
 
     if (id && activeJobs.has(id)) {
       const job = activeJobs.get(id);
-      if (msg.type === "progress") {
+      if (msg.type === "browser_download") {
+        if (!isValidLoopbackDownloadUrl(msg.url)) {
+          job.status = "error";
+          job.stage = "error";
+          job.error = "Rejected invalid loopback download URL";
+          job.updated_at = Date.now();
+          pushHistory(Object.assign({}, job));
+          updateBadge();
+          broadcast({ type: "FB_DL_JOB_UPDATE", job: Object.assign({}, job) });
+          return;
+        }
+        const safeName = P.sanitizeSubfolder(msg.filename || "") || "download.bin";
+        job.status = "downloading";
+        job.stage = "browser_download";
+        job.updated_at = Date.now();
+        updateBadge();
+        broadcast({ type: "FB_DL_JOB_UPDATE", job: Object.assign({}, job) });
+        if (browser.downloads && typeof browser.downloads.download === "function") {
+          browser.downloads.download({
+            url: msg.url,
+            filename: safeName,
+            conflictAction: "uniquify",
+            saveAs: false
+          }).then(
+            (downloadId) => {
+              nativeDownloads.set(downloadId, id);
+              job.browser_download_id = downloadId;
+              job.updated_at = Date.now();
+              broadcast({ type: "FB_DL_JOB_UPDATE", job: Object.assign({}, job) });
+            },
+            (err) => {
+              job.status = "error";
+              job.stage = "error";
+              job.error = err && err.message ? err.message : "Browser download failed";
+              job.updated_at = Date.now();
+              pushHistory(Object.assign({}, job));
+              updateBadge();
+              broadcast({ type: "FB_DL_JOB_UPDATE", job: Object.assign({}, job) });
+            }
+          );
+        }
+      } else if (msg.type === "progress") {
         job.status = msg.stage === "postprocessing" ? "postprocessing" : "downloading";
         job.percent = Math.max(0, Math.min(100, Number(msg.percent) || 0));
         job.speed = typeof msg.speed === "string" ? msg.speed : "";
@@ -490,6 +547,36 @@
       });
       startDownloadJob(check.url, fxOptions, check.meta_hint).then(sendResponse);
       return true;
+    });
+  }
+
+  if (browser.downloads && browser.downloads.onChanged) {
+    browser.downloads.onChanged.addListener((delta) => {
+      if (!delta || !nativeDownloads.has(delta.id)) return;
+      const jobId = nativeDownloads.get(delta.id);
+      const job = activeJobs.get(jobId);
+      if (!job || !delta.state || !delta.state.current) return;
+      if (delta.state.current === "complete") {
+        nativeDownloads.delete(delta.id);
+        job.status = "complete";
+        job.percent = 100;
+        job.stage = "complete";
+        job.updated_at = Date.now();
+        pushHistory(Object.assign({}, job));
+        updateBadge();
+        broadcast({ type: "FB_DL_JOB_UPDATE", job: Object.assign({}, job) });
+        broadcast({ type: "FB_DL_STATE_UPDATE", state: getSnapshot() });
+      } else if (delta.state.current === "interrupted") {
+        nativeDownloads.delete(delta.id);
+        job.status = "error";
+        job.stage = "error";
+        job.error = (delta.error && delta.error.current) || "Download interrupted";
+        job.updated_at = Date.now();
+        pushHistory(Object.assign({}, job));
+        updateBadge();
+        broadcast({ type: "FB_DL_JOB_UPDATE", job: Object.assign({}, job) });
+        broadcast({ type: "FB_DL_STATE_UPDATE", state: getSnapshot() });
+      }
     });
   }
 
