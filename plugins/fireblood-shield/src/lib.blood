@@ -1,0 +1,319 @@
+namespace fireblood_shield
+
+// Pure-Blood WASM entry exports for Fireblood Shield.
+
+priv fn read_bool(key: str, fallback: bool) -> bool needs { fb_inject.FbHost } {
+    if fb_inject.storage_get(key) is .Some(v) {
+        if v == "1" || v == "true" { return true }
+        if v == "0" || v == "false" { return false }
+    }
+    fallback
+}
+
+priv fn write_bool(key: str, val: bool) needs { fb_inject.FbHost } {
+    let s = if val { "1" } else { "0" }
+    let _ = fb_inject.storage_set(key, s)
+}
+
+priv fn read_u64(key: str) -> u64 needs { fb_inject.FbHost } {
+    if fb_inject.storage_get(key) is .Some(raw) {
+        std.num.parse_u64(raw) catch {
+            std.Malformed { .. } => 0u64
+            std.Overflow { .. } => 0u64
+        }
+    } else {
+        0u64
+    }
+}
+
+priv fn load_settings() -> ShieldSettings needs { fb_inject.FbHost } {
+    let allow_raw = fb_inject.storage_get(KEY_ALLOWLIST) ?? ""
+    ShieldSettings {
+        enabled: read_bool(KEY_ENABLED, true),
+        ads: read_bool(KEY_CAT_ADS, true),
+        trackers: read_bool(KEY_CAT_TRACKERS, true),
+        malware: read_bool(KEY_CAT_MALWARE, true),
+        annoyances: read_bool(KEY_CAT_ANNOYANCES, true),
+        cosmetic_enabled: read_bool(KEY_COSMETIC, true),
+        strict_third_party: read_bool(KEY_STRICT_3P, false),
+        allowlist: parse_allowlist_csv(allow_raw),
+    }
+}
+
+priv fn save_settings(s: ShieldSettings) needs { fb_inject.FbHost } {
+    write_bool(KEY_ENABLED, s.enabled)
+    write_bool(KEY_CAT_ADS, s.ads)
+    write_bool(KEY_CAT_TRACKERS, s.trackers)
+    write_bool(KEY_CAT_MALWARE, s.malware)
+    write_bool(KEY_CAT_ANNOYANCES, s.annoyances)
+    write_bool(KEY_COSMETIC, s.cosmetic_enabled)
+    write_bool(KEY_STRICT_3P, s.strict_third_party)
+    let _ = fb_inject.storage_set(KEY_ALLOWLIST, format_allowlist_csv(s.allowlist.view_of()))
+}
+
+priv fn update_badge(enabled: bool, tab_count: u64) needs { fb_inject.FbHost } {
+    if !enabled {
+        let _ = fb_inject.badge_set("OFF", "#4a4957")
+        return
+    }
+    let label = if tab_count == 0u64 {
+        ""
+    } else if tab_count > 999u64 {
+        "999+"
+    } else {
+        "${tab_count}"
+    }
+    let _ = fb_inject.badge_set(label, ink.CRIMSON)
+}
+
+priv fn slice_to_str(bytes: [u8]) -> str needs { fb_inject.FbHost } {
+    std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => {
+            fb_inject.log_warn("fireblood-shield received invalid UTF-8 slice")
+            ""
+        }
+    }
+}
+
+priv fn load_core_json() -> str needs { fb_inject.FbHost } {
+    fb_inject.asset_read(CORE_ASSET_PATH) ?? ""
+}
+
+priv fn mount_popup_ui() -> i32 needs { fb_inject.FbHost } {
+    let settings = load_settings()
+    let active_url = fb_inject.active_tab_url()
+    let host = extract_host(active_url)
+    let tab_blocked = read_u64(KEY_TAB_BLOCKED)
+    let total_blocked = read_u64(KEY_TOTAL_BLOCKED)
+    let json = load_core_json()
+    let stats = if json.is_empty() {
+        ShieldStats { total_domains: 0u64, total_patterns: 0u64, total_cosmetic: 0u64 }
+    } else {
+        compute_stats(json)
+    }
+    let vm = PopupViewModel {
+        settings,
+        host,
+        tab_blocked,
+        total_blocked,
+        total_domains: stats.total_domains,
+        total_patterns: stats.total_patterns,
+    }
+    fb_inject.popup_mount(render_popup_html(vm), render_popup_css())
+}
+
+@export("fb_plugin_init")
+pub fn fb_plugin_init() -> i32 {
+    provide { fb_inject.FbHost } {
+        let settings = load_settings()
+        let tab_blocked = read_u64(KEY_TAB_BLOCKED)
+        update_badge(settings.enabled, tab_blocked)
+        fb_inject.log_info("Fireblood Shield Pure-Blood WASM initialized")
+        0
+    }
+}
+
+@export("fb_on_request_ex")
+pub fn fb_on_request_ex(url: [u8], req_type: [u8], initiator: [u8], mut _out: [u8]) -> i32 {
+    provide { fb_inject.FbHost } {
+        let settings = load_settings()
+        if !settings.enabled {
+            return fb_inject.REQ_ALLOW
+        }
+        let url_s = slice_to_str(url)
+        let type_s = slice_to_str(req_type)
+        let init_s = slice_to_str(initiator)
+        let t_low = ascii_lower_str(type_s)
+        if t_low == "main_frame" || t_low == "document" {
+            let _ = fb_inject.storage_set(KEY_TAB_BLOCKED, "0")
+            update_badge(settings.enabled, 0u64)
+        }
+        let json = load_core_json()
+        if json.is_empty() {
+            return fb_inject.REQ_ALLOW
+        }
+        let res = match_request_json(json, url_s, type_s, init_s, settings)
+        if res.action == ACTION_BLOCK {
+            let tab_next = read_u64(KEY_TAB_BLOCKED) + 1u64
+            let total_next = read_u64(KEY_TOTAL_BLOCKED) + 1u64
+            let _ = fb_inject.storage_set(KEY_TAB_BLOCKED, "${tab_next}")
+            let _ = fb_inject.storage_set(KEY_TOTAL_BLOCKED, "${total_next}")
+            update_badge(settings.enabled, tab_next)
+            return fb_inject.REQ_BLOCK
+        }
+        fb_inject.REQ_ALLOW
+    }
+}
+
+@export("fb_on_dom_ready")
+pub fn fb_on_dom_ready() -> i32 {
+    provide { fb_inject.FbHost } {
+        let settings = load_settings()
+        if !settings.enabled || !settings.cosmetic_enabled {
+            return 0
+        }
+        let host = fb_inject.page_host()
+        if host.is_empty() {
+            return 0
+        }
+        let json = load_core_json()
+        if json.is_empty() {
+            return 0
+        }
+        let css = build_cosmetic_css(json, host, settings)
+        if css.is_empty() {
+            return 0
+        }
+        fb_inject.dom_inject_css(COSMETIC_STYLE_ID, css)
+    }
+}
+
+@export("fb_render_popup")
+pub fn fb_render_popup() -> i32 {
+    provide { fb_inject.FbHost } {
+        mount_popup_ui()
+    }
+}
+
+@export("fb_on_popup_action")
+pub fn fb_on_popup_action(action: [u8]) -> i32 {
+    provide { fb_inject.FbHost } {
+        if action.is_empty() {
+            return 0
+        }
+        let s = load_settings()
+        let act = slice_to_str(action)
+        let changed = true
+        if act == "toggle_master" {
+            let next = ShieldSettings {
+                enabled: !s.enabled,
+                ads: s.ads,
+                trackers: s.trackers,
+                malware: s.malware,
+                annoyances: s.annoyances,
+                cosmetic_enabled: s.cosmetic_enabled,
+                strict_third_party: s.strict_third_party,
+                allowlist: s.allowlist,
+            }
+            save_settings(next)
+            update_badge(next.enabled, read_u64(KEY_TAB_BLOCKED))
+        } else if act == "toggle_site" {
+            let host = extract_host(fb_inject.active_tab_url())
+            let (next, _) = toggle_allowlist_host(s, host)
+            save_settings(next)
+        } else if act == "toggle_strict" {
+            let next = ShieldSettings {
+                enabled: s.enabled,
+                ads: s.ads,
+                trackers: s.trackers,
+                malware: s.malware,
+                annoyances: s.annoyances,
+                cosmetic_enabled: s.cosmetic_enabled,
+                strict_third_party: !s.strict_third_party,
+                allowlist: s.allowlist,
+            }
+            save_settings(next)
+        } else if act == "toggle_cosmetic" {
+            let next = ShieldSettings {
+                enabled: s.enabled,
+                ads: s.ads,
+                trackers: s.trackers,
+                malware: s.malware,
+                annoyances: s.annoyances,
+                cosmetic_enabled: !s.cosmetic_enabled,
+                strict_third_party: s.strict_third_party,
+                allowlist: s.allowlist,
+            }
+            save_settings(next)
+        } else if act == "toggle_ads" {
+            let next = ShieldSettings {
+                enabled: s.enabled,
+                ads: !s.ads,
+                trackers: s.trackers,
+                malware: s.malware,
+                annoyances: s.annoyances,
+                cosmetic_enabled: s.cosmetic_enabled,
+                strict_third_party: s.strict_third_party,
+                allowlist: s.allowlist,
+            }
+            save_settings(next)
+        } else if act == "toggle_trackers" {
+            let next = ShieldSettings {
+                enabled: s.enabled,
+                ads: s.ads,
+                trackers: !s.trackers,
+                malware: s.malware,
+                annoyances: s.annoyances,
+                cosmetic_enabled: s.cosmetic_enabled,
+                strict_third_party: s.strict_third_party,
+                allowlist: s.allowlist,
+            }
+            save_settings(next)
+        } else if act == "toggle_malware" {
+            let next = ShieldSettings {
+                enabled: s.enabled,
+                ads: s.ads,
+                trackers: s.trackers,
+                malware: !s.malware,
+                annoyances: s.annoyances,
+                cosmetic_enabled: s.cosmetic_enabled,
+                strict_third_party: s.strict_third_party,
+                allowlist: s.allowlist,
+            }
+            save_settings(next)
+        } else if act == "toggle_annoyances" {
+            let next = ShieldSettings {
+                enabled: s.enabled,
+                ads: s.ads,
+                trackers: s.trackers,
+                malware: s.malware,
+                annoyances: !s.annoyances,
+                cosmetic_enabled: s.cosmetic_enabled,
+                strict_third_party: s.strict_third_party,
+                allowlist: s.allowlist,
+            }
+            save_settings(next)
+        } else if act == "clear_allowlist" {
+            let next = ShieldSettings {
+                enabled: s.enabled,
+                ads: s.ads,
+                trackers: s.trackers,
+                malware: s.malware,
+                annoyances: s.annoyances,
+                cosmetic_enabled: s.cosmetic_enabled,
+                strict_third_party: s.strict_third_party,
+                allowlist: Vec.new(),
+            }
+            save_settings(next)
+        } else {
+            changed = false
+        }
+        if changed {
+            let _ = mount_popup_ui()
+            return 1
+        }
+        0
+    }
+}
+
+@export("fb_on_message")
+pub fn fb_on_message(req: [u8], mut out: [u8]) -> i32 {
+    provide { fb_inject.FbHost } {
+        let msg = slice_to_str(req)
+        let reply = if msg == "ping" {
+            "pong"
+        } else if msg == "stats" {
+            let total = read_u64(KEY_TOTAL_BLOCKED)
+            let tab = read_u64(KEY_TAB_BLOCKED)
+            let s = load_settings()
+            "{\"enabled\":${s.enabled},\"tabBlocked\":${tab},\"totalBlocked\":${total}}"
+        } else {
+            "{\"ok\":false}"
+        }
+        let rb = std.bytes.of_str(reply)
+        if fb_inject.write_slice(mut out, 0u64, rb.view_of()) is .Some(n) {
+            return n.to_i32()
+        }
+        0
+    }
+}
