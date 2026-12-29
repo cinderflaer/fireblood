@@ -66,16 +66,85 @@ pub fn decode_image_data_uri(uri: str) -> Option<DecodedImage> {
     }
 }
 
-priv fn sample_channel(img: DecodedImage, x: u32, y: u32, ch: u64) -> u64 {
-    let idx = (y.to_u64() * img.width.to_u64() + x.to_u64()) * 4 + ch
-    if (idx < img.rgba.len()) {
-        img.rgba[idx].to_u64()
+@derive(Copy)
+priv struct ResampleSpan {
+    start: u32
+    end: u32
+    f0: f64
+    f1: f64
+    inv_span: f64
+    is_box: bool
+}
+
+priv fn build_resample_spans(src_len: u32, dst_len: u32) -> Vec<ResampleSpan> {
+    let spans: Vec<ResampleSpan> = Vec.with_capacity(dst_len.to_u64())
+    let s_f = src_len.to_f64()
+    let d_f = dst_len.to_f64()
+    if (src_len > dst_len) {
+        let scale = s_f / d_f
+        let inv_scale = 1.0 / scale
+        for i in 0..dst_len {
+            let f0 = i.to_f64() * scale
+            let f1 = (i + 1).to_f64() * scale
+            let s0 = f0.floor().to_i64()
+            let s1 = (f1 - 0.000000001).floor().to_i64()
+            let cs0 = if (s0 < 0) { 0u32 } else if (s0 >= src_len.to_i64()) { src_len - 1 } else { s0.to_u32() }
+            let cs1 = if (s1 < cs0.to_i64()) { cs0 } else if (s1 >= src_len.to_i64()) { src_len - 1 } else { s1.to_u32() }
+            spans.push(ResampleSpan {
+                start: cs0,
+                end: cs1,
+                f0: f0,
+                f1: f1,
+                inv_span: inv_scale,
+                is_box: true,
+            })
+        }
     } else {
-        0
+        let scale = s_f / d_f
+        let max_s = (src_len - 1).to_f64()
+        for i in 0..dst_len {
+            let fc = (i.to_f64() + 0.5) * scale - 0.5
+            let clamped = if (fc < 0.0) { 0.0 } else if (fc > max_s) { max_s } else { fc }
+            let x0 = clamped.floor().to_u32()
+            let x1 = if (x0 + 1 < src_len) { x0 + 1 } else { x0 }
+            let frac = clamped - x0.to_f64()
+            spans.push(ResampleSpan {
+                start: x0,
+                end: x1,
+                f0: 1.0 - frac,
+                f1: frac,
+                inv_span: 1.0,
+                is_box: false,
+            })
+        }
+    }
+    spans
+}
+
+priv fn clamp_u8_round(v: f64) -> u8 {
+    let iv = (v + 0.5).to_i64()
+    if (iv <= 0) {
+        0u8
+    } else if (iv >= 255) {
+        255u8
+    } else {
+        iv.to_u8()
     }
 }
 
-/// Bilinear RGBA resize with edge clamping and `MAX_IMAGE_DIM` bounds guard.
+priv fn clamp_u16_round(v: f64) -> u16 {
+    let iv = (v + 0.5).to_i64()
+    if (iv <= 0) {
+        0u16
+    } else if (iv >= 65025) {
+        65025u16
+    } else {
+        iv.to_u16()
+    }
+}
+
+/// Center-aligned premultiplied-alpha separable RGBA resize:
+/// uses exact area-box integration when downscaling and bilinear filtering when upscaling.
 pub fn resize_rgba(img: DecodedImage, dst_w: u32, dst_h: u32) -> DecodedImage {
     let sw = img.width
     let sh = img.height
@@ -92,46 +161,139 @@ pub fn resize_rgba(img: DecodedImage, dst_w: u32, dst_h: u32) -> DecodedImage {
             rgba: img.rgba.clone(),
         }
     }
-    let out_len = dst_w.to_u64() * dst_h.to_u64() * 4
-    let out = std.bytes.Bytes.with_capacity(out_len)
-    let max_sx = (sw - 1).to_u64()
-    let max_sy = (sh - 1).to_u64()
+
+    let x_spans = build_resample_spans(sw, dst_w)
+    let y_spans = build_resample_spans(sh, dst_h)
+
+    // Pass 1 (horizontal): source RGBA8 -> premultiplied u16 buffer (r*a, g*a, b*a, a*255)
+    // stored row-major at `sh * dst_w * 4`.
+    let sw_u = sw.to_u64()
+    let dw_u = dst_w.to_u64()
+    let tmp: Vec<u16> = Vec.filled(sh.to_u64() * dw_u * 4, 0u16)
+    let src = img.rgba.view_of()
+
+    for sy in 0..sh {
+        let srow = sy.to_u64() * sw_u * 4
+        let trow = sy.to_u64() * dw_u * 4
+        for dx in 0..dst_w {
+            let sp = x_spans[dx.to_u64()]
+            let pr: f64 = 0.0
+            let pg: f64 = 0.0
+            let pb: f64 = 0.0
+            let pa: f64 = 0.0
+            if (sp.is_box) {
+                let s = sp.start
+                while (s <= sp.end) {
+                    let sf0 = s.to_f64()
+                    let lo = if (sf0 > sp.f0) { sf0 } else { sp.f0 }
+                    let sf1 = (s + 1).to_f64()
+                    let hi = if (sf1 < sp.f1) { sf1 } else { sp.f1 }
+                    let w = hi - lo
+                    if (w > 0.0) {
+                        let off = srow + s.to_u64() * 4
+                        let a_f = src[off + 3].to_f64()
+                        if (a_f > 0.0) {
+                            let wa = w * a_f
+                            pr += src[off].to_f64() * wa
+                            pg += src[off + 1].to_f64() * wa
+                            pb += src[off + 2].to_f64() * wa
+                            pa += wa * 255.0
+                        }
+                    }
+                    s += 1
+                }
+                pr *= sp.inv_span
+                pg *= sp.inv_span
+                pb *= sp.inv_span
+                pa *= sp.inv_span
+            } else {
+                let o0 = srow + sp.start.to_u64() * 4
+                let a0 = src[o0 + 3].to_f64()
+                let w0 = sp.f0 * a0
+                pr = src[o0].to_f64() * w0
+                pg = src[o0 + 1].to_f64() * w0
+                pb = src[o0 + 2].to_f64() * w0
+                pa = w0 * 255.0
+                if (sp.f1 > 0.0) {
+                    let o1 = srow + sp.end.to_u64() * 4
+                    let a1 = src[o1 + 3].to_f64()
+                    let w1 = sp.f1 * a1
+                    pr += src[o1].to_f64() * w1
+                    pg += src[o1 + 1].to_f64() * w1
+                    pb += src[o1 + 2].to_f64() * w1
+                    pa += w1 * 255.0
+                }
+            }
+            let toff = trow + dx.to_u64() * 4
+            tmp[toff] = clamp_u16_round(pr)
+            tmp[toff + 1] = clamp_u16_round(pg)
+            tmp[toff + 2] = clamp_u16_round(pb)
+            tmp[toff + 3] = clamp_u16_round(pa)
+        }
+    }
+
+    // Pass 2 (vertical): premultiplied u16 -> unpremultiplied RGBA8.
+    let out = std.bytes.Bytes.with_capacity(dst_w.to_u64() * dst_h.to_u64() * 4)
+    let tmp_v = tmp.view_of()
 
     for dy in 0..dst_h {
-        let fy_q8: u64 = if (dst_h > 1 && sh > 1) {
-            (dy.to_u64() * max_sy * 256) / (dst_h - 1).to_u64()
-        } else {
-            0
-        }
-        let y0 = (fy_q8 >> 8).to_u32()
-        let y1 = if (y0 < sh - 1) { y0 + 1 } else { y0 }
-        let wy = fy_q8 & 0xFF
-        let iwy = 256 - wy
-
+        let sp = y_spans[dy.to_u64()]
         for dx in 0..dst_w {
-            let fx_q8: u64 = if (dst_w > 1 && sw > 1) {
-                (dx.to_u64() * max_sx * 256) / (dst_w - 1).to_u64()
+            let pr: f64 = 0.0
+            let pg: f64 = 0.0
+            let pb: f64 = 0.0
+            let pa: f64 = 0.0
+            let col_off = dx.to_u64() * 4
+            if (sp.is_box) {
+                let s = sp.start
+                while (s <= sp.end) {
+                    let sf0 = s.to_f64()
+                    let lo = if (sf0 > sp.f0) { sf0 } else { sp.f0 }
+                    let sf1 = (s + 1).to_f64()
+                    let hi = if (sf1 < sp.f1) { sf1 } else { sp.f1 }
+                    let w = hi - lo
+                    if (w > 0.0) {
+                        let toff = s.to_u64() * dw_u * 4 + col_off
+                        pr += tmp_v[toff].to_f64() * w
+                        pg += tmp_v[toff + 1].to_f64() * w
+                        pb += tmp_v[toff + 2].to_f64() * w
+                        pa += tmp_v[toff + 3].to_f64() * w
+                    }
+                    s += 1
+                }
+                pr *= sp.inv_span
+                pg *= sp.inv_span
+                pb *= sp.inv_span
+                pa *= sp.inv_span
             } else {
-                0
+                let o0 = sp.start.to_u64() * dw_u * 4 + col_off
+                pr = tmp_v[o0].to_f64() * sp.f0
+                pg = tmp_v[o0 + 1].to_f64() * sp.f0
+                pb = tmp_v[o0 + 2].to_f64() * sp.f0
+                pa = tmp_v[o0 + 3].to_f64() * sp.f0
+                if (sp.f1 > 0.0) {
+                    let o1 = sp.end.to_u64() * dw_u * 4 + col_off
+                    pr += tmp_v[o1].to_f64() * sp.f1
+                    pg += tmp_v[o1 + 1].to_f64() * sp.f1
+                    pb += tmp_v[o1 + 2].to_f64() * sp.f1
+                    pa += tmp_v[o1 + 3].to_f64() * sp.f1
+                }
             }
-            let x0 = (fx_q8 >> 8).to_u32()
-            let x1 = if (x0 < sw - 1) { x0 + 1 } else { x0 }
-            let wx = fx_q8 & 0xFF
-            let iwx = 256 - wx
-
-            for ch in 0..4u64 {
-                let p00 = sample_channel(img, x0, y0, ch)
-                let p10 = sample_channel(img, x1, y0, ch)
-                let p01 = sample_channel(img, x0, y1, ch)
-                let p11 = sample_channel(img, x1, y1, ch)
-                let top = p00 * iwx + p10 * wx
-                let bot = p01 * iwx + p11 * wx
-                let val = (top * iwy + bot * wy + 32768) >> 16
-                let clamped = if (val > 255) { 255u8 } else { val.to_u8() }
-                out.push_byte(clamped)
+            if (pa < 127.5) {
+                out.push_byte(0u8)
+                out.push_byte(0u8)
+                out.push_byte(0u8)
+                out.push_byte(0u8)
+            } else {
+                let inv_pa = 255.0 / pa
+                out.push_byte(clamp_u8_round(pr * inv_pa))
+                out.push_byte(clamp_u8_round(pg * inv_pa))
+                out.push_byte(clamp_u8_round(pb * inv_pa))
+                out.push_byte(clamp_u8_round(pa / 255.0))
             }
         }
     }
+
     DecodedImage {
         width: dst_w,
         height: dst_h,
