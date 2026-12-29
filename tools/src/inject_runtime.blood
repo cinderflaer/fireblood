@@ -286,7 +286,8 @@ pub fn render_blood_content_runtime_js() -> str {
   let scratchA = 0;
   let scratchB = 0;
 
-  // Web Audio DSP chain state for fb_host_audio_fx.
+  // Web Audio DSP chain state for fb_host_audio_fx & per-tab 0-600% volume boost.
+  const isYtmSlowedContent = typeof browser !== "undefined" && browser.runtime && browser.runtime.id === "fireblood-ytm-slowed@fireblood.local";
   let audioCtx = null;
   let bassNode = null;
   let lowpassNode = null;
@@ -296,6 +297,16 @@ pub fn render_blood_content_runtime_js() -> str {
   let pannerNode = null;
   let lfoNode = null;
   let lfoGain = null;
+  let boostGainNode = null;
+  let limiterNode = null;
+  let tabVolPct = 100;
+  let volPlayListenerBound = false;
+  let ambientMode = 0;
+  let ambientCanvas = null;
+  let ambientVideo = null;
+  let ambientRafId = 0;
+  let ambientLastDraw = 0;
+  let ambientBoundVideo = null;
   const wiredMedia = new WeakSet();
 ${helpers}
   function memU8() {
@@ -518,6 +529,16 @@ ${helpers}
         lfoNode.start();
       }
 
+      // Per-tab volume boost gain (0.0..6.0) + soft limiter so 200-600% avoids harsh clipping.
+      boostGainNode = audioCtx.createGain();
+      boostGainNode.gain.value = Math.max(0, Math.min(6, tabVolPct / 100.0));
+      limiterNode = audioCtx.createDynamicsCompressor();
+      limiterNode.threshold.value = -3;
+      limiterNode.knee.value = 12;
+      limiterNode.ratio.value = 12;
+      limiterNode.attack.value = 0.003;
+      limiterNode.release.value = 0.15;
+
       bassNode.connect(lowpassNode);
       lowpassNode.connect(dryGain);
       lowpassNode.connect(convolverNode);
@@ -525,15 +546,211 @@ ${helpers}
       if (pannerNode) {
         dryGain.connect(pannerNode);
         wetGain.connect(pannerNode);
-        pannerNode.connect(audioCtx.destination);
+        pannerNode.connect(boostGainNode);
       } else {
-        dryGain.connect(audioCtx.destination);
-        wetGain.connect(audioCtx.destination);
+        dryGain.connect(boostGainNode);
+        wetGain.connect(boostGainNode);
       }
+      boostGainNode.connect(limiterNode);
+      limiterNode.connect(audioCtx.destination);
       return true;
     } catch (_err) {
       return false;
     }
+  }
+
+  function wireMediaEl(m) {
+    if (!m || wiredMedia.has(m)) return;
+    if (!ensureAudioChain()) return;
+    try {
+      const src = audioCtx.createMediaElementSource(m);
+      src.connect(bassNode);
+      wiredMedia.add(m);
+    } catch (_srcErr) {}
+  }
+
+  function applyTabVolume(volPct) {
+    const clamped = Math.max(0, Math.min(600, Math.round(Number(volPct) || 0)));
+    tabVolPct = clamped;
+    const gainVal = clamped / 100.0;
+    // Zero overhead when idle at 100% and no AudioContext has been created.
+    if (clamped === 100 && !audioCtx) {
+      if (document.documentElement) {
+        delete document.documentElement.dataset.fbVolPct;
+        delete document.documentElement.dataset.fbVolGain;
+        delete document.documentElement.dataset.fbVolLimiter;
+      }
+      return 0;
+    }
+    if (clamped !== 100 && !volPlayListenerBound) {
+      volPlayListenerBound = true;
+      document.addEventListener("play", function (ev) {
+        if (tabVolPct !== 100 && ev && ev.target && (ev.target.tagName === "AUDIO" || ev.target.tagName === "VIDEO")) {
+          wireMediaEl(ev.target);
+        }
+      }, true);
+    }
+    if (!ensureAudioChain()) return 0;
+    if (audioCtx.state === "suspended" && clamped !== 100) {
+      audioCtx.resume().catch(function () {});
+    }
+    const els = document.querySelectorAll("audio, video");
+    let count = 0;
+    for (let i = 0; i < els.length; i++) {
+      wireMediaEl(els[i]);
+      count++;
+    }
+    if (boostGainNode) {
+      boostGainNode.gain.value = gainVal;
+      try { boostGainNode.gain.setTargetAtTime(gainVal, audioCtx.currentTime, 0.02); } catch (_tErr) {}
+    }
+    if (document.documentElement) {
+      if (clamped === 100) {
+        delete document.documentElement.dataset.fbVolPct;
+        delete document.documentElement.dataset.fbVolGain;
+        delete document.documentElement.dataset.fbVolLimiter;
+      } else {
+        document.documentElement.dataset.fbVolPct = String(clamped);
+        document.documentElement.dataset.fbVolGain = String(boostGainNode ? boostGainNode.gain.value : gainVal);
+        document.documentElement.dataset.fbVolLimiter = limiterNode ? ("threshold=" + limiterNode.threshold.value + ",ratio=" + limiterNode.ratio.value) : "";
+      }
+    }
+    return count;
+  }
+
+  function isYouTubeAmbientHost() {
+    const h = String((typeof location !== "undefined" && location.hostname) || "").toLowerCase();
+    return h === "youtube.com" || h.endsWith(".youtube.com");
+  }
+
+  function findAmbientVideo() {
+    return document.querySelector("#movie_player video, .html5-video-player video, ytmusic-player video, video");
+  }
+
+  function stopAmbientLoop(reason) {
+    if (ambientRafId) {
+      cancelAnimationFrame(ambientRafId);
+      ambientRafId = 0;
+    }
+    if (ambientCanvas && ambientCanvas.dataset) {
+      ambientCanvas.dataset.fbAmbientState = reason || "paused";
+    }
+  }
+
+  function drawAmbientFrame(ts) {
+    ambientRafId = 0;
+    if (ambientMode <= 0 || document.hidden) {
+      stopAmbientLoop("paused");
+      return;
+    }
+    const v = ambientVideo;
+    if (!v || v.paused || v.ended) {
+      stopAmbientLoop("paused");
+      return;
+    }
+    if (v.readyState >= 2 && ambientCanvas && (!ts || ts - ambientLastDraw >= 75)) {
+      ambientLastDraw = ts || performance.now();
+      try {
+        const ctx = ambientCanvas.getContext("2d");
+        if (ctx) ctx.drawImage(v, 0, 0, 32, 18);
+        ambientCanvas.dataset.fbAmbientState = "running";
+      } catch (_ce) {
+        stopAmbientLoop("tainted");
+        return;
+      }
+    }
+    ambientRafId = requestAnimationFrame(drawAmbientFrame);
+  }
+
+  function scheduleAmbientLoop() {
+    if (ambientMode <= 0 || document.hidden || !ambientVideo || ambientVideo.paused || ambientVideo.ended) {
+      stopAmbientLoop("paused");
+      return;
+    }
+    if (!ambientRafId) {
+      ambientRafId = requestAnimationFrame(drawAmbientFrame);
+    }
+  }
+
+  function applyAmbientMode(modeVal) {
+    const mode = Number(modeVal) === 2 ? 2 : (Number(modeVal) === 1 ? 1 : 0);
+    ambientMode = mode;
+    if (mode === 0 || !isYouTubeAmbientHost()) {
+      stopAmbientLoop("off");
+      if (ambientCanvas && ambientCanvas.parentNode) {
+        ambientCanvas.parentNode.removeChild(ambientCanvas);
+      }
+      ambientCanvas = null;
+      return;
+    }
+    const v = findAmbientVideo();
+    if (!v) return;
+    ambientVideo = v;
+    const host = v.closest("#movie_player, .html5-video-player, ytmusic-player") || v.parentElement;
+    if (!host) return;
+    if (getComputedStyle(host).position === "static") {
+      host.style.position = "relative";
+    }
+    if (!ambientCanvas) {
+      ambientCanvas = document.createElement("canvas");
+      ambientCanvas.id = "fb-ambient-canvas";
+      ambientCanvas.width = 32;
+      ambientCanvas.height = 18;
+      ambientCanvas.setAttribute("aria-hidden", "true");
+    }
+    const opacity = mode === 2 ? "0.58" : "0.38";
+    const sat = mode === 2 ? "1.5" : "1.25";
+    ambientCanvas.style.cssText = "position:absolute;inset:-48px;width:calc(100% + 96px);height:calc(100% + 96px);filter:blur(72px) saturate(" + sat + ");opacity:" + opacity + ";pointer-events:none;z-index:0;border-radius:24px;transition:opacity 280ms ease;";
+    if (ambientCanvas.parentNode !== host) {
+      host.insertBefore(ambientCanvas, host.firstChild);
+    }
+    if (ambientBoundVideo !== v) {
+      ambientBoundVideo = v;
+      v.addEventListener("play", scheduleAmbientLoop);
+      v.addEventListener("playing", scheduleAmbientLoop);
+      v.addEventListener("pause", function () { stopAmbientLoop("paused"); });
+      v.addEventListener("ended", function () { stopAmbientLoop("paused"); });
+    }
+    scheduleAmbientLoop();
+  }
+
+  function initYtmMediaFxContent() {
+    if (!isYtmSlowedContent) return;
+    try {
+      if (typeof browser !== "undefined" && browser.runtime && browser.runtime.onMessage) {
+        browser.runtime.onMessage.addListener(function (msg) {
+          if (!msg || typeof msg !== "object") return;
+          if (msg.type === "fb:apply-vol") {
+            applyTabVolume(msg.volPct);
+          } else if (msg.type === "fb:apply-ambient") {
+            applyAmbientMode(msg.mode);
+          }
+        });
+      }
+      if (typeof browser !== "undefined" && browser.runtime && browser.runtime.sendMessage) {
+        browser.runtime.sendMessage({ type: "fb:tab-vol-get" }).then(function (res) {
+          if (res && typeof res.volPct === "number" && res.volPct !== 100) {
+            applyTabVolume(res.volPct);
+          }
+        }).catch(function () {});
+      }
+      if (isYouTubeAmbientHost()) {
+        document.addEventListener("visibilitychange", function () {
+          if (document.hidden) stopAmbientLoop("paused");
+          else scheduleAmbientLoop();
+        });
+        const savedAmb = parseInt(String(storageCache.get("ytm_ambient_mode") || "0"), 10) || 0;
+        if (savedAmb > 0) applyAmbientMode(savedAmb);
+        if (typeof browser !== "undefined" && browser.storage && browser.storage.onChanged) {
+          browser.storage.onChanged.addListener(function (changes, area) {
+            if (area === "local" && changes && changes.ytm_ambient_mode) {
+              const nv = changes.ytm_ambient_mode.newValue;
+              applyAmbientMode(parseInt(String(nv || "0"), 10) || 0);
+            }
+          });
+        }
+      }
+    } catch (_initErr) {}
   }
 
   function applyAudioFx(enabled, speedMilli, pitchCents, reverbPct, bassDb, lowpassHz, spatial8d, preservePitch) {
@@ -1735,6 +1952,7 @@ ${helpers}
       exportsObj.fb_plugin_init();
     }
     const callReady = function () {
+      initYtmMediaFxContent();
       if (typeof exportsObj.fb_on_dom_ready === "function") {
         try {
           exportsObj.fb_on_dom_ready();
@@ -1843,7 +2061,15 @@ pub fn render_blood_bg_runtime_js() -> str {
   const storageCache = new Map();
   const assetCache = new Map();
   const isShieldBg = typeof browser !== "undefined" && browser.runtime && browser.runtime.id === "fireblood-shield@fireblood.local";
+  const isYtmSlowedBg = typeof browser !== "undefined" && browser.runtime && browser.runtime.id === "fireblood-ytm-slowed@fireblood.local";
+  const tabAudioState = new Map();
   let lastActiveTabUrl = "";
+
+  if (isYtmSlowedBg && typeof browser !== "undefined" && browser.tabs && browser.tabs.onRemoved) {
+    browser.tabs.onRemoved.addListener(function (tabId) {
+      tabAudioState.delete(tabId);
+    });
+  }
 
   // Smart Auto-Unload state (active only inside fireblood-shield@fireblood.local).
   const KEY_UNLOAD_MINS = "shield_unload_mins";
@@ -2748,7 +2974,7 @@ ${helpers}
   }
 
   if (typeof browser !== "undefined" && browser.runtime && browser.runtime.onMessage) {
-    browser.runtime.onMessage.addListener(function (msg) {
+    browser.runtime.onMessage.addListener(function (msg, sender) {
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "fb:storage-sync" && typeof msg.key === "string") {
         if (msg.val === undefined || msg.val === null) storageCache.delete(msg.key);
@@ -2808,6 +3034,28 @@ ${helpers}
       } else if (msg.type === "fb:shield-cosmetic") {
         const css = fbShieldCosmetic(String(msg.host || ""), (msg.catMask >>> 0) || 15);
         return Promise.resolve({ css: css || "" });
+      } else if (msg.type === "fb:tab-vol-get") {
+        const senderTabId = sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : -1;
+        const tid = (typeof msg.tabId === "number" && msg.tabId >= 0) ? msg.tabId : senderTabId;
+        const st = tabAudioState.get(tid);
+        return Promise.resolve({ tabId: tid, volPct: st ? st.volPct : 100 });
+      } else if (msg.type === "fb:tab-vol-set") {
+        const tid = typeof msg.tabId === "number" ? msg.tabId : -1;
+        const vol = Math.max(0, Math.min(600, Math.round(Number(msg.volPct) || 0)));
+        if (tid >= 0) {
+          if (vol === 100) tabAudioState.delete(tid);
+          else tabAudioState.set(tid, { volPct: vol });
+          if (browser.browserAction && browser.browserAction.setBadgeText) {
+            browser.browserAction.setBadgeText({ tabId: tid, text: vol === 100 ? "" : (String(vol) + "%") });
+          }
+          if (vol !== 100 && browser.browserAction && browser.browserAction.setBadgeBackgroundColor) {
+            browser.browserAction.setBadgeBackgroundColor({ tabId: tid, color: "#dc1126" });
+          }
+          if (browser.tabs && browser.tabs.sendMessage) {
+            browser.tabs.sendMessage(tid, { type: "fb:apply-vol", volPct: vol }).catch(function () {});
+          }
+        }
+        return Promise.resolve({ ok: true, tabId: tid, volPct: vol });
       } else if (msg.type === "fb:lyrics-fetch") {
         return handleBgLyricsFetch(msg);
       } else if (msg.type === "fb:msg") {
@@ -3013,7 +3261,9 @@ pub fn render_blood_popup_runtime_js() -> str {
   const SCRATCH_B_CAP = 4096;
   const storageCache = new Map();
   const assetCache = new Map();
+  const isYtmSlowedPopup = typeof browser !== "undefined" && browser.runtime && browser.runtime.id === "fireblood-ytm-slowed@fireblood.local";
   let activeTabUrl = "";
+  let activeTabId = -1;
   let memory = null;
   let exportsObj = null;
   let scratchA = 0;
@@ -3245,7 +3495,16 @@ ${helpers}
     try {
       if (typeof browser !== "undefined" && browser.tabs && browser.tabs.query) {
         const tabs = await browser.tabs.query({ active: true, currentWindow: true });
-        if (tabs && tabs[0] && tabs[0].url) activeTabUrl = tabs[0].url;
+        if (tabs && tabs[0]) {
+          if (tabs[0].url) activeTabUrl = tabs[0].url;
+          if (typeof tabs[0].id === "number") activeTabId = tabs[0].id;
+        }
+      }
+      if (isYtmSlowedPopup && activeTabId >= 0 && browser.runtime && browser.runtime.sendMessage) {
+        const res = await browser.runtime.sendMessage({ type: "fb:tab-vol-get", tabId: activeTabId });
+        if (res && typeof res.volPct === "number") {
+          storageCache.set("_fb_tab_vol_pct", String(res.volPct));
+        }
       }
     } catch (_err) {}
 
@@ -3305,6 +3564,15 @@ ${helpers}
         const key = readStr(kPtr, kLen);
         const val = readStr(vPtr, vLen);
         storageCache.set(key, val);
+        if (key === "_fb_tab_vol_pct") {
+          const vol = Math.max(0, Math.min(600, Math.round(Number(val) || 0)));
+          try {
+            if (typeof browser !== "undefined" && browser.runtime && browser.runtime.sendMessage && activeTabId >= 0) {
+              browser.runtime.sendMessage({ type: "fb:tab-vol-set", tabId: activeTabId, volPct: vol }).catch(function () {});
+            }
+          } catch (_ve) {}
+          return 1;
+        }
         try {
           if (typeof browser !== "undefined" && browser.storage && browser.storage.local) {
             const obj = {};
@@ -3334,11 +3602,13 @@ ${helpers}
         const text = readStr(tPtr, tLen);
         const color = readStr(cPtr, cLen);
         try {
+          const bOpts = (isYtmSlowedPopup && activeTabId >= 0) ? { tabId: activeTabId, text: text } : { text: text };
+          const cOpts = (isYtmSlowedPopup && activeTabId >= 0) ? { tabId: activeTabId, color: color } : { color: color };
           if (browser.browserAction && browser.browserAction.setBadgeText) {
-            browser.browserAction.setBadgeText({ text: text });
+            browser.browserAction.setBadgeText(bOpts);
           }
           if (color && browser.browserAction && browser.browserAction.setBadgeBackgroundColor) {
-            browser.browserAction.setBadgeBackgroundColor({ color: color });
+            browser.browserAction.setBadgeBackgroundColor(cOpts);
           }
           return 1;
         } catch (_err) {
