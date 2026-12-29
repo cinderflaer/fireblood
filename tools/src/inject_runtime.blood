@@ -494,7 +494,14 @@ pub fn render_blood_content_runtime_js() -> str {
   let ambientRafId = 0;
   let ambientLastDraw = 0;
   let ambientBoundVideo = null;
+  let fpTapNode = null;
+  let fpSilentGain = null;
+  let fpRingBuf = null;
+  let fpRingWrite = 0;
+  let fpRingFilled = 0;
+  let fpSampleRate = 48000;
   const wiredMedia = new WeakSet();
+  const wiredMediaSources = new WeakMap();
 ${helpers}
   function memU8() {
     return new Uint8Array(memory.buffer);
@@ -734,13 +741,103 @@ ${helpers}
     }
   }
 
+  function isYouTubeOrYtmHost() {
+    const h = String((typeof location !== "undefined" && location.hostname) || "").toLowerCase();
+    return h === "youtube.com" || h.endsWith(".youtube.com");
+  }
+
+  function ensureFpTap() {
+    if (!isYtmSlowedContent || !isYouTubeOrYtmHost() || !audioCtx) return false;
+    if (fpTapNode) return true;
+    if (typeof audioCtx.createScriptProcessor !== "function") return false;
+    try {
+      const sr = audioCtx.sampleRate || 48000;
+      const cap = Math.min(240000, Math.max(48000, Math.floor(sr * 5)));
+      fpSampleRate = sr;
+      fpRingBuf = new Float32Array(cap);
+      fpRingWrite = 0;
+      fpRingFilled = 0;
+      fpTapNode = audioCtx.createScriptProcessor(4096, 1, 1);
+      fpTapNode.onaudioprocess = function (ev) {
+        if (!fpRingBuf || !ev || !ev.inputBuffer) return;
+        const ch = ev.inputBuffer.getChannelData(0);
+        const len = ch.length;
+        const rlen = fpRingBuf.length;
+        for (let i = 0; i < len; i++) {
+          fpRingBuf[fpRingWrite] = ch[i];
+          fpRingWrite++;
+          if (fpRingWrite >= rlen) fpRingWrite = 0;
+        }
+        fpRingFilled = Math.min(rlen, fpRingFilled + len);
+      };
+      fpSilentGain = audioCtx.createGain();
+      fpSilentGain.gain.value = 0.0;
+      fpTapNode.connect(fpSilentGain);
+      fpSilentGain.connect(audioCtx.destination);
+      return true;
+    } catch (_e) {
+      fpTapNode = null;
+      return false;
+    }
+  }
+
+  function computeFpUriFromRing(speedMilli) {
+    if (!exportsObj || typeof exportsObj.fb_audio_fp_uri !== "function" || typeof exportsObj.blood_alloc !== "function") return "";
+    if (!fpRingBuf || fpRingFilled < Math.floor(fpSampleRate * 2)) return "";
+    const n = fpRingFilled;
+    const rlen = fpRingBuf.length;
+    const start = (fpRingWrite - n + rlen) % rlen;
+    const byteLen = n * 2;
+    const outCap = 16384;
+    const pcmPtr = exportsObj.blood_alloc(byteLen, 2) >>> 0;
+    const outPtr = exportsObj.blood_alloc(outCap, 1) >>> 0;
+    if (!pcmPtr || !outPtr) {
+      if (pcmPtr && typeof exportsObj.blood_free === "function") exportsObj.blood_free(pcmPtr, byteLen, 2);
+      if (outPtr && typeof exportsObj.blood_free === "function") exportsObj.blood_free(outPtr, outCap, 1);
+      return "";
+    }
+    try {
+      const mem = memU8();
+      const dv = new DataView(memory.buffer, pcmPtr, byteLen);
+      for (let i = 0; i < n; i++) {
+        let s = fpRingBuf[(start + i) % rlen];
+        if (s > 1) s = 1;
+        else if (s < -1) s = -1;
+        dv.setInt16(i * 2, s < 0 ? Math.round(s * 32768) : Math.round(s * 32767), true);
+      }
+      const written = exportsObj.fb_audio_fp_uri(pcmPtr, byteLen, fpSampleRate >>> 0, speedMilli >>> 0, outPtr, outCap) | 0;
+      if (written <= 0) return "";
+      return dec.decode(mem.subarray(outPtr, outPtr + written));
+    } catch (_e) {
+      return "";
+    } finally {
+      if (typeof exportsObj.blood_free === "function") {
+        exportsObj.blood_free(pcmPtr, byteLen, 2);
+        exportsObj.blood_free(outPtr, outCap, 1);
+      }
+    }
+  }
+
   function wireMediaEl(m) {
-    if (!m || wiredMedia.has(m)) return;
+    if (!m) return;
+    if (wiredMedia.has(m)) {
+      if (ensureFpTap()) {
+        const prevSrc = wiredMediaSources.get(m);
+        if (prevSrc && prevSrc !== fpTapNode && !prevSrc.__fbFpTapped) {
+          try { prevSrc.connect(fpTapNode); prevSrc.__fbFpTapped = true; } catch (_tErr) {}
+        }
+      }
+      return;
+    }
     if (!ensureAudioChain()) return;
     try {
       const src = audioCtx.createMediaElementSource(m);
       src.connect(bassNode);
+      if (ensureFpTap()) {
+        try { src.connect(fpTapNode); src.__fbFpTapped = true; } catch (_tErr2) {}
+      }
       wiredMedia.add(m);
+      wiredMediaSources.set(m, src);
     } catch (_srcErr) {}
   }
 
@@ -1168,6 +1265,50 @@ ${helpers}
             applyTabVolume(msg.volPct);
           } else if (msg.type === "fb:apply-ambient") {
             applyAmbientMode(msg.mode);
+          } else if (msg.type === "fb:fp-capture-request") {
+            const onlyBuf = !!msg.onlyIfBuffered;
+            if (onlyBuf && (!fpRingBuf || fpRingFilled < Math.floor(fpSampleRate * 3))) {
+              return Promise.resolve({ ok: false, reason: "buffering" });
+            }
+            const els = document.querySelectorAll("video, audio");
+            for (let i = 0; i < els.length; i++) wireMediaEl(els[i]);
+            if (audioCtx && audioCtx.state === "suspended") {
+              audioCtx.resume().catch(function () {});
+            }
+            const waitAndBuild = function () {
+              const target = Math.floor(fpSampleRate * 3);
+              const deadline = Date.now() + 4500;
+              return new Promise(function (resolve) {
+                const tick = function () {
+                  if (fpRingBuf && fpRingFilled >= target) {
+                    const speeds = [1000, 1200, 850];
+                    const uris = [];
+                    for (let si = 0; si < speeds.length; si++) {
+                      const uri = computeFpUriFromRing(speeds[si]);
+                      if (uri) uris.push({ speedMilli: speeds[si], uri: uri });
+                    }
+                    const sampleMs = Math.round((fpRingFilled / Math.max(1, fpSampleRate)) * 1000);
+                    resolve(uris.length > 0 ? { ok: true, sampleMs: sampleMs, uris: uris } : { ok: false, reason: "fp_failed" });
+                    return;
+                  }
+                  if (onlyBuf || Date.now() >= deadline) {
+                    if (fpRingBuf && fpRingFilled >= Math.floor(fpSampleRate * 2)) {
+                      const uri0 = computeFpUriFromRing(1000);
+                      if (uri0) {
+                        const sms = Math.round((fpRingFilled / Math.max(1, fpSampleRate)) * 1000);
+                        resolve({ ok: true, sampleMs: sms, uris: [{ speedMilli: 1000, uri: uri0 }] });
+                        return;
+                      }
+                    }
+                    resolve({ ok: false, reason: "no_audio" });
+                    return;
+                  }
+                  setTimeout(tick, 250);
+                };
+                tick();
+              });
+            };
+            return waitAndBuild();
           }
         });
       }
@@ -1914,6 +2055,7 @@ ${helpers}
     activeSource: "ytm",
     fetching: false,
     autoAttemptedKey: "",
+    autoIdentifiedIds: new Set(),
     overrideQuery: "",
     overrides: {},
     overridesLoaded: false,
@@ -2016,6 +2158,76 @@ ${helpers}
     (document.head || document.documentElement).appendChild(st);
   }
 
+  function readYtmContentIdMeta() {
+    try {
+      const musicSec = document.querySelector("ytd-video-description-music-section-renderer, ytmusic-description-shelf-renderer");
+      if (musicSec) {
+        const attrCard = musicSec.querySelector("yt-video-attribute-view-model");
+        if (attrCard) {
+          const tEl = attrCard.querySelector(".yt-video-attribute-view-model__title, #title");
+          const sEl = attrCard.querySelector(".yt-video-attribute-view-model__subtitle, #subtitle");
+          const sTitle = tEl ? String(tEl.innerText || tEl.textContent || "").trim() : "";
+          const sArtist = sEl ? String(sEl.innerText || sEl.textContent || "").trim() : "";
+          if (sTitle && sArtist) return { title: sTitle, artist: sArtist };
+        }
+      }
+      const w = (typeof window !== "undefined" && window.wrappedJSObject) ? window.wrappedJSObject : (typeof window !== "undefined" ? window : null);
+      const yid = w && w.ytInitialData;
+      if (yid && typeof yid === "object") {
+        let found = null;
+        let visited = 0;
+        const scan = function (obj, depth) {
+          if (found || !obj || typeof obj !== "object" || depth > 12 || visited > 1500) return;
+          visited++;
+          if (obj.videoDescriptionMusicSectionRenderer && Array.isArray(obj.videoDescriptionMusicSectionRenderer.carouselLockups)) {
+            const locks = obj.videoDescriptionMusicSectionRenderer.carouselLockups;
+            for (let li = 0; li < locks.length; li++) {
+              const lock = locks[li] && locks[li].carouselLockupRenderer;
+              const vl = lock && lock.videoLockup && lock.videoLockup.compactVideoRenderer;
+              const infoRows = lock && lock.infoRows;
+              if (Array.isArray(infoRows)) {
+                let rowSong = "";
+                let rowArtist = "";
+                for (let ri = 0; ri < infoRows.length; ri++) {
+                  const ir = infoRows[ri] && ir.infoRowRenderer;
+                  if (!ir) continue;
+                  const hdr = String((ir.title && ir.title.simpleText) || "").toLowerCase();
+                  const val = String((ir.defaultMetadata && ir.defaultMetadata.simpleText) || (ir.expandedMetadata && ir.expandedMetadata.runs && ir.expandedMetadata.runs[0] && ir.expandedMetadata.runs[0].text) || "").trim();
+                  if (!val) continue;
+                  if (hdr === "song" || hdr === "track") rowSong = val;
+                  else if (hdr === "artist") rowArtist = val;
+                }
+                if (rowSong && rowArtist) { found = { title: rowSong, artist: rowArtist }; return; }
+              }
+              if (vl && vl.title && vl.title.simpleText && vl.shortBylineText && vl.shortBylineText.runs && vl.shortBylineText.runs[0]) {
+                found = { title: String(vl.title.simpleText).trim(), artist: String(vl.shortBylineText.runs[0].text || "").trim() };
+                return;
+              }
+            }
+          }
+          if (obj.videoAttributeViewModel && obj.videoAttributeViewModel.title && obj.videoAttributeViewModel.subtitle) {
+            const vt = String(obj.videoAttributeViewModel.title || "").trim();
+            const vs = String(obj.videoAttributeViewModel.subtitle || "").trim();
+            if (vt && vs) { found = { title: vt, artist: vs }; return; }
+          }
+          if (Array.isArray(obj)) {
+            for (let i = 0; i < obj.length && !found; i++) scan(obj[i], depth + 1);
+          } else {
+            const ks = Object.keys(obj);
+            for (let i = 0; i < ks.length && !found; i++) {
+              const k = ks[i];
+              if (k === "responseContext" || k === "topbar" || k === "trackingParams") continue;
+              scan(obj[k], depth + 1);
+            }
+          }
+        };
+        scan(yid, 0);
+        if (found && found.title && found.artist) return found;
+      }
+    } catch (_e) {}
+    return null;
+  }
+
   function readYtmTrackMeta() {
     const titleEl = document.querySelector("ytmusic-player-bar .title");
     const bylineEl = document.querySelector("ytmusic-player-bar .byline");
@@ -2031,8 +2243,18 @@ ${helpers}
     if (dm) {
       durationSec = (parseInt(dm[1] || "0", 10) * 3600) + (parseInt(dm[2] || "0", 10) * 60) + parseInt(dm[3] || "0", 10);
     }
+    const cid = readYtmContentIdMeta();
     const vid = getYtmVideoId() || (artist + "||" + title);
-    return { title: title, artist: artist, album: album, durationSec: durationSec, videoId: vid, key: vid + "||" + artist + "||" + title };
+    return {
+      title: title,
+      artist: artist,
+      album: album,
+      durationSec: durationSec,
+      contentIdArtist: cid ? cid.artist : "",
+      contentIdTitle: cid ? cid.title : "",
+      videoId: vid,
+      key: vid + "||" + artist + "||" + title,
+    };
   }
 
   function sanitizeLyricsFname(name) {
@@ -2215,6 +2437,37 @@ ${helpers}
     if (rstEl) rstEl.style.display = saved ? "inline-flex" : "none";
   }
 
+  function identifyAndFetchLyrics(container, bar, hasNative, onlyIfBuffered) {
+    if (typeof browser === "undefined" || !browser.runtime || !browser.runtime.sendMessage) return;
+    const meta = readYtmTrackMeta();
+    if (!meta.videoId) return;
+    if (!onlyIfBuffered) {
+      renderAltLyricsInContainer(container, bar, hasNative, { loading: true, label: "Shazam audio fingerprint (3–5s)" }, "auto");
+    }
+    browser.runtime.sendMessage({
+      type: "fb:lyrics-identify",
+      videoId: meta.videoId,
+      onlyIfBuffered: !!onlyIfBuffered,
+    }).then(function (resp) {
+      const nowMeta = readYtmTrackMeta();
+      if (nowMeta.videoId !== meta.videoId) return;
+      if (resp && resp.ok && resp.artist && resp.title) {
+        const lRes = (resp.lyricsRes && resp.lyricsRes.ok && resp.lyricsRes.lyrics)
+          ? resp.lyricsRes
+          : { ok: false, error: "Identified " + resp.artist + " — " + resp.title + ", but lyrics were not found." };
+        const idTag = "Identified: " + resp.artist + " — " + resp.title + (resp.speedMilli && resp.speedMilli !== 1000 ? (" (" + (resp.speedMilli / 1000).toFixed(2) + "x)") : "");
+        const merged = Object.assign({}, lRes, { label: (lRes.label ? (idTag + " • " + lRes.label) : idTag) });
+        renderAltLyricsInContainer(container, bar, hasNative, merged, (lRes.source || "auto"));
+      } else if (!onlyIfBuffered) {
+        renderAltLyricsInContainer(container, bar, hasNative, { ok: false, error: (resp && resp.error) || "Could not identify playing audio." }, "auto");
+      }
+    }).catch(function () {
+      if (!onlyIfBuffered) {
+        renderAltLyricsInContainer(container, bar, hasNative, { ok: false, error: "Audio identification unavailable." }, "auto");
+      }
+    });
+  }
+
   function requestExternalLyrics(container, bar, hasNative, sourceId, manualQuery) {
     if (typeof browser === "undefined" || !browser.runtime || !browser.runtime.sendMessage) return;
     const meta = readYtmTrackMeta();
@@ -2227,7 +2480,7 @@ ${helpers}
       renderAltLyricsInContainer(container, bar, hasNative, lyricsState.cache.get(cKey), sourceId);
       return;
     }
-    const labelMap = { auto: "LRCLIB / Genius / lyrics.ovh", lrclib: "LRCLIB", genius: "Genius", lyricsovh: "lyrics.ovh" };
+    const labelMap = { auto: "Content-ID / LRCLIB / Genius / lyrics.ovh", lrclib: "LRCLIB", genius: "Genius", lyricsovh: "lyrics.ovh" };
     renderAltLyricsInContainer(container, bar, hasNative, { loading: true, label: labelMap[sourceId] || sourceId }, sourceId);
     browser.runtime.sendMessage({
       type: "fb:lyrics-fetch",
@@ -2235,6 +2488,8 @@ ${helpers}
       artist: meta.artist,
       album: meta.album,
       durationSec: meta.durationSec,
+      contentIdArtist: meta.contentIdArtist || "",
+      contentIdTitle: meta.contentIdTitle || "",
       source: sourceId,
       overrideQuery: effQuery,
     }).then(function (resp) {
@@ -2244,8 +2499,14 @@ ${helpers}
       if (out.ok && out.lyrics) {
         lyricsState.cache.set(cKey, out);
         if (out.source) lyricsState.cache.set(meta.key + "||" + effQuery + "||" + out.source, out);
+        renderAltLyricsInContainer(container, bar, hasNative, out, out.source || sourceId);
+      } else {
+        renderAltLyricsInContainer(container, bar, hasNative, out, out.source || sourceId);
+        if (sourceId === "auto" && !effQuery && meta.videoId && !lyricsState.autoIdentifiedIds.has(meta.videoId)) {
+          lyricsState.autoIdentifiedIds.add(meta.videoId);
+          identifyAndFetchLyrics(container, bar, hasNative, true);
+        }
       }
-      renderAltLyricsInContainer(container, bar, hasNative, out, out.source || sourceId);
     }).catch(function () {
       renderAltLyricsInContainer(container, bar, hasNative, { ok: false, error: "Could not fetch lyrics" }, sourceId);
     });
@@ -2487,6 +2748,11 @@ ${helpers}
           browser.runtime.sendMessage({ type: "fb:download-text", text: head + txt + "\\n", filename: fname }).catch(function () {});
         }
         flashLyricsBtn(b, "Saved", "Download");
+      }));
+      const waveSvg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' width='16' height='16' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M3 12h2l2-6 4 12 3-8 2 4 2-2h3'></path></svg>";
+      bar.appendChild(makeFallbackActionButton("fb-lyrics-identify-btn", waveSvg, "Identify", function (b) {
+        flashLyricsBtn(b, "Listening", "Identify");
+        identifyAndFetchLyrics(shelf, bar, false, false);
       }));
       shelf.appendChild(bar);
       ensureLyricsSourcesInBar(bar, shelf, false);
@@ -3912,6 +4178,141 @@ ${helpers}
   }
 
   const bgLyricsCache = new Map();
+  const bgShazamCache = new Map();
+  const KEY_SHAZAM_CACHE = "fb_shazam_cache";
+
+  function makeUuidV4() {
+    try {
+      if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+        return crypto.randomUUID().toUpperCase();
+      }
+    } catch (_e) {}
+    return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function (c) {
+      const r = (Math.random() * 16) | 0;
+      const v = c === "x" ? r : ((r & 0x3) | 0x8);
+      return v.toString(16);
+    }).toUpperCase();
+  }
+
+  function loadShazamDiskCache() {
+    try {
+      const raw = storageCache.get(KEY_SHAZAM_CACHE);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        const ks = Object.keys(parsed);
+        for (let i = 0; i < ks.length; i++) {
+          const v = parsed[ks[i]];
+          if (v && v.artist && v.title) bgShazamCache.set(ks[i], v);
+        }
+      }
+    } catch (_e) {}
+  }
+
+  function saveShazamDiskCache(videoId, entry) {
+    if (!videoId || !entry || !entry.artist || !entry.title) return;
+    bgShazamCache.set(videoId, entry);
+    while (bgShazamCache.size > 200) {
+      const oldest = bgShazamCache.keys().next().value;
+      if (oldest === undefined) break;
+      bgShazamCache.delete(oldest);
+    }
+    try {
+      const obj = {};
+      bgShazamCache.forEach(function (v, k) { obj[k] = v; });
+      const enc = JSON.stringify(obj);
+      storageCache.set(KEY_SHAZAM_CACHE, enc);
+      if (typeof browser !== "undefined" && browser.storage && browser.storage.local && browser.storage.local.set) {
+        const pack = {};
+        pack[KEY_SHAZAM_CACHE] = enc;
+        browser.storage.local.set(pack).catch(function () {});
+      }
+    } catch (_e) {}
+  }
+
+  async function queryShazamSignature(uri, sampleMs) {
+    if (typeof uri !== "string" || !uri.startsWith("data:audio/vnd.shazam.sig;base64,") || uri.length > 32768) {
+      return null;
+    }
+    const url = "https://amp.shazam.com/discovery/v5/en/US/iphone/-/tag/" + makeUuidV4() + "/" + makeUuidV4() +
+      "?sync=true&webv3=true&sampling=true&connected=&shazamapiversion=v3&sharehub=true&hubv5minorversion=v5.1&hidelb=true&video=v3";
+    const body = JSON.stringify({
+      timezone: "UTC",
+      signature: { uri: uri, samplems: Math.max(1000, Math.min(12000, Number(sampleMs) || 5000)) },
+      timestamp: Date.now(),
+      context: {},
+      geolocation: {},
+    });
+    try {
+      const resp = await fetchWithTimeout(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+        },
+        body: body,
+      }, 6000);
+      if (!resp || !resp.ok) return null;
+      const data = await resp.json();
+      const track = data && data.track;
+      if (!track || !track.title || !track.subtitle) return null;
+      let shazamLyrics = "";
+      if (Array.isArray(track.sections)) {
+        for (let i = 0; i < track.sections.length; i++) {
+          const sec = track.sections[i];
+          if (sec && sec.type === "LYRICS" && Array.isArray(sec.text) && sec.text.length > 0) {
+            shazamLyrics = sec.text.join("\\n").trim();
+            break;
+          }
+        }
+      }
+      return {
+        artist: String(track.subtitle).trim(),
+        title: String(track.title).trim(),
+        shazamLyrics: shazamLyrics,
+      };
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function initYtmShazamBg() {
+    if (!isYtmSlowedBg || typeof browser === "undefined") return;
+    loadShazamDiskCache();
+    if (browser.runtime && browser.runtime.onMessageExternal && browser.runtime.onMessageExternal.addListener) {
+      browser.runtime.onMessageExternal.addListener(function (msg, sender) {
+        if (!msg || typeof msg !== "object" || msg.type !== "fb:shazam-identify-tab") return;
+        if (!sender || sender.id !== "fireblood-downloader@fireblood.local") return;
+        const tid = typeof msg.tabId === "number" ? msg.tabId : -1;
+        const vid = String(msg.videoId || "").trim();
+        const onlyBuf = !!msg.onlyIfBuffered;
+        if (tid < 0) return Promise.resolve({ ok: false, error: "Invalid tab" });
+        if (vid && bgShazamCache.has(vid)) {
+          const cached = bgShazamCache.get(vid);
+          return Promise.resolve({ ok: true, artist: cached.artist, title: cached.title, speedMilli: cached.speedMilli || 1000, shazamLyrics: cached.shazamLyrics || "", cached: true });
+        }
+        if (!browser.tabs || !browser.tabs.sendMessage) return Promise.resolve({ ok: false, error: "tabs unavailable" });
+        return browser.tabs.sendMessage(tid, { type: "fb:fp-capture-request", onlyIfBuffered: onlyBuf }).then(async function (cap) {
+          if (!cap || !cap.ok || !Array.isArray(cap.uris) || cap.uris.length === 0) {
+            return { ok: false, error: (cap && cap.reason === "buffering") ? "Audio still buffering" : "No audio captured yet — play the track and click Identify." };
+          }
+          for (let i = 0; i < cap.uris.length; i++) {
+            const u = cap.uris[i];
+            if (!u || !u.uri) continue;
+            const hit = await queryShazamSignature(u.uri, cap.sampleMs);
+            if (hit && hit.artist && hit.title) {
+              const entry = { artist: hit.artist, title: hit.title, speedMilli: u.speedMilli || 1000, shazamLyrics: hit.shazamLyrics || "" };
+              if (vid) saveShazamDiskCache(vid, entry);
+              return Object.assign({ ok: true }, entry);
+            }
+          }
+          return { ok: false, error: "No Shazam match found for this audio clip." };
+        }).catch(function () {
+          return { ok: false, error: "Could not reach audio capture on this tab." };
+        });
+      });
+    }
+  }
 
   function cleanLyricsMetaStr(s) {
     return String(s || "")
@@ -3925,7 +4326,7 @@ ${helpers}
       .trim();
   }
 
-  function buildLyricsCandidates(title, artist, overrideQuery) {
+  function buildLyricsCandidates(title, artist, overrideQuery, contentIdArtist, contentIdTitle) {
     const out = [];
     const seen = new Set();
     const pushCand = function (a, t) {
@@ -3947,6 +4348,11 @@ ${helpers}
         pushCand("", ov);
       }
       return out;
+    }
+    const cidA = String(contentIdArtist || "").trim();
+    const cidT = String(contentIdTitle || "").trim();
+    if (cidA && cidT) {
+      pushCand(cidA, cidT);
     }
     const isNoiseSeg = function (seg) {
       return /^(?:prod\\.?\\b|official\\b|lyrics?\\b|audio\\b|video\\b|music\\s*video\\b|mv\\b|m\\/v\\b|amv\\b|tiktok\\b|slowed\\b|reverb\\b|sped\\s*up\\b|speed\\s*up\\b|nightcore\\b|remix\\b|leak(?:ed)?\\b|unreleased\\b|432\\s*hz\\b|8d\\b|bass\\s*boosted\\b|extended\\b|full\\s*version\\b)/i.test(String(seg || "").trim());
@@ -4001,8 +4407,8 @@ ${helpers}
       .trim();
   }
 
-  async function fetchLyricsLrclib(title, artist, _album, durationSec, overrideQuery) {
-    const cands = buildLyricsCandidates(title, artist, overrideQuery);
+  async function fetchLyricsLrclib(title, artist, _album, durationSec, overrideQuery, contentIdArtist, contentIdTitle) {
+    const cands = buildLyricsCandidates(title, artist, overrideQuery, contentIdArtist, contentIdTitle);
     for (let ci = 0; ci < cands.length; ci++) {
       const c = cands[ci];
       const urls = [];
@@ -4078,8 +4484,8 @@ ${helpers}
     return "";
   }
 
-  async function fetchLyricsGenius(title, artist, overrideQuery) {
-    const cands = buildLyricsCandidates(title, artist, overrideQuery);
+  async function fetchLyricsGenius(title, artist, overrideQuery, contentIdArtist, contentIdTitle) {
+    const cands = buildLyricsCandidates(title, artist, overrideQuery, contentIdArtist, contentIdTitle);
     for (let ci = 0; ci < cands.length; ci++) {
       const c = cands[ci];
       const q = (c.artist ? (c.artist + " ") : "") + c.title;
@@ -4125,8 +4531,8 @@ ${helpers}
     return { ok: false, source: "genius", error: "Not found on Genius" };
   }
 
-  async function fetchLyricsOvh(title, artist, overrideQuery) {
-    const cands = buildLyricsCandidates(title, artist, overrideQuery);
+  async function fetchLyricsOvh(title, artist, overrideQuery, contentIdArtist, contentIdTitle) {
+    const cands = buildLyricsCandidates(title, artist, overrideQuery, contentIdArtist, contentIdTitle);
     for (let ci = 0; ci < cands.length; ci++) {
       const c = cands[ci];
       if (!c.artist || !c.title) continue;
@@ -4152,21 +4558,23 @@ ${helpers}
     const album = String(msg.album || "").trim();
     const durationSec = Number(msg.durationSec || 0) || 0;
     const overrideQuery = String(msg.overrideQuery || "").trim();
+    const contentIdArtist = String(msg.contentIdArtist || "").trim();
+    const contentIdTitle = String(msg.contentIdTitle || "").trim();
     const source = String(msg.source || "auto");
-    if (!title && !overrideQuery) return { ok: false, error: "No song title" };
-    const ck = artist.toLowerCase() + "||" + title.toLowerCase() + "||" + overrideQuery.toLowerCase() + "||" + source;
+    if (!title && !overrideQuery && !contentIdTitle) return { ok: false, error: "No song title" };
+    const ck = artist.toLowerCase() + "||" + title.toLowerCase() + "||" + contentIdArtist.toLowerCase() + "||" + contentIdTitle.toLowerCase() + "||" + overrideQuery.toLowerCase() + "||" + source;
     if (bgLyricsCache.has(ck)) return bgLyricsCache.get(ck);
     let res = { ok: false, error: "Lyrics not found" };
     if (source === "lrclib") {
-      res = await fetchLyricsLrclib(title, artist, album, durationSec, overrideQuery);
+      res = await fetchLyricsLrclib(title, artist, album, durationSec, overrideQuery, contentIdArtist, contentIdTitle);
     } else if (source === "genius") {
-      res = await fetchLyricsGenius(title, artist, overrideQuery);
+      res = await fetchLyricsGenius(title, artist, overrideQuery, contentIdArtist, contentIdTitle);
     } else if (source === "lyricsovh") {
-      res = await fetchLyricsOvh(title, artist, overrideQuery);
+      res = await fetchLyricsOvh(title, artist, overrideQuery, contentIdArtist, contentIdTitle);
     } else {
-      res = await fetchLyricsLrclib(title, artist, album, durationSec, overrideQuery);
-      if (!res.ok) res = await fetchLyricsGenius(title, artist, overrideQuery);
-      if (!res.ok) res = await fetchLyricsOvh(title, artist, overrideQuery);
+      res = await fetchLyricsLrclib(title, artist, album, durationSec, overrideQuery, contentIdArtist, contentIdTitle);
+      if (!res.ok) res = await fetchLyricsGenius(title, artist, overrideQuery, contentIdArtist, contentIdTitle);
+      if (!res.ok) res = await fetchLyricsOvh(title, artist, overrideQuery, contentIdArtist, contentIdTitle);
     }
     if (res.ok) {
       if (bgLyricsCache.size >= 50) {
@@ -4349,6 +4757,28 @@ ${helpers}
         return Promise.resolve({ ok: true });
       } else if (msg.type === "fb:lyrics-fetch") {
         return handleBgLyricsFetch(msg);
+      } else if (msg.type === "fb:lyrics-identify") {
+        const tid = sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : -1;
+        if (tid < 0 || !browser.runtime || !browser.runtime.sendMessage) {
+          return Promise.resolve({ ok: false, error: "Identify unavailable" });
+        }
+        return browser.runtime.sendMessage("fireblood-ytm-slowed@fireblood.local", {
+          type: "fb:shazam-identify-tab",
+          tabId: tid,
+          videoId: String(msg.videoId || ""),
+          onlyIfBuffered: !!msg.onlyIfBuffered,
+        }).then(async function (idRes) {
+          if (!idRes || !idRes.ok || !idRes.artist || !idRes.title) {
+            return idRes || { ok: false, error: "No match found." };
+          }
+          const lRes = await handleBgLyricsFetch({ title: idRes.title, artist: idRes.artist, source: "auto" });
+          const finalLyrics = (lRes && lRes.ok && lRes.lyrics)
+            ? lRes
+            : (idRes.shazamLyrics ? { ok: true, source: "shazam", label: "Shazam", lyrics: idRes.shazamLyrics } : lRes);
+          return { ok: true, artist: idRes.artist, title: idRes.title, speedMilli: idRes.speedMilli || 1000, lyricsRes: finalLyrics };
+        }).catch(function () {
+          return { ok: false, error: "Music Tweaks extension unavailable for audio fingerprinting." };
+        });
       } else if (msg.type === "fb:msg") {
         if (isShieldBg && msg.req === "unload_now") {
           return scanAndUnloadTabs(true).then(function (n) {
@@ -4377,6 +4807,7 @@ ${helpers}
     await preloadCaches();
     initSmartAutoUnload();
     initStopUnloadingBg();
+    initYtmShazamBg();
     initRendererSwitchBg();
     const url = browser.runtime.getURL("plugin.wasm");
     const imports = makeImports();
