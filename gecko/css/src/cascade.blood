@@ -294,6 +294,277 @@ pub fn compute_cascade_for_pseudo(
     compute_cascade_internal(dom, elem_id, target_pseudo, true, stylesheets, inline_decls, media_ctx)
 }
 
+// ---------------------------------------------------------------------------
+// Servo/Gecko-style RuleSet: rightmost-selector bucketing (by_id / by_class /
+// by_tag / universal) with 100% sound equivalence to unbucketed cascade.
+// ---------------------------------------------------------------------------
+
+priv struct CompiledRule {
+    priv origin: StyleOrigin
+    priv layer_rank: u16
+    priv declarations: Vec<Declaration>
+}
+
+priv struct SelectorEntry {
+    priv rule_idx: u32
+    priv selector: ComplexSelector
+}
+
+pub struct RuleSet {
+    priv rules: Vec<CompiledRule>
+    priv buckets: Vec<Vec<SelectorEntry>>
+    priv by_id: Map<str, u32>
+    priv by_class: Map<str, u32>
+    priv by_tag: Map<str, u32>
+    priv universal: Vec<SelectorEntry>
+}
+
+@derive(Copy)
+priv struct MatchedRuleRef {
+    priv rule_idx: u32
+    priv spec: Specificity
+}
+
+priv fn push_bucket_entry(
+    mut buckets: Vec<Vec<SelectorEntry>>,
+    mut bucket_map: Map<str, u32>,
+    key: str,
+    move entry: SelectorEntry,
+) {
+    if bucket_map.get_view(key) is .Some(bidx) {
+        buckets[bidx.to_u64()].push(move entry)
+        return
+    }
+    let idx = buckets.len().to_u32()
+    buckets.push([move entry])
+    bucket_map.insert(key.clone(), idx)
+}
+
+priv fn pick_bucket_class(classes: [str]) -> str {
+    // Any class on the rightmost compound is mandatory to match; picking the longest
+    // minimizes bucket collisions (e.g. avoids short utility prefixes).
+    let best = classes[0u64]
+    for i in 1..classes.len() {
+        if classes[i].len() > best.len() {
+            best = classes[i]
+        }
+    }
+    best.clone()
+}
+
+priv fn ruleset_index_rules(
+    mut rs: RuleSet,
+    rules: [CssRule],
+    origin: StyleOrigin,
+    media_ctx: MediaContext,
+    target_pseudo: PseudoElement,
+    depth: u32,
+) {
+    if depth >= MAX_PARSE_DEPTH {
+        return
+    }
+    for i in 0..rules.len() {
+        match rules[i] {
+            .Style(sr) => {
+                let any_for_pseudo = for s in 0..sr.selectors.selectors.len() {
+                    if sr.selectors.selectors[s].pseudo_element == target_pseudo {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !any_for_pseudo {
+                    continue
+                }
+                let ridx = rs.rules.len().to_u32()
+                let eff_layer = if origin == .Author { sr.layer_rank } else { UNLAYERED_RANK }
+                rs.rules.push(CompiledRule {
+                    origin: origin,
+                    layer_rank: eff_layer,
+                    declarations: sr.declarations.clone(),
+                })
+                for s in 0..sr.selectors.selectors.len() {
+                    let sel = sr.selectors.selectors[s]
+                    if sel.pseudo_element != target_pseudo {
+                        continue
+                    }
+                    let entry = SelectorEntry {
+                        rule_idx: ridx,
+                        selector: sel.clone(),
+                    }
+                    if sel.compounds.is_empty() {
+                        continue
+                    }
+                    let rightmost = sel.compounds[sel.compounds.len() - 1u64]
+                    if rightmost.id is .Some(id_val) {
+                        push_bucket_entry(mut rs.buckets, mut rs.by_id, id_val, move entry)
+                    } else if !rightmost.classes.is_empty() {
+                        let cls_key = pick_bucket_class(rightmost.classes.view_of())
+                        push_bucket_entry(mut rs.buckets, mut rs.by_class, cls_key, move entry)
+                    } else if rightmost.tag_lower is .Some(tag_val) {
+                        push_bucket_entry(mut rs.buckets, mut rs.by_tag, tag_val, move entry)
+                    } else {
+                        rs.universal.push(move entry)
+                    }
+                }
+            }
+            .Media { queries, rules: nested } => {
+                if eval_media_queries(queries.view_of(), media_ctx) {
+                    ruleset_index_rules(mut rs, nested.view_of(), origin, media_ctx, target_pseudo, depth + 1u32)
+                }
+            }
+            .Supports { supported, rules: nested } => {
+                if supported {
+                    ruleset_index_rules(mut rs, nested.view_of(), origin, media_ctx, target_pseudo, depth + 1u32)
+                }
+            }
+        }
+    }
+}
+
+pub fn RuleSet.build(
+    stylesheets: [Stylesheet],
+    media_ctx: MediaContext,
+    target_pseudo: PseudoElement,
+) -> RuleSet {
+    let rs = RuleSet {
+        rules: [],
+        buckets: [],
+        by_id: Map.new<str, u32>(),
+        by_class: Map.new<str, u32>(),
+        by_tag: Map.new<str, u32>(),
+        universal: [],
+    }
+    for i in 0..stylesheets.len() {
+        ruleset_index_rules(
+            mut rs,
+            stylesheets[i].rules.view_of(),
+            stylesheets[i].origin,
+            media_ctx,
+            target_pseudo,
+            0u32,
+        )
+    }
+    rs
+}
+
+pub fn RuleSet.indexed_rule_count(rs: RuleSet) -> u64 {
+    rs.rules.len()
+}
+
+priv fn eval_bucket_into(
+    dom: CssDom,
+    elem_id: u32,
+    bloom: AncestorBloom,
+    target_pseudo: PseudoElement,
+    bucket: [SelectorEntry],
+    mut matches: Vec<MatchedRuleRef>,
+) {
+    for i in 0..bucket.len() {
+        let ent = bucket[i]
+        if match_selector_pseudo_with_bloom(dom, elem_id, bloom, ent.selector, target_pseudo) {
+            matches.push(MatchedRuleRef {
+                rule_idx: ent.rule_idx,
+                spec: ent.selector.specificity,
+            })
+        }
+    }
+}
+
+priv fn sort_matched_rule_refs(mut items: Vec<MatchedRuleRef>) {
+    let n = items.len()
+    for i in 1..n {
+        let key = items[i]
+        let j = i
+        while j > 0u64 && items[j - 1u64].rule_idx > key.rule_idx {
+            items[j] = items[j - 1u64]
+            j -= 1u64
+        }
+        items[j] = key
+    }
+}
+
+pub fn compute_cascade_with_ruleset(
+    dom: CssDom,
+    elem_id: u32,
+    target_pseudo: PseudoElement,
+    bloom: AncestorBloom,
+    ruleset: RuleSet,
+    inline_decls: [Declaration],
+) -> ComputedDecls {
+    let props = Map.new<str, WinningDecl>()
+    if elem_id.to_u64() >= dom.elems.len() {
+        return ComputedDecls {
+            props: move props,
+            matched_rule_count: 0u32,
+            parent_idx: NO_ELEM,
+        }
+    }
+    let elem = dom.elems[elem_id.to_u64()]
+    let matches: Vec<MatchedRuleRef> = []
+
+    if !elem.id.is_empty() {
+        if ruleset.by_id.get_view(elem.id) is .Some(bi) {
+            eval_bucket_into(dom, elem_id, bloom, target_pseudo, ruleset.buckets[bi.to_u64()].view_of(), mut matches)
+        }
+    }
+    for ci in 0..elem.classes.len() {
+        let cls = elem.classes[ci]
+        if ruleset.by_class.get_view(cls) is .Some(bi) {
+            eval_bucket_into(dom, elem_id, bloom, target_pseudo, ruleset.buckets[bi.to_u64()].view_of(), mut matches)
+        }
+    }
+    let tag_low = ascii_lower_str(elem.tag)
+    if ruleset.by_tag.get_view(tag_low) is .Some(bi) {
+        eval_bucket_into(dom, elem_id, bloom, target_pseudo, ruleset.buckets[bi.to_u64()].view_of(), mut matches)
+    }
+    eval_bucket_into(dom, elem_id, bloom, target_pseudo, ruleset.universal.view_of(), mut matches)
+
+    sort_matched_rule_refs(mut matches)
+
+    let matched_rules: u32 = 0u32
+    let ord: u32 = 0u32
+    let mi: u64 = 0u64
+    let mlen = matches.len()
+    while mi < mlen {
+        let ridx = matches[mi].rule_idx
+        let best_spec = matches[mi].spec
+        mi += 1u64
+        while mi < mlen && matches[mi].rule_idx == ridx {
+            if matches[mi].spec.gt(best_spec) {
+                best_spec = matches[mi].spec
+            }
+            mi += 1u64
+        }
+        let rule = ruleset.rules[ridx.to_u64()]
+        matched_rules += 1u32
+        ord = apply_declarations(
+            mut props,
+            rule.declarations.view_of(),
+            rule.origin,
+            rule.layer_rank,
+            best_spec,
+            ord,
+        )
+    }
+
+    if target_pseudo == .None && !inline_decls.is_empty() {
+        let _ = apply_declarations(
+            mut props,
+            inline_decls,
+            .Inline,
+            UNLAYERED_RANK,
+            Specificity.zero(),
+            ord,
+        )
+    }
+    ComputedDecls {
+        props: move props,
+        matched_rule_count: matched_rules,
+        parent_idx: elem.parent,
+    }
+}
+
 priv fn normalize_lookup_key(prop: str) -> str {
     if prop.starts_with("--") {
         return prop.clone()
