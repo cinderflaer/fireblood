@@ -1,0 +1,1279 @@
+namespace fireblood_gecko_img
+
+// Pure-Blood, zero-C RFC 6386 VP8 lossy keyframe + RFC 9649 §2.7.2 ALPH decoder.
+// Keyframe-only (WebP still images): boolean entropy decoder, segmentation, dequantization,
+// 16x16/8x8/4x4 intra prediction (all 10 B_PRED modes), 4x4 WHT & IDCT, normal/simple loop filter,
+// BT.601 YUV->RGB conversion, and raw/VP8L-compressed ALPH with spatial unfiltering.
+
+@derive(Copy)
+priv struct BoolDec {
+    pos: u64
+    end: u64
+    range: u32
+    value: u32
+    count: u32
+}
+
+priv fn bd_new(data: [u8], start: u64, end: u64) -> BoolDec {
+    let b0: u32 = if start < end { data[start].to_u32() } else { 0u32 }
+    let b1: u32 = if start + 1u64 < end { data[start + 1u64].to_u32() } else { 0u32 }
+    BoolDec {
+        pos: start + 2u64,
+        end: end,
+        range: 255u32,
+        value: (b0 << 8) | b1,
+        count: 8u32,
+    }
+}
+
+priv fn bd_bit(mut bd: BoolDec, data: [u8], prob: u8) -> u32 {
+    let split = 1u32 + (((bd.range - 1u32) * prob.to_u32()) >> 8)
+    let bigsplit = split << 8
+    let bit: u32 = if bd.value >= bigsplit {
+        bd.range -= split
+        bd.value -= bigsplit
+        1u32
+    } else {
+        bd.range = split
+        0u32
+    }
+    while bd.range < 128u32 {
+        bd.range = bd.range << 1
+        bd.value = bd.value << 1
+        bd.count -= 1u32
+        if bd.count == 0u32 {
+            bd.count = 8u32
+            if bd.pos < bd.end {
+                bd.value = bd.value | data[bd.pos].to_u32()
+                bd.pos += 1u64
+            }
+        }
+    }
+    bit
+}
+
+priv fn bd_flag(mut bd: BoolDec, data: [u8]) -> bool {
+    bd_bit(mut bd, data, 128u8) != 0u32
+}
+
+priv fn bd_lit(mut bd: BoolDec, data: [u8], n: u32) -> u32 {
+    let v: u32 = 0u32
+    for _ in 0..n {
+        v = (v << 1) | bd_bit(mut bd, data, 128u8)
+    }
+    v
+}
+
+priv fn bd_signed_lit(mut bd: BoolDec, data: [u8], n: u32) -> i32 {
+    let mag = bd_lit(mut bd, data, n).to_i32()
+    if bd_flag(mut bd, data) { -mag } else { mag }
+}
+
+priv fn bd_maybe_signed(mut bd: BoolDec, data: [u8], n: u32) -> i32 {
+    if bd_flag(mut bd, data) { bd_signed_lit(mut bd, data, n) } else { 0i32 }
+}
+
+priv fn vp8_clamp_u8(v: i32) -> u8 {
+    if v < 0i32 { 0u8 } else if v > 255i32 { 255u8 } else { v.to_u8() }
+}
+
+priv fn vp8_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn vp8_read_kf_ymode(mut bd: BoolDec, data: [u8]) -> u8 {
+    // RFC 6386 §11.2 kf_ymode_tree: -B_PRED(4), 2, 4, 6, -DC(0), -V(1), -H(2), -TM(3)
+    if bd_bit(mut bd, data, VP8_KF_YMODE_PROB[0u64]) == 0u32 {
+        return 4u8
+    }
+    if bd_bit(mut bd, data, VP8_KF_YMODE_PROB[1u64]) == 0u32 {
+        return if bd_bit(mut bd, data, VP8_KF_YMODE_PROB[2u64]) == 0u32 { 0u8 } else { 1u8 }
+    }
+    if bd_bit(mut bd, data, VP8_KF_YMODE_PROB[3u64]) == 0u32 { 2u8 } else { 3u8 }
+}
+
+priv fn vp8_read_kf_uvmode(mut bd: BoolDec, data: [u8]) -> u8 {
+    if bd_bit(mut bd, data, VP8_KF_UVMODE_PROB[0u64]) == 0u32 {
+        return 0u8
+    }
+    if bd_bit(mut bd, data, VP8_KF_UVMODE_PROB[1u64]) == 0u32 {
+        return 1u8
+    }
+    if bd_bit(mut bd, data, VP8_KF_UVMODE_PROB[2u64]) == 0u32 {
+        2u8
+    } else {
+        3u8
+    }
+}
+
+priv fn vp8_read_kf_bmode(mut bd: BoolDec, data: [u8], above: u8, left: u8) -> u8 {
+    // RFC 6386 §11.3 b_mode_tree:
+    //  0: B_DC_PRED(0), 2
+    //  2: B_TM_PRED(1), 4
+    //  4: B_VE_PRED(2), 6
+    //  6: 8, 12
+    //  8: B_HE_PRED(3), 10
+    // 10: B_RD_PRED(5), B_VR_PRED(6)
+    // 12: B_LD_PRED(4), 14
+    // 14: B_VL_PRED(7), 16
+    // 16: B_HD_PRED(8), B_HU_PRED(9)
+    let base = ((above.to_u64() * 10u64) + left.to_u64()) * 9u64
+    if bd_bit(mut bd, data, VP8_KF_BMODE_PROBS[base]) == 0u32 {
+        return 0u8
+    }
+    if bd_bit(mut bd, data, VP8_KF_BMODE_PROBS[base + 1u64]) == 0u32 {
+        return 1u8
+    }
+    if bd_bit(mut bd, data, VP8_KF_BMODE_PROBS[base + 2u64]) == 0u32 {
+        return 2u8
+    }
+    if bd_bit(mut bd, data, VP8_KF_BMODE_PROBS[base + 3u64]) == 0u32 {
+        if bd_bit(mut bd, data, VP8_KF_BMODE_PROBS[base + 4u64]) == 0u32 {
+            return 3u8
+        }
+        return if bd_bit(mut bd, data, VP8_KF_BMODE_PROBS[base + 5u64]) == 0u32 { 5u8 } else { 6u8 }
+    }
+    if bd_bit(mut bd, data, VP8_KF_BMODE_PROBS[base + 6u64]) == 0u32 {
+        return 4u8
+    }
+    if bd_bit(mut bd, data, VP8_KF_BMODE_PROBS[base + 7u64]) == 0u32 {
+        return 7u8
+    }
+    if bd_bit(mut bd, data, VP8_KF_BMODE_PROBS[base + 8u64]) == 0u32 { 8u8 } else { 9u8 }
+}
+
+priv fn vp8_read_cat(mut bd: BoolDec, data: [u8], probs: [u8]) -> i32 {
+    let v: i32 = 0i32
+    for i in 0..probs.len() {
+        v = (v << 1) | bd_bit(mut bd, data, probs[i]).to_i32()
+    }
+    v
+}
+
+priv fn vp8_decode_block_coeffs(
+    mut bd: BoolDec,
+    data: [u8],
+    probs: [u8],
+    plane: u64,
+    first: u64,
+    ctx_init: u64,
+    dc_q: i32,
+    ac_q: i32,
+    mut out: [i32; 16],
+) -> bool {
+    for k in 0..16u64 {
+        out[k] = 0i32
+    }
+    let ctx = if ctx_init > 2u64 { 2u64 } else { ctx_init }
+    let i = first
+    let skip_eob = false
+    let has_nz = false
+    let p_base = plane * 264u64
+
+    while i < 16u64 {
+        let band = VP8_COEFF_BANDS[i]
+        let pb = p_base + band * 33u64 + ctx * 11u64
+        if !skip_eob {
+            if bd_bit(mut bd, data, probs[pb]) == 0u32 {
+                break
+            }
+        }
+        if bd_bit(mut bd, data, probs[pb + 1u64]) == 0u32 {
+            // ZERO token: next coeff skips EOB check.
+            skip_eob = true
+            ctx = 0u64
+            i += 1u64
+            continue
+        }
+        skip_eob = false
+        let val: i32 = if bd_bit(mut bd, data, probs[pb + 2u64]) == 0u32 {
+            1i32
+        } else if bd_bit(mut bd, data, probs[pb + 3u64]) == 0u32 {
+            if bd_bit(mut bd, data, probs[pb + 4u64]) == 0u32 {
+                2i32
+            } else if bd_bit(mut bd, data, probs[pb + 5u64]) == 0u32 {
+                3i32
+            } else {
+                4i32
+            }
+        } else if bd_bit(mut bd, data, probs[pb + 6u64]) == 0u32 {
+            if bd_bit(mut bd, data, probs[pb + 7u64]) == 0u32 {
+                5i32 + vp8_read_cat(mut bd, data, VP8_PCAT1)
+            } else {
+                7i32 + vp8_read_cat(mut bd, data, VP8_PCAT2)
+            }
+        } else if bd_bit(mut bd, data, probs[pb + 8u64]) == 0u32 {
+            if bd_bit(mut bd, data, probs[pb + 9u64]) == 0u32 {
+                11i32 + vp8_read_cat(mut bd, data, VP8_PCAT3)
+            } else {
+                19i32 + vp8_read_cat(mut bd, data, VP8_PCAT4)
+            }
+        } else if bd_bit(mut bd, data, probs[pb + 10u64]) == 0u32 {
+            35i32 + vp8_read_cat(mut bd, data, VP8_PCAT5)
+        } else {
+            67i32 + vp8_read_cat(mut bd, data, VP8_PCAT6)
+        }
+        let dq = if i == 0u64 { dc_q } else { ac_q }
+        let signed_val = if bd_flag(mut bd, data) { -val } else { val }
+        out[VP8_ZIGZAG[i]] = signed_val * dq
+        has_nz = true
+        ctx = if val == 1i32 { 1u64 } else { 2u64 }
+        i += 1u64
+    }
+    has_nz
+}
+
+// RFC 6386 §14.3 exact 4x4 inverse Walsh-Hadamard transform (Y2 DC block).
+priv fn vp8_iwht4x4(inp: [i32; 16], mut out: [i32; 16]) {
+    let tmp: [i32; 16] = [0i32; 16]
+    for c in 0..4u64 {
+        let a = inp[c] + inp[12u64 + c]
+        let b = inp[4u64 + c] + inp[8u64 + c]
+        let cc = inp[4u64 + c] - inp[8u64 + c]
+        let d = inp[c] - inp[12u64 + c]
+        tmp[c] = a + b
+        tmp[4u64 + c] = cc + d
+        tmp[8u64 + c] = a - b
+        tmp[12u64 + c] = d - cc
+    }
+    for r in 0..4u64 {
+        let rb = r * 4u64
+        let a = tmp[rb] + tmp[rb + 3u64]
+        let b = tmp[rb + 1u64] + tmp[rb + 2u64]
+        let cc = tmp[rb + 1u64] - tmp[rb + 2u64]
+        let d = tmp[rb] - tmp[rb + 3u64]
+        out[rb] = (a + b + 3i32) >> 3
+        out[rb + 1u64] = (cc + d + 3i32) >> 3
+        out[rb + 2u64] = (a - b + 3i32) >> 3
+        out[rb + 3u64] = (d - cc + 3i32) >> 3
+    }
+}
+
+// RFC 6386 §14.4 exact 4x4 inverse DCT added onto dst[y*stride + x].
+priv fn vp8_idct4x4_add(coeffs: [i32; 16], mut dst: Vec<u8>, stride: u64, x0: u64, y0: u64) {
+    let tmp: [i32; 16] = [0i32; 16]
+    for c in 0..4u64 {
+        let i0 = coeffs[c]
+        let i1 = coeffs[4u64 + c]
+        let i2 = coeffs[8u64 + c]
+        let i3 = coeffs[12u64 + c]
+        let a1 = i0 + i2
+        let b1 = i0 - i2
+        let t1 = (i1 * 35468i32) >> 16
+        let t2 = i3 + ((i3 * 20091i32) >> 16)
+        let c1 = t1 - t2
+        let t1b = i1 + ((i1 * 20091i32) >> 16)
+        let t2b = (i3 * 35468i32) >> 16
+        let d1 = t1b + t2b
+        tmp[c] = a1 + d1
+        tmp[12u64 + c] = a1 - d1
+        tmp[4u64 + c] = b1 + c1
+        tmp[8u64 + c] = b1 - c1
+    }
+    for r in 0..4u64 {
+        let rb = r * 4u64
+        let i0 = tmp[rb]
+        let i1 = tmp[rb + 1u64]
+        let i2 = tmp[rb + 2u64]
+        let i3 = tmp[rb + 3u64]
+        let a1 = i0 + i2
+        let b1 = i0 - i2
+        let t1 = (i1 * 35468i32) >> 16
+        let t2 = i3 + ((i3 * 20091i32) >> 16)
+        let c1 = t1 - t2
+        let t1b = i1 + ((i1 * 20091i32) >> 16)
+        let t2b = (i3 * 35468i32) >> 16
+        let d1 = t1b + t2b
+        let drow = (y0 + r) * stride + x0
+        dst[drow] = vp8_clamp_u8(dst[drow].to_i32() + ((a1 + d1 + 4i32) >> 3))
+        dst[drow + 1u64] = vp8_clamp_u8(dst[drow + 1u64].to_i32() + ((b1 + c1 + 4i32) >> 3))
+        dst[drow + 2u64] = vp8_clamp_u8(dst[drow + 2u64].to_i32() + ((b1 - c1 + 4i32) >> 3))
+        dst[drow + 3u64] = vp8_clamp_u8(dst[drow + 3u64].to_i32() + ((a1 - d1 + 4i32) >> 3))
+    }
+}
+
+priv fn vp8_avg2(a: i32, b: i32) -> u8 {
+    ((a + b + 1i32) >> 1).to_u8()
+}
+
+priv fn vp8_avg3(a: i32, b: i32, c: i32) -> u8 {
+    ((a + b * 2i32 + c + 2i32) >> 2).to_u8()
+}
+
+// 16x16 (size=16) or 8x8 (size=8) intra prediction per RFC 6386 §12.2.
+priv fn vp8_pred_mb(mut plane: Vec<u8>, stride: u64, x0: u64, y0: u64, size: u64, mode: u8) {
+    let has_top = y0 > 0u64
+    let has_left = x0 > 0u64
+    if mode == 0u8 {
+        // DC_PRED
+        let sum: i32 = 0i32
+        let dc: u8 = if !has_top && !has_left {
+            128u8
+        } else if has_top && has_left {
+            for k in 0..size {
+                sum += plane[(y0 - 1u64) * stride + x0 + k].to_i32()
+                sum += plane[(y0 + k) * stride + x0 - 1u64].to_i32()
+            }
+            let shift: i32 = if size == 16u64 { 5i32 } else { 4i32 }
+            let round: i32 = if size == 16u64 { 16i32 } else { 8i32 }
+            ((sum + round) >> shift).to_u8()
+        } else if has_top {
+            for k in 0..size {
+                sum += plane[(y0 - 1u64) * stride + x0 + k].to_i32()
+            }
+            let shift: i32 = if size == 16u64 { 4i32 } else { 3i32 }
+            let round: i32 = if size == 16u64 { 8i32 } else { 4i32 }
+            ((sum + round) >> shift).to_u8()
+        } else {
+            for k in 0..size {
+                sum += plane[(y0 + k) * stride + x0 - 1u64].to_i32()
+            }
+            let shift: i32 = if size == 16u64 { 4i32 } else { 3i32 }
+            let round: i32 = if size == 16u64 { 8i32 } else { 4i32 }
+            ((sum + round) >> shift).to_u8()
+        }
+        for r in 0..size {
+            let row = (y0 + r) * stride + x0
+            for c in 0..size {
+                plane[row + c] = dc
+            }
+        }
+    } else if mode == 1u8 {
+        // V_PRED
+        for r in 0..size {
+            let row = (y0 + r) * stride + x0
+            for c in 0..size {
+                plane[row + c] = if has_top { plane[(y0 - 1u64) * stride + x0 + c] } else { 127u8 }
+            }
+        }
+    } else if mode == 2u8 {
+        // H_PRED
+        for r in 0..size {
+            let lv: u8 = if has_left { plane[(y0 + r) * stride + x0 - 1u64] } else { 129u8 }
+            let row = (y0 + r) * stride + x0
+            for c in 0..size {
+                plane[row + c] = lv
+            }
+        }
+    } else {
+        // TM_PRED
+        let tl: i32 = if has_top && has_left {
+            plane[(y0 - 1u64) * stride + x0 - 1u64].to_i32()
+        } else if has_top {
+            129i32
+        } else {
+            127i32
+        }
+        for r in 0..size {
+            let lv: i32 = if has_left { plane[(y0 + r) * stride + x0 - 1u64].to_i32() } else { 129i32 }
+            let row = (y0 + r) * stride + x0
+            for c in 0..size {
+                let tv: i32 = if has_top { plane[(y0 - 1u64) * stride + x0 + c].to_i32() } else { 127i32 }
+                plane[row + c] = vp8_clamp_u8(lv + tv - tl)
+            }
+        }
+    }
+}
+
+// 4x4 B_PRED intra prediction (all 10 modes, RFC 6386 §12.3).
+// For `bc == 3 && br > 0`, the 4 extra top-right predictors A[4..7] come from the macroblock's
+// top-right row (`mb_y0 - 1, mb_x0 + 16..20`), or 127 when `mb_y0 == 0` (NOT A[3]!).
+priv fn vp8_pred_4x4(mut y: Vec<u8>, stride: u64, x0: u64, y0: u64, mb_x0: u64, mb_y0: u64, mb_w: u64, bc: u64, br: u64, mode: u8) {
+    let has_top = y0 > 0u64
+    let has_left = x0 > 0u64
+    let a: [i32; 8] = [127i32; 8]
+    let l: [i32; 4] = [129i32; 4]
+    let p: i32 = if has_top && has_left {
+        y[(y0 - 1u64) * stride + x0 - 1u64].to_i32()
+    } else if has_top {
+        129i32
+    } else {
+        127i32
+    }
+    if has_top {
+        let trow = (y0 - 1u64) * stride
+        for k in 0..4u64 {
+            a[k] = y[trow + x0 + k].to_i32()
+        }
+        if bc == 3u64 && br > 0u64 {
+            if mb_y0 > 0u64 && mb_x0 + 16u64 < mb_w {
+                let erow = (mb_y0 - 1u64) * stride
+                for k in 0..4u64 {
+                    let tx = mb_x0 + 16u64 + k
+                    a[4u64 + k] = if tx < mb_w { y[erow + tx].to_i32() } else { 127i32 }
+                }
+            } else {
+                // RFC 6386 §12.3: missing top-right row of MB fills A[4..7] with 127.
+                for k in 4..8u64 {
+                    a[k] = 127i32
+                }
+            }
+        } else {
+            let right_edge = (x0 + 4u64) >= mb_w
+            for k in 4..8u64 {
+                let tx = x0 + k
+                a[k] = if !right_edge && tx < mb_w {
+                    y[trow + tx].to_i32()
+                } else {
+                    127i32
+                }
+            }
+        }
+    }
+    if has_left {
+        for k in 0..4u64 {
+            l[k] = y[(y0 + k) * stride + x0 - 1u64].to_i32()
+        }
+    }
+
+    let r0 = y0 * stride + x0
+    let r1 = (y0 + 1u64) * stride + x0
+    let r2 = (y0 + 2u64) * stride + x0
+    let r3 = (y0 + 3u64) * stride + x0
+
+    match mode {
+        0u8 => {
+            // B_DC_PRED
+            let dc = ((a[0u64] + a[1u64] + a[2u64] + a[3u64] + l[0u64] + l[1u64] + l[2u64] + l[3u64] + 4i32) >> 3).to_u8()
+            for r in 0..4u64 {
+                let row = (y0 + r) * stride + x0
+                for c in 0..4u64 { y[row + c] = dc }
+            }
+        }
+        1u8 => {
+            // B_TM_PRED
+            for r in 0..4u64 {
+                let row = (y0 + r) * stride + x0
+                for c in 0..4u64 {
+                    y[row + c] = vp8_clamp_u8(l[r] + a[c] - p)
+                }
+            }
+        }
+        2u8 => {
+            // B_VE_PRED
+            let v0 = vp8_avg3(p, a[0u64], a[1u64])
+            let v1 = vp8_avg3(a[0u64], a[1u64], a[2u64])
+            let v2 = vp8_avg3(a[1u64], a[2u64], a[3u64])
+            let v3 = vp8_avg3(a[2u64], a[3u64], a[4u64])
+            for r in 0..4u64 {
+                let row = (y0 + r) * stride + x0
+                y[row] = v0; y[row + 1u64] = v1; y[row + 2u64] = v2; y[row + 3u64] = v3
+            }
+        }
+        3u8 => {
+            // B_HE_PRED
+            let h0 = vp8_avg3(p, l[0u64], l[1u64])
+            let h1 = vp8_avg3(l[0u64], l[1u64], l[2u64])
+            let h2 = vp8_avg3(l[1u64], l[2u64], l[3u64])
+            let h3 = vp8_avg3(l[2u64], l[3u64], l[3u64])
+            for c in 0..4u64 {
+                y[r0 + c] = h0; y[r1 + c] = h1; y[r2 + c] = h2; y[r3 + c] = h3
+            }
+        }
+        4u8 => {
+            // B_LD_PRED
+            y[r0] = vp8_avg3(a[0u64], a[1u64], a[2u64])
+            let d1 = vp8_avg3(a[1u64], a[2u64], a[3u64])
+            let d2 = vp8_avg3(a[2u64], a[3u64], a[4u64])
+            let d3 = vp8_avg3(a[3u64], a[4u64], a[5u64])
+            let d4 = vp8_avg3(a[4u64], a[5u64], a[6u64])
+            let d5 = vp8_avg3(a[5u64], a[6u64], a[7u64])
+            let d6 = vp8_avg3(a[6u64], a[7u64], a[7u64])
+            y[r0 + 1u64] = d1; y[r1] = d1
+            y[r0 + 2u64] = d2; y[r1 + 1u64] = d2; y[r2] = d2
+            y[r0 + 3u64] = d3; y[r1 + 2u64] = d3; y[r2 + 1u64] = d3; y[r3] = d3
+            y[r1 + 3u64] = d4; y[r2 + 2u64] = d4; y[r3 + 1u64] = d4
+            y[r2 + 3u64] = d5; y[r3 + 2u64] = d5
+            y[r3 + 3u64] = d6
+        }
+        5u8 => {
+            // B_RD_PRED
+            let d0 = vp8_avg3(l[3u64], l[2u64], l[1u64])
+            let d1 = vp8_avg3(l[2u64], l[1u64], l[0u64])
+            let d2 = vp8_avg3(l[1u64], l[0u64], p)
+            let d3 = vp8_avg3(l[0u64], p, a[0u64])
+            let d4 = vp8_avg3(p, a[0u64], a[1u64])
+            let d5 = vp8_avg3(a[0u64], a[1u64], a[2u64])
+            let d6 = vp8_avg3(a[1u64], a[2u64], a[3u64])
+            y[r3] = d0
+            y[r2] = d1; y[r3 + 1u64] = d1
+            y[r1] = d2; y[r2 + 1u64] = d2; y[r3 + 2u64] = d2
+            y[r0] = d3; y[r1 + 1u64] = d3; y[r2 + 2u64] = d3; y[r3 + 3u64] = d3
+            y[r0 + 1u64] = d4; y[r1 + 2u64] = d4; y[r2 + 3u64] = d4
+            y[r0 + 2u64] = d5; y[r1 + 3u64] = d5
+            y[r0 + 3u64] = d6
+        }
+        6u8 => {
+            // B_VR_PRED
+            let e0 = vp8_avg2(p, a[0u64])
+            let e1 = vp8_avg2(a[0u64], a[1u64])
+            let e2 = vp8_avg2(a[1u64], a[2u64])
+            let e3 = vp8_avg2(a[2u64], a[3u64])
+            let o0 = vp8_avg3(l[0u64], p, a[0u64])
+            let o1 = vp8_avg3(p, a[0u64], a[1u64])
+            let o2 = vp8_avg3(a[0u64], a[1u64], a[2u64])
+            let o3 = vp8_avg3(a[1u64], a[2u64], a[3u64])
+            y[r0] = e0; y[r0 + 1u64] = e1; y[r0 + 2u64] = e2; y[r0 + 3u64] = e3
+            y[r1] = o0; y[r1 + 1u64] = o1; y[r1 + 2u64] = o2; y[r1 + 3u64] = o3
+            y[r2] = vp8_avg3(l[1u64], l[0u64], p)
+            y[r2 + 1u64] = e0; y[r2 + 2u64] = e1; y[r2 + 3u64] = e2
+            y[r3] = vp8_avg3(l[2u64], l[1u64], l[0u64])
+            y[r3 + 1u64] = o0; y[r3 + 2u64] = o1; y[r3 + 3u64] = o2
+        }
+        7u8 => {
+            // B_VL_PRED
+            y[r0] = vp8_avg2(a[0u64], a[1u64])
+            y[r0 + 1u64] = vp8_avg2(a[1u64], a[2u64])
+            y[r0 + 2u64] = vp8_avg2(a[2u64], a[3u64])
+            y[r0 + 3u64] = vp8_avg2(a[3u64], a[4u64])
+            y[r1] = vp8_avg3(a[0u64], a[1u64], a[2u64])
+            y[r1 + 1u64] = vp8_avg3(a[1u64], a[2u64], a[3u64])
+            y[r1 + 2u64] = vp8_avg3(a[2u64], a[3u64], a[4u64])
+            y[r1 + 3u64] = vp8_avg3(a[3u64], a[4u64], a[5u64])
+            y[r2] = vp8_avg2(a[1u64], a[2u64])
+            y[r2 + 1u64] = vp8_avg2(a[2u64], a[3u64])
+            y[r2 + 2u64] = vp8_avg2(a[3u64], a[4u64])
+            y[r2 + 3u64] = vp8_avg3(a[4u64], a[5u64], a[6u64])
+            y[r3] = vp8_avg3(a[1u64], a[2u64], a[3u64])
+            y[r3 + 1u64] = vp8_avg3(a[2u64], a[3u64], a[4u64])
+            y[r3 + 2u64] = vp8_avg3(a[3u64], a[4u64], a[5u64])
+            y[r3 + 3u64] = vp8_avg3(a[5u64], a[6u64], a[7u64])
+        }
+        8u8 => {
+            // B_HD_PRED
+            let h0 = vp8_avg2(l[0u64], p)
+            let h1 = vp8_avg2(l[1u64], l[0u64])
+            let h2 = vp8_avg2(l[2u64], l[1u64])
+            let h3 = vp8_avg2(l[3u64], l[2u64])
+            let o0 = vp8_avg3(l[0u64], p, a[0u64])
+            let o1 = vp8_avg3(l[1u64], l[0u64], p)
+            let o2 = vp8_avg3(l[2u64], l[1u64], l[0u64])
+            let o3 = vp8_avg3(l[3u64], l[2u64], l[1u64])
+            y[r0] = h0; y[r0 + 1u64] = o0
+            y[r0 + 2u64] = vp8_avg3(p, a[0u64], a[1u64])
+            y[r0 + 3u64] = vp8_avg3(a[0u64], a[1u64], a[2u64])
+            y[r1] = h1; y[r1 + 1u64] = o1; y[r1 + 2u64] = h0; y[r1 + 3u64] = o0
+            y[r2] = h2; y[r2 + 1u64] = o2; y[r2 + 2u64] = h1; y[r2 + 3u64] = o1
+            y[r3] = h3; y[r3 + 1u64] = o3; y[r3 + 2u64] = h2; y[r3 + 3u64] = o2
+        }
+        _ => {
+            // B_HU_PRED
+            let h0 = vp8_avg2(l[0u64], l[1u64])
+            let o0 = vp8_avg3(l[0u64], l[1u64], l[2u64])
+            let h1 = vp8_avg2(l[1u64], l[2u64])
+            let o1 = vp8_avg3(l[1u64], l[2u64], l[3u64])
+            let h2 = vp8_avg2(l[2u64], l[3u64])
+            let o2 = vp8_avg3(l[2u64], l[3u64], l[3u64])
+            let l3u = l[3u64].to_u8()
+            y[r0] = h0; y[r0 + 1u64] = o0; y[r0 + 2u64] = h1; y[r0 + 3u64] = o1
+            y[r1] = h1; y[r1 + 1u64] = o1; y[r1 + 2u64] = h2; y[r1 + 3u64] = o2
+            y[r2] = h2; y[r2 + 1u64] = o2; y[r2 + 2u64] = l3u; y[r2 + 3u64] = l3u
+            y[r3] = l3u; y[r3 + 1u64] = l3u; y[r3 + 2u64] = l3u; y[r3 + 3u64] = l3u
+        }
+    }
+}
+
+priv fn vp8_abs_i32(v: i32) -> i32 {
+    if v < 0i32 { -v } else { v }
+}
+
+priv fn vp8_clamp_s8(v: i32) -> i32 {
+    vp8_clamp_i32(v, -128i32, 127i32)
+}
+
+// RFC 6386 §15.2 common filter adjustment (2-tap/4-tap core).
+priv fn vp8_filter_adjust(mut buf: Vec<u8>, idx: u64, step: u64, use_outer: bool) {
+    let p1 = buf[idx - step * 2u64].to_i32()
+    let p0 = buf[idx - step].to_i32()
+    let q0 = buf[idx].to_i32()
+    let q1 = buf[idx + step].to_i32()
+    let a0 = vp8_clamp_s8(3i32 * (q0 - p0) + (if use_outer { vp8_clamp_s8(p1 - q1) } else { 0i32 }))
+    let a1 = vp8_clamp_s8(a0 + 4i32) >> 3
+    let a2 = vp8_clamp_s8(a0 + 3i32) >> 3
+    buf[idx - step] = vp8_clamp_u8(p0 + a2)
+    buf[idx] = vp8_clamp_u8(q0 - a1)
+}
+
+// RFC 6386 §15.2-15.3 normal/simple filter on a single edge pixel.
+priv fn vp8_filter_edge(
+    mut buf: Vec<u8>,
+    idx: u64,
+    step: u64,
+    is_mb: bool,
+    simple: bool,
+    limit: i32,
+    blimit: i32,
+    hev_thr: i32,
+) {
+    let p1 = buf[idx - step * 2u64].to_i32()
+    let p0 = buf[idx - step].to_i32()
+    let q0 = buf[idx].to_i32()
+    let q1 = buf[idx + step].to_i32()
+    if simple {
+        if vp8_abs_i32(p0 - q0) * 2i32 + (vp8_abs_i32(p1 - q1) >> 1) <= blimit {
+            vp8_filter_adjust(mut buf, idx, step, true)
+        }
+        return
+    }
+    let p2 = buf[idx - step * 3u64].to_i32()
+    let q2 = buf[idx + step * 2u64].to_i32()
+    let p3 = buf[idx - step * 4u64].to_i32()
+    let q3 = buf[idx + step * 3u64].to_i32()
+    let mask = vp8_abs_i32(p3 - p2) <= limit
+        && vp8_abs_i32(p2 - p1) <= limit
+        && vp8_abs_i32(p1 - p0) <= limit
+        && vp8_abs_i32(q3 - q2) <= limit
+        && vp8_abs_i32(q2 - q1) <= limit
+        && vp8_abs_i32(q1 - q0) <= limit
+        && vp8_abs_i32(p0 - q0) * 2i32 + (vp8_abs_i32(p1 - q1) >> 1) <= blimit
+    if !mask {
+        return
+    }
+    let hev = vp8_abs_i32(p1 - p0) > hev_thr || vp8_abs_i32(q1 - q0) > hev_thr
+    if hev {
+        vp8_filter_adjust(mut buf, idx, step, true)
+    } else if is_mb {
+        let a = vp8_clamp_s8(vp8_clamp_s8(p1 - q1) + 3i32 * (q0 - p0))
+        let a1 = (27i32 * a + 63i32) >> 7
+        let a2 = (18i32 * a + 63i32) >> 7
+        let a3 = (9i32 * a + 63i32) >> 7
+        buf[idx - step * 3u64] = vp8_clamp_u8(p2 + a3)
+        buf[idx - step * 2u64] = vp8_clamp_u8(p1 + a2)
+        buf[idx - step] = vp8_clamp_u8(p0 + a1)
+        buf[idx] = vp8_clamp_u8(q0 - a1)
+        buf[idx + step] = vp8_clamp_u8(q1 - a2)
+        buf[idx + step * 2u64] = vp8_clamp_u8(q2 - a3)
+    } else {
+        let a0 = vp8_clamp_s8(3i32 * (q0 - p0))
+        let a1 = vp8_clamp_s8(a0 + 4i32) >> 3
+        let a2 = vp8_clamp_s8(a0 + 3i32) >> 3
+        let b = (a1 + 1i32) >> 1
+        buf[idx - step * 2u64] = vp8_clamp_u8(p1 + b)
+        buf[idx - step] = vp8_clamp_u8(p0 + a2)
+        buf[idx] = vp8_clamp_u8(q0 - a1)
+        buf[idx + step] = vp8_clamp_u8(q1 - b)
+    }
+}
+
+priv fn vp8_loop_filter_mb(
+    mut y: Vec<u8>,
+    mut u: Vec<u8>,
+    mut v: Vec<u8>,
+    mb_cols: u64,
+    mb_row: u64,
+    mb_col: u64,
+    level: i32,
+    sharpness: i32,
+    simple: bool,
+    filter_sub: bool,
+) {
+    if level <= 0i32 {
+        return
+    }
+    let ilim = level
+    let ilim2 = if sharpness > 0i32 {
+        let shifted = level >> (if sharpness > 4i32 { 2i32 } else { 1i32 })
+        let cap = 9i32 - sharpness
+        if shifted > cap { cap } else { shifted }
+    } else {
+        ilim
+    }
+    let limit = if ilim2 < 1i32 { 1i32 } else { ilim2 }
+    let blimit_mb = (level + 2i32) * 2i32 + limit
+    let blimit_sub = level * 2i32 + limit
+    let hev_thr = if level >= 40i32 { 2i32 } else if level >= 15i32 { 1i32 } else { 0i32 }
+
+    let ys = mb_cols * 16u64
+    let cs = mb_cols * 8u64
+    let yx = mb_col * 16u64
+    let yy = mb_row * 16u64
+    let cx = mb_col * 8u64
+    let cy = mb_row * 8u64
+
+    // Vertical edges first, then horizontal edges (RFC 6386 §15.1).
+    if mb_col > 0u64 {
+        for r in 0..16u64 {
+            vp8_filter_edge(mut y, (yy + r) * ys + yx, 1u64, true, simple, limit, blimit_mb, hev_thr)
+        }
+        if !simple {
+            for r in 0..8u64 {
+                let ci = (cy + r) * cs + cx
+                vp8_filter_edge(mut u, ci, 1u64, true, false, limit, blimit_mb, hev_thr)
+                vp8_filter_edge(mut v, ci, 1u64, true, false, limit, blimit_mb, hev_thr)
+            }
+        }
+    }
+    if filter_sub {
+        for e in 1..4u64 {
+            let ex = yx + e * 4u64
+            for r in 0..16u64 {
+                vp8_filter_edge(mut y, (yy + r) * ys + ex, 1u64, false, simple, limit, blimit_sub, hev_thr)
+            }
+        }
+        if !simple {
+            for r in 0..8u64 {
+                let ci = (cy + r) * cs + cx + 4u64
+                vp8_filter_edge(mut u, ci, 1u64, false, false, limit, blimit_sub, hev_thr)
+                vp8_filter_edge(mut v, ci, 1u64, false, false, limit, blimit_sub, hev_thr)
+            }
+        }
+    }
+    if mb_row > 0u64 {
+        for c in 0..16u64 {
+            vp8_filter_edge(mut y, yy * ys + yx + c, ys, true, simple, limit, blimit_mb, hev_thr)
+        }
+        if !simple {
+            for c in 0..8u64 {
+                let ci = cy * cs + cx + c
+                vp8_filter_edge(mut u, ci, cs, true, false, limit, blimit_mb, hev_thr)
+                vp8_filter_edge(mut v, ci, cs, true, false, limit, blimit_mb, hev_thr)
+            }
+        }
+    }
+    if filter_sub {
+        for e in 1..4u64 {
+            let ey = yy + e * 4u64
+            for c in 0..16u64 {
+                vp8_filter_edge(mut y, ey * ys + yx + c, ys, false, simple, limit, blimit_sub, hev_thr)
+            }
+        }
+        if !simple {
+            for c in 0..8u64 {
+                let ci = (cy + 4u64) * cs + cx + c
+                vp8_filter_edge(mut u, ci, cs, false, false, limit, blimit_sub, hev_thr)
+                vp8_filter_edge(mut v, ci, cs, false, false, limit, blimit_sub, hev_thr)
+            }
+        }
+    }
+}
+
+priv fn vp8_deq_lookup(tbl: [i32; 128], qi: i32, delta: i32) -> i32 {
+    tbl[vp8_clamp_i32(qi + delta, 0i32, 127i32).to_u64()]
+}
+
+/// Decodes an RFC 6386 VP8 lossy keyframe chunk payload into a `DecodedImage` (alpha=255).
+pub fn decode_vp8_keyframe(bytes: [u8], start: u64, end: u64) -> Result<DecodedImage, str> {
+    if end <= start || end - start < 10u64 || end > bytes.len() {
+        return .Err("truncated VP8 frame header")
+    }
+    let b0 = bytes[start].to_u32()
+    let b1 = bytes[start + 1u64].to_u32()
+    let b2 = bytes[start + 2u64].to_u32()
+    if (b0 & 1u32) != 0u32 {
+        return .Err("VP8 inter-frames unsupported (keyframe required)")
+    }
+    let first_part_size = ((b0 >> 5) | (b1 << 3) | (b2 << 11)).to_u64()
+    if bytes[start + 3u64] != 0x9Du8 || bytes[start + 4u64] != 0x01u8 || bytes[start + 5u64] != 0x2Au8 {
+        return .Err("invalid VP8 keyframe signature")
+    }
+    let w = (bytes[start + 6u64].to_u32() | (bytes[start + 7u64].to_u32() << 8)) & 0x3FFFu32
+    let h = (bytes[start + 8u64].to_u32() | (bytes[start + 9u64].to_u32() << 8)) & 0x3FFFu32
+    if w == 0u32 || h == 0u32 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM || w.to_u64() * h.to_u64() > MAX_IMAGE_PIXELS {
+        return .Err("VP8 dimensions exceed limits")
+    }
+
+    let hdr_start = start + 10u64
+    let hdr_end = hdr_start + first_part_size
+    if hdr_end > end {
+        return .Err("truncated VP8 first partition")
+    }
+
+    let bd = bd_new(bytes, hdr_start, hdr_end)
+    let _color_space = bd_flag(mut bd, bytes)
+    let _clamping = bd_flag(mut bd, bytes)
+
+    // Segmentation (RFC 6386 §9.3)
+    let seg_enabled = bd_flag(mut bd, bytes)
+    let seg_update_map = false
+    let seg_abs = false
+    let seg_q: [i32; 4] = [0i32; 4]
+    let seg_lf: [i32; 4] = [0i32; 4]
+    let seg_probs: [u8; 3] = [255u8; 3]
+    if seg_enabled {
+        seg_update_map = bd_flag(mut bd, bytes)
+        let update_data = bd_flag(mut bd, bytes)
+        if update_data {
+            seg_abs = bd_flag(mut bd, bytes)
+            for s in 0..4u64 {
+                seg_q[s] = bd_maybe_signed(mut bd, bytes, 7u32)
+            }
+            for s in 0..4u64 {
+                seg_lf[s] = bd_maybe_signed(mut bd, bytes, 6u32)
+            }
+        }
+        if seg_update_map {
+            for s in 0..3u64 {
+                seg_probs[s] = if bd_flag(mut bd, bytes) { bd_lit(mut bd, bytes, 8u32).to_u8() } else { 255u8 }
+            }
+        }
+    }
+
+    // Loop filter (RFC 6386 §9.4)
+    let filter_simple = bd_flag(mut bd, bytes)
+    let filter_level = bd_lit(mut bd, bytes, 6u32).to_i32()
+    let sharpness = bd_lit(mut bd, bytes, 3u32).to_i32()
+    let lf_delta_enabled = bd_flag(mut bd, bytes)
+    let lf_ref_delta: [i32; 4] = [0i32; 4]
+    let lf_mode_delta: [i32; 4] = [0i32; 4]
+    if lf_delta_enabled && bd_flag(mut bd, bytes) {
+        for r in 0..4u64 {
+            lf_ref_delta[r] = bd_maybe_signed(mut bd, bytes, 6u32)
+        }
+        for m in 0..4u64 {
+            lf_mode_delta[m] = bd_maybe_signed(mut bd, bytes, 6u32)
+        }
+    }
+
+    // Token partitions (RFC 6386 §9.5)
+    let log2_parts = bd_lit(mut bd, bytes, 2u32)
+    let num_parts = (1u64 << log2_parts.to_u64())
+    let part_starts: Vec<u64> = []
+    let part_ends: Vec<u64> = []
+    let p_cur = hdr_end + (num_parts - 1u64) * 3u64
+    if p_cur > end {
+        return .Err("truncated VP8 partition table")
+    }
+    for pi in 0..(num_parts - 1u64) {
+        let lp = hdr_end + pi * 3u64
+        let psz = (bytes[lp].to_u32() | (bytes[lp + 1u64].to_u32() << 8) | (bytes[lp + 2u64].to_u32() << 16)).to_u64()
+        if p_cur + psz > end {
+            return .Err("truncated VP8 token partition")
+        }
+        part_starts.push(p_cur)
+        part_ends.push(p_cur + psz)
+        p_cur += psz
+    }
+    part_starts.push(p_cur)
+    part_ends.push(end)
+
+    let tok_bds: Vec<BoolDec> = []
+    for pi in 0..num_parts {
+        tok_bds.push(bd_new(bytes, part_starts[pi], part_ends[pi]))
+    }
+
+    // Dequantization indices (RFC 6386 §9.6)
+    let y_ac_qi = bd_lit(mut bd, bytes, 7u32).to_i32()
+    let y_dc_delta = bd_maybe_signed(mut bd, bytes, 4u32)
+    let y2_dc_delta = bd_maybe_signed(mut bd, bytes, 4u32)
+    let y2_ac_delta = bd_maybe_signed(mut bd, bytes, 4u32)
+    let uv_dc_delta = bd_maybe_signed(mut bd, bytes, 4u32)
+    let uv_ac_delta = bd_maybe_signed(mut bd, bytes, 4u32)
+
+    let _refresh_entropy = bd_flag(mut bd, bytes)
+
+    // Token probabilities update (RFC 6386 §9.9)
+    let coeff_probs: Vec<u8> = Vec.with_capacity(1056u64)
+    for i in 0..1056u64 {
+        coeff_probs.push(VP8_DEFAULT_COEFF_PROBS[i])
+    }
+    for i in 0..1056u64 {
+        if bd_bit(mut bd, bytes, VP8_COEFF_UPDATE_PROBS[i]) == 1u32 {
+            coeff_probs[i] = bd_lit(mut bd, bytes, 8u32).to_u8()
+        }
+    }
+
+    // Skip flag (RFC 6386 §9.10)
+    let mb_no_coeff_skip = bd_flag(mut bd, bytes)
+    let prob_skip_false: u8 = if mb_no_coeff_skip { bd_lit(mut bd, bytes, 8u32).to_u8() } else { 0u8 }
+
+    // Precompute segment dequant tables
+    let seg_y_dc: [i32; 4] = [0i32; 4]
+    let seg_y_ac: [i32; 4] = [0i32; 4]
+    let seg_y2_dc: [i32; 4] = [0i32; 4]
+    let seg_y2_ac: [i32; 4] = [0i32; 4]
+    let seg_uv_dc: [i32; 4] = [0i32; 4]
+    let seg_uv_ac: [i32; 4] = [0i32; 4]
+    for s in 0..4u64 {
+        let q = if seg_enabled {
+            if seg_abs { seg_q[s] } else { y_ac_qi + seg_q[s] }
+        } else {
+            y_ac_qi
+        }
+        seg_y_dc[s] = vp8_deq_lookup(VP8_DC_QLOOKUP, q, y_dc_delta)
+        seg_y_ac[s] = vp8_deq_lookup(VP8_AC_QLOOKUP, q, 0i32)
+        seg_y2_dc[s] = vp8_deq_lookup(VP8_DC_QLOOKUP, q, y2_dc_delta) * 2i32
+        let y2a = (vp8_deq_lookup(VP8_AC_QLOOKUP, q, y2_ac_delta) * 155i32) / 100i32
+        seg_y2_ac[s] = if y2a < 8i32 { 8i32 } else { y2a }
+        let uvd = vp8_deq_lookup(VP8_DC_QLOOKUP, q, uv_dc_delta)
+        seg_uv_dc[s] = if uvd > 132i32 { 132i32 } else { uvd }
+        seg_uv_ac[s] = vp8_deq_lookup(VP8_AC_QLOOKUP, q, uv_ac_delta)
+    }
+
+    let mb_cols = ((w + 15u32) / 16u32).to_u64()
+    let mb_rows = ((h + 15u32) / 16u32).to_u64()
+    let ys = mb_cols * 16u64
+    let cs = mb_cols * 8u64
+
+    let y_plane: Vec<u8> = Vec.filled(mb_rows * 16u64 * ys, 128u8)
+    let u_plane: Vec<u8> = Vec.filled(mb_rows * 8u64 * cs, 128u8)
+    let v_plane: Vec<u8> = Vec.filled(mb_rows * 8u64 * cs, 128u8)
+
+    // Non-zero and B_PRED context buffers
+    let nz_above_y: Vec<u8> = Vec.filled(mb_cols * 4u64, 0u8)
+    let nz_above_u: Vec<u8> = Vec.filled(mb_cols * 2u64, 0u8)
+    let nz_above_v: Vec<u8> = Vec.filled(mb_cols * 2u64, 0u8)
+    let nz_above_y2: Vec<u8> = Vec.filled(mb_cols, 0u8)
+    let bmode_above: Vec<u8> = Vec.filled(mb_cols * 4u64, 0u8)
+    let lf_levels: Vec<i32> = Vec.filled(mb_rows * mb_cols, 0i32)
+    let lf_subs: Vec<bool> = Vec.filled(mb_rows * mb_cols, false)
+
+    let coeffs: [i32; 16] = [0i32; 16]
+    let y2_in: [i32; 16] = [0i32; 16]
+    let y2_out: [i32; 16] = [0i32; 16]
+
+    for mb_r in 0..mb_rows {
+        let p_idx = mb_r % num_parts
+        let nz_left_y: [u8; 4] = [0u8; 4]
+        let nz_left_u: [u8; 2] = [0u8; 2]
+        let nz_left_v: [u8; 2] = [0u8; 2]
+        let nz_left_y2: u8 = 0u8
+        let bmode_left: [u8; 4] = [0u8; 4]
+
+        for mb_c in 0..mb_cols {
+            let seg_id: u64 = if seg_enabled && seg_update_map {
+                if bd_bit(mut bd, bytes, seg_probs[0u64]) == 0u32 {
+                    if bd_bit(mut bd, bytes, seg_probs[1u64]) == 0u32 { 0u64 } else { 1u64 }
+                } else {
+                    if bd_bit(mut bd, bytes, seg_probs[2u64]) == 0u32 { 2u64 } else { 3u64 }
+                }
+            } else {
+                0u64
+            }
+            let mb_skip = if mb_no_coeff_skip {
+                bd_bit(mut bd, bytes, prob_skip_false) != 0u32
+            } else {
+                false
+            }
+            let ymode = vp8_read_kf_ymode(mut bd, bytes)
+            let bmodes: [u8; 16] = [0u8; 16]
+            if ymode == 4u8 {
+                for br in 0..4u64 {
+                    for bc in 0..4u64 {
+                        let ab = if br == 0u64 { bmode_above[mb_c * 4u64 + bc] } else { bmodes[(br - 1u64) * 4u64 + bc] }
+                        let lf = if bc == 0u64 { bmode_left[br] } else { bmodes[br * 4u64 + bc - 1u64] }
+                        let bm = vp8_read_kf_bmode(mut bd, bytes, ab, lf)
+                        bmodes[br * 4u64 + bc] = bm
+                    }
+                }
+                for bc in 0..4u64 { bmode_above[mb_c * 4u64 + bc] = bmodes[12u64 + bc] }
+                for br in 0..4u64 { bmode_left[br] = bmodes[br * 4u64 + 3u64] }
+            } else {
+                let mapped: u8 = if ymode == 0u8 { 0u8 } else if ymode == 1u8 { 2u8 } else if ymode == 2u8 { 3u8 } else { 1u8 }
+                for bc in 0..4u64 { bmode_above[mb_c * 4u64 + bc] = mapped }
+                for br in 0..4u64 { bmode_left[br] = mapped }
+            }
+            let uvmode = vp8_read_kf_uvmode(mut bd, bytes)
+
+            let yx = mb_c * 16u64
+            let yy = mb_r * 16u64
+            let cx = mb_c * 8u64
+            let cy = mb_r * 8u64
+
+            let has_any_nz = false
+            if ymode == 4u8 {
+                // B_PRED: 16 separate 4x4 intra-predicted blocks (Y plane type 3, first=0).
+                for br in 0..4u64 {
+                    for bc in 0..4u64 {
+                        let bx = yx + bc * 4u64
+                        let by = yy + br * 4u64
+                        vp8_pred_4x4(mut y_plane, ys, bx, by, yx, yy, ys, bc, br, bmodes[br * 4u64 + bc])
+                        if !mb_skip {
+                            let c_init = (nz_above_y[mb_c * 4u64 + bc] + nz_left_y[br]).to_u64()
+                            let nz = vp8_decode_block_coeffs(
+                                mut tok_bds[p_idx],
+                                bytes,
+                                coeff_probs.view_of(),
+                                3u64,
+                                0u64,
+                                c_init,
+                                seg_y_dc[seg_id],
+                                seg_y_ac[seg_id],
+                                mut coeffs,
+                            )
+                            let nzv: u8 = if nz { 1u8 } else { 0u8 }
+                            nz_above_y[mb_c * 4u64 + bc] = nzv
+                            nz_left_y[br] = nzv
+                            if nz {
+                                has_any_nz = true
+                                vp8_idct4x4_add(coeffs, mut y_plane, ys, bx, by)
+                            }
+                        } else {
+                            nz_above_y[mb_c * 4u64 + bc] = 0u8
+                            nz_left_y[br] = 0u8
+                        }
+                    }
+                }
+            } else {
+                // 16x16 intra prediction + Y2 WHT block + 16 Y AC blocks (plane 0, first=1).
+                vp8_pred_mb(mut y_plane, ys, yx, yy, 16u64, ymode)
+                if !mb_skip {
+                    let y2_ctx = (nz_above_y2[mb_c] + nz_left_y2).to_u64()
+                    let y2_nz = vp8_decode_block_coeffs(
+                        mut tok_bds[p_idx],
+                        bytes,
+                        coeff_probs.view_of(),
+                        1u64,
+                        0u64,
+                        y2_ctx,
+                        seg_y2_dc[seg_id],
+                        seg_y2_ac[seg_id],
+                        mut y2_in,
+                    )
+                    let y2_flag: u8 = if y2_nz { 1u8 } else { 0u8 }
+                    nz_above_y2[mb_c] = y2_flag
+                    nz_left_y2 = y2_flag
+                    if y2_nz {
+                        has_any_nz = true
+                        vp8_iwht4x4(y2_in, mut y2_out)
+                    } else {
+                        for k in 0..16u64 { y2_out[k] = 0i32 }
+                    }
+                    for br in 0..4u64 {
+                        for bc in 0..4u64 {
+                            let c_init = (nz_above_y[mb_c * 4u64 + bc] + nz_left_y[br]).to_u64()
+                            let nz = vp8_decode_block_coeffs(
+                                mut tok_bds[p_idx],
+                                bytes,
+                                coeff_probs.view_of(),
+                                0u64,
+                                1u64,
+                                c_init,
+                                seg_y_dc[seg_id],
+                                seg_y_ac[seg_id],
+                                mut coeffs,
+                            )
+                            let nzv: u8 = if nz { 1u8 } else { 0u8 }
+                            nz_above_y[mb_c * 4u64 + bc] = nzv
+                            nz_left_y[br] = nzv
+                            let dc_val = y2_out[br * 4u64 + bc]
+                            coeffs[0u64] = dc_val
+                            if nz || dc_val != 0i32 {
+                                has_any_nz = true
+                                vp8_idct4x4_add(coeffs, mut y_plane, ys, yx + bc * 4u64, yy + br * 4u64)
+                            }
+                        }
+                    }
+                } else {
+                    nz_above_y2[mb_c] = 0u8
+                    nz_left_y2 = 0u8
+                    for bc in 0..4u64 { nz_above_y[mb_c * 4u64 + bc] = 0u8 }
+                    for br in 0..4u64 { nz_left_y[br] = 0u8 }
+                }
+            }
+
+            // Chroma U & V (8x8 prediction + 4x 4x4 blocks each, plane 2, first=0).
+            vp8_pred_mb(mut u_plane, cs, cx, cy, 8u64, uvmode)
+            vp8_pred_mb(mut v_plane, cs, cx, cy, 8u64, uvmode)
+            if !mb_skip {
+                for br in 0..2u64 {
+                    for bc in 0..2u64 {
+                        let c_init = (nz_above_u[mb_c * 2u64 + bc] + nz_left_u[br]).to_u64()
+                        let nz = vp8_decode_block_coeffs(
+                            mut tok_bds[p_idx],
+                            bytes,
+                            coeff_probs.view_of(),
+                            2u64,
+                            0u64,
+                            c_init,
+                            seg_uv_dc[seg_id],
+                            seg_uv_ac[seg_id],
+                            mut coeffs,
+                        )
+                        let nzv: u8 = if nz { 1u8 } else { 0u8 }
+                        nz_above_u[mb_c * 2u64 + bc] = nzv
+                        nz_left_u[br] = nzv
+                        if nz {
+                            has_any_nz = true
+                            vp8_idct4x4_add(coeffs, mut u_plane, cs, cx + bc * 4u64, cy + br * 4u64)
+                        }
+                    }
+                }
+                for br in 0..2u64 {
+                    for bc in 0..2u64 {
+                        let c_init = (nz_above_v[mb_c * 2u64 + bc] + nz_left_v[br]).to_u64()
+                        let nz = vp8_decode_block_coeffs(
+                            mut tok_bds[p_idx],
+                            bytes,
+                            coeff_probs.view_of(),
+                            2u64,
+                            0u64,
+                            c_init,
+                            seg_uv_dc[seg_id],
+                            seg_uv_ac[seg_id],
+                            mut coeffs,
+                        )
+                        let nzv: u8 = if nz { 1u8 } else { 0u8 }
+                        nz_above_v[mb_c * 2u64 + bc] = nzv
+                        nz_left_v[br] = nzv
+                        if nz {
+                            has_any_nz = true
+                            vp8_idct4x4_add(coeffs, mut v_plane, cs, cx + bc * 4u64, cy + br * 4u64)
+                        }
+                    }
+                }
+            } else {
+                nz_above_u[mb_c * 2u64] = 0u8; nz_above_u[mb_c * 2u64 + 1u64] = 0u8
+                nz_above_v[mb_c * 2u64] = 0u8; nz_above_v[mb_c * 2u64 + 1u64] = 0u8
+                nz_left_u[0u64] = 0u8; nz_left_u[1u64] = 0u8
+                nz_left_v[0u64] = 0u8; nz_left_v[1u64] = 0u8
+            }
+
+            // Compute per-MB loop filter strength (RFC 6386 §15.4).
+            let m_lvl = if seg_enabled {
+                if seg_abs { seg_lf[seg_id] } else { filter_level + seg_lf[seg_id] }
+            } else {
+                filter_level
+            }
+            if lf_delta_enabled {
+                m_lvl += lf_ref_delta[0u64]
+                if ymode == 4u8 {
+                    m_lvl += lf_mode_delta[0u64]
+                }
+            }
+            let mb_idx = mb_r * mb_cols + mb_c
+            lf_levels[mb_idx] = vp8_clamp_i32(m_lvl, 0i32, 63i32)
+            lf_subs[mb_idx] = has_any_nz || ymode == 4u8
+        }
+    }
+
+    // Run in-loop deblocking filter over all macroblocks (raster order).
+    if filter_level > 0i32 || seg_enabled {
+        for mb_r in 0..mb_rows {
+            for mb_c in 0..mb_cols {
+                let mb_idx = mb_r * mb_cols + mb_c
+                vp8_loop_filter_mb(
+                    mut y_plane,
+                    mut u_plane,
+                    mut v_plane,
+                    mb_cols,
+                    mb_r,
+                    mb_c,
+                    lf_levels[mb_idx],
+                    sharpness,
+                    filter_simple,
+                    lf_subs[mb_idx],
+                )
+            }
+        }
+    }
+
+    // BT.601 YUV420 -> RGBA8 with libwebp 9/3/3/1 fancy bilinear chroma upsampling.
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let cw = (w64 + 1u64) >> 1
+    let ch = (h64 + 1u64) >> 1
+    let rgba = std.bytes.Bytes.with_capacity(w64 * h64 * 4u64)
+    for py in 0..h64 {
+        let yrow = py * ys
+        let cy0 = py >> 1
+        let cy1: u64 = if (py & 1u64) == 0u64 {
+            if cy0 > 0u64 { cy0 - 1u64 } else { 0u64 }
+        } else {
+            if cy0 + 1u64 < ch { cy0 + 1u64 } else { cy0 }
+        }
+        let cr0 = cy0 * cs
+        let cr1 = cy1 * cs
+        for px in 0..w64 {
+            let cx0 = px >> 1
+            let cx1: u64 = if (px & 1u64) == 0u64 {
+                if cx0 > 0u64 { cx0 - 1u64 } else { 0u64 }
+            } else {
+                if cx0 + 1u64 < cw { cx0 + 1u64 } else { cx0 }
+            }
+            let u_val = (9i32 * u_plane[cr0 + cx0].to_i32()
+                + 3i32 * u_plane[cr0 + cx1].to_i32()
+                + 3i32 * u_plane[cr1 + cx0].to_i32()
+                + u_plane[cr1 + cx1].to_i32() + 8i32) >> 4
+            let v_val = (9i32 * v_plane[cr0 + cx0].to_i32()
+                + 3i32 * v_plane[cr0 + cx1].to_i32()
+                + 3i32 * v_plane[cr1 + cx0].to_i32()
+                + v_plane[cr1 + cx1].to_i32() + 8i32) >> 4
+            let cy = y_plane[yrow + px].to_i32() - 16i32
+            let cu = u_val - 128i32
+            let cv = v_val - 128i32
+            let r = vp8_clamp_u8((298i32 * cy + 409i32 * cv + 128i32) >> 8)
+            let g = vp8_clamp_u8((298i32 * cy - 100i32 * cu - 208i32 * cv + 128i32) >> 8)
+            let b = vp8_clamp_u8((298i32 * cy + 516i32 * cu + 128i32) >> 8)
+            rgba.push_byte(r)
+            rgba.push_byte(g)
+            rgba.push_byte(b)
+            rgba.push_byte(255u8)
+        }
+    }
+    .Ok(DecodedImage {
+        width: w,
+        height: h,
+        rgba: std.bytes.Bytes.into_vec(move rgba),
+    })
+}
+
+/// Decodes an RFC 9649 §2.7.2 WebP `ALPH` chunk into `w * h` alpha bytes.
+pub fn decode_webp_alph(bytes: [u8], start: u64, end: u64, w: u32, h: u32) -> Result<Vec<u8>, str> {
+    if end <= start || end > bytes.len() {
+        return .Err("empty ALPH chunk")
+    }
+    let hdr = bytes[start]
+    let comp = hdr & 0x03u8
+    let filt = (hdr >> 2) & 0x03u8
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let px_count = w64 * h64
+
+    let alpha: Vec<u8> = if comp == 0u8 {
+        if end - (start + 1u64) < px_count {
+            return .Err("truncated uncompressed ALPH chunk")
+        }
+        let raw: Vec<u8> = Vec.with_capacity(px_count)
+        for i in 0..px_count {
+            raw.push(bytes[start + 1u64 + i])
+        }
+        raw
+    } else if comp == 1u8 {
+        let br = WebpBits { pos: start + 1u64, end: end, buf: 0u64, nbits: 0u32, err: false }
+        let argb = match wp_read_image_data(mut br, bytes, w, h, true) {
+            .Ok(d) => d
+            .Err(e) => return .Err("ALPH VP8L decode failed: $e")
+        }
+        if argb.len() != px_count {
+            return .Err("ALPH VP8L pixel count mismatch")
+        }
+        let raw: Vec<u8> = Vec.with_capacity(px_count)
+        for i in 0..px_count {
+            raw.push(((argb[i] >> 8) & 0xFFu32).to_u8())
+        }
+        raw
+    } else {
+        return .Err("unsupported ALPH compression method")
+    }
+
+    if filt == 0u8 {
+        return .Ok(move alpha)
+    }
+    // RFC 9649 §2.7.2 spatial unfiltering (1=horizontal, 2=vertical, 3=gradient).
+    for y in 0..h64 {
+        let row = y * w64
+        for x in 0..w64 {
+            let pred: i32 = if x == 0u64 && y == 0u64 {
+                0i32
+            } else if filt == 1u8 {
+                if x > 0u64 { alpha[row + x - 1u64].to_i32() } else { alpha[row - w64].to_i32() }
+            } else if filt == 2u8 {
+                if y > 0u64 { alpha[row - w64 + x].to_i32() } else { alpha[row + x - 1u64].to_i32() }
+            } else {
+                if x == 0u64 {
+                    alpha[row - w64].to_i32()
+                } else if y == 0u64 {
+                    alpha[row + x - 1u64].to_i32()
+                } else {
+                    let a = alpha[row + x - 1u64].to_i32()
+                    let b = alpha[row - w64 + x].to_i32()
+                    let c = alpha[row - w64 + x - 1u64].to_i32()
+                    vp8_clamp_i32(a + b - c, 0i32, 255i32)
+                }
+            }
+            let cur = alpha[row + x].to_i32()
+            alpha[row + x] = ((cur + pred) & 0xFFi32).to_u8()
+        }
+    }
+    .Ok(move alpha)
+}
