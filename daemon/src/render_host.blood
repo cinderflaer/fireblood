@@ -11,7 +11,9 @@ pub const RENDERER_WIDGET_ID: str = "octopus-renderer_fireblood_local-browser-ac
 pub const RENDER_HOST_LINK_NAME: str = "octopus-render-host"
 pub const MAX_RENDER_IN_BYTES: u64 = 16777216u64
 pub const MAX_RENDER_OUT_BYTES: u64 = 1048576u64
+pub const MAX_DAEMON_PNG_BYTES: u64 = 33554432u64
 pub const RENDER_CHUNK_B64_BYTES: u64 = 524288u64
+pub const DAEMON_IO_TIMEOUT_NS: u64 = 30_000_000_000u64
 pub const MIN_RENDER_DIM: u64 = 64u64
 pub const MAX_RENDER_DIM: u64 = 4096u64
 priv const MODE_0700: u32 = 448u32
@@ -280,6 +282,10 @@ pub fn resolve_fireblood_tool_bin() -> Option<str> needs { std.sys.Env, std.sys.
     if (self_opt is .Some(self_exe)) {
         let dir_opt: Option<str> = try { .Some(std.path.parent(self_exe)?) } catch { NotFound { .. } => .None }
         if (dir_opt is .Some(dir) && !dir.is_empty()) {
+            let oct_sib = std.path.join(dir, "octopus-tool")
+            if (fs_exists_quiet(oct_sib)) {
+                return .Some(oct_sib)
+            }
             let sibling = std.path.join(dir, "fireblood-tool")
             if (fs_exists_quiet(sibling)) {
                 return .Some(sibling)
@@ -287,11 +293,145 @@ pub fn resolve_fireblood_tool_bin() -> Option<str> needs { std.sys.Env, std.sys.
         }
     }
     let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let oct_inst = std.path.join(home, ".local/share/octopus/octopus-tool")
+    if (fs_exists_quiet(oct_inst)) {
+        return .Some(oct_inst)
+    }
     let installed = std.path.join(home, ".local/share/fireblood/fireblood-tool")
     if (fs_exists_quiet(installed)) {
         return .Some(installed)
     }
+    if (find_executable_in_path("octopus-tool") is .Some(p)) {
+        return .Some(p)
+    }
     find_executable_in_path("fireblood-tool")
+}
+
+pub fn decode_daemon_resp_hdr(hdr: [u8]) -> Result<(u32, u32), str> {
+    if (hdr.len() != 8u64) {
+        return .Err("invalid daemon response header length")
+    }
+    let jlen = hdr[0u64].to_u32()
+        | (hdr[1u64].to_u32() << 8u32)
+        | (hdr[2u64].to_u32() << 16u32)
+        | (hdr[3u64].to_u32() << 24u32)
+    let plen = hdr[4u64].to_u32()
+        | (hdr[5u64].to_u32() << 8u32)
+        | (hdr[6u64].to_u32() << 16u32)
+        | (hdr[7u64].to_u32() << 24u32)
+    if (jlen == 0u32 || jlen.to_u64() > MAX_RENDER_IN_BYTES) {
+        return .Err("invalid daemon response JSON length")
+    }
+    if (plen.to_u64() > MAX_DAEMON_PNG_BYTES) {
+        return .Err("daemon PNG response exceeds limit")
+    }
+    .Ok((jlen, plen))
+}
+
+pub fn encode_daemon_render_req_json(
+    req_id: str,
+    html: str,
+    url: str,
+    width: u64,
+    height: u64,
+    dark: bool,
+) -> str {
+    let b = std.bytes.Bytes.with_capacity(html.len() + url.len() + req_id.len() + 128u64)
+    b.push_str("{\"action\":\"render\",\"req_id\":")
+    push_nm_json_str(mut b, req_id)
+    b.push_str(",\"url\":")
+    push_nm_json_str(mut b, url)
+    b.push_str(",\"html\":")
+    push_nm_json_str(mut b, html)
+    b.push_str(",\"width\":")
+    b.push_u64(width)
+    b.push_str(",\"height\":")
+    b.push_u64(height)
+    b.push_str(",\"dark\":")
+    b.push_str(if (dark) { "true" } else { "false" })
+    b.push_str("}")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn spawn_render_daemon(tool_bin: str) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(tool_bin)
+    cmd.args.push("render-daemon")
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => return .Err("failed to spawn render-daemon")
+    }
+    .Ok(move child)
+}
+
+priv fn abort_opt_daemon(move ch_opt: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match ch_opt {
+        .Some(ch) => std.sys.IoChild.abort(move ch)
+        .None => ()
+    }
+}
+
+priv fn stop_opt_daemon(move ch_opt: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match ch_opt {
+        .Some(ch) => stop_render_daemon(move ch)
+        .None => ()
+    }
+}
+
+priv fn stop_render_daemon(move ch: std.sys.IoChild) needs { std.sys.Process } {
+    let quit = "{\"action\":\"quit\"}"
+    let qb = std.bytes.of_str(quit)
+    let frame = std.bytes.Bytes.with_capacity(4u64 + qb.len())
+    frame.push_u32_le(qb.len().to_u32())
+    frame.push_bytes(qb.view_of())
+    let _ = try { ch.write_all(frame.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    ch.close_stdin()
+    let exited = ch.wait_within(500_000_000u64) catch { std.sys.IoError { .. } => .None }
+    if (exited.is_none()) {
+        std.sys.IoChild.abort(move ch)
+    } else {
+        let _ = ch.wait() catch { std.sys.IoError { .. } => std.sys.Exit.Code { code: 0u8 } }
+    }
+}
+
+priv fn daemon_read_exact(mut ch: std.sys.IoChild, mut rx: Vec<u8>, need: u64) -> Result<Vec<u8>, str> {
+    let tmp = std.bytes.Bytes.with_capacity(32768u64)
+    while (rx.len() < need) {
+        tmp.clear()
+        let got = ch.read_stdout_within(mut tmp, DAEMON_IO_TIMEOUT_NS) catch {
+            std.sys.IoError { .. } => return .Err("render-daemon read error")
+        }
+        if (got == 0u64) {
+            return .Err("render-daemon EOF")
+        }
+        let v = tmp.view_of()
+        for i in 0u64..v.len() {
+            rx.push(v[i])
+        }
+    }
+    .Ok(pop_render_prefix(mut rx, need))
+}
+
+priv fn request_render_daemon(mut ch: std.sys.IoChild, mut rx: Vec<u8>, req_json: str) -> Result<(str, Vec<u8>), str> {
+    let jb = std.bytes.of_str(req_json)
+    let frame = std.bytes.Bytes.with_capacity(4u64 + jb.len())
+    frame.push_u32_le(jb.len().to_u32())
+    frame.push_bytes(jb.view_of())
+    ch.write_all(frame.view_of()) catch {
+        std.sys.IoError { .. } => return .Err("render-daemon write error")
+    }
+    let hdr = daemon_read_exact(mut ch, mut rx, 8u64)?
+    let (jlen, plen) = decode_daemon_resp_hdr(hdr.view_of())?
+    let jbytes = daemon_read_exact(mut ch, mut rx, jlen.to_u64())?
+    let jtext = std.text.from_utf8(jbytes) catch { std.Malformed { .. } => return .Err("invalid UTF-8 from render-daemon") }
+    let png = if (plen > 0u32) { daemon_read_exact(mut ch, mut rx, plen.to_u64())? } else { [] }
+    .Ok((move jtext, move png))
 }
 
 priv fn write_render_nm_message(json: str) needs { std.sys.Stdio } {
@@ -370,24 +510,15 @@ priv fn cleanup_render_tmp(dir: str, html_path: str, png_path: str) needs { std.
     let _ = try { std.sys.Fs.remove(dir)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn handle_render_action(req_id: str, obj: view std.json.Value, seq: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, LaunchSys } {
-    let html = json_str_or(obj, "html", "")
-    if (html.is_empty()) {
-        write_render_nm_message(build_render_error_json(req_id, "missing html payload"))
-        return
-    }
-    let width = clamp_render_dim(json_u64_or(obj, "width", 1280u64), 1280u64)
-    let height = clamp_render_dim(json_u64_or(obj, "height", 800u64), 800u64)
-    let dark = json_bool_or(obj, "dark", true)
-
-    let tool_bin = match resolve_fireblood_tool_bin() {
-        .Some(p) => p
-        .None => {
-            write_render_nm_message(build_render_error_json(req_id, "fireblood-tool not found next to fireblood, in ~/.local/share/fireblood, or on PATH"))
-            return
-        }
-    }
-
+priv fn handle_cold_render_fallback(
+    req_id: str,
+    tool_bin: str,
+    html: str,
+    width: u64,
+    height: u64,
+    dark: bool,
+    seq: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, LaunchSys } {
     let pid = LaunchSys.getpid()
     let tmp_dir = std.path.join(temp_render_base_dir(), "octopus-render-${pid}-${seq}")
     std.sys.Fs.make_dir_all(tmp_dir) catch {
@@ -423,7 +554,7 @@ priv fn handle_render_action(req_id: str, obj: view std.json.Value, seq: u64) ne
     let out = std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { .. } => {
             cleanup_render_tmp(tmp_dir, html_path, png_path)
-            write_render_nm_message(build_render_error_json(req_id, "failed to spawn fireblood-tool render"))
+            write_render_nm_message(build_render_error_json(req_id, "failed to spawn octopus-tool render"))
             return
         }
     }
@@ -434,7 +565,7 @@ priv fn handle_render_action(req_id: str, obj: view std.json.Value, seq: u64) ne
     }
     if (!ok_exit) {
         cleanup_render_tmp(tmp_dir, html_path, png_path)
-        let err_msg = if (!out.stderr.trim().is_empty()) { out.stderr.trim() } else { "fireblood-tool render failed" }
+        let err_msg = if (!out.stderr.trim().is_empty()) { out.stderr.trim() } else { "octopus-tool render failed" }
         write_render_nm_message(build_render_error_json(req_id, err_msg))
         return
     }
@@ -461,14 +592,105 @@ priv fn handle_render_action(req_id: str, obj: view std.json.Value, seq: u64) ne
     }
 }
 
+priv fn handle_render_action(
+    req_id: str,
+    obj: view std.json.Value,
+    seq: u64,
+    mut worker_opt: Option<std.sys.IoChild>,
+    mut daemon_rx: Vec<u8>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, LaunchSys } {
+    let html = json_str_or(obj, "html", "")
+    if (html.is_empty()) {
+        write_render_nm_message(build_render_error_json(req_id, "missing html payload"))
+        return
+    }
+    let url = json_str_or(obj, "url", "")
+    let width = clamp_render_dim(json_u64_or(obj, "width", 1280u64), 1280u64)
+    let height = clamp_render_dim(json_u64_or(obj, "height", 800u64), 800u64)
+    let dark = json_bool_or(obj, "dark", true)
+
+    let tool_bin = match resolve_fireblood_tool_bin() {
+        .Some(p) => p
+        .None => {
+            write_render_nm_message(build_render_error_json(req_id, "octopus-tool not found next to octopus, in ~/.local/share/octopus, or on PATH"))
+            return
+        }
+    }
+
+    let req_json = encode_daemon_render_req_json(req_id, html, url, width, height, dark)
+    let attempt: u64 = 0u64
+    while (attempt < 2u64) {
+        let cur_w = std.mem.replace(mut worker_opt, .None)
+        let ch = match cur_w {
+            .Some(existing) => existing
+            .None => {
+                daemon_rx.clear()
+                match spawn_render_daemon(tool_bin) {
+                    .Ok(nw) => nw
+                    .Err(_) => break
+                }
+            }
+        }
+        match request_render_daemon(mut ch, mut daemon_rx, req_json) {
+            .Ok((resp_json, png_bytes)) => {
+                abort_opt_daemon(std.mem.replace(mut worker_opt, .Some(move ch)))
+                let parsed = try {
+                    let v = std.json.Value.parse(resp_json)?
+                    if (!v.is_object()) {
+                        write_render_nm_message(build_render_error_json(req_id, "bad daemon response"))
+                        return
+                    }
+                    v
+                } catch {
+                    std.json.Bad { .. } => {
+                        write_render_nm_message(build_render_error_json(req_id, "invalid JSON from daemon"))
+                        return
+                    }
+                }
+                if (!json_bool_or(parsed, "ok", false)) {
+                    let emsg = json_str_or(parsed, "error", "render-daemon error")
+                    write_render_nm_message(build_render_error_json(req_id, emsg))
+                    return
+                }
+                if (png_bytes.is_empty()) {
+                    write_render_nm_message(build_render_error_json(req_id, "rendered PNG was empty"))
+                    return
+                }
+                let render_ms = json_u64_or(parsed, "render_ms", 0u64)
+                let b64 = base64_encode(png_bytes.view_of())
+                let chunks = chunk_base64_png(b64, RENDER_CHUNK_B64_BYTES)
+                let total = chunks.len()
+                for i in 0u64..total {
+                    write_render_nm_message(build_render_chunk_json(req_id, i, total, render_ms, width, height, chunks[i]))
+                }
+                return
+            }
+            .Err(_) => {
+                // Worker exited/crashed: abort and auto-respawn once.
+                std.sys.IoChild.abort(move ch)
+                daemon_rx.clear()
+                attempt += 1u64
+            }
+        }
+    }
+
+    handle_cold_render_fallback(req_id, tool_bin, html, width, height, dark, seq)
+}
+
 pub fn run_render_host() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, LaunchSys } {
     let rx: Vec<u8> = Vec.new()
+    let daemon_rx: Vec<u8> = Vec.new()
     let seq: u64 = 0u64
+    let worker_opt: Option<std.sys.IoChild> = .None
     while (true) {
         let msg = match read_render_nm_message(mut rx) {
             .Ok(.Some(s)) => s
-            .Ok(.None) => return 0u8
+            .Ok(.None) => {
+                stop_opt_daemon(move worker_opt)
+                return 0u8
+            }
             .Err(e) => {
+                stop_opt_daemon(move worker_opt)
                 write_render_nm_message(build_render_error_json("", e))
                 return 1u8
             }
@@ -492,10 +714,11 @@ pub fn run_render_host() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process,
             write_render_nm_message(build_render_ping_json(req_id, resolve_fireblood_tool_bin().is_some()))
         } else if (action == "render") {
             seq += 1u64
-            handle_render_action(req_id, obj, seq)
+            handle_render_action(req_id, obj, seq, mut worker_opt, mut daemon_rx)
         } else {
             write_render_nm_message(build_render_error_json(req_id, "unknown action: $action"))
         }
     }
+    stop_opt_daemon(move worker_opt)
     0u8
 }

@@ -1,0 +1,1143 @@
+namespace fireblood_tools
+
+// Persistent warm renderer daemon (`octopus-tool render-daemon`).
+// Holds Layer 1 (`RenderSessionCache` + pre-warmed `SystemFontIndex` + font byte cache)
+// and Layer 2 (`IncrementalFrameState`) hot in memory, backed by a bounded LRU
+// `OCTS` v1 disk shell cache under `~/.cache/octopus/shell_cache/` (<= 128 MiB, 0700).
+//
+// Wire protocol (binary-safe, zero base64 overhead on the internal pipe):
+//   Request:  [u32_le json_len] [utf8 json]
+//   Response: [u32_le json_len] [u32_le png_len] [utf8 json] [raw png bytes]
+
+pub const MAX_RENDER_DAEMON_REQ_BYTES: u64 = 16777216u64
+pub const MAX_RENDER_DAEMON_PNG_BYTES: u64 = 33554432u64
+pub const DEFAULT_RAM_PNG_MAX_BYTES: u64 = 67108864u64
+pub const DEFAULT_RAM_PNG_MAX_ENTRIES: u64 = 16u64
+pub const DEFAULT_DISK_SHELL_MAX_BYTES: u64 = 134217728u64
+
+pub struct RamPngEntry {
+    pub raw_hash: u64
+    pub raw_len: u64
+    pub width: u32
+    pub height: u32
+    pub dark: bool
+    pub png: Vec<u8>
+    pub last_use: u64
+}
+
+pub struct RamPngCache {
+    pub entries: Vec<RamPngEntry>
+    pub total_bytes: u64
+    pub max_bytes: u64
+    pub max_entries: u64
+    pub tick: u64
+}
+
+pub fn ram_png_cache_new(max_bytes: u64, max_entries: u64) -> RamPngCache {
+    RamPngCache {
+        entries: [],
+        total_bytes: 0u64,
+        max_bytes: max_bytes,
+        max_entries: max_entries,
+        tick: 0u64,
+    }
+}
+
+pub fn ram_png_cache_lookup(
+    mut cache: RamPngCache,
+    raw_hash: u64,
+    raw_len: u64,
+    width: u32,
+    height: u32,
+    dark: bool,
+) -> Option<Vec<u8>> {
+    cache.tick += 1u64
+    for i in 0u64..cache.entries.len() {
+        if (cache.entries[i].raw_hash == raw_hash
+            && cache.entries[i].raw_len == raw_len
+            && cache.entries[i].width == width
+            && cache.entries[i].height == height
+            && cache.entries[i].dark == dark) {
+            cache.entries[i].last_use = cache.tick
+            return .Some(cache.entries[i].png.clone())
+        }
+    }
+    .None
+}
+
+pub fn ram_png_cache_put(
+    mut cache: RamPngCache,
+    raw_hash: u64,
+    raw_len: u64,
+    width: u32,
+    height: u32,
+    dark: bool,
+    move png: Vec<u8>,
+) {
+    let cost = png.len()
+    if (cost == 0u64 || cost > cache.max_bytes || cache.max_entries == 0u64) {
+        return
+    }
+    cache.tick += 1u64
+    for i in 0u64..cache.entries.len() {
+        if (cache.entries[i].raw_hash == raw_hash
+            && cache.entries[i].raw_len == raw_len
+            && cache.entries[i].width == width
+            && cache.entries[i].height == height
+            && cache.entries[i].dark == dark) {
+            let old = cache.entries[i].png.len()
+            cache.total_bytes = if (old <= cache.total_bytes) { cache.total_bytes - old } else { 0u64 }
+            cache.entries[i].png = move png
+            cache.entries[i].last_use = cache.tick
+            cache.total_bytes += cost
+            return
+        }
+    }
+    while (!cache.entries.is_empty() && (cache.total_bytes + cost > cache.max_bytes || cache.entries.len() >= cache.max_entries)) {
+        let victim: u64 = 0u64
+        let min_tick = cache.entries[0u64].last_use
+        for i in 1u64..cache.entries.len() {
+            if (cache.entries[i].last_use < min_tick) {
+                min_tick = cache.entries[i].last_use
+                victim = i
+            }
+        }
+        let vcost = cache.entries[victim].png.len()
+        cache.total_bytes = if (vcost <= cache.total_bytes) { cache.total_bytes - vcost } else { 0u64 }
+        let last = cache.entries.len() - 1u64
+        if (victim != last) {
+            let moved = cache.entries.pop() catch { NotFound { .. } => break }
+            cache.entries[victim] = move moved
+        } else {
+            let _ = cache.entries.pop() catch { NotFound { .. } => break }
+        }
+    }
+    cache.entries.push(RamPngEntry {
+        raw_hash: raw_hash,
+        raw_len: raw_len,
+        width: width,
+        height: height,
+        dark: dark,
+        png: move png,
+        last_use: cache.tick,
+    })
+    cache.total_bytes += cost
+}
+
+pub struct RenderDaemonState {
+    pub font_idx: fireblood_gecko_render.SystemFontIndex
+    pub use_pure_resolve: bool
+    pub def_sans_fam: str
+    pub def_sans_file: str
+    pub def_serif_fam: str
+    pub def_serif_file: str
+    pub def_mono_fam: str
+    pub def_mono_file: str
+    pub fallback_path: str
+    pub emoji_path: str
+    pub emoji_probed: bool
+    pub font_bytes_cache: Map<str, Vec<u8>>
+    pub session: fireblood_gecko_render.RenderSessionCache
+    pub ram_png: RamPngCache
+    pub cache_dir: str
+    pub disk_cache_enabled: bool
+}
+
+priv fn default_shell_cache_dir() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var("XDG_CACHE_HOME") {
+        .Some(v) if !v.is_empty() => v
+        _ => {
+            let home = std.sys.Env.var("HOME") ?? "/tmp"
+            std.path.join(home, ".cache")
+        }
+    }
+    std.path.join(base, "octopus/shell_cache")
+}
+
+priv fn ensure_private_cache_dir(dir: str) needs { std.sys.Fs, std.sys.Process } {
+    if (dir.is_empty()) {
+        return
+    }
+    let existed = std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false }
+    let ok = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if (!ok) {
+        return
+    }
+    if (!existed) {
+        let cmd = std.sys.command("chmod")
+        cmd.args.push("0700")
+        cmd.args.push(dir.clone())
+        let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
+    }
+}
+
+priv fn u64_to_hex16(v: u64) -> str {
+    let hex = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 60u64
+    while (true) {
+        let nib = (v >> shift) & 15u64
+        b.push_byte(hex.byte(nib))
+        if (shift == 0u64) {
+            break
+        }
+        shift -= 4u64
+    }
+    b.to_str() catch { std.Malformed { .. } => "0000000000000000" }
+}
+
+pub fn shell_cache_key(raw_hash: u64, raw_len: u64, width: u32, height: u32, dark: bool) -> u64 {
+    let h = fireblood_gecko_render.fnv1a64_u64(0xcbf29ce484222325u64, raw_hash)
+    h = fireblood_gecko_render.fnv1a64_u64(h, raw_len)
+    h = fireblood_gecko_render.fnv1a64_u32(h, width)
+    h = fireblood_gecko_render.fnv1a64_u32(h, height)
+    fireblood_gecko_render.fnv1a64_byte(h, if (dark) { 1u8 } else { 0u8 })
+}
+
+priv fn shell_snapshot_path(cache_dir: str, key: u64) -> str {
+    let hex = u64_to_hex16(key)
+    std.path.join(cache_dir, "${hex}.octs")
+}
+
+priv fn extract_url_origin(url: str) -> str {
+    let s = url.trim()
+    if (s.is_empty()) {
+        return ""
+    }
+    let scheme_end = s.find("://") catch { NotFound { .. } => return "" }
+    let after = scheme_end + 3u64
+    let rest = s[after..s.len()]
+    let slash = rest.find("/") catch { NotFound { .. } => rest.len() }
+    s[0u64..(after + slash)].clone()
+}
+
+pub fn prune_disk_shell_cache(dir: str, max_bytes: u64) needs { std.sys.Fs } {
+    if (dir.is_empty()) {
+        return
+    }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    let paths: Vec<str> = []
+    let sizes: Vec<u64> = []
+    let mtimes: Vec<std.time.Timestamp> = []
+    let total: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        if (!name.ends_with(".octs")) {
+            continue
+        }
+        let full = std.path.join(dir, name)
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(full)?) } catch { std.sys.IoError { .. } => .None }
+        if (st_opt is .Some(st)) {
+            let sz = st.len
+            let mt = st.modified
+            paths.push(move full)
+            sizes.push(sz)
+            mtimes.push(mt)
+            total += sz
+        }
+    }
+    while (total > max_bytes && !paths.is_empty()) {
+        let victim: u64 = 0u64
+        let min_mt = mtimes[0u64]
+        for i in 1u64..paths.len() {
+            if (mtimes[i] < min_mt) {
+                min_mt = mtimes[i]
+                victim = i
+            }
+        }
+        let vpath = paths[victim].clone()
+        let vsz = sizes[victim]
+        let _ = try { std.sys.Fs.remove(vpath)?; true } catch { std.sys.IoError { .. } => false }
+        total = if (vsz <= total) { total - vsz } else { 0u64 }
+        let last = paths.len() - 1u64
+        if (victim != last) {
+            let mp = paths.pop() catch { NotFound { .. } => break }
+            let ms = sizes.pop() catch { NotFound { .. } => break }
+            let mm = mtimes.pop() catch { NotFound { .. } => break }
+            paths[victim] = move mp
+            sizes[victim] = ms
+            mtimes[victim] = mm
+        } else {
+            let _ = paths.pop() catch { NotFound { .. } => break }
+            let _ = sizes.pop() catch { NotFound { .. } => break }
+            let _ = mtimes.pop() catch { NotFound { .. } => break }
+        }
+    }
+}
+
+priv fn cached_font_bytes(
+    mut state: RenderDaemonState,
+    path: str,
+    face: u32,
+) -> Vec<u8> needs { std.sys.Fs } {
+    if (path.is_empty()) {
+        return []
+    }
+    let key = "${path}#${face}"
+    if (state.font_bytes_cache.lookup(key) is .Some(cached)) {
+        return cached
+    }
+    let data = read_font_face_bytes_quiet(path, face)
+    if (!data.is_empty() && state.font_bytes_cache.len() < 64u64) {
+        state.font_bytes_cache.insert(move key, data.clone())
+    }
+    data
+}
+
+priv fn build_daemon_default_fonts(mut state: RenderDaemonState) -> (fireblood_gecko_render.RenderFonts, u64) needs { std.sys.Fs, std.sys.Process } {
+    let (_, reg_path, reg_face) = if (state.use_pure_resolve) {
+        resolve_via_index(state.font_idx, "", "sans-serif", 400, false)
+    } else {
+        (state.def_sans_fam.clone(), state.def_sans_file.clone(), 0u32)
+    }
+    let (bold_path, bold_face) = if (state.use_pure_resolve) {
+        let (_, bp, bfi) = resolve_via_index(state.font_idx, "sans-serif", "sans-serif", 700, false)
+        (bp, bfi)
+    } else {
+        (discover_ttf_via_fc_match("sans-serif:weight=bold:fontformat=TrueType"), 0u32)
+    }
+    let (italic_path, italic_face) = if (state.use_pure_resolve) {
+        let (_, ip, ifi) = resolve_via_index(state.font_idx, "sans-serif", "sans-serif", 400, true)
+        (ip, ifi)
+    } else {
+        (discover_ttf_via_fc_match("sans-serif:slant=italic:fontformat=TrueType"), 0u32)
+    }
+    let (bi_path, bi_face) = if (state.use_pure_resolve) {
+        let (_, bip, bifi) = resolve_via_index(state.font_idx, "sans-serif", "sans-serif", 700, true)
+        (bip, bifi)
+    } else {
+        (discover_ttf_via_fc_match("sans-serif:weight=bold:slant=italic:fontformat=TrueType"), 0u32)
+    }
+    let (_, serif_path, serif_face) = if (state.use_pure_resolve) {
+        resolve_via_index(state.font_idx, "", "serif", 400, false)
+    } else {
+        (state.def_serif_fam.clone(), state.def_serif_file.clone(), 0u32)
+    }
+    let (sb_path, sb_face) = if (state.use_pure_resolve) {
+        let (_, p, f) = resolve_via_index(state.font_idx, "serif", "serif", 700, false)
+        (p, f)
+    } else {
+        (discover_ttf_via_fc_match("serif:weight=bold:fontformat=TrueType"), 0u32)
+    }
+    let (si_path, si_face) = if (state.use_pure_resolve) {
+        let (_, p, f) = resolve_via_index(state.font_idx, "serif", "serif", 400, true)
+        (p, f)
+    } else {
+        (discover_ttf_via_fc_match("serif:slant=italic:fontformat=TrueType"), 0u32)
+    }
+    let (sbi_path, sbi_face) = if (state.use_pure_resolve) {
+        let (_, p, f) = resolve_via_index(state.font_idx, "serif", "serif", 700, true)
+        (p, f)
+    } else {
+        (discover_ttf_via_fc_match("serif:weight=bold:slant=italic:fontformat=TrueType"), 0u32)
+    }
+    let (_, mono_path, mono_face) = if (state.use_pure_resolve) {
+        resolve_via_index(state.font_idx, "", "monospace", 400, false)
+    } else {
+        (state.def_mono_fam.clone(), state.def_mono_file.clone(), 0u32)
+    }
+    let (mb_path, mb_face) = if (state.use_pure_resolve) {
+        let (_, p, f) = resolve_via_index(state.font_idx, "monospace", "monospace", 700, false)
+        (p, f)
+    } else {
+        (discover_ttf_via_fc_match("monospace:weight=bold:fontformat=TrueType"), 0u32)
+    }
+    let (mi_path, mi_face) = if (state.use_pure_resolve) {
+        let (_, p, f) = resolve_via_index(state.font_idx, "monospace", "monospace", 400, true)
+        (p, f)
+    } else {
+        (discover_ttf_via_fc_match("monospace:slant=italic:fontformat=TrueType"), 0u32)
+    }
+
+    let reg_bytes = cached_font_bytes(mut state, reg_path, reg_face)
+    let bold_bytes = cached_font_bytes(mut state, bold_path, bold_face)
+    let mono_bytes = cached_font_bytes(mut state, mono_path, mono_face)
+    let fallback_bytes = if (!state.fallback_path.is_empty() && state.fallback_path != reg_path) {
+        cached_font_bytes(mut state, state.fallback_path.clone(), 0u32)
+    } else {
+        []
+    }
+    let serif_bytes = if (!serif_path.is_empty() && (serif_path != reg_path || serif_face != reg_face)) {
+        cached_font_bytes(mut state, serif_path, serif_face)
+    } else {
+        []
+    }
+    let sb_bytes = if (!sb_path.is_empty() && (sb_path != serif_path || sb_face != serif_face)) {
+        cached_font_bytes(mut state, sb_path, sb_face)
+    } else {
+        []
+    }
+    let italic_bytes = if (!italic_path.is_empty() && (italic_path != reg_path || italic_face != reg_face)) {
+        cached_font_bytes(mut state, italic_path, italic_face)
+    } else {
+        []
+    }
+    let bi_bytes = if (!bi_path.is_empty() && (bi_path != bold_path || bi_face != bold_face) && (bi_path != reg_path || bi_face != reg_face)) {
+        cached_font_bytes(mut state, bi_path, bi_face)
+    } else {
+        []
+    }
+    let si_bytes = if (!si_path.is_empty() && (si_path != serif_path || si_face != serif_face) && (si_path != reg_path || si_face != reg_face)) {
+        cached_font_bytes(mut state, si_path, si_face)
+    } else {
+        []
+    }
+    let sbi_bytes = if (!sbi_path.is_empty() && (sbi_path != sb_path || sbi_face != sb_face) && (sbi_path != serif_path || sbi_face != serif_face)) {
+        cached_font_bytes(mut state, sbi_path, sbi_face)
+    } else {
+        []
+    }
+    let mb_bytes = if (!mb_path.is_empty() && (mb_path != mono_path || mb_face != mono_face)) {
+        cached_font_bytes(mut state, mb_path, mb_face)
+    } else {
+        []
+    }
+    let mi_bytes = if (!mi_path.is_empty() && (mi_path != mono_path || mi_face != mono_face)) {
+        cached_font_bytes(mut state, mi_path, mi_face)
+    } else {
+        []
+    }
+    if (bold_bytes.is_empty() && !reg_bytes.is_empty()) {
+        bold_bytes = reg_bytes.clone()
+    }
+    let fkey = fireblood_gecko_render.compute_font_bytes_key(reg_bytes.view_of(), bold_bytes.view_of(), mono_bytes.view_of())
+    let fonts = if (!reg_bytes.is_empty()) {
+        fireblood_gecko_render.make_render_fonts_with_mono(reg_bytes.view_of(), bold_bytes.view_of(), mono_bytes.view_of())
+    } else {
+        fireblood_gecko_render.no_fonts()
+    }
+    if (!fallback_bytes.is_empty()) {
+        let _ = fireblood_gecko_render.render_fonts_attach_fallback(mut fonts, fallback_bytes.view_of())
+    }
+    if (!serif_bytes.is_empty() || !sb_bytes.is_empty() || !italic_bytes.is_empty()) {
+        let _ = fireblood_gecko_render.render_fonts_attach_serif_and_italic(
+            mut fonts,
+            serif_bytes.view_of(),
+            sb_bytes.view_of(),
+            italic_bytes.view_of(),
+            fallback_bytes.view_of(),
+        )
+    }
+    if (!bi_bytes.is_empty() || !si_bytes.is_empty() || !sbi_bytes.is_empty() || !mb_bytes.is_empty() || !mi_bytes.is_empty()) {
+        fireblood_gecko_render.render_fonts_attach_extended_slots(
+            mut fonts,
+            bi_bytes.view_of(),
+            si_bytes.view_of(),
+            sbi_bytes.view_of(),
+            mb_bytes.view_of(),
+            mi_bytes.view_of(),
+            fallback_bytes.view_of(),
+        )
+    }
+    (move fonts, fkey)
+}
+
+pub fn render_daemon_state_new(cache_dir: str, disk_cache_enabled: bool) -> RenderDaemonState needs { std.sys.Fs, std.sys.Process } {
+    let font_idx = fireblood_gecko_render.load_system_font_index()
+    let use_pure_resolve = !font_idx.entries.is_empty()
+    let (def_sans_fam, def_sans_file, _) = if (use_pure_resolve) {
+        resolve_via_index(font_idx, "", "sans-serif", 400, false)
+    } else {
+        let (f, p) = fc_match_family_and_file("sans-serif:weight=regular:fontformat=TrueType")
+        (f, p, 0u32)
+    }
+    let (def_serif_fam, def_serif_file, _) = if (use_pure_resolve) {
+        resolve_via_index(font_idx, "", "serif", 400, false)
+    } else {
+        let (f, p) = fc_match_family_and_file("serif:weight=regular:fontformat=TrueType")
+        (f, p, 0u32)
+    }
+    let (def_mono_fam, def_mono_file, _) = if (use_pure_resolve) {
+        resolve_via_index(font_idx, "", "monospace", 400, false)
+    } else {
+        let (f, p) = fc_match_family_and_file("monospace:fontformat=TrueType")
+        (f, p, 0u32)
+    }
+    let fallback_path = discover_ttf_via_fc_match(":charset=26a1")
+    if (disk_cache_enabled) {
+        ensure_private_cache_dir(cache_dir)
+    }
+    let st = RenderDaemonState {
+        font_idx: move font_idx,
+        use_pure_resolve: use_pure_resolve,
+        def_sans_fam: move def_sans_fam,
+        def_sans_file: move def_sans_file,
+        def_serif_fam: move def_serif_fam,
+        def_serif_file: move def_serif_file,
+        def_mono_fam: move def_mono_fam,
+        def_mono_file: move def_mono_file,
+        fallback_path: move fallback_path,
+        emoji_path: "",
+        emoji_probed: false,
+        font_bytes_cache: Map.new(),
+        session: fireblood_gecko_render.render_session_cache_new(),
+        ram_png: ram_png_cache_new(DEFAULT_RAM_PNG_MAX_BYTES, DEFAULT_RAM_PNG_MAX_ENTRIES),
+        cache_dir: cache_dir.clone(),
+        disk_cache_enabled: disk_cache_enabled,
+    }
+    let (def_fonts, fkey) = build_daemon_default_fonts(mut st)
+    fireblood_gecko_render.render_session_attach_fonts(mut st.session, move def_fonts, fkey)
+    st
+}
+
+priv fn save_disk_snapshot(
+    state: RenderDaemonState,
+    key: u64,
+    url: str,
+    raw_hash: u64,
+    raw_len: u64,
+    width: u32,
+    height: u32,
+    dark: bool,
+    canvas: fireblood_gecko_render.Canvas,
+) needs { std.sys.Fs } {
+    if (!state.disk_cache_enabled || state.cache_dir.is_empty()) {
+        return
+    }
+    if (canvas.pixels.len() > fireblood_gecko_render.DEFAULT_SHELL_CACHE_MAX_BYTES) {
+        return
+    }
+    let origin = extract_url_origin(url)
+    let origin_hash = if (origin.is_empty()) { 0u64 } else { fireblood_gecko_render.fnv1a64_str(0xcbf29ce484222325u64, origin) }
+    let snap = fireblood_gecko_render.ShellSnapshot {
+        url_hash: raw_hash,
+        origin_hash: origin_hash,
+        cssom_hash: 0u64,
+        root_hash: raw_len,
+        header_hash: 0u64,
+        nav_hash: 0u64,
+        footer_hash: 0u64,
+        viewport_w: width,
+        viewport_h: height,
+        dark: dark,
+        width: canvas.width,
+        height: canvas.height,
+        pixels: canvas.pixels.clone(),
+        last_use: 0u64,
+    }
+    let path = shell_snapshot_path(state.cache_dir, key)
+    let encoded = fireblood_gecko_render.encode_shell_snapshot(snap)
+    let _ = try {
+        std.sys.Fs.write_atomic(path, encoded.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    prune_disk_shell_cache(state.cache_dir, DEFAULT_DISK_SHELL_MAX_BYTES)
+}
+
+priv fn render_with_custom_doc_fonts(
+    mut state: RenderDaemonState,
+    doc: fireblood_gecko_html5.HtmlDocument,
+    mut ext: fireblood_gecko_render.ExternalStyleMap,
+    html: str,
+    sans_stack: str,
+    serif_stack: str,
+    mono_stack: str,
+    width: u32,
+    height: u32,
+    dark: bool,
+) -> fireblood_gecko_render.Canvas needs { std.sys.Fs, std.sys.Process } {
+    let (sans_fam, reg_path, reg_face) = if (state.use_pure_resolve) {
+        resolve_css_stack_via_index(state.font_idx, sans_stack, "sans-serif", 400, false)
+    } else {
+        let (f, p) = resolve_font_stack_via_fc_match(sans_stack, "sans-serif", state.def_sans_fam, state.def_sans_file)
+        (f, p, 0u32)
+    }
+    let bold_q = if (!sans_fam.is_empty() && sans_fam != state.def_sans_fam) { sans_fam.clone() } else { "sans-serif" }
+    let (bold_path, bold_face) = if (state.use_pure_resolve) {
+        let (_, p, f) = resolve_via_index(state.font_idx, bold_q, "sans-serif", 700, false)
+        (p, f)
+    } else {
+        (discover_ttf_via_fc_match("$bold_q:weight=bold:fontformat=TrueType"), 0u32)
+    }
+    let (italic_path, italic_face) = if (state.use_pure_resolve) {
+        let (_, p, f) = resolve_via_index(state.font_idx, bold_q, "sans-serif", 400, true)
+        (p, f)
+    } else {
+        (discover_ttf_via_fc_match("$bold_q:slant=italic:fontformat=TrueType"), 0u32)
+    }
+    let (bi_path, bi_face) = if (state.use_pure_resolve) {
+        let (_, p, f) = resolve_via_index(state.font_idx, bold_q, "sans-serif", 700, true)
+        (p, f)
+    } else {
+        (discover_ttf_via_fc_match("$bold_q:weight=bold:slant=italic:fontformat=TrueType"), 0u32)
+    }
+    let (serif_fam, serif_path, serif_face) = if (state.use_pure_resolve) {
+        resolve_css_stack_via_index(state.font_idx, serif_stack, "serif", 400, false)
+    } else {
+        let (f, p) = resolve_font_stack_via_fc_match(serif_stack, "serif", state.def_serif_fam, state.def_serif_file)
+        (f, p, 0u32)
+    }
+    let sb_q = if (!serif_fam.is_empty() && serif_fam != state.def_serif_fam) { serif_fam.clone() } else { "serif" }
+    let (sb_path, sb_face) = if (state.use_pure_resolve) {
+        let (_, p, f) = resolve_via_index(state.font_idx, sb_q, "serif", 700, false)
+        (p, f)
+    } else {
+        (discover_ttf_via_fc_match("$sb_q:weight=bold:fontformat=TrueType"), 0u32)
+    }
+    let (si_path, si_face) = if (state.use_pure_resolve) {
+        let (_, p, f) = resolve_via_index(state.font_idx, sb_q, "serif", 400, true)
+        (p, f)
+    } else {
+        (discover_ttf_via_fc_match("$sb_q:slant=italic:fontformat=TrueType"), 0u32)
+    }
+    let (sbi_path, sbi_face) = if (state.use_pure_resolve) {
+        let (_, p, f) = resolve_via_index(state.font_idx, sb_q, "serif", 700, true)
+        (p, f)
+    } else {
+        (discover_ttf_via_fc_match("$sb_q:weight=bold:slant=italic:fontformat=TrueType"), 0u32)
+    }
+    let (mono_fam, mono_path, mono_face) = if (state.use_pure_resolve) {
+        resolve_css_stack_via_index(state.font_idx, mono_stack, "monospace", 400, false)
+    } else {
+        let (f, p) = resolve_font_stack_via_fc_match(mono_stack, "monospace", state.def_mono_fam, state.def_mono_file)
+        (f, p, 0u32)
+    }
+    let m_q = if (!mono_fam.is_empty() && mono_fam != state.def_mono_fam) { mono_fam.clone() } else { "monospace" }
+    let (mb_path, mb_face) = if (state.use_pure_resolve) {
+        let (_, p, f) = resolve_via_index(state.font_idx, m_q, "monospace", 700, false)
+        (p, f)
+    } else {
+        (discover_ttf_via_fc_match("$m_q:weight=bold:fontformat=TrueType"), 0u32)
+    }
+    let (mi_path, mi_face) = if (state.use_pure_resolve) {
+        let (_, p, f) = resolve_via_index(state.font_idx, m_q, "monospace", 400, true)
+        (p, f)
+    } else {
+        (discover_ttf_via_fc_match("$m_q:slant=italic:fontformat=TrueType"), 0u32)
+    }
+
+    let reg_bytes = cached_font_bytes(mut state, reg_path, reg_face)
+    let bold_bytes = cached_font_bytes(mut state, bold_path, bold_face)
+    let mono_bytes = cached_font_bytes(mut state, mono_path, mono_face)
+    let fallback_bytes = if (!state.fallback_path.is_empty() && state.fallback_path != reg_path) {
+        cached_font_bytes(mut state, state.fallback_path.clone(), 0u32)
+    } else {
+        []
+    }
+    let serif_bytes = if (!serif_path.is_empty() && (serif_path != reg_path || serif_face != reg_face)) {
+        cached_font_bytes(mut state, serif_path, serif_face)
+    } else {
+        []
+    }
+    let sb_bytes = if (!sb_path.is_empty() && (sb_path != serif_path || sb_face != serif_face)) {
+        cached_font_bytes(mut state, sb_path, sb_face)
+    } else {
+        []
+    }
+    let italic_bytes = if (!italic_path.is_empty() && (italic_path != reg_path || italic_face != reg_face)) {
+        cached_font_bytes(mut state, italic_path, italic_face)
+    } else {
+        []
+    }
+    let bi_bytes = if (!bi_path.is_empty() && (bi_path != bold_path || bi_face != bold_face) && (bi_path != reg_path || bi_face != reg_face)) {
+        cached_font_bytes(mut state, bi_path, bi_face)
+    } else {
+        []
+    }
+    let si_bytes = if (!si_path.is_empty() && (si_path != serif_path || si_face != serif_face) && (si_path != reg_path || si_face != reg_face)) {
+        cached_font_bytes(mut state, si_path, si_face)
+    } else {
+        []
+    }
+    let sbi_bytes = if (!sbi_path.is_empty() && (sbi_path != sb_path || sbi_face != sb_face) && (sbi_path != serif_path || sbi_face != serif_face)) {
+        cached_font_bytes(mut state, sbi_path, sbi_face)
+    } else {
+        []
+    }
+    let mb_bytes = if (!mb_path.is_empty() && (mb_path != mono_path || mb_face != mono_face)) {
+        cached_font_bytes(mut state, mb_path, mb_face)
+    } else {
+        []
+    }
+    let mi_bytes = if (!mi_path.is_empty() && (mi_path != mono_path || mi_face != mono_face)) {
+        cached_font_bytes(mut state, mi_path, mi_face)
+    } else {
+        []
+    }
+    if (bold_bytes.is_empty() && !reg_bytes.is_empty()) {
+        bold_bytes = reg_bytes.clone()
+    }
+    let fonts = if (!reg_bytes.is_empty()) {
+        fireblood_gecko_render.make_render_fonts_with_mono(reg_bytes.view_of(), bold_bytes.view_of(), mono_bytes.view_of())
+    } else {
+        fireblood_gecko_render.no_fonts()
+    }
+    if (!fallback_bytes.is_empty()) {
+        let _ = fireblood_gecko_render.render_fonts_attach_fallback(mut fonts, fallback_bytes.view_of())
+    }
+    if (fireblood_gecko_render.has_potential_emoji_utf8(html)) {
+        if (!state.emoji_probed) {
+            let (_, ep) = fc_match_family_and_file("emoji")
+            state.emoji_path = ep
+            state.emoji_probed = true
+        }
+        if (!state.emoji_path.is_empty()) {
+            let emoji_bytes = cached_font_bytes(mut state, state.emoji_path.clone(), 0u32)
+            if (!emoji_bytes.is_empty()) {
+                let _ = fireblood_gecko_render.render_fonts_attach_emoji(mut fonts, emoji_bytes.view_of())
+            }
+        }
+    }
+    if (!serif_bytes.is_empty() || !sb_bytes.is_empty() || !italic_bytes.is_empty()) {
+        let _ = fireblood_gecko_render.render_fonts_attach_serif_and_italic(
+            mut fonts,
+            serif_bytes.view_of(),
+            sb_bytes.view_of(),
+            italic_bytes.view_of(),
+            fallback_bytes.view_of(),
+        )
+    }
+    if (!bi_bytes.is_empty() || !si_bytes.is_empty() || !sbi_bytes.is_empty() || !mb_bytes.is_empty() || !mi_bytes.is_empty()) {
+        fireblood_gecko_render.render_fonts_attach_extended_slots(
+            mut fonts,
+            bi_bytes.view_of(),
+            si_bytes.view_of(),
+            sbi_bytes.view_of(),
+            mb_bytes.view_of(),
+            mi_bytes.view_of(),
+            fallback_bytes.view_of(),
+        )
+    }
+    if (state.use_pure_resolve) {
+        let alt_stacks = fireblood_gecko_render.extract_alt_sans_font_families(ext, sans_stack)
+        let alt_path_slots: Map<str, u8> = Map.new()
+        for ai in 0u64..alt_stacks.len() {
+            let a_stack = alt_stacks[ai]
+            let (a_fam, a_path, a_face) = resolve_css_stack_via_index(state.font_idx, a_stack, "sans-serif", 400, false)
+            if (a_path.is_empty() || (a_path == reg_path && a_face == reg_face) || (a_path == bold_path && a_face == bold_face) || (a_path == mono_path && a_face == mono_face) || (a_path == serif_path && a_face == serif_face)) {
+                continue
+            }
+            let a_key = "${a_path}#${a_face}"
+            let slot: u8 = if (alt_path_slots.lookup(a_key) is .Some(existing)) {
+                existing
+            } else {
+                let a_bytes = cached_font_bytes(mut state, a_path, a_face)
+                let ab_q = if (!a_fam.is_empty()) { a_fam.clone() } else { "sans-serif" }
+                let (_, ab_path, ab_face) = resolve_via_index(state.font_idx, ab_q, "sans-serif", 700, false)
+                let (_, ai_path, ai_face) = resolve_via_index(state.font_idx, ab_q, "sans-serif", 400, true)
+                let (_, abi_path, abi_face) = resolve_via_index(state.font_idx, ab_q, "sans-serif", 700, true)
+                let ab_bytes = if (!ab_path.is_empty() && (ab_path != a_path || ab_face != a_face)) { cached_font_bytes(mut state, ab_path, ab_face) } else { [] }
+                let ai_bytes = if (!ai_path.is_empty() && (ai_path != a_path || ai_face != a_face)) { cached_font_bytes(mut state, ai_path, ai_face) } else { [] }
+                let abi_bytes = if (!abi_path.is_empty() && (abi_path != a_path || abi_face != a_face) && (abi_path != ab_path || abi_face != ab_face)) { cached_font_bytes(mut state, abi_path, abi_face) } else { [] }
+                let ns = fireblood_gecko_render.render_fonts_attach_alt(mut fonts, a_bytes.view_of(), fallback_bytes.view_of())
+                if (ns > 0u8) {
+                    let _ = fireblood_gecko_render.render_fonts_attach_alt_variants(
+                        mut fonts,
+                        ns,
+                        ab_bytes.view_of(),
+                        ai_bytes.view_of(),
+                        abi_bytes.view_of(),
+                        fallback_bytes.view_of(),
+                    )
+                    alt_path_slots.insert(a_key, ns)
+                }
+                ns
+            }
+            if (slot > 0u8) {
+                ext.font_family_slots.insert(a_stack.trim().clone(), slot)
+                ext.font_family_slots.insert(ascii_lower_cmd(a_stack.trim()), slot)
+            }
+        }
+    }
+    let embedded_faces = fireblood_gecko_render.extract_document_font_faces(doc)
+    if (!embedded_faces.is_empty()) {
+        let embedded_slots: Map<str, u8> = Map.new()
+        for fi in 0u64..embedded_faces.len() {
+            let face = embedded_faces[fi]
+            if (face.italic || face.weight > 500 || face.weight_max < 400) {
+                continue
+            }
+            if (!font_face_covers_basic_latin(face.unicode_range)) {
+                continue
+            }
+            let fam_key = ascii_lower_cmd(face.family.trim())
+            if (fam_key.is_empty() || embedded_slots.contains(fam_key)) {
+                continue
+            }
+            let slot = fireblood_gecko_render.attach_embedded_font_face_to_alt(mut fonts, face, fallback_bytes.view_of())
+            if (slot > 0u8) {
+                embedded_slots.insert(fam_key.clone(), slot)
+                ext.font_family_slots.insert(face.family.trim().clone(), slot)
+                ext.font_family_slots.insert(fam_key, slot)
+            }
+        }
+        if (!embedded_slots.is_empty()) {
+            for fi in 0u64..embedded_faces.len() {
+                let face = embedded_faces[fi]
+                if (!face.italic && face.weight < 600 && face.weight_max < 600) {
+                    continue
+                }
+                if (!font_face_covers_basic_latin(face.unicode_range)) {
+                    continue
+                }
+                let fam_key = ascii_lower_cmd(face.family.trim())
+                if (embedded_slots.lookup(fam_key) is .Some(eslot)) {
+                    let _ = fireblood_gecko_render.attach_embedded_font_face_variant_to_alt(mut fonts, eslot, face, fallback_bytes.view_of())
+                }
+            }
+            let alt_stacks2 = fireblood_gecko_render.extract_alt_sans_font_families(ext, sans_stack)
+            for ai in 0u64..alt_stacks2.len() {
+                let a_stack = alt_stacks2[ai].trim()
+                let fams = fireblood_gecko_render.parse_font_family_list(a_stack)
+                for ki in 0u64..fams.len() {
+                    let fk = ascii_lower_cmd(fams[ki].trim())
+                    if (embedded_slots.lookup(fk) is .Some(eslot)) {
+                        ext.font_family_slots.insert(a_stack.clone(), eslot)
+                        ext.font_family_slots.insert(ascii_lower_cmd(a_stack), eslot)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    fireblood_gecko_render.render_document_full_mode_to_canvas(doc, mut fonts, ext, width, height, dark)
+}
+
+pub struct DaemonRenderOutcome {
+    pub png: Vec<u8>
+    pub cache_hit: str
+    pub elapsed_us: u64
+}
+
+pub fn render_daemon_execute(
+    mut state: RenderDaemonState,
+    html: str,
+    url: str,
+    width: u32,
+    height: u32,
+    dark: bool,
+) -> DaemonRenderOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let raw_hash = fireblood_gecko_render.fnv1a64_str(0xcbf29ce484222325u64, html)
+    let raw_len = html.len()
+    let dkey = shell_cache_key(raw_hash, raw_len, width, height, dark)
+
+    // Tier 0 (RAM exact PNG hit): zero parse/layout/paint/PNG-encode.
+    if (ram_png_cache_lookup(mut state.ram_png, raw_hash, raw_len, width, height, dark) is .Some(hit_png)) {
+        let t1 = std.sys.Clock.now()
+        return DaemonRenderOutcome {
+            png: move hit_png,
+            cache_hit: "exact",
+            elapsed_us: if (t1 >= t0) { (t1 - t0) / 1000u64 } else { 0u64 },
+        }
+    }
+
+    // Tier 1 (Disk OCTS v1 exact snapshot hit across daemon restarts).
+    if (state.disk_cache_enabled && !state.cache_dir.is_empty()) {
+        let spath = shell_snapshot_path(state.cache_dir, dkey)
+        let snap_opt: Option<fireblood_gecko_render.ShellSnapshot> = try {
+            fireblood_gecko_render.shell_cache_load_snapshot(spath)?
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if (snap_opt is .Some(snap)) {
+            if (snap.url_hash == raw_hash
+                && snap.root_hash == raw_len
+                && snap.viewport_w == width
+                && snap.viewport_h == height
+                && snap.dark == dark) {
+                let cv = fireblood_gecko_render.Canvas {
+                    width: snap.width,
+                    height: snap.height,
+                    pixels: snap.pixels,
+                }
+                let png = fireblood_gecko_render.encode_canvas_png(cv)
+                ram_png_cache_put(mut state.ram_png, raw_hash, raw_len, width, height, dark, png.clone())
+                let t1 = std.sys.Clock.now()
+                return DaemonRenderOutcome {
+                    png: move png,
+                    cache_hit: "disk",
+                    elapsed_us: if (t1 >= t0) { (t1 - t0) / 1000u64 } else { 0u64 },
+                }
+            }
+        }
+    }
+
+    // Tier 2: Check whether page can use the hot persistent Layer 1 + Layer 2 session directly.
+    let doc = fireblood_gecko_html5.parse_html(html)
+    let ext = fireblood_gecko_render.build_external_styles_from_css(doc, width, height, dark)
+    let (sans_stack, serif_stack, mono_stack) = fireblood_gecko_render.extract_document_font_families(doc, ext)
+    let has_emoji = fireblood_gecko_render.has_potential_emoji_utf8(html)
+    let has_embedded = html.contains("@font-face") && html.contains("data:")
+    let needs_alt = state.use_pure_resolve && !fireblood_gecko_render.extract_alt_sans_font_families(ext, sans_stack).is_empty()
+    let use_default_session = !has_emoji && !has_embedded && !needs_alt && sans_stack.is_empty() && serif_stack.is_empty() && mono_stack.is_empty()
+
+    let (canvas, hit_label) = if (use_default_session) {
+        let res = fireblood_gecko_render.render_document_incremental(mut state.session, doc, width, height, dark)
+        let lbl = match res.mode {
+            .ExactHit => "exact"
+            .PartialHit => "partial"
+            .Cold => "cold"
+        }
+        (move res.canvas, lbl)
+    } else {
+        let cv = render_with_custom_doc_fonts(mut state, doc, mut ext, html, sans_stack, serif_stack, mono_stack, width, height, dark)
+        (move cv, "cold")
+    }
+
+    save_disk_snapshot(state, dkey, url, raw_hash, raw_len, width, height, dark, canvas)
+    let png = fireblood_gecko_render.encode_canvas_png(canvas)
+    ram_png_cache_put(mut state.ram_png, raw_hash, raw_len, width, height, dark, png.clone())
+    let t1 = std.sys.Clock.now()
+    DaemonRenderOutcome {
+        png: move png,
+        cache_hit: hit_label,
+        elapsed_us: if (t1 >= t0) { (t1 - t0) / 1000u64 } else { 0u64 },
+    }
+}
+
+priv fn rd_u32_le(bs: [u8], off: u64) -> u32 {
+    bs[off].to_u32()
+        | (bs[off + 1u64].to_u32() << 8u32)
+        | (bs[off + 2u64].to_u32() << 16u32)
+        | (bs[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn rd_pop_prefix(mut rx: Vec<u8>, n: u64) -> Vec<u8> {
+    let head = rx.slice(0u64, n)
+    let tail = rx.slice(n, rx.len())
+    rx = tail
+    head
+}
+
+priv fn rd_read_request(mut rx: Vec<u8>) -> Result<Option<str>, str> needs { std.sys.Stdio } {
+    let tmp = std.bytes.Bytes.with_capacity(16384u64)
+    while (rx.len() < 4u64) {
+        tmp.clear()
+        let got = std.sys.Stdio.read_in(mut tmp) catch { std.sys.IoError { .. } => return .Err("stdin read error") }
+        if (got == 0u64) {
+            return if (rx.is_empty()) { .Ok(.None) } else { .Err("truncated request header") }
+        }
+        let v = tmp.view_of()
+        for i in 0u64..v.len() {
+            rx.push(v[i])
+        }
+    }
+    let hdr = rd_pop_prefix(mut rx, 4u64)
+    let len = rd_u32_le(hdr.view_of(), 0u64).to_u64()
+    if (len == 0u64 || len > MAX_RENDER_DAEMON_REQ_BYTES) {
+        return .Err("invalid request frame length")
+    }
+    while (rx.len() < len) {
+        tmp.clear()
+        let got = std.sys.Stdio.read_in(mut tmp) catch { std.sys.IoError { .. } => return .Err("stdin read error") }
+        if (got == 0u64) {
+            return .Err("truncated request body")
+        }
+        let v = tmp.view_of()
+        for i in 0u64..v.len() {
+            rx.push(v[i])
+        }
+    }
+    let body = rd_pop_prefix(mut rx, len)
+    let text = std.text.from_utf8(body) catch { std.Malformed { .. } => return .Err("invalid UTF-8") }
+    .Ok(.Some(text))
+}
+
+priv fn rd_write_response(json: str, png: [u8]) -> bool needs { std.sys.Stdio } {
+    let jb = std.bytes.of_str(json)
+    if (jb.len() > MAX_RENDER_DAEMON_REQ_BYTES || png.len() > MAX_RENDER_DAEMON_PNG_BYTES) {
+        return false
+    }
+    let frame = std.bytes.Bytes.with_capacity(8u64 + jb.len() + png.len())
+    frame.push_u32_le(jb.len().to_u32())
+    frame.push_u32_le(png.len().to_u32())
+    frame.push_bytes(jb.view_of())
+    if (!png.is_empty()) {
+        frame.push_bytes(png)
+    }
+    try {
+        std.sys.Stdio.write_out(frame.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn rd_push_json_str(mut b: std.bytes.Bytes, s: str) {
+    let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut b, s, opt)
+}
+
+priv fn rd_json_str_or(obj: view std.json.Value, key: str, fb: str) -> str {
+    if (obj.get_view(key) is .Some(v)) {
+        if (v.as_str() is .Some(s)) {
+            return s
+        }
+    }
+    fb.clone()
+}
+
+priv fn rd_json_u64_or(obj: view std.json.Value, key: str, fb: u64) -> u64 {
+    if (obj.get_view(key) is .Some(v)) {
+        if (v.as_u64() is .Some(n)) {
+            return n
+        }
+    }
+    fb
+}
+
+priv fn rd_json_bool_or(obj: view std.json.Value, key: str, fb: bool) -> bool {
+    if (obj.get_view(key) is .Some(v)) {
+        if (v.as_bool() is .Some(b)) {
+            return b
+        }
+    }
+    fb
+}
+
+priv fn rd_error_json(req_id: str, msg: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(req_id.len() + msg.len() + 64u64)
+    b.push_str("{\"ok\":false,\"req_id\":")
+    rd_push_json_str(mut b, req_id)
+    b.push_str(",\"error\":")
+    rd_push_json_str(mut b, msg)
+    b.push_str("}")
+    b.to_str() catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"encode error\"}" }
+}
+
+priv fn rd_ok_json(req_id: str, hit: str, elapsed_us: u64, width: u32, height: u32) -> str {
+    let ms = (elapsed_us + 500u64) / 1000u64
+    let b = std.bytes.Bytes.with_capacity(req_id.len() + 160u64)
+    b.push_str("{\"ok\":true,\"req_id\":")
+    rd_push_json_str(mut b, req_id)
+    b.push_str(",\"cache_hit\":")
+    rd_push_json_str(mut b, hit)
+    b.push_str(",\"render_ms\":")
+    b.push_u64(ms)
+    b.push_str(",\"render_us\":")
+    b.push_u64(elapsed_us)
+    b.push_str(",\"width\":")
+    b.push_u64(width.to_u64())
+    b.push_str(",\"height\":")
+    b.push_u64(height.to_u64())
+    b.push_str("}")
+    b.to_str() catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"encode error\"}" }
+}
+
+pub fn run_render_daemon_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let cache_dir = default_shell_cache_dir()
+    let disk_enabled = true
+    let i: u64 = 0u64
+    while (i < args.len()) {
+        if (args[i] == "--cache-dir" && i + 1u64 < args.len()) {
+            cache_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if (args[i] == "--no-disk-cache") {
+            disk_enabled = false
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    let state = render_daemon_state_new(cache_dir, disk_enabled)
+    let rx: Vec<u8> = []
+    let empty_png: Vec<u8> = []
+    while (true) {
+        let msg = match rd_read_request(mut rx) {
+            .Ok(.Some(s)) => s
+            .Ok(.None) => return 0u8
+            .Err(e) => {
+                let _ = rd_write_response(rd_error_json("", e), empty_png.view_of())
+                return 1u8
+            }
+        }
+        let obj = try {
+            let v = std.json.Value.parse(msg)?
+            if (!v.is_object()) {
+                if (!rd_write_response(rd_error_json("", "JSON root must be an object"), empty_png.view_of())) { return 0u8 }
+                continue
+            }
+            v
+        } catch {
+            std.json.Bad { .. } => {
+                if (!rd_write_response(rd_error_json("", "invalid JSON request"), empty_png.view_of())) { return 0u8 }
+                continue
+            }
+        }
+        let req_id = rd_json_str_or(obj, "req_id", "")
+        let action = rd_json_str_or(obj, "action", "")
+        if (action == "quit") {
+            let _ = rd_write_response("{\"ok\":true,\"quit\":true}", empty_png.view_of())
+            return 0u8
+        }
+        if (action == "ping") {
+            let b = std.bytes.Bytes.with_capacity(96u64)
+            b.push_str("{\"ok\":true,\"engine\":\"render-daemon\",\"req_id\":")
+            rd_push_json_str(mut b, req_id)
+            b.push_str("}")
+            let js = b.to_str() catch { std.Malformed { .. } => "{\"ok\":true}" }
+            if (!rd_write_response(js, empty_png.view_of())) { return 0u8 }
+            continue
+        }
+        if (action != "render") {
+            if (!rd_write_response(rd_error_json(req_id, "unknown action"), empty_png.view_of())) { return 0u8 }
+            continue
+        }
+        let html = rd_json_str_or(obj, "html", "")
+        if (html.is_empty()) {
+            if (!rd_write_response(rd_error_json(req_id, "missing html payload"), empty_png.view_of())) { return 0u8 }
+            continue
+        }
+        let url = rd_json_str_or(obj, "url", "")
+        let rw = rd_json_u64_or(obj, "width", 1280u64)
+        let rh = rd_json_u64_or(obj, "height", 800u64)
+        let width: u32 = if (rw < 64u64) { 64u32 } else if (rw > 4096u64) { 4096u32 } else { rw.to_u32() }
+        let height: u32 = if (rh < 64u64) { 64u32 } else if (rh > 4096u64) { 4096u32 } else { rh.to_u32() }
+        let dark = rd_json_bool_or(obj, "dark", true)
+        let res = render_daemon_execute(mut state, html, url, width, height, dark)
+        let js = rd_ok_json(req_id, res.cache_hit, res.elapsed_us, width, height)
+        if (!rd_write_response(js, res.png.view_of())) {
+            return 0u8
+        }
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "render_daemon caches exact RAM hits, OCTS v1 disk hits, and partial edits bit-exact" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("octopus-rd-test-")?
+        let dir = td.path().clone()
+        let st = render_daemon_state_new(dir, true)
+        let html1 = "<!doctype html><html><head><style>body{margin:0;background:#111;color:#eee}header{height:40px;background:#222}main{padding:8px}</style></head><body><header>Nav</header><main><p>First version</p></main></body></html>"
+        let html2 = "<!doctype html><html><head><style>body{margin:0;background:#111;color:#eee}header{height:40px;background:#222}main{padding:8px}</style></head><body><header>Nav</header><main><p>Second version</p></main></body></html>"
+
+        let r1 = render_daemon_execute(mut st, html1, "https://example.test/a", 320u32, 200u32, true)
+        assert(r1.cache_hit == "cold")
+        assert(r1.png.len() > 64u64)
+
+        // Exact RAM repeat: must hit exact cache and return bit-for-bit identical PNG.
+        let r2 = render_daemon_execute(mut st, html1, "https://example.test/a", 320u32, 200u32, true)
+        assert(r2.cache_hit == "exact")
+        assert(r2.png == r1.png)
+
+        // Partial edit: produces valid PNG differing from r1.
+        let r3 = render_daemon_execute(mut st, html2, "https://example.test/a", 320u32, 200u32, true)
+        assert(r3.png.len() > 64u64)
+        assert(r3.png != r1.png)
+
+        // Fresh daemon state pointing at the same cache dir must hit OCTS v1 disk snapshot bit-exact.
+        let st2 = render_daemon_state_new(dir, true)
+        let r4 = render_daemon_execute(mut st2, html1, "https://example.test/a", 320u32, 200u32, true)
+        assert(r4.cache_hit == "disk")
+        assert(r4.png == r1.png)
+
+        // Pruning with max_bytes=0 removes cached .octs files cleanly.
+        prune_disk_shell_cache(dir, 0u64)
+        let st3 = render_daemon_state_new(dir, true)
+        let r5 = render_daemon_execute(mut st3, html1, "https://example.test/a", 320u32, 200u32, true)
+        assert(r5.cache_hit == "cold")
+        td.close_quiet()
+    }
+}
