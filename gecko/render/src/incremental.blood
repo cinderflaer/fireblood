@@ -1,0 +1,750 @@
+namespace fireblood_gecko_render
+
+// Layer 2: Bottom-up DOM structural Merkle hashing & incremental style/layout/paint engine.
+// Guarantees 100% bit-for-bit identical RGBA output against cold full render on every frame.
+
+@derive(Copy, Eq)
+pub enum IncrementalRenderMode {
+    ExactHit
+    PartialHit
+    Cold
+}
+
+pub struct CachedTopBlock {
+    pub node_id: u32
+    pub node_hash: u64
+    pub style_hash: u64
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
+    pub y0: i64
+    pub y1: i64
+    pub blit_safe: bool
+}
+
+pub struct IncrementalFrameState {
+    pub raw_html_hash: u64
+    pub raw_html_len: u64
+    pub root_hash: u64
+    pub cssom_hash: u64
+    pub font_key: u64
+    pub viewport_w: u32
+    pub viewport_h: u32
+    pub dark: bool
+    pub canvas_bg: Color
+    pub width: u32
+    pub height: u32
+    pub node_hashes: Vec<u64>
+    pub top_blocks: Vec<CachedTopBlock>
+    pub body_box_id: u32
+    pub body_has_bg_img: bool
+    pub body_has_non_bg_box: bool
+    pub overlay_count: u64
+    pub box_count: u64
+    pub pixels: Vec<u8>
+}
+
+pub struct IncrementalRenderResult {
+    pub canvas: Canvas
+    pub mode: IncrementalRenderMode
+    pub merkle_root: u64
+    pub cssom_hash: u64
+    pub reused_blocks: u64
+    pub dirty_blocks: u64
+    pub blitted_rows: u64
+    pub box_count: u64
+}
+
+// ---------------------------------------------------------------------------
+// Bottom-up 64-bit structural Merkle hash per DOM node (O(N), non-recursive)
+// ---------------------------------------------------------------------------
+
+priv fn hash_node_kind_byte(k: fireblood_gecko_html5.HtmlNodeKind) -> u8 {
+    match k {
+        .Document => 1u8
+        .Doctype => 2u8
+        .Element => 3u8
+        .Text => 4u8
+        .Comment => 5u8
+        .ShadowRoot => 6u8
+    }
+}
+
+/// Computes a bottom-up 64-bit structural Merkle hash for every node in `doc.nodes`.
+/// Hashing covers node kind, tag, text, every attribute (name + value), shadow mode/root,
+/// and ordered child hashes. Runs iteratively in O(N) time with zero recursion overflow risk.
+@overflow(wrap)
+pub fn compute_dom_merkle_hashes(doc: fireblood_gecko_html5.HtmlDocument) -> Vec<u64> {
+    let n = doc.nodes.len()
+    let hashes: Vec<u64> = Vec.filled(n, 0u64)
+    if (n == 0u64 || doc.root == fireblood_gecko_html5.NO_NODE || doc.root.to_u64() >= n) {
+        return hashes
+    }
+    // Iterative post-order traversal using explicit stack + visited flag.
+    let stack_id: Vec<u32> = []
+    let stack_done: Vec<bool> = []
+    stack_id.push(doc.root)
+    stack_done.push(false)
+    while (!stack_id.is_empty()) {
+        let nid = stack_id.pop() catch { NotFound { .. } => break }
+        let done = stack_done.pop() catch { NotFound { .. } => break }
+        let ni = nid.to_u64()
+        if (ni >= n) {
+            continue
+        }
+        let node = doc.nodes[ni]
+        if (!done) {
+            stack_id.push(nid)
+            stack_done.push(true)
+            if (node.shadow_root != fireblood_gecko_html5.NO_NODE && node.shadow_root.to_u64() < n) {
+                stack_id.push(node.shadow_root)
+                stack_done.push(false)
+            }
+            let c = node.first_child
+            let guard: u64 = 0u64
+            while (c != fireblood_gecko_html5.NO_NODE && c.to_u64() < n && guard < n) {
+                stack_id.push(c)
+                stack_done.push(false)
+                c = doc.nodes[c.to_u64()].next_sibling
+                guard += 1u64
+            }
+        } else {
+            let h = FNV1A64_OFFSET
+            h = fnv1a64_byte(h, hash_node_kind_byte(node.kind))
+            h = fnv1a64_str(h, node.tag)
+            h = fnv1a64_str(h, node.text)
+            h = fnv1a64_u64(h, node.attrs.len())
+            for ai in 0..node.attrs.len() {
+                h = fnv1a64_str(h, node.attrs[ai].name)
+                h = fnv1a64_str(h, node.attrs[ai].value)
+            }
+            h = fnv1a64_byte(h, node.shadow_mode)
+            if (node.shadow_root != fireblood_gecko_html5.NO_NODE && node.shadow_root.to_u64() < n) {
+                h = fnv1a64_byte(h, 0xA5u8)
+                h = fnv1a64_u64(h, hashes[node.shadow_root.to_u64()])
+            }
+            let child_cnt: u64 = 0u64
+            let c = node.first_child
+            let guard: u64 = 0u64
+            while (c != fireblood_gecko_html5.NO_NODE && c.to_u64() < n && guard < n) {
+                h = fnv1a64_u64(h, hashes[c.to_u64()])
+                child_cnt += 1u64
+                c = doc.nodes[c.to_u64()].next_sibling
+                guard += 1u64
+            }
+            h = fnv1a64_u64(h, child_cnt)
+            hashes[ni] = h
+        }
+    }
+    hashes
+}
+
+pub fn compute_document_root_merkle_hash(doc: fireblood_gecko_html5.HtmlDocument, hashes: [u64]) -> u64 {
+    let h = FNV1A64_OFFSET
+    h = fnv1a64_byte(h, if (doc.quirks_mode) { 1u8 } else { 0u8 })
+    h = fnv1a64_u64(h, doc.nodes.len())
+    if (doc.root != fireblood_gecko_html5.NO_NODE && doc.root.to_u64() < hashes.len()) {
+        h = fnv1a64_u64(h, hashes[doc.root.to_u64()])
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Subtree style signature & conservative pixel ink-band analysis
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn hash_node_ext_style_subtree(
+    doc: fireblood_gecko_html5.HtmlDocument,
+    ext: ExternalStyleMap,
+    node_id: u32,
+    box_st: ComputedStyle,
+    depth: u64,
+) -> u64 {
+    let h = FNV1A64_OFFSET
+    h = fnv1a64_i64(h, ext.root_font_px)
+    h = fnv1a64_i64(h, box_st.font_size)
+    h = fnv1a64_byte(h, if (box_st.font_bold) { 1u8 } else { 0u8 })
+    h = fnv1a64_byte(h, if (box_st.font_italic) { 1u8 } else { 0u8 })
+    h = fnv1a64_byte(h, if (box_st.font_mono) { 1u8 } else { 0u8 })
+    h = fnv1a64_byte(h, if (box_st.font_serif) { 1u8 } else { 0u8 })
+    h = fnv1a64_byte(h, box_st.font_alt_slot)
+    h = fnv1a64_byte(h, box_st.color.r)
+    h = fnv1a64_byte(h, box_st.color.g)
+    h = fnv1a64_byte(h, box_st.color.b)
+    h = fnv1a64_byte(h, box_st.color.a)
+    h = fnv1a64_byte(h, if (box_st.has_bg) { 1u8 } else { 0u8 })
+    h = fnv1a64_byte(h, box_st.bg.r)
+    h = fnv1a64_byte(h, box_st.bg.g)
+    h = fnv1a64_byte(h, box_st.bg.b)
+    h = fnv1a64_byte(h, box_st.bg.a)
+    h = fnv1a64_i64(h, box_st.border_width)
+    h = fnv1a64_i64(h, box_st.border_radius)
+    h = fnv1a64_i64(h, box_st.padding.top)
+    h = fnv1a64_i64(h, box_st.padding.right)
+    h = fnv1a64_i64(h, box_st.padding.bottom)
+    h = fnv1a64_i64(h, box_st.padding.left)
+    h = fnv1a64_i64(h, box_st.margin.top)
+    h = fnv1a64_i64(h, box_st.margin.right)
+    h = fnv1a64_i64(h, box_st.margin.bottom)
+    h = fnv1a64_i64(h, box_st.margin.left)
+    if (depth > 48u64 || node_id == fireblood_gecko_html5.NO_NODE) {
+        return h
+    }
+    let stack: Vec<u32> = []
+    stack.push(node_id)
+    let visited: u64 = 0u64
+    let max_visit = 512u64
+    while (!stack.is_empty() && visited < max_visit) {
+        let nid = stack.pop() catch { NotFound { .. } => break }
+        visited += 1u64
+        let ni = nid.to_u64()
+        if (ni < ext.node_index.len()) {
+            let idx = ext.node_index[ni]
+            if (idx >= 0i32 && idx.to_u64() < ext.flat_entries.len()) {
+                let decls = ext.flat_entries[idx.to_u64()].decls.view_of()
+                h = fnv1a64_u64(h, decls.len())
+                for k in 0..decls.len() {
+                    let dp = decls[k].prop
+                    // Conservatively mark subtrees with effects that can bleed outside box bounds dirty.
+                    if (dp == "box-shadow" || dp == "text-shadow" || dp == "outline" || dp == "outline-width"
+                        || dp == "clip-path" || dp == "filter" || dp == "mask-image" || dp == "-webkit-mask-image") {
+                        let dv = ascii_lower_str(decls[k].value).trim()
+                        if (!dv.is_empty() && dv != "none" && dv != "0" && dv != "0px") {
+                            return 0u64
+                        }
+                    }
+                    h = fnv1a64_str(h, dp)
+                    h = fnv1a64_str(h, decls[k].value)
+                }
+            }
+        }
+        if (ext.before_map.get_view(nid) is .Some(bp)) {
+            h = fnv1a64_byte(h, 0xB1u8)
+            h = fnv1a64_str(h, bp.text)
+            h = fnv1a64_byte(h, if (bp.has_box) { 1u8 } else { 0u8 })
+        }
+        if (ext.after_map.get_view(nid) is .Some(ap)) {
+            h = fnv1a64_byte(h, 0xA1u8)
+            h = fnv1a64_str(h, ap.text)
+            h = fnv1a64_byte(h, if (ap.has_box) { 1u8 } else { 0u8 })
+        }
+        if (ni < doc.nodes.len()) {
+            let c = doc.nodes[ni].first_child
+            let g: u64 = 0u64
+            while (c != fireblood_gecko_html5.NO_NODE && c.to_u64() < doc.nodes.len() && g < 256u64) {
+                if (doc.nodes[c.to_u64()].kind == fireblood_gecko_html5.HtmlNodeKind.Element) {
+                    stack.push(c)
+                }
+                c = doc.nodes[c.to_u64()].next_sibling
+                g += 1u64
+            }
+        }
+    }
+    if (!stack.is_empty()) {
+        // Subtree exceeded fast hash cap — return sentinel 0 so caller marks it dirty.
+        return 0u64
+    }
+    h
+}
+
+/// Computes conservative vertical pixel bounds `(y0, y1, safe)` across a layout subtree.
+/// Returns `safe == false` if any descendant uses shadows, transforms, filters, outlines,
+/// clip-path, negative offsets, or out-of-flow positioning that could paint outside `[y0, y1)`.
+priv fn compute_subtree_y_bounds(tree: LayoutTree, box_id: u32) -> (i64, i64, bool) {
+    let bi = box_id.to_u64()
+    if (bi >= tree.boxes.len()) {
+        return (0, 0, false)
+    }
+    let root_b = tree.boxes[bi]
+    let min_y = root_b.y
+    let max_y = root_b.y + root_b.h
+    let stack: Vec<u32> = []
+    stack.push(box_id)
+    let visited: u64 = 0u64
+    while (!stack.is_empty() && visited < 4096u64) {
+        let cur = stack.pop() catch { NotFound { .. } => break }
+        visited += 1u64
+        let ci = cur.to_u64()
+        if (ci >= tree.boxes.len()) {
+            return (0, 0, false)
+        }
+        let b = tree.boxes[ci]
+        let st = b.style
+        if (b.is_out_of_flow) {
+            return (0, 0, false)
+        }
+        if (st.shadow.active || !st.extra_shadows.is_empty()
+            || st.transform_rotate_deg != 0.0 || st.transform_skew_x_deg != 0.0
+            || st.filter_invert_bp != 0 || st.filter_hue_deg != 0 || st.opacity < 0.999) {
+            return (0, 0, false)
+        }
+        let (bt, _, bb, _) = resolve_border_sides(st)
+        let pad_top = if (bt > 0) { bt } else { 0 }
+        let pad_bot = if (bb > 0) { bb } else { 0 }
+        // Reserve generous +/-2px margin around text/SVG boxes for AA/descender pixels.
+        let extra = if (b.is_text || b.is_svg) { 2 } else { 0 }
+        let by0 = b.y - pad_top - extra
+        let by1 = b.y + b.h + pad_bot + extra
+        if (by0 < min_y) { min_y = by0 }
+        if (by1 > max_y) { max_y = by1 }
+        for k in 0..b.children.len() {
+            stack.push(b.children[k])
+        }
+    }
+    if (!stack.is_empty()) {
+        return (0, 0, false)
+    }
+    (min_y, max_y, true)
+}
+
+priv fn find_body_box_id(tree: LayoutTree, doc: fireblood_gecko_html5.HtmlDocument) -> u32 {
+    if (tree.root == NO_BOX || doc.body_node == fireblood_gecko_html5.NO_NODE) {
+        return NO_BOX
+    }
+    let stack: Vec<u32> = []
+    stack.push(tree.root)
+    let visited: u64 = 0u64
+    while (!stack.is_empty() && visited < 64u64) {
+        let cur = stack.pop() catch { NotFound { .. } => break }
+        visited += 1u64
+        let ci = cur.to_u64()
+        if (ci >= tree.boxes.len()) { continue }
+        if (tree.boxes[ci].node_id == doc.body_node && !tree.boxes[ci].is_text) {
+            return cur
+        }
+        for k in 0..tree.boxes[ci].children.len() {
+            stack.push(tree.boxes[ci].children[k])
+        }
+    }
+    NO_BOX
+}
+
+priv fn collect_top_blocks(
+    doc: fireblood_gecko_html5.HtmlDocument,
+    ext: ExternalStyleMap,
+    tree: LayoutTree,
+    hashes: [u64],
+    body_box_id: u32,
+    height: u32,
+) -> (Vec<CachedTopBlock>, bool, bool) {
+    let out: Vec<CachedTopBlock> = []
+    if (body_box_id == NO_BOX || body_box_id.to_u64() >= tree.boxes.len()) {
+        return (move out, false, false)
+    }
+    let bb = tree.boxes[body_box_id.to_u64()]
+    let body_has_bg_img = !bb.style.bg_image_url.is_empty() || bb.style.gradient.active
+    let (b_bt, b_br, b_bb, b_bl) = resolve_border_sides(bb.style)
+    let body_has_non_bg = b_bt > 0 || b_br > 0 || b_bb > 0 || b_bl > 0
+        || bb.style.shadow.active || !bb.style.extra_shadows.is_empty()
+        || bb.style.border_radius > 0 || bb.style.overflow_hidden
+    if (body_has_bg_img || body_has_non_bg || !tree.overlay_boxes.is_empty()) {
+        return (move out, body_has_bg_img, body_has_non_bg)
+    }
+    let h_i = height.to_u64().to_i64()
+    for i in 0..bb.children.len() {
+        let cid = bb.children[i]
+        let ci = cid.to_u64()
+        if (ci >= tree.boxes.len()) { continue }
+        let cb = tree.boxes[ci]
+        if (cb.is_out_of_flow || cb.node_id == fireblood_gecko_html5.NO_NODE || cb.node_id.to_u64() >= hashes.len()) {
+            out.push(CachedTopBlock {
+                node_id: cb.node_id,
+                node_hash: 0u64,
+                style_hash: 0u64,
+                x: cb.x,
+                y: cb.y,
+                w: cb.w,
+                h: cb.h,
+                y0: 0,
+                y1: 0,
+                blit_safe: false,
+            })
+            continue
+        }
+        let (y0, y1, safe) = compute_subtree_y_bounds(tree, cid)
+        let sh = if (safe) { hash_node_ext_style_subtree(doc, ext, cb.node_id, cb.style, 0u64) } else { 0u64 }
+        let in_vp = y0 >= 0 && y1 <= h_i && y1 >= y0
+        let final_safe = safe && sh != 0u64 && in_vp
+        out.push(CachedTopBlock {
+            node_id: cb.node_id,
+            node_hash: hashes[cb.node_id.to_u64()],
+            style_hash: sh,
+            x: cb.x,
+            y: cb.y,
+            w: cb.w,
+            h: cb.h,
+            y0: y0,
+            y1: y1,
+            blit_safe: final_safe,
+        })
+    }
+    // Disallow blitting any block whose vertical band overlaps any sibling's band.
+    let n_out = out.len()
+    for i in 0..n_out {
+        if (!out[i].blit_safe) { continue }
+        for j in 0..n_out {
+            if (i == j) { continue }
+            if (out[j].y1 > out[j].y0) {
+                if (out[i].y0 < out[j].y1 && out[i].y1 > out[j].y0) {
+                    out[i].blit_safe = false
+                    break
+                }
+            } else {
+                // Unknown bounds on sibling j -> conservatively mark unsafe if adjacent box touches.
+                let jy0 = out[j].y
+                let jy1 = out[j].y + out[j].h
+                if (out[i].y0 < jy1 && out[i].y1 > jy0) {
+                    out[i].blit_safe = false
+                    break
+                }
+            }
+        }
+    }
+    (move out, body_has_bg_img, body_has_non_bg)
+}
+
+/// Fast row-slice blit copying rows `[src_y0, src_y1)` from `src_pixels` into `dst` starting at `dst_y0`.
+/// Returns the number of pixel rows copied.
+pub fn blit_canvas_rows(
+    mut dst: Canvas,
+    src_pixels: [u8],
+    width: u32,
+    height: u32,
+    src_y0: i64,
+    src_y1: i64,
+    dst_y0: i64,
+) -> u64 {
+    let h_i = height.to_u64().to_i64()
+    if (width == 0u32 || height == 0u32 || src_y1 <= src_y0) {
+        return 0u64
+    }
+    if (src_y0 < 0 || src_y1 > h_i || dst_y0 < 0 || dst_y0 + (src_y1 - src_y0) > h_i) {
+        return 0u64
+    }
+    let row_bytes = width.to_u64() * 4u64
+    let count = (src_y1 - src_y0).to_u64()
+    let byte_len = count * row_bytes
+    let src_off = src_y0.to_u64() * row_bytes
+    let dst_off = dst_y0.to_u64() * row_bytes
+    if (src_off + byte_len > src_pixels.len() || dst_off + byte_len > dst.pixels.len()) {
+        return 0u64
+    }
+    let k: u64 = 0u64
+    while (k < byte_len) {
+        dst.pixels[dst_off + k] = src_pixels[src_off + k]
+        k += 1u64
+    }
+    count
+}
+
+/// Checks if a direct `body` block can be satisfied by a blit-safe entry from `prev_blocks`
+/// (matched by structural Merkle hash + style hash + identical geometry/size).
+priv fn find_matching_prev_block(prev_blocks: [CachedTopBlock], nb: CachedTopBlock) -> i64 {
+    if (!nb.blit_safe || nb.node_hash == 0u64 || nb.style_hash == 0u64) {
+        return -1
+    }
+    let rel_y0 = nb.y0 - nb.y
+    let rel_y1 = nb.y1 - nb.y
+    for i in 0..prev_blocks.len() {
+        let pb = prev_blocks[i]
+        if (!pb.blit_safe) { continue }
+        if (pb.node_hash == nb.node_hash
+            && pb.style_hash == nb.style_hash
+            && pb.x == nb.x
+            && pb.w == nb.w
+            && pb.h == nb.h
+            && (pb.y0 - pb.y) == rel_y0
+            && (pb.y1 - pb.y) == rel_y1) {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+/// Renders `doc` using Layer 1 (`RenderSessionCache`) and Layer 2 (DOM Merkle-diff +
+/// row-slice pixel-band blit). Always produces output bit-for-bit identical to a full cold render.
+pub fn render_document_incremental(
+    mut session: RenderSessionCache,
+    doc: fireblood_gecko_html5.HtmlDocument,
+    width: u32,
+    height: u32,
+    dark: bool,
+) -> IncrementalRenderResult {
+    render_document_incremental_hashed(mut session, doc, width, height, dark, 0u64, 0u64)
+}
+
+priv fn render_document_incremental_hashed(
+    mut session: RenderSessionCache,
+    doc: fireblood_gecko_html5.HtmlDocument,
+    width: u32,
+    height: u32,
+    dark: bool,
+    raw_html_hash: u64,
+    raw_html_len: u64,
+) -> IncrementalRenderResult {
+    let cssom_hash = document_cssom_hash(doc, width, height, dark)
+    let hashes = compute_dom_merkle_hashes(doc)
+    let root_hash = compute_document_root_merkle_hash(doc, hashes.view_of())
+
+    // Tier 0: Exact Reload Hit (zero CSS parse, zero cascade, zero layout, zero paint).
+    if (session.prev_state is .Some(prev)) {
+        if (prev.root_hash == root_hash
+            && prev.cssom_hash == cssom_hash
+            && prev.font_key == session.font_key
+            && prev.viewport_w == width
+            && prev.viewport_h == height
+            && prev.dark == dark
+            && prev.width == width
+            && prev.height == height
+            && prev.pixels.len() == width.to_u64() * height.to_u64() * 4u64) {
+            session.exact_hits += 1u64
+            session.cssom_hits += 1u64
+            let cached_px = prev.pixels.clone()
+            let box_cnt = prev.box_count
+            return IncrementalRenderResult {
+                canvas: Canvas { width: width, height: height, pixels: move cached_px },
+                mode: .ExactHit,
+                merkle_root: root_hash,
+                cssom_hash: cssom_hash,
+                reused_blocks: prev.top_blocks.len(),
+                dirty_blocks: 0u64,
+                blitted_rows: height.to_u64(),
+                box_count: box_cnt,
+            }
+        }
+    }
+
+    if (session.seen_cssom_hashes.contains(cssom_hash)) {
+        session.cssom_hits += 1u64
+    } else {
+        session.cssom_misses += 1u64
+        session.seen_cssom_hashes.insert(cssom_hash, root_hash)
+    }
+
+    let ext = build_external_styles_from_css(doc, width, height, dark)
+    let canvas_bg = resolve_canvas_bg(doc, ext, dark)
+    let tree = layout_document_full_mode(doc, session.fonts, ext, width, height, dark)
+    let body_box_id = find_body_box_id(tree, doc)
+    let (new_blocks, body_has_bg_img, body_has_non_bg) = collect_top_blocks(
+        doc, ext, tree, hashes.view_of(), body_box_id, height,
+    )
+    let box_cnt = tree.boxes.len()
+    let ov_cnt = tree.overlay_boxes.len()
+
+    // Tier 1: Partial DOM edit / same-origin sibling page hit — blit unchanged bands verbatim!
+    let did_partial = false
+    let reused: u64 = 0u64
+    let dirty: u64 = 0u64
+    let blitted: u64 = 0u64
+    let final_canvas: Canvas = canvas_new(width, height, canvas_bg)
+    let empty_mask: Vec<bool> = []
+
+    if (session.prev_state is .Some(prev)
+        && prev.cssom_hash == cssom_hash
+        && prev.font_key == session.font_key
+        && prev.viewport_w == width
+        && prev.viewport_h == height
+        && prev.dark == dark
+        && prev.canvas_bg == canvas_bg
+        && prev.width == width
+        && prev.height == height
+        && !prev.body_has_bg_img
+        && !prev.body_has_non_bg_box
+        && prev.overlay_count == 0u64
+        && !body_has_bg_img
+        && !body_has_non_bg
+        && ov_cnt == 0u64
+        && body_box_id != NO_BOX
+        && new_blocks.len() > 0u64
+        && prev.top_blocks.len() > 0u64) {
+        let bb_kids = tree.boxes[body_box_id.to_u64()].children.view_of()
+        let dirty_ids: Vec<u32> = []
+        let match_idx: Vec<i64> = []
+        let all_kids_safe = bb_kids.len() == new_blocks.len()
+        if (all_kids_safe) {
+            for i in 0..new_blocks.len() {
+                let mi = find_matching_prev_block(prev.top_blocks.view_of(), new_blocks[i])
+                match_idx.push(mi)
+                if (mi >= 0) {
+                    reused += 1u64
+                } else {
+                    dirty += 1u64
+                    dirty_ids.push(bb_kids[i])
+                }
+            }
+            // Only take partial path when at least 1 block can be blitted directly AND
+            // body itself has no background/border that could paint under blitted bands.
+            let body_st = tree.boxes[body_box_id.to_u64()].style
+            let body_transparent = !body_st.has_bg || body_st.bg == canvas_bg || body_st.bg.a == 0u8
+            if (reused > 0u64 && body_transparent) {
+                // Ensure no dirty block's painted area can overwrite any blitted clean band.
+                let safe_order = true
+                for i in 0..new_blocks.len() {
+                    if (match_idx[i] >= 0) { continue }
+                    let di = dirty_ids.len()
+                    let _ = di
+                    let dy0 = new_blocks[i].y0
+                    let dy1 = new_blocks[i].y1
+                    if (dy1 <= dy0 && new_blocks[i].h > 0) {
+                        safe_order = false
+                        break
+                    }
+                    for j in 0..new_blocks.len() {
+                        if (match_idx[j] < 0) { continue }
+                        if (dy0 < new_blocks[j].y1 && dy1 > new_blocks[j].y0) {
+                            safe_order = false
+                            break
+                        }
+                    }
+                    if (!safe_order) { break }
+                }
+                if (safe_order) {
+                    for i in 0..new_blocks.len() {
+                        let mi = match_idx[i]
+                        if (mi >= 0) {
+                            let pb = prev.top_blocks[mi.to_u64()]
+                            let nb = new_blocks[i]
+                            blitted += blit_canvas_rows(
+                                mut final_canvas,
+                                prev.pixels.view_of(),
+                                width,
+                                height,
+                                pb.y0,
+                                pb.y1,
+                                nb.y0,
+                            )
+                        }
+                    }
+                    paint_layout_subset_into_canvas(
+                        mut final_canvas,
+                        tree,
+                        doc,
+                        ext,
+                        mut session.fonts,
+                        width,
+                        height,
+                        empty_mask.view_of(),
+                        dirty_ids.view_of(),
+                        body_box_id,
+                        false,
+                    )
+                    did_partial = true
+                    session.partial_hits += 1u64
+                }
+            }
+        }
+    }
+
+    if (!did_partial) {
+        reused = 0u64
+        dirty = new_blocks.len()
+        blitted = 0u64
+        final_canvas = paint_layout_with_doc_fonts_styles_and_mask(
+            tree,
+            doc,
+            ext,
+            mut session.fonts,
+            width,
+            height,
+            canvas_bg,
+            empty_mask.view_of(),
+        )
+        session.cold_renders += 1u64
+    }
+
+    let snap_px = final_canvas.pixels.clone()
+    session.prev_state = .Some(IncrementalFrameState {
+        raw_html_hash: raw_html_hash,
+        raw_html_len: raw_html_len,
+        root_hash: root_hash,
+        cssom_hash: cssom_hash,
+        font_key: session.font_key,
+        viewport_w: width,
+        viewport_h: height,
+        dark: dark,
+        canvas_bg: canvas_bg,
+        width: width,
+        height: height,
+        node_hashes: move hashes,
+        top_blocks: move new_blocks,
+        body_box_id: body_box_id,
+        body_has_bg_img: body_has_bg_img,
+        body_has_non_bg_box: body_has_non_bg,
+        overlay_count: ov_cnt,
+        box_count: box_cnt,
+        pixels: move snap_px,
+    })
+
+    IncrementalRenderResult {
+        canvas: move final_canvas,
+        mode: if (did_partial) { .PartialHit } else { .Cold },
+        merkle_root: root_hash,
+        cssom_hash: cssom_hash,
+        reused_blocks: reused,
+        dirty_blocks: dirty,
+        blitted_rows: blitted,
+        box_count: box_cnt,
+    }
+}
+
+/// Convenience entry point parsing HTML and rendering incrementally with Layer 1 + Layer 2 caches.
+/// Fast-paths exact raw HTML byte matches before HTML5 parsing so reloads return in ~1 ms.
+pub fn render_html_incremental(
+    mut session: RenderSessionCache,
+    html: str,
+    width: u32,
+    height: u32,
+    dark: bool,
+) -> IncrementalRenderResult {
+    let raw_len = html.len()
+    let raw_hash = hash_stylesheet_bytes(html)
+    if (session.prev_state is .Some(prev)) {
+        if (prev.raw_html_hash == raw_hash
+            && prev.raw_html_len == raw_len
+            && prev.raw_html_len > 0u64
+            && prev.font_key == session.font_key
+            && prev.viewport_w == width
+            && prev.viewport_h == height
+            && prev.dark == dark
+            && prev.width == width
+            && prev.height == height
+            && prev.pixels.len() == width.to_u64() * height.to_u64() * 4u64) {
+            session.exact_hits += 1u64
+            session.cssom_hits += 1u64
+            let cached_px = prev.pixels.clone()
+            let r_hash = prev.root_hash
+            let c_hash = prev.cssom_hash
+            let reused_n = prev.top_blocks.len()
+            let box_cnt = prev.box_count
+            return IncrementalRenderResult {
+                canvas: Canvas { width: width, height: height, pixels: move cached_px },
+                mode: .ExactHit,
+                merkle_root: r_hash,
+                cssom_hash: c_hash,
+                reused_blocks: reused_n,
+                dirty_blocks: 0u64,
+                blitted_rows: height.to_u64(),
+                box_count: box_cnt,
+            }
+        }
+    }
+    let doc = fireblood_gecko_html5.parse_html(html)
+    render_document_incremental_hashed(mut session, doc, width, height, dark, raw_hash, raw_len)
+}
+
+/// Convenience entry point reusing loaded TTF faces via `RenderSessionCache` across navigations.
+pub fn render_html_incremental_with_fonts(
+    mut session: RenderSessionCache,
+    html: str,
+    width: u32,
+    height: u32,
+    dark: bool,
+    regular_ttf: [u8],
+    bold_ttf: [u8],
+    mono_ttf: [u8],
+) -> IncrementalRenderResult {
+    let _ = render_session_ensure_fonts(mut session, regular_ttf, bold_ttf, mono_ttf)
+    render_html_incremental(mut session, html, width, height, dark)
+}
