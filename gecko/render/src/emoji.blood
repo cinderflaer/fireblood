@@ -1,0 +1,344 @@
+namespace fireblood_gecko_render
+
+// Pure-Blood OpenType CBDT/CBLC Color Emoji decoder & strike cache.
+// Supports sfnt cmap format 12 (non-BMP emoji codepoints), CBLC v2/v3
+// index subtable formats 1 & 3, and CBDT PNG image formats 17, 18, and 19.
+// Reuses `fireblood_gecko_img.decode_png` and premultiplied Lanczos3 `resize_rgba`.
+
+pub struct EmojiGlyph {
+    pub width: i64
+    pub height: i64
+    pub bearing_y: i64
+    pub rgba: Vec<u8>
+}
+
+pub struct EmojiFont {
+    priv data: Vec<u8>
+    priv cmap12_off: u64
+    priv cmap12_ngroups: u64
+    priv cbdt_off: u64
+    priv cblc_sub_table_off: u64
+    priv cblc_num_sub: u64
+    priv ppem_y: u64
+    priv units_per_em: u64
+    priv ascender: i64
+    priv max_advance: i64
+    pub cache: Vec<EmojiGlyph>
+    priv cache_idx: Map<u64, u64>
+}
+
+priv fn em_u16(d: [u8], off: u64) -> u16 {
+    ((d[off].to_u16()) << 8) | d[off + 1].to_u16()
+}
+
+priv fn em_i16(d: [u8], off: u64) -> i16 {
+    em_u16(d, off).to_i16()
+}
+
+priv fn em_u32(d: [u8], off: u64) -> u32 {
+    ((d[off].to_u32()) << 24)
+        | ((d[off + 1].to_u32()) << 16)
+        | ((d[off + 2].to_u32()) << 8)
+        | d[off + 3].to_u32()
+}
+
+priv fn em_find_table(d: [u8], num_tables: u64, t0: u8, t1: u8, t2: u8, t3: u8) -> Option<(u64, u64)> {
+    for i in 0..num_tables {
+        let rec = 12 + i * 16
+        if (rec + 16 > d.len()) {
+            return .None
+        }
+        if (d[rec] == t0 && d[rec + 1] == t1 && d[rec + 2] == t2 && d[rec + 3] == t3) {
+            let off = em_u32(d, rec + 8).to_u64()
+            let ln = em_u32(d, rec + 12).to_u64()
+            if (off + ln <= d.len() && off <= d.len()) {
+                return .Some((off, ln))
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Fast UTF-8 byte scan: true only if `s` contains a 4-byte non-BMP lead byte (`>= 0xF0`,
+/// covering `U+1F000..U+1FAFF` emoji) or VS16 (`U+FE0F`, `EF B8 8F`).
+pub fn has_potential_emoji_utf8(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while (i < n) {
+        let b = s.byte(i)
+        if (b >= 0xF0u8) {
+            return true
+        }
+        if (b == 0xEFu8 && i + 2 < n && s.byte(i + 1) == 0xB8u8 && s.byte(i + 2) == 0x8Fu8) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Parses an OpenType CBDT/CBLC bitmap color emoji font (e.g. `NotoColorEmoji.ttf`).
+pub fn emoji_parse(bytes: [u8]) -> Option<EmojiFont> {
+    if (bytes.len() < 12) {
+        return .None
+    }
+    let sfnt = em_u32(bytes, 0)
+    if (sfnt != 0x00010000u32) {
+        return .None
+    }
+    let num_tables = em_u16(bytes, 4).to_u64()
+    if (12 + num_tables * 16 > bytes.len()) {
+        return .None
+    }
+    // cmap, CBLC, CBDT
+    let .Some((cmap_off, cmap_len)) = em_find_table(bytes, num_tables, 99u8, 109u8, 97u8, 112u8) else { return .None }
+    let .Some((cblc_off, cblc_len)) = em_find_table(bytes, num_tables, 67u8, 66u8, 76u8, 67u8) else { return .None }
+    let .Some((cbdt_off, _cbdt_len)) = em_find_table(bytes, num_tables, 67u8, 66u8, 68u8, 84u8) else { return .None }
+    if (cmap_len < 4 || cblc_len < 8) {
+        return .None
+    }
+
+    // Find cmap format 12 (prefer platform 3, encoding 10).
+    let num_enc = em_u16(bytes, cmap_off + 2).to_u64()
+    let cmap12_off: u64 = 0
+    let cmap12_ngroups: u64 = 0
+    let best_prio: i64 = 0
+    for i in 0..num_enc {
+        let rec = cmap_off + 4 + i * 8
+        if (rec + 8 > cmap_off + cmap_len) {
+            break
+        }
+        let pid = em_u16(bytes, rec)
+        let eid = em_u16(bytes, rec + 2)
+        let sub_rel = em_u32(bytes, rec + 4).to_u64()
+        let sub = cmap_off + sub_rel
+        if (sub + 16 > bytes.len()) {
+            continue
+        }
+        let fmt = em_u16(bytes, sub)
+        if (fmt == 12u16) {
+            let ng = em_u32(bytes, sub + 12).to_u64()
+            if (sub + 16 + ng * 12 <= bytes.len() && ng > 0) {
+                let prio: i64 = if (pid == 3u16 && eid == 10u16) { 3 } else if (pid == 0u16) { 2 } else { 1 }
+                if (prio > best_prio) {
+                    best_prio = prio
+                    cmap12_off = sub
+                    cmap12_ngroups = ng
+                }
+            }
+        }
+    }
+    if (best_prio == 0 || cmap12_ngroups == 0) {
+        return .None
+    }
+
+    // Parse CBLC v2/v3 header and pick the strike with largest ppem_y (NotoColorEmoji has 1 strike: 109px).
+    let cblc_maj = em_u16(bytes, cblc_off)
+    if (cblc_maj != 2u16 && cblc_maj != 3u16) {
+        return .None
+    }
+    let num_sizes = em_u32(bytes, cblc_off + 4).to_u64()
+    if (num_sizes == 0 || cblc_off + 8 + num_sizes * 48 > bytes.len()) {
+        return .None
+    }
+    let best_sub_off: u64 = 0
+    let best_num_sub: u64 = 0
+    let best_ppem: u64 = 0
+    for si in 0..num_sizes {
+        let s_off = cblc_off + 8 + si * 48
+        let idx_sub_rel = em_u32(bytes, s_off).to_u64()
+        let n_sub = em_u32(bytes, s_off + 8).to_u64()
+        let ppem_y = bytes[s_off + 45].to_u64()
+        if (n_sub > 0 && ppem_y >= best_ppem && cblc_off + idx_sub_rel + n_sub * 8 <= bytes.len()) {
+            best_ppem = ppem_y
+            best_sub_off = cblc_off + idx_sub_rel
+            best_num_sub = n_sub
+        }
+    }
+    if (best_num_sub == 0 || best_ppem == 0) {
+        return .None
+    }
+
+    let upem: u64 = 2048
+    if (em_find_table(bytes, num_tables, 104u8, 101u8, 97u8, 100u8) is .Some((h_off, h_len))) {
+        if (h_len >= 20) {
+            let u = em_u16(bytes, h_off + 18).to_u64()
+            if (u > 0) { upem = u }
+        }
+    }
+    let asc: i64 = (upem * 1900 / 2048).to_i64()
+    let max_adv: i64 = (upem * 2550 / 2048).to_i64()
+    if (em_find_table(bytes, num_tables, 104u8, 104u8, 101u8, 97u8) is .Some((hh_off, hh_len))) {
+        if (hh_len >= 12) {
+            asc = em_i16(bytes, hh_off + 4).to_i64()
+            let ma = em_u16(bytes, hh_off + 10).to_i64()
+            if (ma > 0) { max_adv = ma }
+        }
+    }
+
+    let data: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        data.push(bytes[i])
+    }
+    .Some(EmojiFont {
+        data: move data,
+        cmap12_off: cmap12_off,
+        cmap12_ngroups: cmap12_ngroups,
+        cbdt_off: cbdt_off,
+        cblc_sub_table_off: best_sub_off,
+        cblc_num_sub: best_num_sub,
+        ppem_y: best_ppem,
+        units_per_em: upem,
+        ascender: asc,
+        max_advance: max_adv,
+        cache: [],
+        cache_idx: Map.new(),
+    })
+}
+
+/// Binary-searches cmap format 12 for a Unicode codepoint (returns 0 if absent).
+pub fn emoji_glyph_id(ef: EmojiFont, cp: u32) -> u16 {
+    let d = ef.data.view_of()
+    let base = ef.cmap12_off + 16
+    let lo: u64 = 0
+    let hi: u64 = ef.cmap12_ngroups
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2
+        let g = base + mid * 12
+        if (g + 12 > d.len()) {
+            return 0u16
+        }
+        let sc = em_u32(d, g)
+        let ec = em_u32(d, g + 4)
+        if (cp < sc) {
+            hi = mid
+        } else if (cp > ec) {
+            lo = mid + 1
+        } else {
+            let sg = em_u32(d, g + 8)
+            let gid = sg + (cp - sc)
+            if (gid > 65535u32) {
+                return 0u16
+            }
+            return gid.to_u16()
+        }
+    }
+    0u16
+}
+
+/// Returns expected horizontal advance in pixels for an emoji glyph at `px_size`.
+pub fn emoji_advance_px(ef: EmojiFont, _gid: u16, px_size: i64) -> f64 {
+    let sz_f = px_size.to_f64()
+    if (ef.units_per_em == 0 || ef.max_advance <= 0) {
+        return sz_f * 1.25
+    }
+    sz_f * ef.max_advance.to_f64() / ef.units_per_em.to_f64()
+}
+
+priv fn emoji_raw_png_slice(ef: EmojiFont, gid: u16) -> Option<(u64, u64)> {
+    let d = ef.data.view_of()
+    let g_u = gid.to_u64()
+    for si in 0..ef.cblc_num_sub {
+        let arr_off = ef.cblc_sub_table_off + si * 8
+        if (arr_off + 8 > d.len()) {
+            return .None
+        }
+        let fst = em_u16(d, arr_off).to_u64()
+        let lst = em_u16(d, arr_off + 2).to_u64()
+        if (g_u < fst || g_u > lst) {
+            continue
+        }
+        let add_off = em_u32(d, arr_off + 4).to_u64()
+        let io = ef.cblc_sub_table_off + add_off
+        if (io + 8 > d.len()) {
+            return .None
+        }
+        let idx_fmt = em_u16(d, io)
+        let img_fmt = em_u16(d, io + 2)
+        let img_data_off = em_u32(d, io + 4).to_u64()
+        let rel_idx = g_u - fst
+        let glyph_rel: u64 = 0
+        if (idx_fmt == 1u16) {
+            let p0 = io + 8 + rel_idx * 4
+            if (p0 + 8 > d.len()) {
+                return .None
+            }
+            glyph_rel = em_u32(d, p0).to_u64()
+        } else if (idx_fmt == 3u16) {
+            let p0 = io + 8 + rel_idx * 2
+            if (p0 + 4 > d.len()) {
+                return .None
+            }
+            glyph_rel = em_u16(d, p0).to_u64()
+        } else {
+            return .None
+        }
+        let abs_off = ef.cbdt_off + img_data_off + glyph_rel
+        let hdr_sz: u64 = if (img_fmt == 17u16) {
+            5u64
+        } else if (img_fmt == 18u16) {
+            8u64
+        } else if (img_fmt == 19u16) {
+            0u64
+        } else {
+            return .None
+        }
+        if (abs_off + hdr_sz + 4 > d.len()) {
+            return .None
+        }
+        let png_len = em_u32(d, abs_off + hdr_sz).to_u64()
+        let png_off = abs_off + hdr_sz + 4
+        if (png_len == 0 || png_off + png_len > d.len()) {
+            return .None
+        }
+        return .Some((png_off, png_len))
+    }
+    .None
+}
+
+/// Decodes and caches a CBDT PNG emoji glyph scaled to `px_size` using Lanczos3 RGBA8 resize.
+pub fn emoji_get_glyph(mut ef: EmojiFont, gid: u16, px_size: i64) -> Option<u64> {
+    if (gid == 0u16 || px_size <= 0) {
+        return .None
+    }
+    let key = (gid.to_u64() << 32) | px_size.to_u64()
+    if (ef.cache_idx.get_cloned(key) is .Some(ci)) {
+        return .Some(ci)
+    }
+    let .Some((png_off, png_len)) = emoji_raw_png_slice(ef, gid) else {
+        return .None
+    }
+    let .Some(img) = fireblood_gecko_img.decode_png(ef.data.view_of()[png_off..png_off + png_len]) else {
+        return .None
+    }
+    if (img.width == 0u32 || img.height == 0u32) {
+        return .None
+    }
+    let dst_h_i64 = ((img.height.to_u64().to_i64() * px_size) + ef.ppem_y.to_i64() / 2) / ef.ppem_y.to_i64()
+    let dst_h = if (dst_h_i64 < 4) { 4 } else if (dst_h_i64 > 256) { 256 } else { dst_h_i64 }
+    let dst_w_i64 = (img.width.to_u64().to_i64() * dst_h + img.height.to_u64().to_i64() / 2) / img.height.to_u64().to_i64()
+    let dst_w = if (dst_w_i64 < 4) { 4 } else if (dst_w_i64 > 256) { 256 } else { dst_w_i64 }
+    let scaled = if (img.width.to_u64().to_i64() == dst_w && img.height.to_u64().to_i64() == dst_h) {
+        move img
+    } else {
+        fireblood_gecko_img.resize_rgba(img, dst_w.to_u32(), dst_h.to_u32())
+    }
+    if (scaled.width == 0u32 || scaled.height == 0u32) {
+        return .None
+    }
+    let asc_px = if (ef.units_per_em > 0) {
+        (ef.ascender * px_size + ef.units_per_em.to_i64() / 2) / ef.units_per_em.to_i64()
+    } else {
+        (px_size * 15) / 16
+    }
+    let idx = ef.cache.len()
+    ef.cache.push(EmojiGlyph {
+        width: scaled.width.to_u64().to_i64(),
+        height: scaled.height.to_u64().to_i64(),
+        bearing_y: -asc_px,
+        rgba: move scaled.rgba,
+    })
+    ef.cache_idx.insert(key, idx)
+    .Some(idx)
+}
