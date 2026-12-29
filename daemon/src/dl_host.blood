@@ -2045,6 +2045,153 @@ priv fn poll_zip_worker(
     }
 }
 
+priv fn enqueue_zip_track_to_buf(
+    tbl: [u32],
+    disk_path: str,
+    arc_prefix: str,
+    mut central: Vec<DlZipCentral>,
+    zip_offset: u64,
+    need_strip: bool,
+    need_fx: bool,
+    fx: AudioFx,
+    fixed_cl: u64,
+    mut tx_buf: std.bytes.Bytes,
+) -> Result<(u64, u64), str> needs { std.sys.Fs, std.sys.Process } {
+    let eff_path = disk_path.clone()
+    if (need_strip || need_fx) {
+        let tmp_tp = postprocess_tmp_path(eff_path)
+        let ff_args = if (need_fx) {
+            build_ffmpeg_fx_args(eff_path, tmp_tp, fx, need_strip)
+        } else {
+            build_ffmpeg_strip_args(eff_path, tmp_tp)
+        }
+        let ff_cmd = std.sys.command("ffmpeg")
+        for fi in 0..ff_args.len() {
+            ff_cmd.args.push(ff_args[fi].clone())
+        }
+        let ff_ok = try {
+            let fo = std.sys.Process.run_status(ff_cmd)?
+            match fo.status {
+                .Code { code } => code == 0u8
+                _ => false
+            }
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if (ff_ok) {
+            let _ = try { std.sys.Fs.rename(tmp_tp, eff_path)?; true } catch { std.sys.IoError { .. } => false }
+        } else {
+            let _ = try { std.sys.Fs.remove(tmp_tp)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+
+    let file_buf = std.bytes.Bytes.new()
+    let read_ok = try {
+        std.sys.Fs.read_into(eff_path, mut file_buf)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if (!read_ok) {
+        return .Err("failed to read staged playlist track")
+    }
+    let base_name = sanitize_download_filename(eff_path)
+    let arc_name = if (arc_prefix.is_empty()) { base_name } else { "${arc_prefix}${base_name}" }
+    let data_view = file_buf.view_of()
+    let total = data_view.len()
+    let size_u32 = total.to_u32()
+    let crc = dl_crc32_with_table(tbl, data_view)
+    let name_bytes = std.bytes.of_str(arc_name)
+    let name_len = name_bytes.len().to_u16()
+    let dos_time: u16 = 0u16
+    let dos_date: u16 = 0x5C21u16
+
+    let hdr = std.bytes.Bytes.with_capacity(30u64 + name_bytes.len())
+    hdr.push_u32_le(0x04034B50u32)
+    hdr.push_u16_le(20u16)
+    hdr.push_u16_le(0u16)
+    hdr.push_u16_le(0u16)
+    hdr.push_u16_le(dos_time)
+    hdr.push_u16_le(dos_date)
+    hdr.push_u32_le(crc)
+    hdr.push_u32_le(size_u32)
+    hdr.push_u32_le(size_u32)
+    hdr.push_u16_le(name_len)
+    hdr.push_u16_le(0u16)
+    hdr.push_bytes(name_bytes.view_of())
+
+    let entry_total = hdr.len() + total
+    if (fixed_cl > 0u64 && zip_offset + entry_total + 131_072u64 > fixed_cl) {
+        let _ = try { std.sys.Fs.remove(eff_path)?; true } catch { std.sys.IoError { .. } => false }
+        return .Ok((zip_offset, 0u64))
+    }
+
+    tx_buf.push_bytes(hdr.view_of())
+    tx_buf.push_bytes(data_view)
+    central.push(DlZipCentral {
+        name: arc_name,
+        crc,
+        size: size_u32,
+        local_offset: zip_offset.to_u32(),
+        is_dir: false,
+    })
+    let next_offset = zip_offset + entry_total
+    let _ = try { std.sys.Fs.remove(eff_path)?; true } catch { std.sys.IoError { .. } => false }
+    .Ok((next_offset, total))
+}
+
+priv fn flush_tx_paced(
+    client: std.os.Fd,
+    mut tx_buf: std.bytes.Bytes,
+    tx_pos: u64,
+    fixed_cl: u64,
+    flush_all: bool,
+) -> Result<u64, str> needs { std.os.Libc, std.sys.Clock } {
+    let total_len = tx_buf.len()
+    if (tx_pos >= total_len) {
+        tx_buf.clear()
+        return .Ok(0u64)
+    }
+    let avail = total_len - tx_pos
+    let budget: u64 = if (flush_all) {
+        avail
+    } else {
+        let dynamic = avail / 12u64
+        let step = if (dynamic > 262_144u64) { dynamic } else { 262_144u64 }
+        if (step < avail) { step } else { avail }
+    }
+    let sent_total: u64 = 0u64
+    let cur = tx_pos
+    while (sent_total < budget) {
+        let rem = budget - sent_total
+        let take = if (rem > 65536u64) { 65536u64 } else { rem }
+        let slice = tx_buf.view_of()[cur..cur + take]
+        let ok = if (fixed_cl > 0u64) {
+            dl_send_all_retry(client, slice)
+        } else {
+            let ch = encode_http_chunk(slice)
+            dl_send_all_retry(client, ch.view_of())
+        }
+        if (!ok) {
+            return .Err("browser disconnected during paced zip flush")
+        }
+        cur += take
+        sent_total += take
+    }
+    if (cur >= total_len) {
+        tx_buf.clear()
+        return .Ok(0u64)
+    }
+    if (cur >= 8_388_608u64) {
+        let rem_len = total_len - cur
+        let compacted = std.bytes.Bytes.with_capacity(rem_len)
+        compacted.push_bytes(tx_buf.view_of()[cur..total_len])
+        tx_buf = move compacted
+        return .Ok(0u64)
+    }
+    .Ok(cur)
+}
+
 priv fn handle_parallel_zip_playlist(
     req: DownloadRequest,
     ytdlp_bin: Option<str>,
@@ -2115,6 +2262,8 @@ priv fn handle_parallel_zip_playlist(
     }
     let zip_folder = "${folder_stem}/"
     let ready_paths: Vec<str> = Vec.new()
+    let tx_buf = std.bytes.Bytes.new()
+    let tx_pos: u64 = 0u64
 
     while ((c0.is_some() || c1.is_some() || c2.is_some() || c3.is_some() || c4.is_some() || c5.is_some()) && !zip_stream_err) {
         if (client_opt.is_none()) {
@@ -2201,7 +2350,7 @@ priv fn handle_parallel_zip_playlist(
                         }
                     }
                     if (!zip_stream_err) {
-                        match stream_zip_track_to_client(cfd, zip_tbl.view_of(), track_path, zip_folder, mut zip_central, zip_offset, need_strip, need_fx, req.audio_fx, fixed_cl) {
+                        match enqueue_zip_track_to_buf(zip_tbl.view_of(), track_path, zip_folder, mut zip_central, zip_offset, need_strip, need_fx, req.audio_fx, fixed_cl, mut tx_buf) {
                             .Ok((next_off, _sz)) => {
                                 zip_offset = next_off
                                 let mb10 = (zip_offset * 10u64) / 1_048_576u64
@@ -2223,8 +2372,27 @@ priv fn handle_parallel_zip_playlist(
             }
         }
 
+        if (!zip_stream_err && tx_pos < tx_buf.len() && client_opt.is_some()) {
+            match client_opt {
+                .Some(cfd) => {
+                    match flush_tx_paced(cfd, mut tx_buf, tx_pos, fixed_cl, false) {
+                        .Ok(next_pos) => {
+                            tx_pos = next_pos
+                        }
+                        .Err(_) => {
+                            zip_stream_err = true
+                        }
+                    }
+                    client_opt = .Some(move cfd)
+                }
+                .None => {
+                    client_opt = .None
+                }
+            }
+        }
+
         if (!(r0 || r1 || r2 || r3 || r4 || r5) && (c0.is_some() || c1.is_some() || c2.is_some() || c3.is_some() || c4.is_some() || c5.is_some())) {
-            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+            std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
         }
     }
 
@@ -2281,7 +2449,7 @@ priv fn handle_parallel_zip_playlist(
                     }
                 }
                 if (!zip_stream_err) {
-                    match stream_zip_track_to_client(cfd, zip_tbl.view_of(), rp, zip_folder, mut zip_central, zip_offset, need_strip, need_fx, req.audio_fx, fixed_cl) {
+                    match enqueue_zip_track_to_buf(zip_tbl.view_of(), rp, zip_folder, mut zip_central, zip_offset, need_strip, need_fx, req.audio_fx, fixed_cl, mut tx_buf) {
                         .Ok((next_off, _sz)) => {
                             zip_offset = next_off
                         }
@@ -2301,7 +2469,15 @@ priv fn handle_parallel_zip_playlist(
     let finish_ok = if (!zip_stream_err && !zip_central.is_empty()) {
         match client_opt {
             .Some(cfd) => {
-                let s_ok = stream_zip_finish_to_client(cfd, zip_central.view_of(), zip_offset, fixed_cl)
+                let flushed = match flush_tx_paced(cfd, mut tx_buf, tx_pos, fixed_cl, true) {
+                    .Ok(_) => true
+                    .Err(_) => false
+                }
+                let s_ok = if (flushed) {
+                    stream_zip_finish_to_client(cfd, zip_central.view_of(), zip_offset, fixed_cl)
+                } else {
+                    false
+                }
                 dl_close_fd_quiet(move cfd)
                 s_ok
             }
