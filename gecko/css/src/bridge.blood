@@ -101,7 +101,7 @@ pub fn build_css_dom_with_map(doc: fireblood_gecko_html5.HtmlDocument) -> Bridge
                 }
             } else if aname == "disabled" {
                 is_disabled_attr = true
-            } else if aname == "checked" {
+            } else if aname == "checked" || (aname == "selected" && hnode.tag == "option") {
                 is_checked_attr = true
             } else if aname == "href" {
                 has_href_attr = true
@@ -648,7 +648,56 @@ priv fn calc_parse_sum(toks: [CssToken], mut cur: CalcCursor, media: MediaContex
     .Some(acc)
 }
 
+priv fn fold_mixed_calc_tail(inner: [CssToken], media: MediaContext) -> Option<str> {
+    // Handles mixed-unit `calc(100% - 256px - 16px)` -> `calc(100% - 272px)` cleanly!
+    let s: u64 = 0u64
+    let n = inner.len()
+    while s < n && inner[s].kind == .Whitespace { s += 1u64 }
+    if s >= n { return .None }
+    let .Percentage { raw: pct_raw, .. } = inner[s].kind else { return .None }
+    let p = s + 1u64
+    let px_sum: f64 = 0.0
+    let saw_term = false
+    while p < n {
+        while p < n && inner[p].kind == .Whitespace { p += 1u64 }
+        if p >= n { break }
+        let sign: f64 = if inner[p].kind == .Delim(43u32) {
+            1.0
+        } else if inner[p].kind == .Delim(45u32) {
+            -1.0
+        } else {
+            return .None
+        }
+        p += 1u64
+        while p < n && inner[p].kind == .Whitespace { p += 1u64 }
+        if p >= n { return .None }
+        let tk = inner[p]
+        let term_px = match tk.kind {
+            .Dimension { unit, .. } => {
+                if eq_ascii_ci_str(unit, "px") { tk.num_value }
+                else if eq_ascii_ci_str(unit, "rem") || eq_ascii_ci_str(unit, "em") { tk.num_value * 16.0 }
+                else if eq_ascii_ci_str(unit, "vw") { tk.num_value * (media.width_px.to_f64() / 100.0) }
+                else if eq_ascii_ci_str(unit, "vh") { tk.num_value * (media.height_px.to_f64() / 100.0) }
+                else { return .None }
+            }
+            _ => { return .None }
+        }
+        px_sum = px_sum + (sign * term_px)
+        saw_term = true
+        p += 1u64
+    }
+    if !saw_term { return .None }
+    if px_sum == 0.0 {
+        return .Some("$pct_raw%")
+    }
+    if px_sum < 0.0 {
+        return .Some("calc($pct_raw% - ${format_calc_f64(0.0 - px_sum)}px)")
+    }
+    .Some("calc($pct_raw% + ${format_calc_f64(px_sum)}px)")
+}
+
 priv fn eval_calc_value(val: str, media: MediaContext) -> str {
+    // Only fold `calc(...)` if it's pure arithmetic; also recursively fold nested `calc(...)` inside `minmax(...)`!
     let low = ascii_lower_str(val)
     if !low.contains("calc(") {
         return val.clone()
@@ -708,7 +757,19 @@ priv fn eval_calc_value(val: str, media: MediaContext) -> str {
                 continue
             }
         }
-        // Keep unresolvable mixed-unit `calc(100% - 20px)` intact verbatim.
+        if fold_mixed_calc_tail(inner, media) is .Some(folded) {
+            let ftoks = tokenize_css(folded)
+            for k in 0..ftoks.len() {
+                if ftoks[k].kind != .Eof {
+                    out.push(ftoks[k].clone())
+                }
+            }
+            changed = true
+            p = q + 1u64
+            continue
+        }
+        // Keep unresolvable mixed-unit `calc(...)` intact verbatim,
+        // while preserving any `var()`-expanded sub-values inside `inner`.
         for k in p..=q {
             out.push(toks[k].clone())
         }
@@ -718,6 +779,122 @@ priv fn eval_calc_value(val: str, media: MediaContext) -> str {
         return val.clone()
     }
     serialize_value_tokens(out.view_of())
+}
+
+priv fn is_font_size_kw(s: str) -> bool {
+    s == "xx-small" || s == "x-small" || s == "small" || s == "medium" ||
+        s == "large" || s == "x-large" || s == "xx-large" || s == "smaller" || s == "larger"
+}
+
+priv fn is_font_size_token(val: str) -> bool {
+    if val.is_empty() {
+        return false
+    }
+    let slash_pos = val.find("/") catch { NotFound { .. } => val.len() }
+    let head = val[0u64..slash_pos].trim()
+    let low = ascii_lower_str(head)
+    if is_font_size_kw(low) {
+        return true
+    }
+    // Reject bare numeric weights (`100`..`900`) — CSS font-size always has a unit or `%` (unless `0`).
+    let has_unit = for i in 0..low.len() {
+        let b = low.byte(i)
+        if !css_is_digit(b) && b != 46u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    has_unit && (css_is_digit(low.byte(0u64)) || low.byte(0u64) == 46u8 || low.starts_with("calc("))
+}
+
+priv fn expand_font_shorthand(mut props: Map<str, WinningDecl>, src_decl: WinningDecl, raw_val: str) {
+    let toks = tokenize_css(raw_val)
+    let n = toks.len()
+    let p: u64 = 0u64
+    let seen_size = false
+    let fam_start = n
+
+    while p < n && toks[p].kind != .Eof {
+        while p < n && toks[p].kind == .Whitespace {
+            p += 1u64
+        }
+        if p >= n || toks[p].kind == .Eof {
+            break
+        }
+        if seen_size {
+            fam_start = p
+            break
+        }
+        let tk = toks[p]
+        if tk.kind is .Ident(kw) {
+            let low = ascii_lower_str(kw)
+            if low == "italic" || low == "oblique" {
+                set_longhand_if_wins(mut props, "font-style", low, src_decl)
+                p += 1u64
+                continue
+            }
+            if low == "bold" || low == "bolder" || low == "lighter" {
+                set_longhand_if_wins(mut props, "font-weight", low, src_decl)
+                p += 1u64
+                continue
+            }
+            if low == "normal" || low == "small-caps" {
+                p += 1u64
+                continue
+            }
+            if is_font_size_kw(low) {
+                set_longhand_if_wins(mut props, "font-size", low, src_decl)
+                seen_size = true
+                p += 1u64
+            } else {
+                p += 1u64
+                continue
+            }
+        } else if tk.kind is .Number { raw, .. } {
+            set_longhand_if_wins(mut props, "font-weight", raw, src_decl)
+            p += 1u64
+            continue
+        } else if (tk.kind is .Dimension { .. }) || (tk.kind is .Percentage { .. }) || (tk.kind is .Function(_)) {
+            let end_p = skip_component_value(toks.view_of(), p)
+            let sz_str = serialize_value_tokens(toks[p..end_p])
+            if is_font_size_token(sz_str) {
+                set_longhand_if_wins(mut props, "font-size", sz_str, src_decl)
+                seen_size = true
+            }
+            p = end_p
+        } else {
+            p += 1u64
+            continue
+        }
+
+        if seen_size {
+            while p < n && toks[p].kind == .Whitespace {
+                p += 1u64
+            }
+            if p < n && toks[p].kind == .Delim(47u32) {
+                p += 1u64
+                while p < n && toks[p].kind == .Whitespace {
+                    p += 1u64
+                }
+                if p < n && toks[p].kind != .Eof {
+                    let lh_end = skip_component_value(toks.view_of(), p)
+                    let lh_str = serialize_value_tokens(toks[p..lh_end])
+                    if !lh_str.is_empty() {
+                        set_longhand_if_wins(mut props, "line-height", lh_str, src_decl)
+                    }
+                    p = lh_end
+                }
+            }
+        }
+    }
+
+    if seen_size && fam_start < n {
+        let fam_str = serialize_value_tokens(toks[fam_start..n])
+        if !fam_str.is_empty() {
+            set_longhand_if_wins(mut props, "font-family", fam_str, src_decl)
+        }
+    }
 }
 
 priv fn apply_decl_shorthands_in_place(mut cd: ComputedDecls, all_styles: [ComputedDecls], parent_idx: u32, media: MediaContext) {
@@ -732,6 +909,11 @@ priv fn apply_decl_shorthands_in_place(mut cd: ComputedDecls, all_styles: [Compu
             }
         }
     }
+    // Expand `font: [style] [weight] <size>[/<line-height>] <family...>` shorthand per CSS Fonts L4.
+    if cd.get_decl("font") is .Some(fnt) {
+        let val = expand_vars_with_parent(cd.props, all_styles, parent_idx, fnt.value, 0u32) ?? fnt.value.clone()
+        expand_font_shorthand(mut cd.props, fnt, val)
+    }
     // Evaluate `light-dark(...)` and `calc(...)` on resolved non-custom declarations.
     let eval_keys = cd.props.keys_view()
     let eval_updates: Vec<WinningDecl> = []
@@ -741,7 +923,12 @@ priv fn apply_decl_shorthands_in_place(mut cd: ComputedDecls, all_styles: [Compu
             continue
         }
         if cd.props.get_view(ek) is .Some(ew) {
-            let v1 = eval_light_dark_value(ew.value, media)
+            let v_var = if ew.value.contains("var(") || ew.value.contains("VAR(") || ew.value.contains("Var(") {
+                expand_vars_with_parent(cd.props, all_styles, parent_idx, ew.value, 0u32) ?? ew.value.clone()
+            } else {
+                ew.value.clone()
+            }
+            let v1 = eval_light_dark_value(v_var, media)
             let v2 = eval_calc_value(v1, media)
             if v2 != ew.value {
                 eval_updates.push(WinningDecl {
