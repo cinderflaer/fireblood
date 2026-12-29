@@ -804,6 +804,7 @@ pub struct DaemonRenderOutcome {
     pub png: Vec<u8>
     pub cache_hit: str
     pub elapsed_us: u64
+    pub cssom_hits: u64
 }
 
 pub fn render_daemon_execute(
@@ -826,6 +827,7 @@ pub fn render_daemon_execute(
             png: move hit_png,
             cache_hit: "exact",
             elapsed_us: if (t1 >= t0) { (t1 - t0) / 1000u64 } else { 0u64 },
+            cssom_hits: state.session.cssom_hits,
         }
     }
 
@@ -855,14 +857,16 @@ pub fn render_daemon_execute(
                     png: move png,
                     cache_hit: "disk",
                     elapsed_us: if (t1 >= t0) { (t1 - t0) / 1000u64 } else { 0u64 },
+                    cssom_hits: state.session.cssom_hits,
                 }
             }
         }
     }
 
-    // Tier 2: Check whether page can use the hot persistent Layer 1 + Layer 2 session directly.
+    // Tier 2: Reuse persistent Layer 1 CompiledCssomCache + Layer 2 incremental session across same-origin pages.
     let doc = fireblood_gecko_html5.parse_html(html)
-    let ext = fireblood_gecko_render.build_external_styles_from_css(doc, width, height, dark)
+    let cssom_hash = fireblood_gecko_render.document_cssom_hash(doc, width, height, dark)
+    let ext = fireblood_gecko_render.build_external_styles_from_css_cached(doc, width, height, dark, cssom_hash, mut state.session.cssom_cache)
     let (sans_stack, serif_stack, mono_stack) = fireblood_gecko_render.extract_document_font_families(doc, ext)
     let has_emoji = fireblood_gecko_render.has_potential_emoji_utf8(html)
     let has_embedded = html.contains("@font-face") && html.contains("data:")
@@ -878,6 +882,12 @@ pub fn render_daemon_execute(
         }
         (move res.canvas, lbl)
     } else {
+        if (state.session.seen_cssom_hashes.contains(cssom_hash)) {
+            state.session.cssom_hits += 1u64
+        } else {
+            state.session.cssom_misses += 1u64
+            state.session.seen_cssom_hashes.insert(cssom_hash, 1u64)
+        }
         let cv = render_with_custom_doc_fonts(mut state, doc, mut ext, html, sans_stack, serif_stack, mono_stack, width, height, dark)
         (move cv, "cold")
     }
@@ -890,6 +900,7 @@ pub fn render_daemon_execute(
         png: move png,
         cache_hit: hit_label,
         elapsed_us: if (t1 >= t0) { (t1 - t0) / 1000u64 } else { 0u64 },
+        cssom_hits: state.session.cssom_hits,
     }
 }
 
@@ -1003,9 +1014,9 @@ priv fn rd_error_json(req_id: str, msg: str) -> str {
     b.to_str() catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"encode error\"}" }
 }
 
-priv fn rd_ok_json(req_id: str, hit: str, elapsed_us: u64, width: u32, height: u32) -> str {
+priv fn rd_ok_json(req_id: str, hit: str, elapsed_us: u64, cssom_hits: u64, width: u32, height: u32) -> str {
     let ms = (elapsed_us + 500u64) / 1000u64
-    let b = std.bytes.Bytes.with_capacity(req_id.len() + 160u64)
+    let b = std.bytes.Bytes.with_capacity(req_id.len() + 192u64)
     b.push_str("{\"ok\":true,\"req_id\":")
     rd_push_json_str(mut b, req_id)
     b.push_str(",\"cache_hit\":")
@@ -1014,6 +1025,8 @@ priv fn rd_ok_json(req_id: str, hit: str, elapsed_us: u64, width: u32, height: u
     b.push_u64(ms)
     b.push_str(",\"render_us\":")
     b.push_u64(elapsed_us)
+    b.push_str(",\"cssom_hits\":")
+    b.push_u64(cssom_hits)
     b.push_str(",\"width\":")
     b.push_u64(width.to_u64())
     b.push_str(",\"height\":")
@@ -1093,7 +1106,7 @@ pub fn run_render_daemon_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs,
         let height: u32 = if (rh < 64u64) { 64u32 } else if (rh > 4096u64) { 4096u32 } else { rh.to_u32() }
         let dark = rd_json_bool_or(obj, "dark", true)
         let res = render_daemon_execute(mut state, html, url, width, height, dark)
-        let js = rd_ok_json(req_id, res.cache_hit, res.elapsed_us, width, height)
+        let js = rd_ok_json(req_id, res.cache_hit, res.elapsed_us, res.cssom_hits, width, height)
         if (!rd_write_response(js, res.png.view_of())) {
             return 0u8
         }
@@ -1138,6 +1151,32 @@ test "render_daemon caches exact RAM hits, OCTS v1 disk hits, and partial edits 
         let st3 = render_daemon_state_new(dir, true)
         let r5 = render_daemon_execute(mut st3, html1, "https://example.test/a", 320u32, 200u32, true)
         assert(r5.cache_hit == "cold")
+        td.close_quiet()
+    }
+}
+
+test "render_daemon reuses CompiledCssomCache across same-origin sibling URLs bit-exact" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("octopus-rd-sib-")?
+        let dir = td.path().clone()
+        let st = render_daemon_state_new(dir, false)
+        let shared_css = "body{margin:0;background:#111;color:#eee}header{height:40px;background:#222;padding:8px}main{padding:12px}footer{height:24px;background:#1a1a1a}"
+        let page_a = "<!doctype html><html><head><style>$shared_css</style></head><body><header>Site Nav</header><main><h1>Page A</h1><p>Alpha content</p></main><footer>Foot</footer></body></html>"
+        let page_b = "<!doctype html><html><head><style>$shared_css</style></head><body><header>Site Nav</header><main><h1>Page B</h1><p>Beta sibling content</p></main><footer>Foot</footer></body></html>"
+
+        let ra = render_daemon_execute(mut st, page_a, "https://example.test/page-a", 320u32, 240u32, true)
+        assert(ra.png.len() > 64u64)
+        let hits_after_a = st.session.cssom_hits
+
+        let rb = render_daemon_execute(mut st, page_b, "https://example.test/page-b", 320u32, 240u32, true)
+        assert(rb.png.len() > 64u64)
+        assert(rb.png != ra.png)
+        assert(rb.cssom_hits > hits_after_a)
+
+        // Compare sibling render against a completely fresh cold daemon state (100% bit-exact PNG).
+        let cold_st = render_daemon_state_new(dir, false)
+        let rb_cold = render_daemon_execute(mut cold_st, page_b, "https://example.test/page-b", 320u32, 240u32, true)
+        assert(rb.png == rb_cold.png)
         td.close_quiet()
     }
 }
