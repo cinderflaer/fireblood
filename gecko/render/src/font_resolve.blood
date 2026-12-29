@@ -1,0 +1,582 @@
+namespace fireblood_gecko_render
+
+// Pure-Blood OpenType/fontconfig system font resolver (CSS Fonts L4 §5.2, zero C, zero subprocesses).
+// Scans system font directories by parsing OpenType `name` and `OS/2` tables directly from raw bytes,
+// loads `<alias>` rules from `/etc/fonts/conf.d/*.conf`, and supports both full sfnt matching
+// (including CFF `OTTO` `.otf` fonts for exact `fc-match` parity) and `truetype_only` matching
+// (selecting `glyf` `.ttf` fonts supported by `ttf.blood`, e.g. `Helvetica -> Arial -> Liberation Sans`).
+
+pub struct SystemFontEntry {
+    pub path: str
+    pub family: str
+    pub subfamily: str
+    pub weight: i64
+    pub italic: bool
+    pub stretch_pct: i64
+    pub is_truetype: bool
+}
+
+pub struct FontAliasRule {
+    pub family: str
+    pub targets: Vec<str>
+    pub is_prefer: bool
+}
+
+pub struct SystemFontIndex {
+    pub entries: Vec<SystemFontEntry>
+    pub aliases: Vec<FontAliasRule>
+}
+
+priv fn fr_u16_be(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8) | b[off + 1].to_u16()
+}
+
+priv fn fr_u32_be(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24)
+        | (b[off + 1].to_u32() << 16)
+        | (b[off + 2].to_u32() << 8)
+        | b[off + 3].to_u32()
+}
+
+priv fn fr_lower(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let ch = raw[i]
+        out.push_byte(if (ch >= 65u8 && ch <= 90u8) { ch + 32u8 } else { ch })
+    }
+    out.to_str() catch { Malformed { .. } => s.clone() }
+}
+
+priv fn fr_tag_eq(b: [u8], off: u64, a: u8, c: u8, d: u8, e: u8) -> bool {
+    off + 4 <= b.len() && b[off] == a && b[off + 1] == c && b[off + 2] == d && b[off + 3] == e
+}
+
+priv fn fr_width_class_to_stretch(wc: u16) -> i64 {
+    match wc {
+        1 => 50,
+        2 => 62,
+        3 => 75,
+        4 => 87,
+        5 => 100,
+        6 => 112,
+        7 => 125,
+        8 => 150,
+        9 => 200,
+        _ => 100,
+    }
+}
+
+priv fn fr_decode_utf16be_ascii(b: [u8], off: u64, len: u64) -> str {
+    if (off + len > b.len() || len < 2) { return "" }
+    let out = std.bytes.Bytes.with_capacity(len / 2)
+    let p: u64 = 0
+    while (p + 1 < len) {
+        let cp = fr_u16_be(b, off + p)
+        if (cp >= 32u16 && cp <= 126u16) {
+            out.push_byte(cp.to_u8())
+        } else if (cp > 126u16 && cp < 2048u16) {
+            out.push_byte((192u16 | (cp >> 6)).to_u8())
+            out.push_byte((128u16 | (cp & 63u16)).to_u8())
+        }
+        p += 2
+    }
+    fireblood_gecko_html5.bytes_to_str_lossy(out)
+}
+
+priv fn fr_decode_mac_roman(b: [u8], off: u64, len: u64) -> str {
+    if (off + len > b.len() || len == 0) { return "" }
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len {
+        let ch = b[off + i]
+        if (ch >= 32u8 && ch <= 126u8) {
+            out.push_byte(ch)
+        }
+    }
+    fireblood_gecko_html5.bytes_to_str_lossy(out)
+}
+
+priv fn fr_weight_from_subfamily(sub_lower: str) -> i64 {
+    if (sub_lower.contains("thin") || sub_lower.contains("hairline")) { return 100 }
+    if (sub_lower.contains("extralight") || sub_lower.contains("extra light") || sub_lower.contains("ultralight")) { return 200 }
+    if (sub_lower.contains("light")) { return 300 }
+    if (sub_lower.contains("medium")) { return 500 }
+    if (sub_lower.contains("semibold") || sub_lower.contains("semi bold") || sub_lower.contains("demibold")) { return 600 }
+    if (sub_lower.contains("extrabold") || sub_lower.contains("extra bold") || sub_lower.contains("ultrabold")) { return 800 }
+    if (sub_lower.contains("black") || sub_lower.contains("heavy")) { return 900 }
+    if (sub_lower.contains("bold")) { return 700 }
+    400
+}
+
+// Parse a single `.ttf` or `.otf` sfnt binary into family, subfamily, weight, italic, and stretch metadata.
+pub fn parse_sfnt_font_entry(path: str, bytes: [u8]) -> Option<SystemFontEntry> {
+    if (bytes.len() < 12) { return .None }
+    let is_ttf = (bytes[0] == 0u8 && bytes[1] == 1u8 && bytes[2] == 0u8 && bytes[3] == 0u8)
+        || (bytes[0] == 116u8 && bytes[1] == 114u8 && bytes[2] == 117u8 && bytes[3] == 101u8)
+    let is_otf = bytes[0] == 79u8 && bytes[1] == 84u8 && bytes[2] == 84u8 && bytes[3] == 79u8
+    if (!is_ttf && !is_otf) { return .None }
+
+    let num_tables = fr_u16_be(bytes, 4).to_u64()
+    if (num_tables == 0 || 12 + num_tables * 16 > bytes.len()) { return .None }
+
+    let name_off: u64 = 0
+    let name_len: u64 = 0
+    let os2_off: u64 = 0
+    let os2_len: u64 = 0
+    let head_off: u64 = 0
+    let head_len: u64 = 0
+    let has_glyf = false
+
+    for i in 0..num_tables {
+        let rec = 12 + i * 16
+        let toff = fr_u32_be(bytes, rec + 8).to_u64()
+        let tlen = fr_u32_be(bytes, rec + 12).to_u64()
+        if (toff + tlen > bytes.len()) { continue }
+        // "name" = 110,97,109,101
+        if (fr_tag_eq(bytes, rec, 110u8, 97u8, 109u8, 101u8)) {
+            name_off = toff
+            name_len = tlen
+        } else if (fr_tag_eq(bytes, rec, 79u8, 83u8, 47u8, 50u8)) {
+            // "OS/2"
+            os2_off = toff
+            os2_len = tlen
+        } else if (fr_tag_eq(bytes, rec, 104u8, 101u8, 97u8, 100u8)) {
+            // "head"
+            head_off = toff
+            head_len = tlen
+        } else if (fr_tag_eq(bytes, rec, 103u8, 108u8, 121u8, 102u8)) {
+            // "glyf"
+            has_glyf = true
+        }
+    }
+
+    if (name_len < 6) { return .None }
+    let rec_count = fr_u16_be(bytes, name_off + 2).to_u64()
+    let str_base = name_off + fr_u16_be(bytes, name_off + 4).to_u64()
+    if (name_off + 6 + rec_count * 12 > name_off + name_len || str_base > name_off + name_len) {
+        return .None
+    }
+
+    let fam1 = ""
+    let fam16 = ""
+    let sub2 = ""
+    let sub17 = ""
+    let fam1_win = false
+    let fam16_win = false
+    let sub2_win = false
+    let sub17_win = false
+
+    for i in 0..rec_count {
+        let ro = name_off + 6 + i * 12
+        let pid = fr_u16_be(bytes, ro)
+        let eid = fr_u16_be(bytes, ro + 2)
+        let lid = fr_u16_be(bytes, ro + 4)
+        let nid = fr_u16_be(bytes, ro + 6)
+        let slen = fr_u16_be(bytes, ro + 8).to_u64()
+        let soff = fr_u16_be(bytes, ro + 10).to_u64()
+        if (nid != 1u16 && nid != 2u16 && nid != 16u16 && nid != 17u16) { continue }
+        let abs_s = str_base + soff
+        if (abs_s + slen > name_off + name_len) { continue }
+
+        let is_win_uni = pid == 3u16 && (eid == 1u16 || eid == 10u16)
+        let is_win_en = is_win_uni && lid == 1033u16
+        let is_mac = pid == 1u16 && eid == 0u16
+        if (!is_win_uni && !is_mac) { continue }
+
+        let decoded = if (is_win_uni) {
+            fr_decode_utf16be_ascii(bytes, abs_s, slen)
+        } else {
+            fr_decode_mac_roman(bytes, abs_s, slen)
+        }
+        let val = decoded.trim()
+        if (val.is_empty()) { continue }
+
+        if (nid == 1u16 && (fam1.is_empty() || is_win_en || (is_win_uni && !fam1_win))) {
+            fam1 = move val
+            fam1_win = is_win_uni
+        } else if (nid == 16u16 && (fam16.is_empty() || is_win_en || (is_win_uni && !fam16_win))) {
+            fam16 = move val
+            fam16_win = is_win_uni
+        } else if (nid == 2u16 && (sub2.is_empty() || is_win_en || (is_win_uni && !sub2_win))) {
+            sub2 = move val
+            sub2_win = is_win_uni
+        } else if (nid == 17u16 && (sub17.is_empty() || is_win_en || (is_win_uni && !sub17_win))) {
+            sub17 = move val
+            sub17_win = is_win_uni
+        }
+    }
+
+    let family = if (!fam16.is_empty()) { move fam16 } else { move fam1 }
+    let subfamily = if (!sub17.is_empty()) { move sub17 } else { move sub2 }
+    if (family.is_empty()) { return .None }
+
+    let sub_l = fr_lower(subfamily)
+    let weight: i64 = fr_weight_from_subfamily(sub_l)
+    let italic = sub_l.contains("italic") || sub_l.contains("oblique")
+    let stretch_pct: i64 = 100
+    if (sub_l.contains("condensed") || sub_l.contains("narrow")) {
+        stretch_pct = 75
+    } else if (sub_l.contains("expanded")) {
+        stretch_pct = 125
+    }
+
+    if (os2_len >= 64) {
+        let w = fr_u16_be(bytes, os2_off + 4).to_i64()
+        if (w >= 100 && w <= 1000) {
+            weight = w
+        }
+        let wc = fr_u16_be(bytes, os2_off + 6)
+        let sp = fr_width_class_to_stretch(wc)
+        if (sp != 100) {
+            stretch_pct = sp
+        }
+        let fs_sel = fr_u16_be(bytes, os2_off + 62)
+        // OS/2 fsSelection: bit 0 = ITALIC, bit 9 = OBLIQUE.
+        if ((fs_sel & 1u16) != 0u16 || (fs_sel & 512u16) != 0u16) {
+            italic = true
+        }
+    } else if (head_len >= 46) {
+        let mac_style = fr_u16_be(bytes, head_off + 44)
+        if ((mac_style & 1u16) != 0u16 && weight < 600) { weight = 700 }
+        if ((mac_style & 2u16) != 0u16) { italic = true }
+    }
+
+    .Some(SystemFontEntry {
+        path: path.clone(),
+        family: move family,
+        subfamily: move subfamily,
+        weight: weight,
+        italic: italic,
+        stretch_pct: stretch_pct,
+        is_truetype: is_ttf && has_glyf,
+    })
+}
+
+priv fn fr_strip_xml_comments(xml: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(xml.len())
+    let raw = std.bytes.of_str(xml)
+    let i: u64 = 0
+    while (i < raw.len()) {
+        if (i + 3 < raw.len() && raw[i] == 60u8 && raw[i + 1] == 33u8 && raw[i + 2] == 45u8 && raw[i + 3] == 45u8) {
+            i += 4
+            while (i + 2 < raw.len()) {
+                if (raw[i] == 45u8 && raw[i + 1] == 45u8 && raw[i + 2] == 62u8) {
+                    i += 3
+                    break
+                }
+                i += 1
+            }
+        } else {
+            out.push_byte(raw[i])
+            i += 1
+        }
+    }
+    fireblood_gecko_html5.bytes_to_str_lossy(out)
+}
+
+priv fn fr_extract_xml_families(segment: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    while (pos < segment.len()) {
+        let open = segment.find_from("<family>", pos) catch { NotFound { .. } => break }
+        let start = open + 8
+        let close = segment.find_from("</family>", start) catch { NotFound { .. } => break }
+        let fam = segment[start..close].trim()
+        if (!fam.is_empty()) {
+            out.push(move fam)
+        }
+        pos = close + 9
+    }
+    out
+}
+
+// Parse fontconfig `<alias>` rules (`<prefer>`, `<accept>`, `<default>`) from XML config text.
+pub fn parse_fontconfig_aliases(xml: str) -> Vec<FontAliasRule> {
+    let clean = fr_strip_xml_comments(xml)
+    let rules: Vec<FontAliasRule> = []
+    let pos: u64 = 0
+    while (pos < clean.len()) {
+        let open = clean.find_from("<alias", pos) catch { NotFound { .. } => break }
+        let gt = clean.find_from(">", open) catch { NotFound { .. } => break }
+        let close = clean.find_from("</alias>", gt + 1) catch { NotFound { .. } => break }
+        let body = clean[(gt + 1)..close]
+        pos = close + 8
+
+        let all_fams = fr_extract_xml_families(body)
+        if (all_fams.len() < 2) { continue }
+        let is_prefer = body.contains("<prefer>")
+        let is_accept = body.contains("<accept>")
+        let is_default = body.contains("<default>")
+        if (!is_prefer && !is_accept && !is_default) { continue }
+
+        let src_fam = all_fams[0].clone()
+        let targets: Vec<str> = []
+        for i in 1..all_fams.len() {
+            targets.push(all_fams[i].clone())
+        }
+        rules.push(FontAliasRule {
+            family: move src_fam,
+            targets: move targets,
+            is_prefer: is_prefer,
+        })
+    }
+    rules
+}
+
+priv fn fr_push_alias(mut r: Vec<FontAliasRule>, fam: str, t: str, pref: bool) {
+    let ts: Vec<str> = []
+    ts.push(t.clone())
+    r.push(FontAliasRule { family: fam.clone(), targets: move ts, is_prefer: pref })
+}
+
+// Standard CSS generic & metric-compatible aliases used when fontconfig files are unavailable
+// or to supplement system rules for CSS-only generic keywords (`system-ui`, `ui-sans-serif`, etc.).
+pub fn build_default_font_aliases() -> Vec<FontAliasRule> {
+    let r: Vec<FontAliasRule> = []
+    fr_push_alias(mut r, "system-ui", "sans-serif", true)
+    fr_push_alias(mut r, "ui-sans-serif", "sans-serif", true)
+    fr_push_alias(mut r, "ui-serif", "serif", true)
+    fr_push_alias(mut r, "ui-monospace", "monospace", true)
+    fr_push_alias(mut r, "-apple-system", "sans-serif", true)
+    fr_push_alias(mut r, "blinkmacsystemfont", "sans-serif", true)
+    fr_push_alias(mut r, "helvetica", "arial", false)
+    fr_push_alias(mut r, "arial", "liberation sans", false)
+    fr_push_alias(mut r, "times", "times new roman", false)
+    fr_push_alias(mut r, "times new roman", "liberation serif", false)
+    fr_push_alias(mut r, "courier", "courier new", false)
+    fr_push_alias(mut r, "courier new", "liberation mono", false)
+    fr_push_alias(mut r, "sans-serif", "dejavu sans", false)
+    fr_push_alias(mut r, "serif", "dejavu serif", false)
+    fr_push_alias(mut r, "monospace", "dejavu sans mono", false)
+    r
+}
+
+priv fn fr_abs(x: i64) -> i64 {
+    if (x < 0) { -x } else { x }
+}
+
+// CSS Fonts L4 §5.2 weight distance rank (lower is better).
+priv fn fr_weight_rank(target: i64, cand: i64) -> i64 {
+    if (cand == target) { return 0 }
+    if (target >= 400 && target <= 500) {
+        if (cand >= target && cand <= 500) { return 100 + (cand - target) }
+        if (cand >= 400 && cand < target) { return 200 + (target - cand) }
+        if (cand < 400) { return 1000 + (400 - cand) }
+        return 2000 + (cand - 500)
+    }
+    if (target < 400) {
+        if (cand < target) { return 100 + (target - cand) }
+        return 1000 + (cand - target)
+    }
+    if (cand > target) { return 100 + (cand - target) }
+    1000 + (target - cand)
+}
+
+priv fn fr_match_family_best(
+    entries: [SystemFontEntry],
+    family_lower: str,
+    weight: i64,
+    italic: bool,
+    stretch_pct: i64,
+    truetype_only: bool,
+) -> Option<u64> {
+    let best_idx: u64 = 0
+    let found = false
+    let best_stretch: i64 = 9999
+    let best_style: i64 = 9999
+    let best_weight: i64 = 99999
+
+    for i in 0..entries.len() {
+        if (truetype_only && !entries[i].is_truetype) { continue }
+        if (fr_lower(entries[i].family) != family_lower) { continue }
+        let sd = fr_abs(entries[i].stretch_pct - stretch_pct)
+        let st_r: i64 = if (entries[i].italic == italic) { 0 } else { 1 }
+        let wr = fr_weight_rank(weight, entries[i].weight)
+        let better = !found
+            || sd < best_stretch
+            || (sd == best_stretch && st_r < best_style)
+            || (sd == best_stretch && st_r == best_style && wr < best_weight)
+        if (better) {
+            found = true
+            best_idx = i
+            best_stretch = sd
+            best_style = st_r
+            best_weight = wr
+        }
+    }
+    if (found) { .Some(best_idx) } else { .None }
+}
+
+priv fn fr_contains_str(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if (xs[i] == needle) { return true }
+    }
+    false
+}
+
+priv fn fr_expand_family_aliases(
+    aliases: [FontAliasRule],
+    root_family_lower: str,
+) -> Vec<str> {
+    // Expand transitive `<prefer>` then `<accept>`/`<default>` targets in BFS order.
+    let ordered: Vec<str> = []
+    ordered.push(root_family_lower.clone())
+    let head: u64 = 0
+    while (head < ordered.len() && ordered.len() < 48) {
+        let cur = ordered[head].clone()
+        head += 1
+        // Prefer bindings first.
+        for i in 0..aliases.len() {
+            if (aliases[i].is_prefer && fr_lower(aliases[i].family) == cur) {
+                for j in 0..aliases[i].targets.len() {
+                    let tl = fr_lower(aliases[i].targets[j])
+                    if (!fr_contains_str(ordered.view_of(), tl)) {
+                        ordered.push(move tl)
+                    }
+                }
+            }
+        }
+        // Accept/default bindings second.
+        for i in 0..aliases.len() {
+            if (!aliases[i].is_prefer && fr_lower(aliases[i].family) == cur) {
+                for j in 0..aliases[i].targets.len() {
+                    let tl = fr_lower(aliases[i].targets[j])
+                    if (!fr_contains_str(ordered.view_of(), tl)) {
+                        ordered.push(move tl)
+                    }
+                }
+            }
+        }
+    }
+    ordered
+}
+
+@derive(Copy, std.Eq)
+pub enum SfntFilter {
+    Any,
+    TrueTypeOnly,
+}
+
+// Resolve a CSS `font-family` list + style query to the closest matching system font entry.
+pub fn resolve_font_entry(
+    idx: SystemFontIndex,
+    css_family_list: str,
+    weight: i64,
+    italic: bool,
+    stretch_pct: i64,
+    filter: SfntFilter,
+) -> Option<SystemFontEntry> {
+    let truetype_only = filter == SfntFilter.TrueTypeOnly
+    let fams = parse_font_family_list(css_family_list)
+    if (fams.is_empty()) {
+        fams.push("sans-serif")
+    }
+    let eff_weight = if (weight >= 100 && weight <= 1000) { weight } else { 400 }
+    let eff_stretch = if (stretch_pct > 0) { stretch_pct } else { 100 }
+
+    for fi in 0..fams.len() {
+        let root_l = fr_lower(fams[fi].trim())
+        if (root_l.is_empty()) { continue }
+        let chain = fr_expand_family_aliases(idx.aliases.view_of(), root_l)
+        for ci in 0..chain.len() {
+            if (fr_match_family_best(idx.entries.view_of(), chain[ci], eff_weight, italic, eff_stretch, truetype_only) is .Some(ei)) {
+                return .Some(SystemFontEntry {
+                    path: idx.entries[ei].path.clone(),
+                    family: idx.entries[ei].family.clone(),
+                    subfamily: idx.entries[ei].subfamily.clone(),
+                    weight: idx.entries[ei].weight,
+                    italic: idx.entries[ei].italic,
+                    stretch_pct: idx.entries[ei].stretch_pct,
+                    is_truetype: idx.entries[ei].is_truetype,
+                })
+            }
+        }
+    }
+    .None
+}
+
+pub fn resolve_truetype_font_entry(
+    idx: SystemFontIndex,
+    css_family_list: str,
+    weight: i64,
+    italic: bool,
+    stretch_pct: i64,
+) -> Option<SystemFontEntry> {
+    resolve_font_entry(idx, css_family_list, weight, italic, stretch_pct, SfntFilter.TrueTypeOnly)
+}
+
+priv fn fr_scan_font_dir(dir: str, depth: u64, mut entries: Vec<SystemFontEntry>) needs { std.sys.Fs } {
+    if (depth > 4) { return }
+    let listing = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for i in 0..listing.len() {
+        let name = listing[i].name.clone()
+        if (name == "." || name == "..") { continue }
+        let full = std.path.join(dir, name)
+        if (listing[i].kind == std.sys.FileKind.Dir) {
+            fr_scan_font_dir(full, depth + 1, mut entries)
+        } else {
+            let nl = fr_lower(name)
+            if (nl.ends_with(".ttf") || nl.ends_with(".otf")) {
+                let raw = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => continue }
+                if (parse_sfnt_font_entry(full, raw.view_of()) is .Some(entry)) {
+                    entries.push(move entry)
+                }
+            }
+        }
+    }
+}
+
+priv fn fr_load_fontconfig_aliases(conf_dir: str, mut aliases: Vec<FontAliasRule>) needs { std.sys.Fs } {
+    let listing = std.sys.Fs.list(conf_dir) catch { std.sys.IoError { .. } => return }
+    let names: Vec<str> = []
+    for i in 0..listing.len() {
+        if (fr_lower(listing[i].name).ends_with(".conf")) {
+            names.push(listing[i].name.clone())
+        }
+    }
+    names.sort()
+    for i in 0..names.len() {
+        let full = std.path.join(conf_dir, names[i])
+        let txt = std.sys.Fs.read_text(full) catch {
+            std.sys.IoError { .. } => continue,
+            Malformed { .. } => continue,
+        }
+        let parsed = parse_fontconfig_aliases(txt)
+        for j in 0..parsed.len() {
+            aliases.push(FontAliasRule {
+                family: parsed[j].family.clone(),
+                targets: parsed[j].targets.clone(),
+                is_prefer: parsed[j].is_prefer,
+            })
+        }
+    }
+}
+
+// Scan standard Linux/NixOS font directories and fontconfig alias configs with zero C dependencies.
+pub fn load_system_font_index() -> SystemFontIndex needs { std.sys.Fs } {
+    let entries: Vec<SystemFontEntry> = []
+    let dirs: Vec<str> = []
+    dirs.push("/run/current-system/sw/share/X11/fonts")
+    dirs.push("/run/current-system/sw/share/fonts")
+    dirs.push("/usr/share/fonts")
+    dirs.push("/usr/local/share/fonts")
+    for i in 0..dirs.len() {
+        fr_scan_font_dir(dirs[i], 0, mut entries)
+    }
+
+    let aliases: Vec<FontAliasRule> = []
+    fr_load_fontconfig_aliases("/etc/fonts/conf.d", mut aliases)
+    let defaults = build_default_font_aliases()
+    for i in 0..defaults.len() {
+        aliases.push(FontAliasRule {
+            family: defaults[i].family.clone(),
+            targets: defaults[i].targets.clone(),
+            is_prefer: defaults[i].is_prefer,
+        })
+    }
+
+    SystemFontIndex {
+        entries: move entries,
+        aliases: move aliases,
+    }
+}
