@@ -1,0 +1,806 @@
+namespace fireblood_gecko_img
+
+// Pure-Blood, zero-C Lossless WebP (RIFF/WEBP + VP8L & VP8X+VP8L) decoder per RFC 9649.
+// Implements canonical LSB-first Huffman prefix codes, LZ77 backward references with the
+// 120-entry 2D distance map, color cache, meta-Huffman groups, and all 4 inverse
+// transforms (Predictor 0..13, ColorTransform, SubtractGreen, ColorIndexing).
+
+priv fn wp_read_u32_le(data: [u8], pos: u64) -> u32 {
+    if (pos + 4 > data.len()) { return 0 }
+    data[pos].to_u32() |
+    (data[pos + 1].to_u32() << 8) |
+    (data[pos + 2].to_u32() << 16) |
+    (data[pos + 3].to_u32() << 24)
+}
+
+priv fn wp_fourcc_eq(data: [u8], pos: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    pos + 4 <= data.len() && data[pos] == a && data[pos + 1] == b && data[pos + 2] == c && data[pos + 3] == d
+}
+
+@derive(Copy)
+priv struct WebpBits {
+    pos: u64
+    end: u64
+    buf: u64
+    nbits: u32
+    err: bool
+}
+
+priv fn wp_refill(mut br: WebpBits, data: [u8]) {
+    while (br.nbits <= 56 && br.pos < br.end) {
+        br.buf = br.buf | (data[br.pos].to_u64() << br.nbits.to_u64())
+        br.pos += 1
+        br.nbits += 8
+    }
+}
+
+priv fn wp_read_bits(mut br: WebpBits, data: [u8], n: u32) -> u32 {
+    if (n == 0) { return 0 }
+    if (n > 24) { br.err = true; return 0 }
+    wp_refill(mut br, data)
+    if (br.nbits < n) {
+        br.err = true
+        return 0
+    }
+    let mask = (1u64 << n.to_u64()) - 1u64
+    let v = (br.buf & mask).to_u32()
+    br.buf = br.buf >> n.to_u64()
+    br.nbits -= n
+    v
+}
+
+priv struct Vp8lHuff {
+    single: bool
+    single_sym: u32
+    fast: Vec<i32>
+    left: Vec<i32>
+    right: Vec<i32>
+    sym: Vec<i32>
+}
+
+priv fn wp_reverse_bits(val: u32, len: u32) -> u32 {
+    let r: u32 = 0
+    let v = val
+    for _ in 0..len {
+        r = (r << 1) | (v & 1)
+        v = v >> 1
+    }
+    r
+}
+
+priv fn wp_build_huff(code_lens: [u32]) -> Result<Vp8lHuff, str> {
+    let bl_count: [u32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let non_zero: u32 = 0
+    let last_sym: u32 = 0
+    let max_len: u32 = 0
+    for s in 0..code_lens.len() {
+        let cl = code_lens[s]
+        if (cl > 15) {
+            return .Err("VP8L Huffman code length > 15")
+        }
+        if (cl > 0) {
+            bl_count[cl.to_u64()] += 1
+            non_zero += 1
+            last_sym = s.to_u32()
+            if (cl > max_len) { max_len = cl }
+        }
+    }
+    if (non_zero == 0) {
+        return .Err("VP8L empty Huffman tree")
+    }
+    if (non_zero == 1) {
+        return .Ok(Vp8lHuff {
+            single: true,
+            single_sym: last_sym,
+            fast: [],
+            left: [],
+            right: [],
+            sym: [],
+        })
+    }
+
+    let next_code: [u32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let code: u32 = 0
+    for bits in 1..=15u32 {
+        code = (code + bl_count[(bits - 1).to_u64()]) << 1
+        let max_code = 1u32 << bits
+        if (code + bl_count[bits.to_u64()] > max_code) {
+            return .Err("VP8L oversubscribed Huffman tree")
+        }
+        next_code[bits.to_u64()] = code
+    }
+
+    let fast: Vec<i32> = Vec.filled(256u64, -1i32)
+    let left: Vec<i32> = [-1i32]
+    let right: Vec<i32> = [-1i32]
+    let sym: Vec<i32> = [-1i32]
+
+    for s in 0..code_lens.len() {
+        let cl = code_lens[s]
+        if (cl == 0) { continue }
+        let msb_code = next_code[cl.to_u64()]
+        next_code[cl.to_u64()] += 1
+        let rev = wp_reverse_bits(msb_code, cl)
+
+        if (cl <= 8) {
+            let entry = (s.to_i32() << 4) | cl.to_i32()
+            let step = 1u32 << cl
+            let k = rev
+            while (k < 256u32) {
+                fast[k.to_u64()] = entry
+                k += step
+            }
+        } else {
+            let node: u64 = 0
+            for b in 0..cl {
+                let bit = (rev >> b) & 1u32
+                let next_idx = if (bit == 0) { left[node] } else { right[node] }
+                if (next_idx < 0) {
+                    let ni = left.len().to_i32()
+                    left.push(-1i32)
+                    right.push(-1i32)
+                    sym.push(-1i32)
+                    if (bit == 0) { left[node] = ni } else { right[node] = ni }
+                    node = ni.to_u64()
+                } else {
+                    node = next_idx.to_u64()
+                }
+            }
+            sym[node] = s.to_i32()
+        }
+    }
+
+    .Ok(Vp8lHuff {
+        single: false,
+        single_sym: 0,
+        fast: fast,
+        left: left,
+        right: right,
+        sym: sym,
+    })
+}
+
+priv fn wp_read_sym(mut br: WebpBits, data: [u8], h: Vp8lHuff) -> u32 {
+    if (h.single) { return h.single_sym }
+    wp_refill(mut br, data)
+    let entry = h.fast[br.buf & 0xFFu64]
+    if (entry >= 0) {
+        let cl = (entry & 0x0Fi32).to_u32()
+        if (br.nbits < cl) {
+            br.err = true
+            return 0
+        }
+        br.buf = br.buf >> cl.to_u64()
+        br.nbits -= cl
+        return (entry >> 4).to_u32()
+    }
+    if (h.left.is_empty()) {
+        br.err = true
+        return 0
+    }
+    let node: u64 = 0
+    for _ in 0..16 {
+        let b = wp_read_bits(mut br, data, 1)
+        if (br.err) { return 0 }
+        let next_idx = if (b == 0) { h.left[node] } else { h.right[node] }
+        if (next_idx < 0) {
+            br.err = true
+            return 0
+        }
+        node = next_idx.to_u64()
+        let sv = h.sym[node]
+        if (sv >= 0) {
+            return sv.to_u32()
+        }
+    }
+    br.err = true
+    0
+}
+
+priv fn wp_read_prefix_code(mut br: WebpBits, data: [u8], alphabet_size: u32) -> Result<Vp8lHuff, str> {
+    if (alphabet_size == 0) { return .Err("VP8L zero alphabet") }
+    let simple = wp_read_bits(mut br, data, 1)
+    if (br.err) { return .Err("VP8L EOF in prefix header") }
+
+    if (simple == 1) {
+        let num_syms = wp_read_bits(mut br, data, 1) + 1
+        let is_first_8 = wp_read_bits(mut br, data, 1)
+        let sym0 = wp_read_bits(mut br, data, if (is_first_8 == 0) { 1u32 } else { 8u32 })
+        if (br.err || sym0 >= alphabet_size) {
+            return .Err("VP8L invalid simple symbol 0")
+        }
+        if (num_syms == 1) {
+            return .Ok(Vp8lHuff {
+                single: true,
+                single_sym: sym0,
+                fast: [],
+                left: [],
+                right: [],
+                sym: [],
+            })
+        }
+        let sym1 = wp_read_bits(mut br, data, 8)
+        if (br.err || sym1 >= alphabet_size) {
+            return .Err("VP8L invalid simple symbol 1")
+        }
+        let lens: Vec<u32> = Vec.filled(alphabet_size.to_u64(), 0u32)
+        lens[sym0.to_u64()] = 1
+        lens[sym1.to_u64()] = 1
+        return wp_build_huff(lens.view_of())
+    }
+
+    let order: [u64; 19] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let num_cl = wp_read_bits(mut br, data, 4) + 4
+    if (br.err || num_cl > 19) { return .Err("VP8L invalid code-length count") }
+    let cl_lens: Vec<u32> = Vec.filled(19u64, 0u32)
+    for i in 0..num_cl.to_u64() {
+        cl_lens[order[i]] = wp_read_bits(mut br, data, 3)
+    }
+    if (br.err) { return .Err("VP8L EOF in code-length code") }
+    let cl_huff = match wp_build_huff(cl_lens.view_of()) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+
+    let use_max = wp_read_bits(mut br, data, 1)
+    let max_symbol: u32 = if (use_max == 0) {
+        alphabet_size
+    } else {
+        let len_bits = 2 + 2 * wp_read_bits(mut br, data, 3)
+        let ms = 2 + wp_read_bits(mut br, data, len_bits)
+        if (br.err || ms > alphabet_size) {
+            return .Err("VP8L invalid max_symbol")
+        }
+        ms
+    }
+
+    let code_lens: Vec<u32> = Vec.filled(alphabet_size.to_u64(), 0u32)
+    let sym: u32 = 0
+    let prev_len: u32 = 8
+    let rem = max_symbol
+    while (sym < alphabet_size) {
+        if (rem == 0) { break }
+        rem -= 1
+        let cl = wp_read_sym(mut br, data, cl_huff)
+        if (br.err) { return .Err("VP8L EOF decoding code lengths") }
+        if (cl < 16) {
+            code_lens[sym.to_u64()] = cl
+            sym += 1
+            if (cl != 0) { prev_len = cl }
+        } else {
+            let repeat: u32 = if (cl == 16) {
+                wp_read_bits(mut br, data, 2) + 3
+            } else if (cl == 17) {
+                wp_read_bits(mut br, data, 3) + 3
+            } else {
+                wp_read_bits(mut br, data, 7) + 11
+            }
+            if (br.err) { return .Err("VP8L EOF in RLE code lengths") }
+            let fill_val: u32 = if (cl == 16) { prev_len } else { 0u32 }
+            if (repeat > alphabet_size - sym) {
+                return .Err("VP8L code-length RLE overflow")
+            }
+            for _ in 0..repeat {
+                code_lens[sym.to_u64()] = fill_val
+                sym += 1
+            }
+        }
+    }
+    wp_build_huff(code_lens.view_of())
+}
+
+priv struct Vp8lHuffGroup {
+    green: Vp8lHuff
+    red: Vp8lHuff
+    blue: Vp8lHuff
+    alpha: Vp8lHuff
+    dist: Vp8lHuff
+}
+
+priv fn wp_div_round_up(num: u32, den: u32) -> u32 {
+    if (den == 0) { return 0 }
+    (num + den - 1) / den
+}
+
+priv fn wp_prefix_len_val(mut br: WebpBits, data: [u8], code: u32) -> u32 {
+    if (code < 4) { return code + 1 }
+    let extra = (code - 2) >> 1
+    let offset = (2 + (code & 1)) << extra
+    offset + wp_read_bits(mut br, data, extra) + 1
+}
+
+// Exact RFC 9649 §4.1.2 120-entry 2D distance map (dist = xi + yi * width, backward).
+priv fn wp_plane_code_to_dist(width: u32, plane_code: u32) -> u64 {
+    if (plane_code > 120 || plane_code == 0) {
+        return (plane_code.to_i64() - 120i64).to_u64()
+    }
+    let dx_lut: [i32; 120] = [
+        0,  1,  1, -1,  0,  2,  1, -1,  2, -2,
+        2, -2,  0,  3,  1, -1,  3, -3,  2, -2,
+        3, -3,  0,  4,  1, -1,  4, -4,  3, -3,
+        2, -2,  4, -4,  0,  3, -3,  4, -4,  5,
+        1, -1,  5, -5,  2, -2,  5, -5,  4, -4,
+        3, -3,  5, -5,  0,  6,  1, -1,  6, -6,
+        2, -2,  6, -6,  4, -4,  5, -5,  3, -3,
+        6, -6,  0,  7,  1, -1,  5, -5,  7, -7,
+        4, -4,  6, -6,  2, -2,  7, -7,  3, -3,
+        7, -7,  5, -5,  6, -6,  8,  4, -4,  7,
+       -7,  8,  8,  6, -6,  8,  5, -5,  7, -7,
+        8,  6, -6,  7, -7,  8,  7, -7,  8,  8,
+    ]
+    let dy_lut: [i32; 120] = [
+        1,  0,  1,  1,  2,  0,  2,  2,  1,  1,
+        2,  2,  3,  0,  3,  3,  1,  1,  3,  3,
+        2,  2,  4,  0,  4,  4,  1,  1,  3,  3,
+        4,  4,  2,  2,  5,  4,  4,  3,  3,  0,
+        5,  5,  1,  1,  5,  5,  2,  2,  4,  4,
+        5,  5,  3,  3,  6,  0,  6,  6,  1,  1,
+        6,  6,  2,  2,  5,  5,  4,  4,  6,  6,
+        3,  3,  7,  0,  7,  7,  5,  5,  1,  1,
+        6,  6,  4,  4,  7,  7,  2,  2,  7,  7,
+        3,  3,  6,  6,  5,  5,  0,  7,  7,  4,
+        4,  1,  2,  6,  6,  3,  7,  7,  5,  5,
+        4,  7,  7,  6,  6,  5,  7,  7,  6,  7,
+    ]
+    let idx = (plane_code - 1).to_u64()
+    let dist = dx_lut[idx] + dy_lut[idx] * width.to_i32()
+    if (dist < 1) { 1u64 } else { dist.to_u64() }
+}
+
+priv fn wp_avg2(a: u32, b: u32) -> u32 {
+    (((a ^ b) & 0xFEFEFEFEu32) >> 1) + (a & b)
+}
+
+priv fn wp_add_argb(a: u32, b: u32) -> u32 {
+    let al = (a & 0x00FF00FFu32) + (b & 0x00FF00FFu32)
+    let ah = ((a >> 8) & 0x00FF00FFu32) + ((b >> 8) & 0x00FF00FFu32)
+    (al & 0x00FF00FFu32) | ((ah & 0x00FF00FFu32) << 8)
+}
+
+priv fn wp_abs_i32(x: i32) -> i32 {
+    if (x < 0) { -x } else { x }
+}
+
+priv fn wp_select(a: u32, b: u32, c: u32) -> u32 {
+    let pa_minus_pb: i32 = 0
+    for sh in 0..4u32 {
+        let s = sh * 8
+        let ac = ((a >> s) & 0xFF).to_i32()
+        let bc = ((b >> s) & 0xFF).to_i32()
+        let cc = ((c >> s) & 0xFF).to_i32()
+        pa_minus_pb += wp_abs_i32(bc - cc) - wp_abs_i32(ac - cc)
+    }
+    if (pa_minus_pb <= 0) { a } else { b }
+}
+
+priv fn wp_clamp_u8_i32(v: i32) -> u32 {
+    if (v < 0) { 0u32 } else if (v > 255) { 255u32 } else { v.to_u32() }
+}
+
+priv fn wp_clamp_add_sub_full(a: u32, b: u32, c: u32) -> u32 {
+    let out: u32 = 0
+    for sh in 0..4u32 {
+        let s = sh * 8
+        let v = ((a >> s) & 0xFF).to_i32() + ((b >> s) & 0xFF).to_i32() - ((c >> s) & 0xFF).to_i32()
+        out = out | (wp_clamp_u8_i32(v) << s)
+    }
+    out
+}
+
+priv fn wp_clamp_add_sub_half(a: u32, b: u32) -> u32 {
+    let out: u32 = 0
+    for sh in 0..4u32 {
+        let s = sh * 8
+        let av = ((a >> s) & 0xFF).to_i32()
+        let bv = ((b >> s) & 0xFF).to_i32()
+        out = out | (wp_clamp_u8_i32(av + ((av - bv) / 2)) << s)
+    }
+    out
+}
+
+priv fn wp_predict(mode: u32, left: u32, top: u32, tl: u32, tr: u32) -> u32 {
+    match mode {
+        0 => 0xFF000000u32
+        1 => left
+        2 => top
+        3 => tr
+        4 => tl
+        5 => wp_avg2(wp_avg2(left, tr), top)
+        6 => wp_avg2(left, tl)
+        7 => wp_avg2(left, top)
+        8 => wp_avg2(tl, top)
+        9 => wp_avg2(top, tr)
+        10 => wp_avg2(wp_avg2(left, tl), wp_avg2(top, tr))
+        11 => wp_select(left, top, tl)
+        12 => wp_clamp_add_sub_full(left, top, tl)
+        13 => wp_clamp_add_sub_half(wp_avg2(left, top), tl)
+        _ => 0xFF000000u32
+    }
+}
+
+priv fn wp_u8_to_i8_i32(v: u32) -> i32 {
+    let b = (v & 0xFFu32).to_i32()
+    if (b >= 128) { b - 256 } else { b }
+}
+
+priv fn wp_color_delta(t: i32, c: i32) -> i32 {
+    let prod = t * c
+    if (prod >= 0) {
+        prod >> 5
+    } else {
+        -((-prod + 31) >> 5)
+    }
+}
+
+priv struct Vp8lTransform {
+    kind: u32
+    bits: u32
+    block_w: u32
+    data: Vec<u32>
+}
+
+priv fn wp_read_image_data(
+    mut br: WebpBits,
+    bytes: [u8],
+    width: u32,
+    height: u32,
+    is_toplevel: bool,
+) -> Result<Vec<u32>, str> {
+    if (width == 0 || height == 0 || width.to_u64() * height.to_u64() > MAX_IMAGE_PIXELS) {
+        return .Err("VP8L invalid image dimensions")
+    }
+
+    let transforms: Vec<Vp8lTransform> = []
+    let seen_mask: u32 = 0
+    let cur_w = width
+    let cur_h = height
+
+    if (is_toplevel) {
+        while (wp_read_bits(mut br, bytes, 1) == 1) {
+            if (br.err || transforms.len() >= 4) {
+                return .Err("VP8L invalid transform chain")
+            }
+            let ttype = wp_read_bits(mut br, bytes, 2)
+            let bit = 1u32 << ttype
+            if ((seen_mask & bit) != 0) {
+                return .Err("VP8L duplicate transform")
+            }
+            seen_mask = seen_mask | bit
+
+            if (ttype == 0 || ttype == 1) {
+                let size_bits = wp_read_bits(mut br, bytes, 3) + 2
+                if (br.err) { return .Err("VP8L EOF in transform bits") }
+                let bw = wp_div_round_up(cur_w, 1u32 << size_bits)
+                let bh = wp_div_round_up(cur_h, 1u32 << size_bits)
+                let tdata = match wp_read_image_data(mut br, bytes, bw, bh, false) {
+                    .Ok(d) => d
+                    .Err(e) => return .Err(e)
+                }
+                transforms.push(Vp8lTransform { kind: ttype, bits: size_bits, block_w: bw, data: tdata })
+            } else if (ttype == 2) {
+                transforms.push(Vp8lTransform { kind: 2, bits: 0, block_w: 0, data: [] })
+            } else {
+                let pal_size = wp_read_bits(mut br, bytes, 8) + 1
+                if (br.err) { return .Err("VP8L EOF in color indexing") }
+                let pal = match wp_read_image_data(mut br, bytes, pal_size, 1, false) {
+                    .Ok(d) => d
+                    .Err(e) => return .Err(e)
+                }
+                for i in 1..pal.len() {
+                    pal[i] = wp_add_argb(pal[i], pal[i - 1])
+                }
+                let width_bits: u32 = if (pal_size <= 2) {
+                    3u32
+                } else if (pal_size <= 4) {
+                    2u32
+                } else if (pal_size <= 16) {
+                    1u32
+                } else {
+                    0u32
+                }
+                let orig_w = cur_w
+                cur_w = wp_div_round_up(cur_w, 1u32 << width_bits)
+                transforms.push(Vp8lTransform { kind: 3, bits: width_bits, block_w: orig_w, data: pal })
+            }
+        }
+    }
+
+    let use_cache = wp_read_bits(mut br, bytes, 1)
+    let cache_bits: u32 = 0
+    let cache_size: u32 = 0
+    if (use_cache == 1) {
+        cache_bits = wp_read_bits(mut br, bytes, 4)
+        if (br.err || cache_bits == 0 || cache_bits > 11) {
+            return .Err("VP8L invalid color cache bits")
+        }
+        cache_size = 1u32 << cache_bits
+    }
+
+    let huff_bits: u32 = 0
+    let huff_w: u32 = 0
+    let meta_img: Vec<u32> = []
+    let num_groups: u32 = 1
+    let use_meta = false
+
+    if (is_toplevel) {
+        if (wp_read_bits(mut br, bytes, 1) == 1) {
+            use_meta = true
+            huff_bits = wp_read_bits(mut br, bytes, 3) + 2
+            if (br.err) { return .Err("VP8L EOF in meta huffman bits") }
+            huff_w = wp_div_round_up(cur_w, 1u32 << huff_bits)
+            let huff_h = wp_div_round_up(cur_h, 1u32 << huff_bits)
+            meta_img = match wp_read_image_data(mut br, bytes, huff_w, huff_h, false) {
+                .Ok(d) => d
+                .Err(e) => return .Err(e)
+            }
+            let max_gid: u32 = 0
+            for i in 0..meta_img.len() {
+                let gid = (meta_img[i] >> 8) & 0xFFFFu32
+                if (gid > max_gid) { max_gid = gid }
+            }
+            num_groups = max_gid + 1
+            if (num_groups > 4096) {
+                return .Err("VP8L too many Huffman groups")
+            }
+        }
+    }
+
+    let green_alpha_size = 256u32 + 24u32 + cache_size
+    let groups: Vec<Vp8lHuffGroup> = Vec.with_capacity(num_groups.to_u64())
+    for _ in 0..num_groups {
+        let hg = match wp_read_prefix_code(mut br, bytes, green_alpha_size) {
+            .Ok(h) => h
+            .Err(e) => return .Err(e)
+        }
+        let hr = match wp_read_prefix_code(mut br, bytes, 256u32) {
+            .Ok(h) => h
+            .Err(e) => return .Err(e)
+        }
+        let hb = match wp_read_prefix_code(mut br, bytes, 256u32) {
+            .Ok(h) => h
+            .Err(e) => return .Err(e)
+        }
+        let ha = match wp_read_prefix_code(mut br, bytes, 256u32) {
+            .Ok(h) => h
+            .Err(e) => return .Err(e)
+        }
+        let hd = match wp_read_prefix_code(mut br, bytes, 40u32) {
+            .Ok(h) => h
+            .Err(e) => return .Err(e)
+        }
+        groups.push(Vp8lHuffGroup { green: hg, red: hr, blue: hb, alpha: ha, dist: hd })
+    }
+
+    let total = cur_w.to_u64() * cur_h.to_u64()
+    let pixels: Vec<u32> = Vec.filled(total, 0u32)
+    let color_cache: Vec<u32> = if (cache_size > 0) { Vec.filled(cache_size.to_u64(), 0u32) } else { [] }
+    let cache_shift: u64 = if (cache_bits > 0) { (32u32 - cache_bits).to_u64() } else { 0u64 }
+
+    let pos: u64 = 0
+    let w64 = cur_w.to_u64()
+    let grp_idx: u64 = 0
+
+    while (pos < total) {
+        if (use_meta) {
+            let x = pos % w64
+            let y = pos / w64
+            let mi = (y >> huff_bits.to_u64()) * huff_w.to_u64() + (x >> huff_bits.to_u64())
+            if (mi >= meta_img.len()) { return .Err("VP8L meta index OOB") }
+            grp_idx = ((meta_img[mi] >> 8) & 0xFFFFu32).to_u64()
+            if (grp_idx >= groups.len()) { return .Err("VP8L group index OOB") }
+        }
+        let sym = wp_read_sym(mut br, bytes, groups[grp_idx].green)
+        if (br.err) { return .Err("VP8L EOF in pixel stream") }
+
+        if (sym < 256) {
+            let r = wp_read_sym(mut br, bytes, groups[grp_idx].red)
+            let b = wp_read_sym(mut br, bytes, groups[grp_idx].blue)
+            let a = wp_read_sym(mut br, bytes, groups[grp_idx].alpha)
+            if (br.err) { return .Err("VP8L EOF in literal RGB") }
+            let argb = (a << 24) | (r << 16) | (sym << 8) | b
+            pixels[pos] = argb
+            pos += 1
+            if (cache_size > 0) {
+                let hidx = ((argb.to_u64() * 0x1e35a7bdu64) & 0xFFFF_FFFFu64) >> cache_shift
+                color_cache[hidx] = argb
+            }
+        } else if (sym < 280) {
+            let length = wp_prefix_len_val(mut br, bytes, sym - 256).to_u64()
+            let dist_sym = wp_read_sym(mut br, bytes, groups[grp_idx].dist)
+            let plane_code = wp_prefix_len_val(mut br, bytes, dist_sym)
+            if (br.err) { return .Err("VP8L EOF in LZ77 ref") }
+            let dist = wp_plane_code_to_dist(cur_w, plane_code)
+            if (dist == 0 || dist > pos || length > total - pos) {
+                return .Err("VP8L LZ77 backward ref out of bounds")
+            }
+            for _ in 0..length {
+                let argb = pixels[pos - dist]
+                pixels[pos] = argb
+                pos += 1
+                if (cache_size > 0) {
+                    let hidx = ((argb.to_u64() * 0x1e35a7bdu64) & 0xFFFF_FFFFu64) >> cache_shift
+                    color_cache[hidx] = argb
+                }
+            }
+        } else {
+            let cidx = (sym - 280).to_u64()
+            if (cidx >= color_cache.len()) {
+                return .Err("VP8L color cache index OOB")
+            }
+            let argb = color_cache[cidx]
+            pixels[pos] = argb
+            pos += 1
+            if (cache_size > 0) {
+                let hidx = ((argb.to_u64() * 0x1e35a7bdu64) & 0xFFFF_FFFFu64) >> cache_shift
+                color_cache[hidx] = argb
+            }
+        }
+    }
+
+    // Apply inverse transforms in reverse order.
+    let ti = transforms.len()
+    while (ti > 0) {
+        ti -= 1
+        let t = transforms[ti]
+        if (t.kind == 2) {
+            // SubtractGreen
+            for i in 0..pixels.len() {
+                let px = pixels[i]
+                let g = (px >> 8) & 0xFFu32
+                let r = (((px >> 16) & 0xFFu32) + g) & 0xFFu32
+                let b = ((px & 0xFFu32) + g) & 0xFFu32
+                pixels[i] = (px & 0xFF00FF00u32) | (r << 16) | b
+            }
+        } else if (t.kind == 1) {
+            // ColorTransform
+            let bw = t.block_w.to_u64()
+            let shift = t.bits.to_u64()
+            for y in 0..cur_h.to_u64() {
+                let trow = (y >> shift) * bw
+                let prow = y * w64
+                for x in 0..w64 {
+                    let c = t.data[trow + (x >> shift)]
+                    let g2r = wp_u8_to_i8_i32(c)
+                    let g2b = wp_u8_to_i8_i32(c >> 8)
+                    let r2b = wp_u8_to_i8_i32(c >> 16)
+                    let px = pixels[prow + x]
+                    let g = wp_u8_to_i8_i32(px >> 8)
+                    let r = ((px >> 16) & 0xFFu32).to_i32()
+                    let b = (px & 0xFFu32).to_i32()
+                    let nr = (r + wp_color_delta(g2r, g)) & 0xFFi32
+                    let nr_s = wp_u8_to_i8_i32(nr.to_u32())
+                    let nb = (b + wp_color_delta(g2b, g) + wp_color_delta(r2b, nr_s)) & 0xFFi32
+                    pixels[prow + x] = (px & 0xFF00FF00u32) | (nr.to_u32() << 16) | nb.to_u32()
+                }
+            }
+        } else if (t.kind == 0) {
+            // Predictor (14 modes 0..13)
+            let bw = t.block_w.to_u64()
+            let shift = t.bits.to_u64()
+            if (total > 0) {
+                pixels[0] = wp_add_argb(pixels[0], 0xFF000000u32)
+            }
+            for x in 1..w64 {
+                pixels[x] = wp_add_argb(pixels[x], pixels[x - 1])
+            }
+            for y in 1..cur_h.to_u64() {
+                let prow = y * w64
+                pixels[prow] = wp_add_argb(pixels[prow], pixels[prow - w64])
+                let trow = (y >> shift) * bw
+                for x in 1..w64 {
+                    let mode = (t.data[trow + (x >> shift)] >> 8) & 0xFFu32
+                    let pi = prow + x
+                    let pred = wp_predict(mode, pixels[pi - 1], pixels[pi - w64], pixels[pi - w64 - 1], pixels[pi - w64 + 1])
+                    pixels[pi] = wp_add_argb(pixels[pi], pred)
+                }
+            }
+        } else if (t.kind == 3) {
+            // ColorIndexing expansion
+            let orig_w = t.block_w.to_u64()
+            let wbits = t.bits
+            let packed_w = w64
+            let expanded: Vec<u32> = Vec.filled(orig_w * cur_h.to_u64(), 0u32)
+            let px_per_word = 1u64 << wbits.to_u64()
+            let mask_bits = (1u32 << (8u32 >> wbits)) - 1u32
+            let step_bits = 8u32 >> wbits
+            for y in 0..cur_h.to_u64() {
+                let srow = y * packed_w
+                let drow = y * orig_w
+                for x in 0..orig_w {
+                    let packed = pixels[srow + (x / px_per_word)]
+                    let gbyte = (packed >> 8) & 0xFFu32
+                    let lane = (x % px_per_word).to_u32()
+                    let pidx = ((gbyte >> (lane * step_bits)) & mask_bits).to_u64()
+                    expanded[drow + x] = if (pidx < t.data.len()) { t.data[pidx] } else { 0u32 }
+                }
+            }
+            pixels = expanded
+            cur_w = t.block_w
+            w64 = orig_w
+        }
+    }
+
+    .Ok(pixels)
+}
+
+/// Decodes a lossless WebP (`RIFF....WEBPVP8L` or `VP8X` + `VP8L`) into RGBA8.
+pub fn decode_webp_result(bytes: [u8]) -> Result<DecodedImage, str> {
+    if (bytes.len() < 20 || !wp_fourcc_eq(bytes, 0, 'R', 'I', 'F', 'F') || !wp_fourcc_eq(bytes, 8, 'W', 'E', 'B', 'P')) {
+        return .Err("invalid WebP RIFF header")
+    }
+    let riff_size = wp_read_u32_le(bytes, 4).to_u64()
+    let container_end = if (riff_size + 8 < bytes.len()) { riff_size + 8 } else { bytes.len() }
+    if (container_end < 20) {
+        return .Err("truncated WebP container")
+    }
+
+    let pos: u64 = 12
+    let vp8l_start: u64 = 0
+    let vp8l_end: u64 = 0
+    let found_vp8l = false
+
+    while (pos + 8 <= container_end) {
+        let csize = wp_read_u32_le(bytes, pos + 4).to_u64()
+        let data_start = pos + 8
+        if (csize > container_end - data_start) {
+            return .Err("truncated WebP chunk")
+        }
+        if (wp_fourcc_eq(bytes, pos, 'V', 'P', '8', 'L')) {
+            vp8l_start = data_start
+            vp8l_end = data_start + csize
+            found_vp8l = true
+            break
+        }
+        pos = data_start + csize + (csize & 1)
+    }
+
+    if (!found_vp8l) {
+        return .Err("no VP8L lossless chunk found (lossy VP8 unsupported)")
+    }
+    if (vp8l_end - vp8l_start < 5 || bytes[vp8l_start] != 0x2Fu8) {
+        return .Err("invalid VP8L signature")
+    }
+
+    let br = WebpBits { pos: vp8l_start + 1, end: vp8l_end, buf: 0, nbits: 0, err: false }
+    let w = wp_read_bits(mut br, bytes, 14) + 1
+    let h = wp_read_bits(mut br, bytes, 14) + 1
+    let _alpha_used = wp_read_bits(mut br, bytes, 1)
+    let version = wp_read_bits(mut br, bytes, 3)
+    if (br.err || version != 0) {
+        return .Err("invalid VP8L header or version")
+    }
+    if (w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM || w.to_u64() * h.to_u64() > MAX_IMAGE_PIXELS) {
+        return .Err("WebP dimensions exceed limits")
+    }
+
+    let argb = match wp_read_image_data(mut br, bytes, w, h, true) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let px_count = w.to_u64() * h.to_u64()
+    if (argb.len() != px_count) {
+        return .Err("VP8L pixel count mismatch")
+    }
+
+    let rgba = std.bytes.Bytes.with_capacity(px_count * 4)
+    for i in 0..px_count {
+        let p = argb[i]
+        rgba.push_byte(((p >> 16) & 0xFFu32).to_u8())
+        rgba.push_byte(((p >> 8) & 0xFFu32).to_u8())
+        rgba.push_byte((p & 0xFFu32).to_u8())
+        rgba.push_byte(((p >> 24) & 0xFFu32).to_u8())
+    }
+    .Ok(DecodedImage {
+        width: w,
+        height: h,
+        rgba: std.bytes.Bytes.into_vec(move rgba),
+    })
+}
+
+/// Decodes a lossless WebP byte slice into an RGBA8 `DecodedImage`.
+pub fn decode_webp(bytes: [u8]) -> Option<DecodedImage> {
+    match decode_webp_result(bytes) {
+        .Ok(img) => .Some(img)
+        .Err(_) => .None
+    }
+}
