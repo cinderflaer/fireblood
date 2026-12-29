@@ -314,13 +314,14 @@ priv fn compute_box_width(st: ComputedStyle, avail_w: i64) -> i64 {
     w
 }
 
-priv fn estimate_intrinsic_width(
+priv fn estimate_intrinsic_width_depth(
     doc: fireblood_gecko_html5.HtmlDocument,
     fonts: RenderFonts,
     ext: ExternalStyleMap,
     node_id: u32,
     parent_st: ComputedStyle,
     max_w: i64,
+    depth: u64,
 ) -> i64 {
     if (doc.nodes[node_id.to_u64()].kind == fireblood_gecko_html5.HtmlNodeKind.Text) {
         return measure_styled_text(
@@ -331,7 +332,7 @@ priv fn estimate_intrinsic_width(
         )
     }
     let cst = compute_style_with_external(doc, node_id, parent_st, ext)
-    if (cst.has_width) {
+    if (cst.has_width || cst.has_width_pct || cst.has_width_calc) {
         return compute_box_width(cst, max_w)
     }
     let tag = fireblood_gecko_html5.node_tag(doc, node_id)
@@ -339,10 +340,58 @@ priv fn estimate_intrinsic_width(
         return if (cst.has_width && cst.width > 0) { cst.width } else { 16 }
     }
     let (_, br, _, bl) = resolve_border_sides(cst)
+    let pad = cst.padding.left + cst.padding.right + bl + br
+    let inner_cap = if (max_w > pad) { max_w - pad } else { 0 }
+
+    // For container elements without explicit width, inspect direct visible children
+    // so e.g. a flex wrapper around a 320px sidebar does not report 1000px concatenated text width.
+    if (depth < 4 && cst.display != DisplayMode.Inline && cst.display != DisplayMode.None) {
+        let kids = collect_visible_children(doc, node_id, cst, ext)
+        let has_el = for i in 0..kids.len() {
+            if (doc.nodes[kids[i].to_u64()].kind == fireblood_gecko_html5.HtmlNodeKind.Element) {
+                break true
+            }
+        } else {
+            false
+        }
+        if (has_el && kids.len() > 0) {
+            let is_row = (cst.display == DisplayMode.Flex || cst.display == DisplayMode.InlineFlex)
+                && cst.flex_direction == FlexDirection.Row
+            let acc: i64 = 0
+            for i in 0..kids.len() {
+                let ck = kids[i]
+                let kw = estimate_intrinsic_width_depth(doc, fonts, ext, ck, cst, inner_cap, depth + 1)
+                if (doc.nodes[ck.to_u64()].kind == fireblood_gecko_html5.HtmlNodeKind.Element) {
+                    let kst = compute_style_with_external(doc, ck, cst, ext)
+                    kw += kst.margin.left + kst.margin.right
+                }
+                if (is_row) {
+                    acc += kw
+                    if (i > 0) { acc += cst.gap }
+                } else if (kw > acc) {
+                    acc = kw
+                }
+            }
+            let total = acc + pad
+            return if (max_w > 0 && total > max_w) { max_w } else { total }
+        }
+    }
+
     let txt = collapse_ascii_ws(fireblood_gecko_html5.text_content(doc, node_id))
     let tw = measure_styled_text(fonts, txt, cst.font_size, cst.font_bold)
-    let w = tw + cst.padding.left + cst.padding.right + bl + br
+    let w = tw + pad
     if (w > max_w && max_w > 0) { max_w } else { w }
+}
+
+priv fn estimate_intrinsic_width(
+    doc: fireblood_gecko_html5.HtmlDocument,
+    fonts: RenderFonts,
+    ext: ExternalStyleMap,
+    node_id: u32,
+    parent_st: ComputedStyle,
+    max_w: i64,
+) -> i64 {
+    estimate_intrinsic_width_depth(doc, fonts, ext, node_id, parent_st, max_w, 0)
 }
 
 priv fn is_inline_display(d: DisplayMode) -> bool {
@@ -392,26 +441,111 @@ priv fn collect_visible_children(
     out
 }
 
-priv fn resolve_grid_tracks(
-    spec: str,
+priv struct GridNamedLine {
+    name: str
+    line_idx: i64
+}
+
+priv fn parse_grid_tracks_and_lines(spec: str) -> (Vec<str>, Vec<GridNamedLine>) {
+    let tracks: Vec<str> = []
+    let lines: Vec<GridNamedLine> = []
+    let trimmed = spec.trim()
+    let raw = std.bytes.of_str(trimmed)
+    let i: u64 = 0
+    while (i < raw.len()) {
+        while (i < raw.len() && (raw[i] == 32 || raw[i] == 9 || raw[i] == 10 || raw[i] == 13)) {
+            i += 1
+        }
+        if (i >= raw.len()) { break }
+        if (raw[i] == 91) {
+            i += 1
+            let start = i
+            while (i < raw.len() && raw[i] != 93) {
+                i += 1
+            }
+            let bracket_txt = trimmed[start..i].trim()
+            if (i < raw.len()) { i += 1 }
+            let line_num = tracks.len().to_i64() + 1
+            let names = bracket_txt.split(" ")
+            for n in 0..names.len() {
+                let nm = names[n].trim()
+                if (!nm.is_empty()) {
+                    lines.push(GridNamedLine { name: move nm, line_idx: line_num })
+                }
+            }
+            continue
+        }
+        let start = i
+        let depth: i64 = 0
+        while (i < raw.len()) {
+            let b = raw[i]
+            if (b == 40) { depth += 1 }
+            else if (b == 41 && depth > 0) { depth -= 1 }
+            else if (b == 91 && depth == 0) { break }
+            else if ((b == 32 || b == 9 || b == 10 || b == 13) && depth == 0) { break }
+            i += 1
+        }
+        if (i > start) {
+            let tk = trimmed[start..i].trim()
+            if (tk.starts_with("repeat(") && tk.ends_with(")")) {
+                let inner = tk[7..(tk.len() - 1)].clone()
+                let comma = inner.find(",") catch { NotFound { .. } => inner.len() }
+                if (comma < inner.len()) {
+                    let count_str = inner[0..comma].trim()
+                    let rep_n = parse_px(count_str)
+                    let pattern = inner[(comma + 1)..inner.len()].trim()
+                    if (rep_n >= 1 && rep_n <= 12 && !pattern.is_empty()) {
+                        let (sub_tracks, _) = parse_grid_tracks_and_lines(pattern)
+                        for _ in 0..rep_n {
+                            for st_i in 0..sub_tracks.len() {
+                                tracks.push(sub_tracks[st_i].clone())
+                            }
+                        }
+                        continue
+                    }
+                }
+            }
+            tracks.push(move tk)
+        }
+    }
+    (move tracks, move lines)
+}
+
+priv fn find_named_line(lines: [GridNamedLine], target: str) -> i64 {
+    let want = target.trim()
+    if (want.is_empty()) { return 0 }
+    for i in 0..lines.len() {
+        if (lines[i].name == want) {
+            return lines[i].line_idx
+        }
+    }
+    0
+}
+
+priv fn parse_track_fixed_px(tk: str, content_w: i64) -> i64 {
+    if (tk.ends_with("%")) {
+        let pct_str = tk[0..(tk.len() - 1)].trim()
+        let pct = std.num.parse_f64(pct_str) catch { std.Malformed { .. } => 0.0 }
+        let res = (content_w.to_f64() * pct / 100.0 + 0.5).to_i64()
+        return if (res > 0) { res } else { 0 }
+    }
+    parse_px(tk)
+}
+
+priv fn resolve_grid_tracks_from_list(
+    toks: [str],
     fallback_cols: i64,
     content_w: i64,
     gap: i64,
 ) -> Vec<i64> {
     let out: Vec<i64> = []
-    let low = spec.trim()
-    if (low.is_empty() || low.starts_with("repeat(")) {
+    if (toks.is_empty()) {
         let cols = if (fallback_cols >= 1) { fallback_cols } else { 1 }
         let total_gaps = if (cols > 1) { gap * (cols - 1) } else { 0 }
         let col_w = if (content_w > total_gaps) { (content_w - total_gaps) / cols } else { content_w }
         for _ in 0..cols {
             out.push(col_w)
         }
-        return out
-    }
-    let toks = split_grid_tracks(low)
-    if (toks.is_empty()) {
-        out.push(content_w)
         return out
     }
     let fixed_sum: i64 = 0
@@ -446,7 +580,7 @@ priv fn resolve_grid_tracks(
                 px_vals.push(0)
                 fr_sum += f
             } else {
-                let pv = parse_px(hi)
+                let pv = parse_track_fixed_px(hi, content_w)
                 is_fr.push(false)
                 fr_vals.push(0)
                 px_vals.push(pv)
@@ -478,14 +612,13 @@ priv fn resolve_grid_tracks(
             px_vals.push(0)
             fr_sum += 1
         } else {
-            let pv = parse_px(tk)
+            let pv = parse_track_fixed_px(tk, content_w)
             if (pv > 0) {
                 is_fr.push(false)
                 fr_vals.push(0)
                 px_vals.push(pv)
                 fixed_sum += pv
             } else {
-                // Never collapse an unrecognized/0px track to 0; give it a flexible share.
                 is_fr.push(true)
                 fr_vals.push(1)
                 px_vals.push(0)
@@ -516,6 +649,26 @@ priv struct GridAreaRect {
     row_span: i64
 }
 
+priv fn split_area_row_tokens(row_str: str) -> Vec<str> {
+    let raw = std.bytes.of_str(row_str)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < raw.len()) {
+        while (i < raw.len() && (raw[i] == 32 || raw[i] == 9 || raw[i] == 10 || raw[i] == 13)) {
+            i += 1
+        }
+        if (i >= raw.len()) { break }
+        let start = i
+        while (i < raw.len() && raw[i] != 32 && raw[i] != 9 && raw[i] != 10 && raw[i] != 13) {
+            i += 1
+        }
+        if (i > start) {
+            out.push(row_str[start..i].clone())
+        }
+    }
+    out
+}
+
 priv fn parse_grid_template_areas(spec: str) -> (Vec<GridAreaRect>, i64, i64) {
     let areas: Vec<GridAreaRect> = []
     let raw = std.bytes.of_str(spec)
@@ -523,7 +676,7 @@ priv fn parse_grid_template_areas(spec: str) -> (Vec<GridAreaRect>, i64, i64) {
     let max_cols: i64 = 0
     let i: u64 = 0
     while (i < raw.len()) {
-        // Scan quoted row string `"a b c"`.
+        // Scan quoted row string `"a b c"` (also handles adjacent `"a b""c d"`).
         while (i < raw.len() && raw[i] != 34 && raw[i] != 39) {
             i += 1
         }
@@ -536,7 +689,7 @@ priv fn parse_grid_template_areas(spec: str) -> (Vec<GridAreaRect>, i64, i64) {
         }
         let row_str = spec[start..i].clone()
         if (i < raw.len()) { i += 1 }
-        let toks = row_str.trim().split(" ")
+        let toks = split_area_row_tokens(row_str)
         let col_idx: i64 = 0
         for t in 0..toks.len() {
             let name = toks[t].trim()
@@ -571,6 +724,84 @@ priv fn parse_grid_template_areas(spec: str) -> (Vec<GridAreaRect>, i64, i64) {
         row_idx += 1
     }
     (move areas, max_cols, row_idx)
+}
+
+priv fn grid_occ_ensure(mut occ: Vec<bool>, rows: i64, cols: i64) {
+    let need = (rows * cols).to_u64()
+    if (occ.len() < need) {
+        occ.reserve(need - occ.len())
+        while (occ.len() < need) {
+            occ.push(false)
+        }
+    }
+}
+
+priv fn grid_occ_is_free(occ: [bool], cols: i64, rs: i64, cs: i64, rsp: i64, csp: i64) -> bool {
+    for r in rs..(rs + rsp) {
+        for c in cs..(cs + csp) {
+            let idx = (r * cols + c).to_u64()
+            if (idx < occ.len() && occ[idx]) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn grid_occ_mark(mut occ: Vec<bool>, cols: i64, rs: i64, cs: i64, rsp: i64, csp: i64) {
+    grid_occ_ensure(mut occ, rs + rsp, cols)
+    for r in rs..(rs + rsp) {
+        for c in cs..(cs + csp) {
+            let idx = (r * cols + c).to_u64()
+            if (idx < occ.len()) {
+                occ[idx] = true
+            }
+        }
+    }
+}
+
+priv struct PreRun {
+    text: str
+    color: Color
+    bold: bool
+    font_size: i64
+}
+
+priv fn collect_pre_runs(
+    doc: fireblood_gecko_html5.HtmlDocument,
+    node_id: u32,
+    parent_st: ComputedStyle,
+    ext: ExternalStyleMap,
+    mut runs: Vec<PreRun>,
+) {
+    let ni = node_id.to_u64()
+    if (ni >= doc.nodes.len()) {
+        return
+    }
+    let kind = doc.nodes[ni].kind
+    if (kind == fireblood_gecko_html5.HtmlNodeKind.Text) {
+        let t = doc.nodes[ni].text.clone()
+        if (!t.is_empty()) {
+            runs.push(PreRun {
+                text: move t,
+                color: parent_st.color,
+                bold: parent_st.font_bold,
+                font_size: parent_st.font_size,
+            })
+        }
+        return
+    }
+    if (kind != fireblood_gecko_html5.HtmlNodeKind.Element) {
+        return
+    }
+    let st = compute_style_with_external(doc, node_id, parent_st, ext)
+    if (st.display == DisplayMode.None) {
+        return
+    }
+    let kids = fireblood_gecko_html5.node_children(doc, node_id)
+    for i in 0..kids.len() {
+        collect_pre_runs(doc, kids[i], st, ext, mut runs)
+    }
 }
 
 // Measures intrinsic preferred content width of a table cell for auto table layout.
@@ -1038,155 +1269,228 @@ priv fn layout_node(
             } else {
                 ([], 0, 0)
             }
-            let effective_cols = if (area_cols > 0 && st.grid_cols <= 1) { area_cols } else { st.grid_cols }
-            let tracks = resolve_grid_tracks(st.grid_track_spec, effective_cols, content_w, st.gap)
+            let (track_toks, named_lines) = parse_grid_tracks_and_lines(st.grid_track_spec)
+            let effective_cols = if (track_toks.len() > 0) {
+                track_toks.len().to_i64()
+            } else if (area_cols > 0 && st.grid_cols <= 1) {
+                area_cols
+            } else {
+                st.grid_cols
+            }
+            let tracks = resolve_grid_tracks_from_list(track_toks.view_of(), effective_cols, content_w, st.gap)
             let cols = tracks.len().to_i64()
+            if (cols < 1) { cols = 1 }
 
-            if (!areas.is_empty() && area_rows > 0) {
-                let row_heights: Vec<i64> = Vec.filled(area_rows.to_u64(), 0)
-                let placed: Vec<u32> = []
-                let placed_rows: Vec<i64> = []
-                let placed_spans: Vec<i64> = []
-                // First pass: place named grid-area items (and fall back sequentially for unnamed).
-                let auto_col: i64 = 0
-                let auto_row: i64 = 0
-                for i in 0..kids.len() {
-                    let ck = kids[i]
-                    let cst = if (doc.nodes[ck.to_u64()].kind == fireblood_gecko_html5.HtmlNodeKind.Element) {
-                        compute_style_with_external(doc, ck, st, ext)
-                    } else {
-                        make_text_style(st)
+            let track_x: Vec<i64> = []
+            let tx_acc = content_x
+            for t in 0..tracks.len() {
+                track_x.push(tx_acc)
+                tx_acc += tracks[t] + st.gap
+            }
+
+            // Unified 2D CSS Grid placement engine: supports `grid-template-areas` (incl. `.` gaps
+            // and multi-row spanning), `[named-line]` indices, numeric `grid-area: r1/c1/r2/c2`,
+            // `grid-row`, `grid-column`, and occupancy-aware auto-placement.
+            let occ: Vec<bool> = []
+            let init_rows = if (area_rows > 0) { area_rows } else { 1 }
+            grid_occ_ensure(mut occ, init_rows, cols)
+
+            let placed: Vec<u32> = []
+            let placed_rs: Vec<i64> = []
+            let placed_rsp: Vec<i64> = []
+            let placed_hs: Vec<i64> = []
+            let max_row_end: i64 = init_rows
+            let auto_row: i64 = 0
+            let auto_col: i64 = 0
+
+            for i in 0..kids.len() {
+                let ck = kids[i]
+                let cst = if (doc.nodes[ck.to_u64()].kind == fireblood_gecko_html5.HtmlNodeKind.Element) {
+                    compute_style_with_external(doc, ck, st, ext)
+                } else {
+                    make_text_style(st)
+                }
+                let cs: i64 = 0
+                let rs: i64 = 0
+                let csp: i64 = if (cst.grid_col_span >= 1) { cst.grid_col_span } else { 1 }
+                let rsp: i64 = if (cst.grid_row_span >= 1) { cst.grid_row_span } else { 1 }
+                let explicit = false
+
+                // 1. Named `grid-area` matching `grid-template-areas`.
+                if (!cst.grid_area.is_empty() && !areas.is_empty()) {
+                    for a in 0..areas.len() {
+                        if (areas[a].name == cst.grid_area) {
+                            cs = areas[a].col_start
+                            rs = areas[a].row_start
+                            csp = areas[a].col_span
+                            rsp = areas[a].row_span
+                            explicit = true
+                            break
+                        }
                     }
-                    let cs = auto_col
-                    let rs = auto_row
-                    let csp: i64 = 1
-                    let rsp: i64 = 1
-                    let matched = false
-                    if (!cst.grid_area.is_empty()) {
-                        for a in 0..areas.len() {
-                            if (areas[a].name == cst.grid_area) {
-                                cs = areas[a].col_start
-                                rs = areas[a].row_start
-                                csp = areas[a].col_span
-                                rsp = areas[a].row_span
-                                matched = true
+                }
+                // 2. Named `grid-area` matching `<name>-start` / `<name>-end` grid lines.
+                if (!explicit && !cst.grid_area.is_empty() && !named_lines.is_empty()) {
+                    let s_key = cst.grid_area.clone()
+                    s_key.push("-start")
+                    let e_key = cst.grid_area.clone()
+                    e_key.push("-end")
+                    let sl = find_named_line(named_lines.view_of(), s_key)
+                    let el = find_named_line(named_lines.view_of(), e_key)
+                    if (sl >= 1) {
+                        cs = sl - 1
+                        if (el > sl) { csp = el - sl }
+                        explicit = true
+                    }
+                }
+                // 3. Explicit named `grid-column-start` / `grid-column-end`.
+                if (!explicit && !cst.grid_col_start_name.is_empty() && !named_lines.is_empty()) {
+                    let sl = find_named_line(named_lines.view_of(), cst.grid_col_start_name)
+                    if (sl >= 1) {
+                        cs = sl - 1
+                        if (!cst.grid_col_end_name.is_empty()) {
+                            let el = find_named_line(named_lines.view_of(), cst.grid_col_end_name)
+                            if (el > sl) { csp = el - sl }
+                        }
+                        if (cst.grid_row_start >= 1) { rs = cst.grid_row_start - 1 }
+                        explicit = true
+                    }
+                }
+                // 4. Explicit numeric `grid-column` / `grid-row` / numeric `grid-area: r/c/re/ce`.
+                if (!explicit && (cst.grid_col_start >= 1 || cst.grid_row_start >= 1)) {
+                    cs = if (cst.grid_col_start >= 1) { cst.grid_col_start - 1 } else { 0 }
+                    if (cs >= cols) { cs = cols - 1 }
+                    if (cst.grid_row_start >= 1) {
+                        rs = cst.grid_row_start - 1
+                    } else {
+                        // Row not specified: find first row where [cs..cs+csp) is free.
+                        let rr = auto_row
+                        while (rr < 64) {
+                            let c_fit = if (csp > cols - cs) { cols - cs } else { csp }
+                            if (grid_occ_is_free(occ.view_of(), cols, rr, cs, rsp, c_fit)) {
+                                rs = rr
                                 break
                             }
+                            rr += 1
                         }
                     }
-                    if (!matched) {
-                        auto_col += 1
-                        if (auto_col >= cols) {
-                            auto_col = 0
-                            auto_row += 1
-                        }
-                    }
-                    let cx = content_x
-                    for c0 in 0..cs {
-                        if (c0.to_u64() < tracks.len()) { cx += tracks[c0.to_u64()] + st.gap }
-                    }
-                    let cw: i64 = 0
-                    for s0 in 0..csp {
-                        if ((cs + s0).to_u64() < tracks.len()) { cw += tracks[(cs + s0).to_u64()] }
-                    }
-                    if (csp > 1) { cw += st.gap * (csp - 1) }
-                    if (cw <= 0) { cw = content_w }
-                    if (layout_node(doc, fonts, ext, mut tree, ck, st, cx, content_y, cw, depth + 1) is .Some(cbid)) {
-                        let ch_h = tree.boxes[cbid.to_u64()].h + tree.boxes[cbid.to_u64()].style.margin.top + tree.boxes[cbid.to_u64()].style.margin.bottom
-                        while (row_heights.len() <= rs.to_u64()) {
-                            row_heights.push(0)
-                        }
-                        if (rsp == 1 && ch_h > row_heights[rs.to_u64()]) {
-                            row_heights[rs.to_u64()] = ch_h
-                        }
-                        placed.push(cbid)
-                        placed_rows.push(rs)
-                        placed_spans.push(rsp)
-                        child_boxes.push(cbid)
-                    }
+                    explicit = true
                 }
-                // Shift placed boxes down to cumulative row Y offsets.
-                let row_y: Vec<i64> = []
-                let ry: i64 = 0
-                for r in 0..row_heights.len() {
-                    row_y.push(ry)
-                    ry += row_heights[r] + r_gap
-                }
-                for p in 0..placed.len() {
-                    let rs = placed_rows[p].to_u64()
-                    if (rs < row_y.len() && row_y[rs] > 0) {
-                        shift_subtree(mut tree, placed[p], 0, row_y[rs])
-                    }
-                }
-                content_h = if (ry > r_gap) { ry - r_gap } else { ry }
-            } else {
-                // Non-areas grid: honor explicit 1-based `grid-column: start / end` with cumulative track_x!
-                let track_x: Vec<i64> = []
-                let tx_acc = content_x
-                for t in 0..tracks.len() {
-                    track_x.push(tx_acc)
-                    tx_acc += tracks[t] + st.gap
-                }
-                let cy = content_y
-                let i: u64 = 0
-                while (i < kids.len()) {
-                    let row_start = child_boxes.len()
-                    let row_max_h: i64 = 0
-                    let col: i64 = 0
-                    while (col < cols && i < kids.len()) {
-                        let ck = kids[i]
-                        let cst = if (doc.nodes[ck.to_u64()].kind == fireblood_gecko_html5.HtmlNodeKind.Element) {
-                            compute_style_with_external(doc, ck, st, ext)
-                        } else {
-                            make_text_style(st)
-                        }
-                        if (cst.grid_col_start >= 1 && cst.grid_col_start <= cols) {
-                            let target_col = cst.grid_col_start - 1
-                            if (target_col < col) {
-                                // Start a new row when explicit column precedes current cursor.
-                                for r in row_start..child_boxes.len() {
-                                    let cb = child_boxes[r].to_u64()
-                                    if (tree.boxes[cb].style.has_bg && !tree.boxes[cb].style.has_height && tree.boxes[cb].h < row_max_h) {
-                                        tree.boxes[cb].h = row_max_h
-                                    }
-                                }
-                                cy += row_max_h + r_gap
-                                row_start = child_boxes.len()
-                                row_max_h = 0
+                // 5. Occupancy-aware auto-placement into next free (row, col) cell.
+                if (!explicit) {
+                    if (csp > cols) { csp = cols }
+                    let r_try = auto_row
+                    let c_try = auto_col
+                    let placed_ok = false
+                    while (!placed_ok && r_try < 128) {
+                        while (c_try + csp <= cols) {
+                            if (grid_occ_is_free(occ.view_of(), cols, r_try, c_try, rsp, csp)) {
+                                rs = r_try
+                                cs = c_try
+                                placed_ok = true
+                                break
                             }
-                            col = target_col
+                            c_try += 1
                         }
-                        let span = if (cst.grid_col_span >= 1 && cst.grid_col_span <= cols - col) {
-                            cst.grid_col_span
-                        } else {
-                            1
-                        }
-                        let col_w: i64 = 0
-                        for s0 in 0..span {
-                            col_w += tracks[(col + s0).to_u64()]
-                        }
-                        if (span > 1) { col_w += st.gap * (span - 1) }
-                        let cx = track_x[col.to_u64()]
-                        if (layout_node(doc, fonts, ext, mut tree, ck, st, cx, cy, col_w, depth + 1) is .Some(cbid)) {
-                            let cb = cbid.to_u64()
-                            let ch_total = tree.boxes[cb].h + tree.boxes[cb].style.margin.top + tree.boxes[cb].style.margin.bottom
-                            if (ch_total > row_max_h) { row_max_h = ch_total }
-                            child_boxes.push(cbid)
-                            col += span
-                        }
-                        i += 1
-                    }
-                    for r in row_start..child_boxes.len() {
-                        let cb = child_boxes[r].to_u64()
-                        if (tree.boxes[cb].style.has_bg && !tree.boxes[cb].style.has_height && tree.boxes[cb].h < row_max_h) {
-                            tree.boxes[cb].h = row_max_h
+                        if (!placed_ok) {
+                            r_try += 1
+                            c_try = 0
                         }
                     }
-                    cy += row_max_h
-                    if (i < kids.len()) { cy += r_gap }
+                    auto_row = rs
+                    auto_col = cs + csp
+                    if (auto_col >= cols) {
+                        auto_col = 0
+                        auto_row += 1
+                    }
                 }
-                content_h = cy - content_y
+
+                if (cs < 0) { cs = 0 }
+                if (cs >= cols) { cs = cols - 1 }
+                if (csp < 1) { csp = 1 }
+                if (csp > cols - cs) { csp = cols - cs }
+                if (rs < 0) { rs = 0 }
+                if (rsp < 1) { rsp = 1 }
+
+                grid_occ_mark(mut occ, cols, rs, cs, rsp, csp)
+                if (rs + rsp > max_row_end) { max_row_end = rs + rsp }
+
+                let cx = if (cs.to_u64() < track_x.len()) { track_x[cs.to_u64()] } else { content_x }
+                let cw: i64 = 0
+                for s0 in 0..csp {
+                    if ((cs + s0).to_u64() < tracks.len()) { cw += tracks[(cs + s0).to_u64()] }
+                }
+                if (csp > 1) { cw += st.gap * (csp - 1) }
+                if (cw <= 0) { cw = content_w }
+
+                if (layout_node(doc, fonts, ext, mut tree, ck, st, cx, content_y, cw, depth + 1) is .Some(cbid)) {
+                    let cb = cbid.to_u64()
+                    let ch_h = tree.boxes[cb].h + tree.boxes[cb].style.margin.top + tree.boxes[cb].style.margin.bottom
+                    placed.push(cbid)
+                    placed_rs.push(rs)
+                    placed_rsp.push(rsp)
+                    placed_hs.push(ch_h)
+                    child_boxes.push(cbid)
+                }
             }
+
+            // Compute row heights: pass 1 single-row items, pass 2 expand spanned rows for tall items.
+            let row_heights: Vec<i64> = Vec.filled(max_row_end.to_u64(), 0)
+            for p in 0..placed.len() {
+                if (placed_rsp[p] == 1) {
+                    let r_u = placed_rs[p].to_u64()
+                    if (r_u < row_heights.len() && placed_hs[p] > row_heights[r_u]) {
+                        row_heights[r_u] = placed_hs[p]
+                    }
+                }
+            }
+            for p in 0..placed.len() {
+                let rsp = placed_rsp[p]
+                if (rsp > 1) {
+                    let rs = placed_rs[p]
+                    let span_h: i64 = 0
+                    for k in 0..rsp {
+                        let ru = (rs + k).to_u64()
+                        if (ru < row_heights.len()) { span_h += row_heights[ru] }
+                    }
+                    span_h += r_gap * (rsp - 1)
+                    if (placed_hs[p] > span_h) {
+                        let last_r = (rs + rsp - 1).to_u64()
+                        if (last_r < row_heights.len()) {
+                            row_heights[last_r] += placed_hs[p] - span_h
+                        }
+                    }
+                }
+            }
+
+            let row_y: Vec<i64> = []
+            let ry: i64 = 0
+            for r in 0..row_heights.len() {
+                row_y.push(ry)
+                ry += row_heights[r] + r_gap
+            }
+            for p in 0..placed.len() {
+                let rs_i = placed_rs[p]
+                let rsp = placed_rsp[p]
+                let rs = rs_i.to_u64()
+                if (rs < row_y.len() && row_y[rs] > 0) {
+                    shift_subtree(mut tree, placed[p], 0, row_y[rs])
+                }
+                // Stretch backgrounded grid items without explicit height to their spanned row height.
+                let cb = placed[p].to_u64()
+                if (tree.boxes[cb].style.has_bg && !tree.boxes[cb].style.has_height) {
+                    let target_h: i64 = 0
+                    for k in 0..rsp {
+                        let ru = (rs_i + k).to_u64()
+                        if (ru < row_heights.len()) { target_h += row_heights[ru] }
+                    }
+                    if (rsp > 1) { target_h += r_gap * (rsp - 1) }
+                    if (tree.boxes[cb].h < target_h) {
+                        tree.boxes[cb].h = target_h
+                    }
+                }
+            }
+            content_h = if (ry > r_gap) { ry - r_gap } else { ry }
         } else if (is_row_flex && kids.len() > 0) {
             // Stable sort flex items by CSS `order` (default 0).
             let ord_kids: Vec<u32> = []
@@ -1218,6 +1522,16 @@ priv fn layout_node(
                     }
                     ord_kids[j] = key_id
                 }
+            }
+
+            if (st.flex_row_reverse && ord_kids.len() > 1) {
+                let rev: Vec<u32> = []
+                let ri = ord_kids.len()
+                while (ri > 0) {
+                    ri -= 1
+                    rev.push(ord_kids[ri])
+                }
+                ord_kids = move rev
             }
 
             let count = ord_kids.len().to_i64()
@@ -1269,7 +1583,16 @@ priv fn layout_node(
 
             let remaining_w = content_w - total_gaps - fixed_sum
             let item_final_w: Vec<i64> = []
-            if (total_grow > 0) {
+            if (total_grow > 0 && remaining_w <= 0 && st.flex_wrap) {
+                // Prevent a growing flex item from collapsing to 0px and overlapping its wrapped sibling!
+                for i in 0..ord_kids.len() {
+                    if (is_grow[i]) {
+                        item_final_w.push(content_w)
+                    } else {
+                        item_final_w.push(item_base_w[i])
+                    }
+                }
+            } else if (total_grow > 0) {
                 let rem_pos = if (remaining_w > 0) { remaining_w } else { 0 }
                 let unit_w = rem_pos / total_grow
                 for i in 0..ord_kids.len() {
@@ -1348,7 +1671,7 @@ priv fn layout_node(
             }
             content_h = (cy - content_y) + row_max_h
         } else {
-            // Check Inline Formatting Context (horizontal wrapping line boxes).
+            // Check Inline Formatting Context (horizontal wrapping line boxes) + shared-linebox <pre>.
             let has_inline = false
             let has_block = false
             for i in 0..kids.len() {
@@ -1357,7 +1680,9 @@ priv fn layout_node(
                     has_inline = true
                 } else {
                     let cst = compute_style_with_external(doc, ck, st, ext)
-                    if (is_inline_display(cst.display)) {
+                    if (cst.float_mode != FloatMode.None) {
+                        has_block = true
+                    } else if (is_inline_display(cst.display)) {
                         has_inline = true
                     } else {
                         has_block = true
@@ -1365,7 +1690,106 @@ priv fn layout_node(
                 }
             }
 
-            if (has_inline && !has_block && kids.len() > 1 && st.display != DisplayMode.Flex) {
+            let has_el_kid = for i in 0..kids.len() {
+                if (doc.nodes[kids[i].to_u64()].kind == fireblood_gecko_html5.HtmlNodeKind.Element) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if (st.white_space_pre && has_el_kid && has_inline && !has_block && st.display != DisplayMode.Flex) {
+                // Shared-linebox <pre> / `white-space: pre | pre-wrap`: preserve ONE (cursor_x, cursor_y)
+                // across all syntax-highlighted inline <span>/<code>/<a> children, advancing y ONLY on `\n`.
+                let runs: Vec<PreRun> = []
+                for i in 0..kids.len() {
+                    collect_pre_runs(doc, kids[i], st, ext, mut runs)
+                }
+                let lh = effective_line_height(fonts, st)
+                let cx = content_x
+                let cy = content_y
+                let cur_buf = std.bytes.Bytes.new()
+                for r in 0..runs.len() {
+                    let run = runs[r]
+                    let raw = std.bytes.of_str(run.text)
+                    let ri: u64 = 0
+                    while (ri < raw.len()) {
+                        let b = raw[ri]
+                        if (b == 13 || b == 10) {
+                            if (cur_buf.len() > 0) {
+                                let seg = fireblood_gecko_html5.bytes_to_str_lossy(cur_buf)
+                                let seg_w = measure_styled_text(fonts, seg, run.font_size, run.bold)
+                                let seg_st = make_text_style(st)
+                                seg_st.color = run.color
+                                seg_st.font_bold = run.bold
+                                seg_st.font_size = run.font_size
+                                let seg_lines: Vec<str> = []
+                                seg_lines.push(seg.clone())
+                                let bid = alloc_box(mut tree, LayoutBox {
+                                    node_id: node_id,
+                                    tag: "#text",
+                                    is_text: true,
+                                    is_svg: false,
+                                    is_list_item: false,
+                                    is_out_of_flow: false,
+                                    text: move seg,
+                                    lines: move seg_lines,
+                                    x: cx,
+                                    y: cy,
+                                    w: if (seg_w > 0) { seg_w } else { 1 },
+                                    h: lh,
+                                    style: move seg_st,
+                                    children: [],
+                                })
+                                child_boxes.push(bid)
+                                cur_buf.clear()
+                            }
+                            cy += lh
+                            cx = content_x
+                            if (b == 13 && ri + 1 < raw.len() && raw[ri + 1] == 10) {
+                                ri += 2
+                            } else {
+                                ri += 1
+                            }
+                        } else if (b == 9) {
+                            cur_buf.push_str("    ")
+                            ri += 1
+                        } else {
+                            cur_buf.push_byte(b)
+                            ri += 1
+                        }
+                    }
+                    if (cur_buf.len() > 0) {
+                        let seg = fireblood_gecko_html5.bytes_to_str_lossy(cur_buf)
+                        let seg_w = measure_styled_text(fonts, seg, run.font_size, run.bold)
+                        let seg_st = make_text_style(st)
+                        seg_st.color = run.color
+                        seg_st.font_bold = run.bold
+                        seg_st.font_size = run.font_size
+                        let seg_lines: Vec<str> = []
+                        seg_lines.push(seg.clone())
+                        let bid = alloc_box(mut tree, LayoutBox {
+                            node_id: node_id,
+                            tag: "#text",
+                            is_text: true,
+                            is_svg: false,
+                            is_list_item: false,
+                            is_out_of_flow: false,
+                            text: move seg,
+                            lines: move seg_lines,
+                            x: cx,
+                            y: cy,
+                            w: if (seg_w > 0) { seg_w } else { 1 },
+                            h: lh,
+                            style: move seg_st,
+                            children: [],
+                        })
+                        child_boxes.push(bid)
+                        cx += seg_w
+                        cur_buf.clear()
+                    }
+                }
+                content_h = (cy - content_y) + lh
+            } else if (has_inline && !has_block && kids.len() > 1 && st.display != DisplayMode.Flex) {
                 let cx = content_x
                 let cy = content_y
                 let line_h: i64 = 0
@@ -1421,11 +1845,12 @@ priv fn layout_node(
                     }
 
                     if (fm == FloatMode.Left || fm == FloatMode.Right) {
+                        let fst = compute_style_with_external(doc, ck, st, ext)
                         let fw = estimate_intrinsic_width(doc, fonts, ext, ck, st, content_w / 2)
                         let fx = if (fm == FloatMode.Left) {
                             content_x + float_l_w
                         } else {
-                            content_x + content_w - float_r_w - fw
+                            content_x + content_w - float_r_w - fw - fst.margin.right
                         }
                         if (layout_node(doc, fonts, ext, mut tree, ck, st, fx, cy, fw, depth + 1) is .Some(cbid)) {
                             let fb = tree.boxes[cbid.to_u64()]
@@ -1443,6 +1868,22 @@ priv fn layout_node(
                     } else {
                         let eff_x = content_x + float_l_w
                         let eff_w = content_w - float_l_w - float_r_w
+                        // CSS 2.1 §9.5: if remaining width beside active floats is too narrow,
+                        // push the sibling down below the shorter float instead of overlapping it!
+                        if (eff_w < 64 && (float_l_bot > cy || float_r_bot > cy)) {
+                            let drop_y = if (float_l_bot > cy && float_r_bot > cy) {
+                                if (float_l_bot < float_r_bot) { float_l_bot } else { float_r_bot }
+                            } else if (float_l_bot > cy) {
+                                float_l_bot
+                            } else {
+                                float_r_bot
+                            }
+                            cy = drop_y
+                            if (cy >= float_l_bot) { float_l_w = 0 }
+                            if (cy >= float_r_bot) { float_r_w = 0 }
+                            eff_x = content_x + float_l_w
+                            eff_w = content_w - float_l_w - float_r_w
+                        }
                         if (eff_w < 32) { eff_w = content_w }
                         if (layout_node(doc, fonts, ext, mut tree, ck, st, eff_x, cy, eff_w, depth + 1) is .Some(cbid)) {
                             let cb = cbid.to_u64()
