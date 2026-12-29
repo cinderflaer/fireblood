@@ -457,7 +457,282 @@ pub fn svg_markup_intrinsic_size(svg_markup: str) -> (i64, i64) {
     (out_w, out_h)
 }
 
-// Rasterizes an inline <svg> DOM element into canvas at (dst_x, dst_y, dst_w, dst_h).
+priv fn svg_add_ellipse(mut segs: Vec<Seg2D>, cx: f64, cy: f64, rx: f64, ry: f64, sx: f64, sy: f64, ox: f64, oy: f64) {
+    if (rx <= 0.0 || ry <= 0.0) {
+        return
+    }
+    let sides: u64 = 16
+    let two_pi = 6.283185307179586
+    let prev_x = (cx + rx) * sx + ox
+    let prev_y = cy * sy + oy
+    for i in 1..=sides {
+        let a = (i.to_f64() / sides.to_f64()) * two_pi
+        let w = if (a > 3.141592653589793) { a - two_pi } else { a }
+        let w2 = w * w
+        let sa = w * (1.0 - w2 / 6.0 + w2 * w2 / 120.0 - w2 * w2 * w2 / 5040.0)
+        let ca = 1.0 - w2 / 2.0 + w2 * w2 / 24.0 - w2 * w2 * w2 / 720.0
+        let nx = (cx + rx * ca) * sx + ox
+        let ny = (cy + ry * sa) * sy + oy
+        segs.push(Seg2D { x0: prev_x, y0: prev_y, x1: nx, y1: ny })
+        prev_x = nx
+        prev_y = ny
+    }
+}
+
+priv fn svg_parse_points(pts_str: str, closed: bool, sx: f64, sy: f64, ox: f64, oy: f64, mut segs: Vec<Seg2D>) {
+    let raw = std.bytes.of_str(pts_str)
+    let pos: u64 = 0
+    let first = true
+    let fx: f64 = 0.0
+    let fy: f64 = 0.0
+    let px: f64 = 0.0
+    let py: f64 = 0.0
+    let guard: u64 = 0
+    while (guard < 512) {
+        guard += 1
+        let .Some((nx, p1)) = svg_parse_num(pts_str, raw, pos) else { break }
+        let .Some((ny, p2)) = svg_parse_num(pts_str, raw, p1) else { break }
+        pos = p2
+        let tx = nx * sx + ox
+        let ty = ny * sy + oy
+        if (first) {
+            fx = tx
+            fy = ty
+            px = tx
+            py = ty
+            first = false
+        } else {
+            if (tx != px || ty != py) {
+                segs.push(Seg2D { x0: px, y0: py, x1: tx, y1: ty })
+            }
+            px = tx
+            py = ty
+        }
+    }
+    if (closed && !first && (px != fx || py != fy)) {
+        segs.push(Seg2D { x0: px, y0: py, x1: fx, y1: fy })
+    }
+}
+
+priv fn svg_stroke_segs(src: [Seg2D], stroke_w: f64) -> Vec<Seg2D> {
+    let out: Vec<Seg2D> = []
+    if (stroke_w <= 0.0 || src.is_empty()) {
+        return out
+    }
+    let hw = stroke_w * 0.5
+    for i in 0..src.len() {
+        let s = src[i]
+        let dx = s.x1 - s.x0
+        let dy = s.y1 - s.y0
+        let len_sq = dx * dx + dy * dy
+        if (len_sq < 0.0001) {
+            continue
+        }
+        let inv = hw / len_sq.sqrt()
+        let nx = -dy * inv
+        let ny = dx * inv
+        // Extend ends slightly by half-width along tangent so miter/butt corners join cleanly.
+        let tx = dx * inv * 0.6
+        let ty = dy * inv * 0.6
+        let ax0 = s.x0 - tx + nx
+        let ay0 = s.y0 - ty + ny
+        let ax1 = s.x1 + tx + nx
+        let ay1 = s.y1 + ty + ny
+        let bx1 = s.x1 + tx - nx
+        let by1 = s.y1 + ty - ny
+        let bx0 = s.x0 - tx - nx
+        let by0 = s.y0 - ty - ny
+        out.push(Seg2D { x0: ax0, y0: ay0, x1: ax1, y1: ay1 })
+        out.push(Seg2D { x0: ax1, y0: ay1, x1: bx1, y1: by1 })
+        out.push(Seg2D { x0: bx1, y0: by1, x1: bx0, y1: by0 })
+        out.push(Seg2D { x0: bx0, y0: by0, x1: ax0, y1: ay0 })
+    }
+    out
+}
+
+priv fn svg_style_prop(doc: fireblood_gecko_html5.HtmlDocument, nid: u32, prop: str) -> Option<str> {
+    if (fireblood_gecko_html5.node_attr(doc, nid, "style") is .Some(st)) {
+        let parts = st.split(";")
+        for i in 0..parts.len() {
+            let decl = parts[i].trim()
+            let colon = decl.find(":") catch { NotFound { .. } => continue }
+            let k = ascii_lower_str(decl[0..colon].trim())
+            if (k == prop) {
+                return .Some(decl[colon + 1..decl.len()].trim())
+            }
+        }
+    }
+    .None
+}
+
+priv fn svg_resolve_paint_attr(doc: fireblood_gecko_html5.HtmlDocument, nid: u32, attr: str, inherited: Color, current_color: Color) -> Color {
+    let raw_opt: Option<str> = match svg_style_prop(doc, nid, attr) {
+        .Some(sv) => .Some(sv)
+        .None => fireblood_gecko_html5.node_attr(doc, nid, attr)
+    }
+    if (raw_opt is .Some(val)) {
+        let t = val.trim()
+        let lt = ascii_lower_str(t)
+        if (lt == "none" || lt == "transparent") {
+            return transparent()
+        }
+        if (lt == "currentcolor") {
+            return current_color
+        }
+        if (parse_css_color(t) is .Some(col)) {
+            return col
+        }
+    }
+    inherited
+}
+
+priv fn svg_resolve_stroke_width(doc: fireblood_gecko_html5.HtmlDocument, nid: u32, inherited: f64) -> f64 {
+    let raw_opt: Option<str> = match svg_style_prop(doc, nid, "stroke-width") {
+        .Some(sv) => .Some(sv)
+        .None => fireblood_gecko_html5.node_attr(doc, nid, "stroke-width")
+    }
+    if (raw_opt is .Some(val)) {
+        let t = val.trim()
+        if (t.ends_with("px")) {
+            t = t[0..t.len() - 2].trim()
+        }
+        let parsed = std.num.parse_f64(t) catch { std.Malformed { .. } => return inherited }
+        if (parsed >= 0.0) {
+            return parsed
+        }
+    }
+    inherited
+}
+
+priv fn svg_paint_shape_segs(
+    mut c: Canvas,
+    segs: [Seg2D],
+    fill_col: Color,
+    stroke_col: Color,
+    stroke_px: f64,
+    dst_x: i64,
+    dst_y: i64,
+    dst_w: i64,
+    dst_h: i64,
+    clip_x0: i64,
+    clip_y0: i64,
+    clip_x1: i64,
+    clip_y1: i64,
+) {
+    if (segs.is_empty()) {
+        return
+    }
+    if (fill_col.a > 0) {
+        let alpha = rasterize_segs_aa(segs, 0, 0, dst_w, dst_h)
+        if (!alpha.is_empty()) {
+            draw_alpha_bitmap_clipped(mut c, dst_x, dst_y, dst_w, dst_h, alpha.view_of(), fill_col, clip_x0, clip_y0, clip_x1, clip_y1)
+        }
+    }
+    if (stroke_col.a > 0 && stroke_px > 0.0) {
+        let s_segs = svg_stroke_segs(segs, stroke_px)
+        if (!s_segs.is_empty()) {
+            let s_alpha = rasterize_segs_aa(s_segs.view_of(), 0, 0, dst_w, dst_h)
+            if (!s_alpha.is_empty()) {
+                draw_alpha_bitmap_clipped(mut c, dst_x, dst_y, dst_w, dst_h, s_alpha.view_of(), stroke_col, clip_x0, clip_y0, clip_x1, clip_y1)
+            }
+        }
+    }
+}
+
+priv fn svg_paint_node_rec(
+    mut c: Canvas,
+    doc: fireblood_gecko_html5.HtmlDocument,
+    nid: u32,
+    inherited_fill: Color,
+    inherited_stroke: Color,
+    inherited_stroke_w: f64,
+    current_color: Color,
+    sx: f64,
+    sy: f64,
+    ox: f64,
+    oy: f64,
+    avg_scale: f64,
+    dst_x: i64,
+    dst_y: i64,
+    dst_w: i64,
+    dst_h: i64,
+    clip_x0: i64,
+    clip_y0: i64,
+    clip_x1: i64,
+    clip_y1: i64,
+    depth: u64,
+    mut budget: u64,
+) {
+    if (depth > 16 || budget == 0) {
+        return
+    }
+    budget -= 1
+    let tag = fireblood_gecko_html5.node_tag(doc, nid)
+    let fill_col = svg_resolve_paint_attr(doc, nid, "fill", inherited_fill, current_color)
+    let stroke_col = svg_resolve_paint_attr(doc, nid, "stroke", inherited_stroke, current_color)
+    let stroke_w = svg_resolve_stroke_width(doc, nid, inherited_stroke_w)
+    let stroke_px = stroke_w * avg_scale
+    let segs: Vec<Seg2D> = []
+
+    if (tag == "path") {
+        if (fireblood_gecko_html5.node_attr(doc, nid, "d") is .Some(d_str)) {
+            svg_parse_path(d_str, sx, sy, ox, oy, mut segs)
+            svg_paint_shape_segs(mut c, segs.view_of(), fill_col, stroke_col, stroke_px, dst_x, dst_y, dst_w, dst_h, clip_x0, clip_y0, clip_x1, clip_y1)
+        }
+    } else if (tag == "circle") {
+        let cx = parse_attr_f64(doc, nid, "cx", 0.0)
+        let cy = parse_attr_f64(doc, nid, "cy", 0.0)
+        let r = parse_attr_f64(doc, nid, "r", 0.0)
+        svg_add_circle(mut segs, cx, cy, r, sx, sy, ox, oy)
+        svg_paint_shape_segs(mut c, segs.view_of(), fill_col, stroke_col, stroke_px, dst_x, dst_y, dst_w, dst_h, clip_x0, clip_y0, clip_x1, clip_y1)
+    } else if (tag == "ellipse") {
+        let cx = parse_attr_f64(doc, nid, "cx", 0.0)
+        let cy = parse_attr_f64(doc, nid, "cy", 0.0)
+        let rx = parse_attr_f64(doc, nid, "rx", 0.0)
+        let ry = parse_attr_f64(doc, nid, "ry", 0.0)
+        svg_add_ellipse(mut segs, cx, cy, rx, ry, sx, sy, ox, oy)
+        svg_paint_shape_segs(mut c, segs.view_of(), fill_col, stroke_col, stroke_px, dst_x, dst_y, dst_w, dst_h, clip_x0, clip_y0, clip_x1, clip_y1)
+    } else if (tag == "rect") {
+        let rx = parse_attr_f64(doc, nid, "x", 0.0)
+        let ry = parse_attr_f64(doc, nid, "y", 0.0)
+        let rw = parse_attr_f64(doc, nid, "width", 0.0)
+        let rh = parse_attr_f64(doc, nid, "height", 0.0)
+        svg_add_rect(mut segs, rx, ry, rw, rh, sx, sy, ox, oy)
+        svg_paint_shape_segs(mut c, segs.view_of(), fill_col, stroke_col, stroke_px, dst_x, dst_y, dst_w, dst_h, clip_x0, clip_y0, clip_x1, clip_y1)
+    } else if (tag == "polygon") {
+        if (fireblood_gecko_html5.node_attr(doc, nid, "points") is .Some(pts)) {
+            svg_parse_points(pts, true, sx, sy, ox, oy, mut segs)
+            svg_paint_shape_segs(mut c, segs.view_of(), fill_col, stroke_col, stroke_px, dst_x, dst_y, dst_w, dst_h, clip_x0, clip_y0, clip_x1, clip_y1)
+        }
+    } else if (tag == "polyline") {
+        if (fireblood_gecko_html5.node_attr(doc, nid, "points") is .Some(pts)) {
+            svg_parse_points(pts, false, sx, sy, ox, oy, mut segs)
+            svg_paint_shape_segs(mut c, segs.view_of(), fill_col, stroke_col, stroke_px, dst_x, dst_y, dst_w, dst_h, clip_x0, clip_y0, clip_x1, clip_y1)
+        }
+    } else if (tag == "line") {
+        let x1 = parse_attr_f64(doc, nid, "x1", 0.0) * sx + ox
+        let y1 = parse_attr_f64(doc, nid, "y1", 0.0) * sy + oy
+        let x2 = parse_attr_f64(doc, nid, "x2", 0.0) * sx + ox
+        let y2 = parse_attr_f64(doc, nid, "y2", 0.0) * sy + oy
+        segs.push(Seg2D { x0: x1, y0: y1, x1: x2, y1: y2 })
+        svg_paint_shape_segs(mut c, segs.view_of(), transparent(), stroke_col, stroke_px, dst_x, dst_y, dst_w, dst_h, clip_x0, clip_y0, clip_x1, clip_y1)
+    } else if (tag == "g" || tag == "a" || tag == "svg") {
+        let kids = fireblood_gecko_html5.node_children(doc, nid)
+        for k in 0..kids.len() {
+            svg_paint_node_rec(
+                mut c, doc, kids[k],
+                fill_col, stroke_col, stroke_w, current_color,
+                sx, sy, ox, oy, avg_scale,
+                dst_x, dst_y, dst_w, dst_h,
+                clip_x0, clip_y0, clip_x1, clip_y1,
+                depth + 1, mut budget,
+            )
+        }
+    }
+}
+
+// Rasterizes an inline <svg> DOM element into canvas at (dst_x, dst_y, dst_w, dst_h)
+// with recursive per-node fill/stroke/stroke-width inheritance and aspect ratio fitting.
 pub fn paint_svg_element_clipped(
     mut c: Canvas,
     doc: fireblood_gecko_html5.HtmlDocument,
@@ -472,60 +747,43 @@ pub fn paint_svg_element_clipped(
     clip_x1: i64,
     clip_y1: i64,
 ) {
-    if (dst_w <= 0 || dst_h <= 0 || dst_w > 256 || dst_h > 256) {
+    if (dst_w <= 0 || dst_h <= 0 || dst_w > 1024 || dst_h > 1024) {
         return
     }
     let (vx, vy, vw, vh) = parse_viewbox(doc, svg_id, dst_w, dst_h)
-    let sx = dst_w.to_f64() / vw
-    let sy = dst_h.to_f64() / vh
+    let raw_sx = dst_w.to_f64() / vw
+    let raw_sy = dst_h.to_f64() / vh
+    let preserve_none = match fireblood_gecko_html5.node_attr(doc, svg_id, "preserveaspectratio") {
+        .Some(pa) => ascii_lower_str(pa.trim()) == "none"
+        .None => false
+    }
+    let sx = raw_sx
+    let sy = raw_sy
     let ox = -vx * sx
     let oy = -vy * sy
-
-    let fill_col = current_color
-    if (fireblood_gecko_html5.node_attr(doc, svg_id, "fill") is .Some(fval)) {
-        if (fval.trim() == "none") {
-            fill_col = transparent()
-        } else if (parse_css_color(fval) is .Some(fc)) {
-            fill_col = fc
-        }
+    if (!preserve_none && raw_sx != raw_sy) {
+        let u = if (raw_sx < raw_sy) { raw_sx } else { raw_sy }
+        sx = u
+        sy = u
+        ox = (dst_w.to_f64() - vw * u) * 0.5 - vx * u
+        oy = (dst_h.to_f64() - vh * u) * 0.5 - vy * u
     }
+    let avg_scale = (sx + sy) * 0.5
 
-    let segs: Vec<Seg2D> = []
-    let stack: Vec<u32> = fireblood_gecko_html5.node_children(doc, svg_id)
-    let guard: u64 = 0
-    while (guard < 256) {
-        guard += 1
-        let cid = stack.pop() catch { NotFound { .. } => break }
-        let tag = fireblood_gecko_html5.node_tag(doc, cid)
-        if (tag == "path") {
-            if (fireblood_gecko_html5.node_attr(doc, cid, "d") is .Some(d_str)) {
-                svg_parse_path(d_str, sx, sy, ox, oy, mut segs)
-            }
-        } else if (tag == "circle") {
-            let cx = parse_attr_f64(doc, cid, "cx", 0.0)
-            let cy = parse_attr_f64(doc, cid, "cy", 0.0)
-            let r = parse_attr_f64(doc, cid, "r", 0.0)
-            svg_add_circle(mut segs, cx, cy, r, sx, sy, ox, oy)
-        } else if (tag == "rect") {
-            let rx = parse_attr_f64(doc, cid, "x", 0.0)
-            let ry = parse_attr_f64(doc, cid, "y", 0.0)
-            let rw = parse_attr_f64(doc, cid, "width", 0.0)
-            let rh = parse_attr_f64(doc, cid, "height", 0.0)
-            svg_add_rect(mut segs, rx, ry, rw, rh, sx, sy, ox, oy)
-        } else if (tag == "g") {
-            let kids = fireblood_gecko_html5.node_children(doc, cid)
-            for k in 0..kids.len() {
-                stack.push(kids[k])
-            }
-        }
-    }
-
-    if (segs.is_empty() || fill_col.a == 0) {
-        return
-    }
-    let alpha = rasterize_segs_aa(segs.view_of(), 0, 0, dst_w, dst_h)
-    if (!alpha.is_empty()) {
-        draw_alpha_bitmap_clipped(mut c, dst_x, dst_y, dst_w, dst_h, alpha.view_of(), fill_col, clip_x0, clip_y0, clip_x1, clip_y1)
+    let root_fill = svg_resolve_paint_attr(doc, svg_id, "fill", current_color, current_color)
+    let root_stroke = svg_resolve_paint_attr(doc, svg_id, "stroke", transparent(), current_color)
+    let root_stroke_w = svg_resolve_stroke_width(doc, svg_id, 1.0)
+    let kids = fireblood_gecko_html5.node_children(doc, svg_id)
+    let budget: u64 = 512
+    for k in 0..kids.len() {
+        svg_paint_node_rec(
+            mut c, doc, kids[k],
+            root_fill, root_stroke, root_stroke_w, current_color,
+            sx, sy, ox, oy, avg_scale,
+            dst_x, dst_y, dst_w, dst_h,
+            clip_x0, clip_y0, clip_x1, clip_y1,
+            1, mut budget,
+        )
     }
 }
 
