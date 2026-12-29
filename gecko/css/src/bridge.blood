@@ -380,7 +380,385 @@ priv fn expand_border_side(
     }
 }
 
-priv fn apply_decl_shorthands_in_place(mut cd: ComputedDecls, all_styles: [ComputedDecls], parent_idx: u32) {
+// ---------------------------------------------------------------------------
+// CSS Color 5 `light-dark(lightVal, darkVal)` & CSS Values `calc(...)`
+// ---------------------------------------------------------------------------
+
+priv fn eval_light_dark_once(val: str, is_dark: bool) -> (bool, str) {
+    let low = ascii_lower_str(val)
+    if !low.contains("light-dark(") {
+        return (false, val.clone())
+    }
+    let toks = tokenize_css(val)
+    let out: Vec<CssToken> = []
+    let p: u64 = 0u64
+    let n = toks.len()
+    let changed = false
+
+    while p < n && toks[p].kind != .Eof {
+        let is_ld = if toks[p].kind is .Function(fn_name) {
+            eq_ascii_ci_str(fn_name, "light-dark")
+        } else {
+            false
+        }
+        if !is_ld {
+            out.push(toks[p].clone())
+            p += 1u64
+            continue
+        }
+        let inner_start = p + 1u64
+        let q = inner_start
+        let d: u32 = 1u32
+        let comma_pos = n
+        let found_close = false
+        while q < n && toks[q].kind != .Eof {
+            if toks[q].kind == .OpenParen || (toks[q].kind is .Function(_)) {
+                d += 1u32
+            } else if toks[q].kind == .CloseParen {
+                d -= 1u32
+                if d == 0u32 {
+                    found_close = true
+                    break
+                }
+            } else if d == 1u32 && toks[q].kind == .Comma && comma_pos == n {
+                comma_pos = q
+            }
+            q += 1u64
+        }
+        if !found_close || comma_pos == n {
+            out.push(toks[p].clone())
+            p += 1u64
+            continue
+        }
+        let chosen_raw = if is_dark {
+            serialize_value_tokens(toks[(comma_pos + 1u64)..q])
+        } else {
+            serialize_value_tokens(toks[inner_start..comma_pos])
+        }
+        let (_, chosen_eval) = eval_light_dark_once(chosen_raw, is_dark)
+        let sub = tokenize_css(chosen_eval)
+        for k in 0..sub.len() {
+            if sub[k].kind != .Eof {
+                out.push(sub[k].clone())
+            }
+        }
+        changed = true
+        p = q + 1u64
+    }
+    if !changed {
+        return (false, val.clone())
+    }
+    (true, serialize_value_tokens(out.view_of()))
+}
+
+pub fn eval_light_dark_value(val: str, media: MediaContext) -> str {
+    let is_dark = media.color_scheme == .Dark
+    let cur = val.clone()
+    for _ in 0..8 {
+        let (changed, next) = eval_light_dark_once(cur, is_dark)
+        cur = next
+        if !changed {
+            break
+        }
+    }
+    cur
+}
+
+@derive(Copy, Eq)
+priv enum CalcUnit {
+    Number
+    Px
+    Percent
+}
+
+@derive(Copy)
+priv struct CalcVal {
+    priv num: f64
+    priv unit: CalcUnit
+}
+
+@derive(Copy)
+priv struct CalcCursor {
+    priv pos: u64
+}
+
+priv fn calc_skip_ws(toks: [CssToken], mut cur: CalcCursor) {
+    while cur.pos < toks.len() && toks[cur.pos].kind == .Whitespace {
+        cur.pos += 1u64
+    }
+}
+
+priv fn format_calc_f64(v: f64) -> str {
+    let rounded = if v >= 0.0 {
+        (v * 100.0 + 0.5).to_i64()
+    } else {
+        (v * 100.0 - 0.5).to_i64()
+    }
+    let abs_r = if rounded < 0i64 { 0i64 - rounded } else { rounded }
+    let whole = abs_r / 100i64
+    let frac = abs_r % 100i64
+    let sign = if rounded < 0i64 && abs_r > 0i64 { "-" } else { "" }
+    if frac == 0i64 {
+        return "$sign$whole"
+    }
+    if (frac % 10i64) == 0i64 {
+        return "$sign$whole.${frac / 10i64}"
+    }
+    if frac < 10i64 {
+        return "$sign$whole.0$frac"
+    }
+    "$sign$whole.$frac"
+}
+
+priv fn calc_parse_primary(toks: [CssToken], mut cur: CalcCursor, media: MediaContext, depth: u32) -> Option<CalcVal> {
+    if depth >= 16u32 {
+        return .None
+    }
+    calc_skip_ws(toks, mut cur)
+    if cur.pos >= toks.len() {
+        return .None
+    }
+    let tk = toks[cur.pos]
+    match tk.kind {
+        .Number { .. } => {
+            cur.pos += 1u64
+            .Some(CalcVal { num: tk.num_value, unit: .Number })
+        }
+        .Percentage { .. } => {
+            cur.pos += 1u64
+            .Some(CalcVal { num: tk.num_value, unit: .Percent })
+        }
+        .Dimension { unit, .. } => {
+            cur.pos += 1u64
+            if eq_ascii_ci_str(unit, "px") {
+                return .Some(CalcVal { num: tk.num_value, unit: .Px })
+            }
+            if eq_ascii_ci_str(unit, "rem") || eq_ascii_ci_str(unit, "em") {
+                return .Some(CalcVal { num: tk.num_value * 16.0, unit: .Px })
+            }
+            if eq_ascii_ci_str(unit, "vw") {
+                return .Some(CalcVal { num: tk.num_value * (media.width_px.to_f64() / 100.0), unit: .Px })
+            }
+            if eq_ascii_ci_str(unit, "vh") {
+                return .Some(CalcVal { num: tk.num_value * (media.height_px.to_f64() / 100.0), unit: .Px })
+            }
+            if eq_ascii_ci_str(unit, "pt") {
+                return .Some(CalcVal { num: tk.num_value * (96.0 / 72.0), unit: .Px })
+            }
+            .None
+        }
+        .OpenParen => {
+            cur.pos += 1u64
+            let .Some(v) = calc_parse_sum(toks, mut cur, media, depth + 1u32) else {
+                return .None
+            }
+            calc_skip_ws(toks, mut cur)
+            if cur.pos >= toks.len() || toks[cur.pos].kind != .CloseParen {
+                return .None
+            }
+            cur.pos += 1u64
+            .Some(v)
+        }
+        .Function(fn_name) => {
+            if eq_ascii_ci_str(fn_name, "calc") {
+                cur.pos += 1u64
+                let .Some(v) = calc_parse_sum(toks, mut cur, media, depth + 1u32) else {
+                    return .None
+                }
+                calc_skip_ws(toks, mut cur)
+                if cur.pos >= toks.len() || toks[cur.pos].kind != .CloseParen {
+                    return .None
+                }
+                cur.pos += 1u64
+                return .Some(v)
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn calc_parse_prod(toks: [CssToken], mut cur: CalcCursor, media: MediaContext, depth: u32) -> Option<CalcVal> {
+    let .Some(acc) = calc_parse_primary(toks, mut cur, media, depth) else {
+        return .None
+    }
+    loop {
+        calc_skip_ws(toks, mut cur)
+        if cur.pos >= toks.len() {
+            break
+        }
+        let op: u8 = if toks[cur.pos].kind == .Delim(42u32) {
+            1u8
+        } else if toks[cur.pos].kind == .Delim(47u32) {
+            2u8
+        } else {
+            break
+        }
+        cur.pos += 1u64
+        let .Some(rhs) = calc_parse_primary(toks, mut cur, media, depth) else {
+            return .None
+        }
+        if op == 1u8 {
+            if acc.unit == .Number {
+                acc = CalcVal { num: acc.num * rhs.num, unit: rhs.unit }
+            } else if rhs.unit == .Number {
+                acc = CalcVal { num: acc.num * rhs.num, unit: acc.unit }
+            } else {
+                return .None
+            }
+        } else {
+            if rhs.unit != .Number || rhs.num == 0.0 {
+                return .None
+            }
+            acc = CalcVal { num: acc.num / rhs.num, unit: acc.unit }
+        }
+    }
+    .Some(acc)
+}
+
+priv fn calc_parse_sum(toks: [CssToken], mut cur: CalcCursor, media: MediaContext, depth: u32) -> Option<CalcVal> {
+    let .Some(acc) = calc_parse_prod(toks, mut cur, media, depth) else {
+        return .None
+    }
+    loop {
+        calc_skip_ws(toks, mut cur)
+        if cur.pos >= toks.len() {
+            break
+        }
+        let op: u8 = if toks[cur.pos].kind == .Delim(43u32) {
+            1u8
+        } else if toks[cur.pos].kind == .Delim(45u32) {
+            2u8
+        } else {
+            break
+        }
+        cur.pos += 1u64
+        let .Some(rhs) = calc_parse_prod(toks, mut cur, media, depth) else {
+            return .None
+        }
+        if acc.unit != rhs.unit {
+            return .None
+        }
+        if op == 1u8 {
+            acc = CalcVal { num: acc.num + rhs.num, unit: acc.unit }
+        } else {
+            acc = CalcVal { num: acc.num - rhs.num, unit: acc.unit }
+        }
+    }
+    .Some(acc)
+}
+
+priv fn eval_calc_value(val: str, media: MediaContext) -> str {
+    let low = ascii_lower_str(val)
+    if !low.contains("calc(") {
+        return val.clone()
+    }
+    let toks = tokenize_css(val)
+    let out: Vec<CssToken> = []
+    let p: u64 = 0u64
+    let n = toks.len()
+    let changed = false
+
+    while p < n && toks[p].kind != .Eof {
+        let is_calc = if toks[p].kind is .Function(fn_name) {
+            eq_ascii_ci_str(fn_name, "calc")
+        } else {
+            false
+        }
+        if !is_calc {
+            out.push(toks[p].clone())
+            p += 1u64
+            continue
+        }
+        let inner_start = p + 1u64
+        let q = inner_start
+        let d: u32 = 1u32
+        let found_close = false
+        while q < n && toks[q].kind != .Eof {
+            if toks[q].kind == .OpenParen || (toks[q].kind is .Function(_)) {
+                d += 1u32
+            } else if toks[q].kind == .CloseParen {
+                d -= 1u32
+                if d == 0u32 {
+                    found_close = true
+                    break
+                }
+            }
+            q += 1u64
+        }
+        if !found_close {
+            out.push(toks[p].clone())
+            p += 1u64
+            continue
+        }
+        let inner = toks[inner_start..q]
+        let cur = CalcCursor { pos: 0u64 }
+        if calc_parse_sum(inner, mut cur, media, 0u32) is .Some(res) {
+            calc_skip_ws(inner, mut cur)
+            if cur.pos == inner.len() {
+                let txt = format_calc_f64(res.num)
+                let res_tok = match res.unit {
+                    .Px => CssToken { kind: .Dimension { raw: txt.clone(), is_int: false, unit: "px" }, num_value: res.num, start: 0u32, end: 0u32 },
+                    .Percent => CssToken { kind: .Percentage { raw: txt.clone(), is_int: false }, num_value: res.num, start: 0u32, end: 0u32 },
+                    .Number => CssToken { kind: .Number { raw: txt.clone(), is_int: false }, num_value: res.num, start: 0u32, end: 0u32 },
+                }
+                out.push(move res_tok)
+                changed = true
+                p = q + 1u64
+                continue
+            }
+        }
+        // Keep unresolvable mixed-unit `calc(100% - 20px)` intact verbatim.
+        for k in p..=q {
+            out.push(toks[k].clone())
+        }
+        p = q + 1u64
+    }
+    if !changed {
+        return val.clone()
+    }
+    serialize_value_tokens(out.view_of())
+}
+
+priv fn apply_decl_shorthands_in_place(mut cd: ComputedDecls, all_styles: [ComputedDecls], parent_idx: u32, media: MediaContext) {
+    // Expand `list-style: none` -> `list-style-type: none` so renderers hide bullets cleanly.
+    if cd.get_decl("list-style") is .Some(lsd) {
+        let parts = split_shorthand_values(lsd.value)
+        for i in 0..parts.len() {
+            let pt = ascii_lower_str(parts[i])
+            if pt == "none" || pt == "disc" || pt == "circle" || pt == "square" || pt == "decimal" || pt == "lower-alpha" || pt == "upper-alpha" {
+                set_longhand_if_wins(mut cd.props, "list-style-type", pt, lsd)
+                break
+            }
+        }
+    }
+    // Evaluate `light-dark(...)` and `calc(...)` on resolved non-custom declarations.
+    let eval_keys = cd.props.keys_view()
+    let eval_updates: Vec<WinningDecl> = []
+    for ei in 0..eval_keys.len() {
+        let ek = eval_keys[ei]
+        if ek.starts_with("--") {
+            continue
+        }
+        if cd.props.get_view(ek) is .Some(ew) {
+            let v1 = eval_light_dark_value(ew.value, media)
+            let v2 = eval_calc_value(v1, media)
+            if v2 != ew.value {
+                eval_updates.push(WinningDecl {
+                    name: ew.name.clone(),
+                    value: move v2,
+                    important: ew.important,
+                    origin: ew.origin,
+                    specificity: ew.specificity,
+                    order: ew.order,
+                })
+            }
+        }
+    }
+    for eu in 0..eval_updates.len() {
+        let u = eval_updates[eu]
+        cd.props.insert(u.name.clone(), u.clone())
+    }
     if cd.get_decl("color") is .Some(cd_c) {
         let nc = normalize_modern_rgb_spaces(cd_c.value)
         if nc != cd_c.value {
@@ -684,7 +1062,7 @@ priv fn resolve_document_styles_impl(
         // Note: `cd.parent_idx` is already `p`, and `styles` holds indices `0..i` (where `p < i`).
         set_inherited_var_refs(mut cd, styles.view_of(), p)
         apply_logical_ltr_aliases(mut cd)
-        apply_decl_shorthands_in_place(mut cd, styles.view_of(), p)
+        apply_decl_shorthands_in_place(mut cd, styles.view_of(), p, media)
         styles.push(move cd)
     }
 
