@@ -65,6 +65,7 @@ pub struct Declaration {
 pub struct StyleRule {
     pub selectors: SelectorList
     pub declarations: Vec<Declaration>
+    pub layer_rank: u16
 }
 
 pub enum MediaFeatureCond {
@@ -1659,6 +1660,18 @@ priv fn desugar_nested_selector(parent_raw: str, child_raw: str) -> str {
 
 // Serializes tokens preserving exact selector whitespace around combinators/descendants
 // (unlike `serialize_value_tokens`, ensures `.a .b` and `.a > .b` and `a:hover` stay intact).
+// Re-escapes non-ident ASCII bytes (e.g. `:`, `/`, `(`, `)`, `[`, `]`, `@`, `.`) so CSS Nesting L1
+// round-trips escaped Tailwind/utility class selectors without turning `:...` into a pseudo-class.
+priv fn push_escaped_selector_ident(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !css_is_ident_byte(b) {
+            out.push_byte(92u8)
+        }
+        out.push_byte(b)
+    }
+}
+
 priv fn serialize_selector_tokens(tokens: [CssToken]) -> str {
     let s: u64 = 0u64
     let e = tokens.len()
@@ -1682,17 +1695,17 @@ priv fn serialize_selector_tokens(tokens: [CssToken]) -> str {
                 }
             }
             .Ident(id) => {
-                out.push_str(id)
+                push_escaped_selector_ident(mut out, id)
                 prev_ws = false
             }
             .Function(name) => {
-                out.push_str(name)
+                push_escaped_selector_ident(mut out, name)
                 out.push_byte(40u8)
                 prev_ws = false
             }
             .Hash { value, .. } => {
                 out.push_byte(35u8)
-                out.push_str(value)
+                push_escaped_selector_ident(mut out, value)
                 prev_ws = false
             }
             .String(st) => {
@@ -1776,10 +1789,73 @@ priv fn starts_nested_style_rule(tokens: [CssToken], p: u64, end: u64) -> bool {
     }
 }
 
+priv struct LayerState {
+    priv order: Vec<str>
+    priv anon_seq: u32
+}
+
+priv fn LayerState.new() -> LayerState {
+    LayerState {
+        order: [],
+        anon_seq: 0u32,
+    }
+}
+
+priv fn LayerState.register(mut ls: LayerState, name: str) -> u16 {
+    for i in 0..ls.order.len() {
+        if ls.order[i] == name {
+            return if i >= 0xFFFEu64 { 0xFFFEu16 } else { i.to_u16() }
+        }
+    }
+    let idx = ls.order.len()
+    ls.order.push(name.clone())
+    if idx >= 0xFFFEu64 { 0xFFFEu16 } else { idx.to_u16() }
+}
+
+priv fn qualify_layer_name(parent: str, raw: str) -> str {
+    let trimmed = raw.trim()
+    if parent.is_empty() {
+        trimmed.clone()
+    } else if trimmed.is_empty() {
+        parent.clone()
+    } else {
+        "$parent.$trimmed"
+    }
+}
+
+priv fn parse_layer_prelude_names(prelude: [CssToken], parent_layer: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seg_start: u64 = 0u64
+    let n = prelude.len()
+    for i in 0..=n {
+        if i == n || prelude[i].kind == .Comma {
+            let s = seg_start
+            let e = i
+            while s < e && prelude[s].kind == .Whitespace {
+                s += 1u64
+            }
+            while e > s && prelude[e - 1u64].kind == .Whitespace {
+                e -= 1u64
+            }
+            if s < e {
+                let raw = serialize_value_tokens(prelude[s..e]).trim()
+                if !raw.is_empty() {
+                    out.push(qualify_layer_name(parent_layer, raw))
+                }
+            }
+            seg_start = i + 1u64
+        }
+    }
+    out
+}
+
 priv fn parse_style_rule_body_nested(
     parent_sel_str: str,
     inner: [CssToken],
     mut out_rules: Vec<CssRule>,
+    mut layer_state: LayerState,
+    parent_layer: str,
+    layer_rank: u16,
     depth: u32,
 ) {
     let decl_tokens: Vec<CssToken> = []
@@ -1822,7 +1898,7 @@ priv fn parse_style_rule_body_nested(
                 if at_name == "media" {
                     let queries = parse_media_query_list(inner[prelude_start..prelude_end])
                     let nested_rules: Vec<CssRule> = []
-                    parse_style_rule_body_nested(parent_sel_str, inner[blk.inner_start..blk.inner_end], mut nested_rules, depth + 1u32)
+                    parse_style_rule_body_nested(parent_sel_str, inner[blk.inner_start..blk.inner_end], mut nested_rules, mut layer_state, parent_layer, layer_rank, depth + 1u32)
                     if !nested_rules.is_empty() {
                         deferred_rules.push(.Media {
                             queries: move queries,
@@ -1832,7 +1908,7 @@ priv fn parse_style_rule_body_nested(
                 } else if at_name == "supports" {
                     let ok = eval_supports_condition(inner[prelude_start..prelude_end], depth + 1u32)
                     let nested_rules: Vec<CssRule> = []
-                    parse_style_rule_body_nested(parent_sel_str, inner[blk.inner_start..blk.inner_end], mut nested_rules, depth + 1u32)
+                    parse_style_rule_body_nested(parent_sel_str, inner[blk.inner_start..blk.inner_end], mut nested_rules, mut layer_state, parent_layer, layer_rank, depth + 1u32)
                     if !nested_rules.is_empty() {
                         deferred_rules.push(.Supports {
                             supported: ok,
@@ -1840,12 +1916,21 @@ priv fn parse_style_rule_body_nested(
                         })
                     }
                 } else if at_name == "layer" {
-                    parse_style_rule_body_nested(parent_sel_str, inner[blk.inner_start..blk.inner_end], mut deferred_rules, depth + 1u32)
+                    let names = parse_layer_prelude_names(inner[prelude_start..prelude_end], parent_layer)
+                    let lname = if names.is_empty() {
+                        let id = layer_state.anon_seq
+                        layer_state.anon_seq += 1u32
+                        "__anon_$id"
+                    } else {
+                        names[0u64].clone()
+                    }
+                    let lrank = layer_state.register(lname)
+                    parse_style_rule_body_nested(parent_sel_str, inner[blk.inner_start..blk.inner_end], mut deferred_rules, mut layer_state, lname, lrank, depth + 1u32)
                 } else if at_name == "container" {
                     let cond_tokens = strip_container_name(inner[prelude_start..prelude_end])
                     let queries = parse_media_query_list(cond_tokens)
                     let nested_rules: Vec<CssRule> = []
-                    parse_style_rule_body_nested(parent_sel_str, inner[blk.inner_start..blk.inner_end], mut nested_rules, depth + 1u32)
+                    parse_style_rule_body_nested(parent_sel_str, inner[blk.inner_start..blk.inner_end], mut nested_rules, mut layer_state, parent_layer, layer_rank, depth + 1u32)
                     if !nested_rules.is_empty() {
                         deferred_rules.push(.Media {
                             queries: move queries,
@@ -1879,7 +1964,7 @@ priv fn parse_style_rule_body_nested(
                     let child_sel_str = serialize_selector_tokens(inner[sel_start..sel_end])
                     if !child_sel_str.is_empty() {
                         let merged_sel = desugar_nested_selector(parent_sel_str, child_sel_str)
-                        parse_style_rule_body_nested(merged_sel, inner[blk.inner_start..blk.inner_end], mut deferred_rules, depth + 1u32)
+                        parse_style_rule_body_nested(merged_sel, inner[blk.inner_start..blk.inner_end], mut deferred_rules, mut layer_state, parent_layer, layer_rank, depth + 1u32)
                     }
                 }
                 continue
@@ -1910,6 +1995,7 @@ priv fn parse_style_rule_body_nested(
                     out_rules.push(.Style(StyleRule {
                         selectors: move sel_list,
                         declarations: move decls,
+                        layer_rank: layer_rank,
                     }))
                 }
             }
@@ -1978,14 +2064,12 @@ priv fn parse_property_at_rule(prelude: [CssToken], body: [CssToken]) -> Option<
     })
 }
 
-priv fn parse_rule_list(tokens: [CssToken], depth: u32) -> Vec<CssRule> {
-    let props: Vec<PropertyRegistration> = []
-    parse_rule_list_with_props(tokens, mut props, depth)
-}
-
-priv fn parse_rule_list_with_props(
+priv fn parse_rule_list_ctx(
     tokens: [CssToken],
     mut props: Vec<PropertyRegistration>,
+    mut layer_state: LayerState,
+    parent_layer: str,
+    layer_rank: u16,
     depth: u32,
 ) -> Vec<CssRule> {
     let rules: Vec<CssRule> = []
@@ -2035,22 +2119,30 @@ priv fn parse_rule_list_with_props(
                 p = blk.next_pos
                 if at_name == "media" {
                     let queries = parse_media_query_list(tokens[prelude_start..prelude_end])
-                    let nested = parse_rule_list_with_props(tokens[blk.inner_start..blk.inner_end], mut props, depth + 1u32)
+                    let nested = parse_rule_list_ctx(tokens[blk.inner_start..blk.inner_end], mut props, mut layer_state, parent_layer, layer_rank, depth + 1u32)
                     rules.push(.Media {
                         queries: move queries,
                         rules: move nested,
                     })
                 } else if at_name == "supports" {
                     let ok = eval_supports_condition(tokens[prelude_start..prelude_end], depth + 1u32)
-                    let nested = parse_rule_list_with_props(tokens[blk.inner_start..blk.inner_end], mut props, depth + 1u32)
+                    let nested = parse_rule_list_ctx(tokens[blk.inner_start..blk.inner_end], mut props, mut layer_state, parent_layer, layer_rank, depth + 1u32)
                     rules.push(.Supports {
                         supported: ok,
                         rules: move nested,
                     })
                 } else if at_name == "layer" {
-                    // Unwrap `@layer <name> { ... }` directly into parent rule list so callers
-                    // (incl. `gecko/cabi` and `gecko/render`) preserve every rule with zero enum break!
-                    let nested = parse_rule_list_with_props(tokens[blk.inner_start..blk.inner_end], mut props, depth + 1u32)
+                    // Register layer name in CSS Cascade L5 §6.4.1 order and unwrap inline (zero enum break).
+                    let names = parse_layer_prelude_names(tokens[prelude_start..prelude_end], parent_layer)
+                    let lname = if names.is_empty() {
+                        let id = layer_state.anon_seq
+                        layer_state.anon_seq += 1u32
+                        "__anon_$id"
+                    } else {
+                        names[0u64].clone()
+                    }
+                    let lrank = layer_state.register(lname)
+                    let nested = parse_rule_list_ctx(tokens[blk.inner_start..blk.inner_end], mut props, mut layer_state, lname, lrank, depth + 1u32)
                     for ni in 0..nested.len() {
                         rules.push(nested[ni].clone())
                     }
@@ -2059,7 +2151,7 @@ priv fn parse_rule_list_with_props(
                     // against `MediaContext.width_px` so container-query layouts aren't dropped!
                     let cond_tokens = strip_container_name(tokens[prelude_start..prelude_end])
                     let queries = parse_media_query_list(cond_tokens)
-                    let nested = parse_rule_list_with_props(tokens[blk.inner_start..blk.inner_end], mut props, depth + 1u32)
+                    let nested = parse_rule_list_ctx(tokens[blk.inner_start..blk.inner_end], mut props, mut layer_state, parent_layer, layer_rank, depth + 1u32)
                     rules.push(.Media {
                         queries: move queries,
                         rules: move nested,
@@ -2071,6 +2163,12 @@ priv fn parse_rule_list_with_props(
                 }
                 // `@keyframes`, `@-webkit-keyframes`, `@font-face`, `@page`, etc. are already
                 // cleanly skipped past their balanced `{ ... }` block!
+            } else if at_name == "layer" {
+                // Statement form: `@layer base, components, utilities;` establishes declaration order.
+                let names = parse_layer_prelude_names(tokens[prelude_start..prelude_end], parent_layer)
+                for li in 0..names.len() {
+                    let _ = layer_state.register(names[li])
+                }
             }
             continue
         }
@@ -2110,7 +2208,7 @@ priv fn parse_rule_list_with_props(
         if has_nested_block {
             let parent_sel_str = serialize_selector_tokens(tokens[prelude_start..prelude_end])
             if !parent_sel_str.is_empty() {
-                parse_style_rule_body_nested(parent_sel_str, inner, mut rules, depth + 1u32)
+                parse_style_rule_body_nested(parent_sel_str, inner, mut rules, mut layer_state, parent_layer, layer_rank, depth + 1u32)
             }
         } else if parse_selector_list_tokens(tokens[prelude_start..prelude_end], true, 0u32) is .Some(sel_list) {
             if !sel_list.selectors.is_empty() {
@@ -2118,6 +2216,7 @@ priv fn parse_rule_list_with_props(
                 rules.push(.Style(StyleRule {
                     selectors: move sel_list,
                     declarations: move decls,
+                    layer_rank: layer_rank,
                 }))
             }
         }
@@ -2129,7 +2228,8 @@ priv fn parse_rule_list_with_props(
 pub fn parse_stylesheet_with_origin(css: str, origin: StyleOrigin) -> Stylesheet {
     let toks = tokenize_css(css)
     let props: Vec<PropertyRegistration> = []
-    let rules = parse_rule_list_with_props(toks.view_of(), mut props, 0u32)
+    let layer_state = LayerState.new()
+    let rules = parse_rule_list_ctx(toks.view_of(), mut props, mut layer_state, "", UNLAYERED_RANK, 0u32)
     Stylesheet {
         origin: origin,
         rules: move rules,
