@@ -56,6 +56,8 @@ pub struct TtfFont {
     priv gpos_end: u64
     priv gpos_kern_subs: Vec<GposKernSub>
     pub has_gpos_kern: bool
+    priv cff_slot: Vec<CffFont>
+    pub is_cff: bool
 }
 
 @derive(Copy, Eq)
@@ -548,8 +550,8 @@ pub fn ttf_parse(bytes: [u8]) -> Option<TtfFont> {
         return .None
     }
     let sfnt = read_u32(bytes, 0)
-    // Accept TrueType 1.0 (0x00010000) or 'true' (0x74727565).
-    if (sfnt != 0x0001_0000 && sfnt != 0x7472_7565) {
+    // Accept TrueType 1.0 (0x00010000), 'true' (0x74727565), or OpenType CFF 'OTTO' (0x4F54544F).
+    if (sfnt != 0x0001_0000 && sfnt != 0x7472_7565 && sfnt != 0x4F54_544F) {
         return .None
     }
     let num_tables = read_u16(bytes, 4).to_u64()
@@ -561,19 +563,38 @@ pub fn ttf_parse(bytes: [u8]) -> Option<TtfFont> {
     let .Some(hhea_rec) = find_table(bytes, num_tables, 104, 104, 101, 97) else { return .None }
     let .Some(hmtx_rec) = find_table(bytes, num_tables, 104, 109, 116, 120) else { return .None }
     let .Some(maxp_rec) = find_table(bytes, num_tables, 109, 97, 120, 112) else { return .None }
-    let .Some(loca_rec) = find_table(bytes, num_tables, 108, 111, 99, 97) else { return .None }
-    let .Some(glyf_rec) = find_table(bytes, num_tables, 103, 108, 121, 102) else { return .None }
     let .Some(cmap_rec) = find_table(bytes, num_tables, 99, 109, 97, 112) else { return .None }
+
+    let loca_off: u64 = 0
+    let loca_len: u64 = 0
+    let glyf_off: u64 = 0
+    let glyf_len: u64 = 0
+    let cff_slot: Vec<CffFont> = []
+    let is_cff = false
+    if (sfnt == 0x4F54_544F) {
+        let .Some(cf) = parse_cff_font(bytes) else { return .None }
+        cff_slot.push(move cf)
+        is_cff = true
+    } else if (find_table(bytes, num_tables, 108, 111, 99, 97) is .Some(loca_rec)) {
+        if (find_table(bytes, num_tables, 103, 108, 121, 102) is .Some(glyf_rec)) {
+            loca_off = read_u32(bytes, loca_rec + 8).to_u64()
+            loca_len = read_u32(bytes, loca_rec + 12).to_u64()
+            glyf_off = read_u32(bytes, glyf_rec + 8).to_u64()
+            glyf_len = read_u32(bytes, glyf_rec + 12).to_u64()
+        } else {
+            return .None
+        }
+    } else {
+        let .Some(cf) = parse_cff_font(bytes) else { return .None }
+        cff_slot.push(move cf)
+        is_cff = true
+    }
 
     let head_off = read_u32(bytes, head_rec + 8).to_u64()
     let hhea_off = read_u32(bytes, hhea_rec + 8).to_u64()
     let hmtx_off = read_u32(bytes, hmtx_rec + 8).to_u64()
     let hmtx_len = read_u32(bytes, hmtx_rec + 12).to_u64()
     let maxp_off = read_u32(bytes, maxp_rec + 8).to_u64()
-    let loca_off = read_u32(bytes, loca_rec + 8).to_u64()
-    let loca_len = read_u32(bytes, loca_rec + 12).to_u64()
-    let glyf_off = read_u32(bytes, glyf_rec + 8).to_u64()
-    let glyf_len = read_u32(bytes, glyf_rec + 12).to_u64()
     let cmap_off = read_u32(bytes, cmap_rec + 8).to_u64()
 
     if (head_off + 54 > bytes.len() || hhea_off + 36 > bytes.len() || maxp_off + 6 > bytes.len()) {
@@ -674,6 +695,8 @@ pub fn ttf_parse(bytes: [u8]) -> Option<TtfFont> {
         gpos_end: gpos_end,
         gpos_kern_subs: move gpos_kern_subs,
         has_gpos_kern: has_gpos_kern,
+        cff_slot: move cff_slot,
+        is_cff: is_cff,
     })
 }
 
@@ -1001,6 +1024,91 @@ priv fn emit_contour(mut segs: Vec<Seg2D>, pts: [RawPt]) {
 
 priv fn decode_f2dot14(v: i16) -> f64 {
     v.to_f64() / 16384.0
+}
+
+priv fn emit_cubic_bezier(
+    mut segs: Vec<Seg2D>,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    x3: f64,
+    y3: f64,
+) {
+    let steps: u64 = 8
+    let px = x0
+    let py = y0
+    for s in 1..=steps {
+        let t = s.to_f64() / steps.to_f64()
+        let inv = 1.0 - t
+        let inv2 = inv * inv
+        let inv3 = inv2 * inv
+        let t2 = t * t
+        let t3 = t2 * t
+        let nx = inv3 * x0 + 3.0 * inv2 * t * x1 + 3.0 * inv * t2 * x2 + t3 * x3
+        let ny = inv3 * y0 + 3.0 * inv2 * t * y1 + 3.0 * inv * t2 * y2 + t3 * y3
+        if (ny != py || nx != px) {
+            segs.push(Seg2D { x0: px, y0: py, x1: nx, y1: ny })
+        }
+        px = nx
+        py = ny
+    }
+}
+
+priv fn decode_cff_glyph_segs(
+    font: TtfFont,
+    glyph_id: u16,
+    scale: f64,
+    sx: f64,
+    tx_units: f64,
+    mut segs: Vec<Seg2D>,
+) {
+    let .Some(outline) = cff_decode_glyph(font.data.view_of(), font.cff_slot[0], glyph_id.to_u64()) else {
+        return
+    }
+    let has_open = false
+    let start_x: f64 = 0.0
+    let start_y: f64 = 0.0
+    let cur_x: f64 = 0.0
+    let cur_y: f64 = 0.0
+    for i in 0u64..outline.commands.len() {
+        let cmd = outline.commands[i]
+        let ex = (sx * cmd.x + tx_units) * scale
+        let ey = -cmd.y * scale
+        match cmd.op {
+            .MoveTo => {
+                if (has_open && (cur_y != start_y || cur_x != start_x)) {
+                    segs.push(Seg2D { x0: cur_x, y0: cur_y, x1: start_x, y1: start_y })
+                }
+                start_x = ex
+                start_y = ey
+                cur_x = ex
+                cur_y = ey
+                has_open = true
+            }
+            .LineTo => {
+                if (ey != cur_y || ex != cur_x) {
+                    segs.push(Seg2D { x0: cur_x, y0: cur_y, x1: ex, y1: ey })
+                }
+                cur_x = ex
+                cur_y = ey
+            }
+            .CubicTo => {
+                let c1x = (sx * cmd.x1 + tx_units) * scale
+                let c1y = -cmd.y1 * scale
+                let c2x = (sx * cmd.x2 + tx_units) * scale
+                let c2y = -cmd.y2 * scale
+                emit_cubic_bezier(mut segs, cur_x, cur_y, c1x, c1y, c2x, c2y, ex, ey)
+                cur_x = ex
+                cur_y = ey
+            }
+        }
+    }
+    if (has_open && (cur_y != start_y || cur_x != start_x)) {
+        segs.push(Seg2D { x0: cur_x, y0: cur_y, x1: start_x, y1: start_y })
+    }
 }
 
 priv fn decode_glyph_segs(
@@ -1352,7 +1460,11 @@ priv fn rasterize_glyph_stretched_phase(
     let ph = if (phase >= 0 && phase < SUBPIXEL_PHASES) { phase } else { 0 }
     let tx_units = if (ph == 0 || scale <= 0.0) { 0.0 } else { (ph.to_f64() * 0.25) / scale }
     let segs: Vec<Seg2D> = []
-    decode_glyph_segs(font, glyph_id, scale, sx, 0.0, 0.0, 1.0, tx_units, 0.0, mut segs, 0)
+    if (font.is_cff && !font.cff_slot.is_empty()) {
+        decode_cff_glyph_segs(font, glyph_id, scale, sx, tx_units, mut segs)
+    } else {
+        decode_glyph_segs(font, glyph_id, scale, sx, 0.0, 0.0, 1.0, tx_units, 0.0, mut segs, 0)
+    }
 
     if (segs.is_empty()) {
         return GlyphBitmap {
