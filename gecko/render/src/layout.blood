@@ -740,6 +740,18 @@ priv fn visible_text_content(
     fireblood_gecko_html5.bytes_to_str_lossy(buf)
 }
 
+priv fn is_ascii_ws_byte(ch: u8) -> bool {
+    ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 || ch == 12u8
+}
+
+priv fn starts_with_ascii_ws(s: str) -> bool {
+    s.len() > 0 && is_ascii_ws_byte(s.byte(0))
+}
+
+priv fn ends_with_ascii_ws(s: str) -> bool {
+    s.len() > 0 && is_ascii_ws_byte(s.byte(s.len() - 1))
+}
+
 priv fn estimate_intrinsic_width_depth(
     doc: fireblood_gecko_html5.HtmlDocument,
     fonts: RenderFonts,
@@ -860,7 +872,36 @@ priv fn estimate_intrinsic_width_depth(
                         cst.font_mono, cst.font_serif, cst.letter_spacing_px,
                     )
                 } else {
-                    estimate_intrinsic_width_depth(doc, fonts, ext, ck, cst, inner_cap, depth + 1) + m_extra
+                    let base_kw = estimate_intrinsic_width_depth(doc, fonts, ext, ck, cst, inner_cap, depth + 1) + m_extra
+                    // CSS Text L3 §4.1: preserve collapsed boundary space width on non-empty inline text nodes
+                    // strictly when adjacent to another in-flow inline sibling.
+                    if (!is_el && !cst.white_space_pre && tag != "pre" && tag != "code") {
+                        let raw_t = doc.nodes[ck.to_u64()].text
+                        let need_lead = prev_inline && starts_with_ascii_ws(raw_t)
+                        let need_trail = false
+                        if (ends_with_ascii_ws(raw_t)) {
+                            for ni in (i + 1)..kids.len() {
+                                let nk = kids[ni]
+                                if (doc.nodes[nk.to_u64()].kind == fireblood_gecko_html5.HtmlNodeKind.Text) {
+                                    need_trail = true
+                                    break
+                                }
+                                let nst = compute_style_with_external(doc, nk, cst, ext)
+                                if (is_out_of_flow_pos(nst.position)) { continue }
+                                need_trail = is_inline_display(nst.display) && nst.float_mode == FloatMode.None
+                                break
+                            }
+                        }
+                        if (need_lead || need_trail) {
+                            let sp_w = measure_styled_text_ls(
+                                fonts, " ", cst.font_size, cst.font_bold, cst.font_italic,
+                                cst.font_mono, cst.font_serif, cst.letter_spacing_px,
+                            )
+                            if (need_lead) { base_kw += sp_w }
+                            if (need_trail) { base_kw += sp_w }
+                        }
+                    }
+                    base_kw
                 }
                 if (is_row) {
                     acc += kw
@@ -1579,7 +1620,7 @@ priv fn collect_ifc_frags(
         return
     }
     if (tag == "img") {
-        let (iw, ih) = resolve_img_dimensions(doc, node_id, cst)
+        let (iw, ih) = resolve_img_dimensions_in(doc, node_id, cst, avail_w)
         if (iw > 0 && ih > 0) {
             frags.push(IfcFrag {
                 kind: IfcFragKind.AtomicBox,
@@ -1900,7 +1941,8 @@ priv fn layout_ifc_word_stream(
                 run_text = ""
                 run_w = 0
             }
-            if (layout_node(doc, fonts, ext, mut tree, f.node_id, st, cx, cy, f.w, depth + 1) is .Some(cbid)) {
+            let atom_w = if (fireblood_gecko_html5.node_tag(doc, f.node_id) == "img") { content_w } else { f.w }
+            if (layout_node(doc, fonts, ext, mut tree, f.node_id, st, cx, cy, atom_w, depth + 1) is .Some(cbid)) {
                 let cb = cbid.to_u64()
                 let aw = tree.boxes[cb].w + tree.boxes[cb].style.margin.left + tree.boxes[cb].style.margin.right
                 let ah = tree.boxes[cb].h + tree.boxes[cb].style.margin.top + tree.boxes[cb].style.margin.bottom
@@ -2364,6 +2406,34 @@ priv fn layout_table(
     (move row_boxes, cy - content_y)
 }
 
+priv fn oof_uses_viewport_cb(
+    doc: fireblood_gecko_html5.HtmlDocument,
+    node_id: u32,
+    ext: ExternalStyleMap,
+    is_dark: bool,
+) -> bool {
+    let cur = fireblood_gecko_html5.NO_NODE
+    let ni = node_id.to_u64()
+    if (ni < doc.nodes.len()) {
+        cur = doc.nodes[ni].parent
+    }
+    let p_def = default_root_style_mode(is_dark)
+    let steps: u64 = 0
+    while (cur != fireblood_gecko_html5.NO_NODE && cur != doc.body_node && steps < 32) {
+        let ci = cur.to_u64()
+        if (ci >= doc.nodes.len()) { break }
+        if (doc.nodes[ci].kind == fireblood_gecko_html5.HtmlNodeKind.Element) {
+            let ast = compute_style_with_external(doc, cur, p_def, ext)
+            if (ast.position != PositionMode.Static) {
+                return false
+            }
+        }
+        cur = doc.nodes[ci].parent
+        steps += 1
+    }
+    true
+}
+
 priv fn layout_out_of_flow(
     doc: fireblood_gecko_html5.HtmlDocument,
     fonts: RenderFonts,
@@ -2381,10 +2451,18 @@ priv fn layout_out_of_flow(
         let oid = oof_nodes[i]
         let ost = compute_style_with_external(doc, oid, parent_st, ext)
         let is_fixed = ost.position == PositionMode.Fixed
-        let ref_x = if (is_fixed) { 0 } else { cb_x }
-        let ref_y = if (is_fixed) { 0 } else { cb_y }
-        let ref_w = if (is_fixed) { tree.viewport_w } else { cb_w }
-        let ref_h = if (is_fixed) { tree.viewport_h } else { cb_h }
+        let has_explicit_pos = ost.has_pos_left || ost.has_pos_left_pct || !ost.pos_left_calc.is_empty()
+            || ost.has_pos_right || ost.has_pos_right_pct || !ost.pos_right_calc.is_empty()
+            || ost.has_pos_top || ost.has_pos_top_pct
+            || ost.has_pos_bottom || ost.has_pos_bottom_pct
+        // CSS 2.1 §10.1: `position: absolute` with explicit offsets resolves against the viewport
+        // initial containing block when no ancestor between it and `<body>` is positioned.
+        let use_icb = is_fixed
+            || (has_explicit_pos && parent_st.position == PositionMode.Static && oof_uses_viewport_cb(doc, oid, ext, parent_st.is_dark_mode))
+        let ref_x = if (use_icb) { 0 } else { cb_x }
+        let ref_y = if (use_icb) { 0 } else { cb_y }
+        let ref_w = if (use_icb) { tree.viewport_w } else { cb_w }
+        let ref_h = if (use_icb) { tree.viewport_h } else { cb_h }
 
         // Skip zero-work layout if explicitly invisible (still occupies 0 flow height!).
         if (ost.visibility_hidden || ost.opacity <= 0.001) {
@@ -3656,6 +3734,11 @@ priv fn layout_node_sized(
                 let float_r_w: i64 = 0
                 let float_r_bot: i64 = 0
                 let max_float_bot: i64 = content_y
+                let can_collapse_margins = st.display != DisplayMode.Flex
+                    && st.display != DisplayMode.InlineFlex
+                    && st.display != DisplayMode.Grid
+                let prev_mb: i64 = 0
+                let has_prev_block = false
 
                 for i in 0..kids.len() {
                     let ck = kids[i]
@@ -3754,17 +3837,44 @@ priv fn layout_node_sized(
                                     shift_subtree(mut tree, cbid, cdx, 0)
                                 }
                             }
-                            let cb_st = tree.boxes[cb].style
-                            let (cbt, _, cbb, _) = resolve_border_sides(cb_st)
+                            let cb_disp = tree.boxes[cb].style.display
+                            let cb_fm = tree.boxes[cb].style.float_mode
+                            let cb_mt = tree.boxes[cb].style.margin.top
+                            let cb_mb = tree.boxes[cb].style.margin.bottom
+                            let cb_pt = tree.boxes[cb].style.padding.top
+                            let cb_pb = tree.boxes[cb].style.padding.bottom
+                            let (cbt, _, cbb, _) = resolve_border_sides(tree.boxes[cb].style)
                             let cb_h = tree.boxes[cb].h
-                            // CSS 2.1 §8.3.1: empty block with no vertical padding/border collapses top+bottom margins.
-                            let adv = if (cb_h == 0 && cb_st.padding.top == 0 && cb_st.padding.bottom == 0 && cbt == 0 && cbb == 0) {
-                                if (cb_st.margin.top > cb_st.margin.bottom) { cb_st.margin.top } else { cb_st.margin.bottom }
+                            let is_empty_blk = cb_h == 0 && cb_pt == 0 && cb_pb == 0 && cbt == 0 && cbb == 0
+                            // CSS 2.1 §8.3.1: collapse adjacent vertical margins of in-flow block siblings.
+                            let collapse: i64 = 0
+                            if (can_collapse_margins && !is_inline_display(cb_disp) && cb_fm == FloatMode.None) {
+                                if (has_prev_block && prev_mb > 0 && cb_mt > 0) {
+                                    collapse = if (prev_mb < cb_mt) { prev_mb } else { cb_mt }
+                                    shift_subtree(mut tree, cbid, 0, -collapse)
+                                }
+                                if (is_empty_blk) {
+                                    let self_m = if (cb_mt > cb_mb) { cb_mt } else { cb_mb }
+                                    let eff_m = if (has_prev_block && prev_mb > self_m) { prev_mb } else { self_m }
+                                    cy = if (has_prev_block) { cy - prev_mb + eff_m } else { cy + self_m }
+                                    prev_mb = eff_m
+                                } else {
+                                    let adv = cb_h + cb_mt + cb_mb - collapse
+                                    cy += adv
+                                    prev_mb = cb_mb
+                                }
+                                has_prev_block = true
                             } else {
-                                cb_h + cb_st.margin.top + cb_st.margin.bottom
+                                let adv = if (is_empty_blk) {
+                                    if (cb_mt > cb_mb) { cb_mt } else { cb_mb }
+                                } else {
+                                    cb_h + cb_mt + cb_mb
+                                }
+                                cy += adv
+                                prev_mb = 0
+                                has_prev_block = false
                             }
                             child_boxes.push(cbid)
-                            cy += adv
                             let col_r_gap = eff_row_gap_for(st, tree.viewport_w)
                             if (st.display == DisplayMode.Flex && col_r_gap > 0 && i + 1 < kids.len()) {
                                 cy += col_r_gap
