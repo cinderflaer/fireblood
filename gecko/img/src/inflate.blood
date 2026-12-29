@@ -8,13 +8,23 @@ priv const MAX_LITLEN_SYMS: u64 = 288
 priv const MAX_DIST_SYMS: u64 = 32
 priv const MAX_CL_SYMS: u64 = 19
 
-/// Computes RFC 1950 Adler-32 checksum.
+/// Computes RFC 1950 Adler-32 checksum with deferred modulo (NMAX = 5552).
+@overflow(wrap)
 pub fn adler32(data: [u8]) -> u32 {
     let s1: u32 = 1
     let s2: u32 = 0
-    for i in 0..data.len() {
-        s1 = (s1 + data[i].to_u32()) % 65521
-        s2 = (s2 + s1) % 65521
+    let n = data.len()
+    let i: u64 = 0
+    while (i < n) {
+        let end = i + 5552
+        if (end > n) { end = n }
+        while (i < end) {
+            s1 += data[i].to_u32()
+            s2 += s1
+            i += 1
+        }
+        s1 %= 65521
+        s2 %= 65521
     }
     (s2 << 16) | s1
 }
@@ -86,9 +96,23 @@ priv fn br_read_aligned_bytes(mut br: BitReader, count: u64) -> Result<Vec<u8>, 
     .Ok(std.bytes.Bytes.into_vec(move out))
 }
 
+priv const HUFF_LUT_BITS: u64 = 9
+priv const HUFF_LUT_SIZE: u64 = 512
+
 priv struct HuffTable {
     counts: [u32; 16]
     symbols: Vec<u16>
+    lut: Vec<u32>
+}
+
+priv fn bit_rev_n(code: u32, bits: u64) -> u64 {
+    let rev: u64 = 0
+    let c = code.to_u64()
+    for _ in 0..bits {
+        rev = (rev << 1) | (c & 1)
+        c = c >> 1
+    }
+    rev
 }
 
 priv fn huff_build(lengths: [u8]) -> Result<HuffTable, str> {
@@ -119,18 +143,49 @@ priv fn huff_build(lengths: [u8]) -> Result<HuffTable, str> {
         total += counts[bits].to_u64()
     }
     let symbols: Vec<u16> = Vec.filled(total, 0u16)
+    let lut: Vec<u32> = Vec.filled(HUFF_LUT_SIZE, 0u32)
+    let next_code: [u32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let code_acc: u32 = 0
+    for bits in 1..=MAX_HUFF_BITS {
+        code_acc = (code_acc + counts[bits - 1]) << 1
+        next_code[bits] = code_acc
+    }
     for sym in 0..lengths.len() {
         let len = lengths[sym].to_u64()
         if (len > 0) {
             let pos = offsets[len]
             symbols[pos] = sym.to_u16()
             offsets[len] = pos + 1
+            let c = next_code[len]
+            next_code[len] = c + 1
+            if (len <= HUFF_LUT_BITS) {
+                let rev = bit_rev_n(c, len)
+                let step = 1u64 << len
+                let entry = (len.to_u32() << 16) | sym.to_u32()
+                let slot = rev
+                while (slot < HUFF_LUT_SIZE) {
+                    lut[slot] = entry
+                    slot += step
+                }
+            }
         }
     }
-    .Ok(HuffTable { counts: counts, symbols: symbols })
+    .Ok(HuffTable { counts: counts, symbols: symbols, lut: lut })
 }
 
 priv fn huff_decode(mut br: BitReader, tbl: HuffTable) -> Result<u32, str> {
+    if (br.bit_count < HUFF_LUT_BITS) {
+        let _ = br_ensure(mut br, HUFF_LUT_BITS)
+    }
+    if (br.bit_count > 0) {
+        let entry = tbl.lut[br.bit_buf & 0x1FF]
+        let elen = (entry >> 16).to_u64()
+        if (elen > 0 && elen <= br.bit_count) {
+            br.bit_buf = br.bit_buf >> elen
+            br.bit_count -= elen
+            return .Ok(entry & 0xFFFF)
+        }
+    }
     let code: u32 = 0
     let first: u32 = 0
     let index: u64 = 0
@@ -282,8 +337,10 @@ priv fn inflate_huffman_block(
 /// Decompresses a raw RFC 1951 DEFLATE stream capped at `max_out` bytes.
 pub fn inflate_deflate(src: [u8], max_out: u64) -> Result<Vec<u8>, str> {
     let br = br_new(src)
-    let out = std.bytes.Bytes.new()
     let cap = if (max_out > MAX_DECOMPRESSED_BYTES) { MAX_DECOMPRESSED_BYTES } else { max_out }
+    let init_cap = src.len() * 2
+    if (init_cap > cap) { init_cap = cap }
+    let out = std.bytes.Bytes.with_capacity(init_cap)
 
     loop {
         let bfinal = br_read_bits(mut br, 1)?

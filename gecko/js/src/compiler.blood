@@ -20,6 +20,9 @@ pub struct Compiler {
     priv loops: Vec<LoopCtx>
     priv base_func_id: u32
     priv depth: u32
+    priv tmp_id: u32
+    priv in_async: bool
+    priv super_var: str
 }
 
 pub fn Compiler.new(move tokens: Vec<Token>, base_func_id: u32) -> Compiler {
@@ -32,13 +35,301 @@ pub fn Compiler.new(move tokens: Vec<Token>, base_func_id: u32) -> Compiler {
         loops: [],
         base_func_id: base_func_id,
         depth: 0u32,
+        tmp_id: 0u32,
+        in_async: false,
+        super_var: "",
+    }
+}
+
+priv fn next_tmp_name(mut c: Compiler, prefix: str) -> str {
+    let id = c.tmp_id
+    c.tmp_id += 1u32
+    "\0${prefix}${id}"
+}
+
+priv fn lookahead_has_spread_after_open(c: Compiler, close_kind: TokenKind) -> bool {
+    let p = c.pos
+    let d: u32 = 1u32
+    while p < c.tokens.len() && d > 0u32 {
+        let tk = c.tokens[p].kind.clone()
+        if d == 1u32 && token_is(Token { kind: tk.clone(), had_newline_before: false, line: 0u32 }, .DotDotDot) {
+            return true
+        }
+        if d == 1u32 && token_is(Token { kind: tk.clone(), had_newline_before: false, line: 0u32 }, close_kind) {
+            return false
+        }
+        match tk {
+            .LParen | .LBracket | .LBrace => { d += 1u32 }
+            .RParen | .RBracket | .RBrace => { d -= 1u32 }
+            .Eof => { return false }
+            _ => {}
+        }
+        p += 1u64
+    }
+    false
+}
+
+priv fn skip_balanced_from(tokens: [Token], start: u64) -> u64 {
+    if start >= tokens.len() {
+        return start
+    }
+    let p = start + 1u64
+    let d: u32 = 1u32
+    while p < tokens.len() && d > 0u32 {
+        match tokens[p].kind {
+            .LParen | .LBracket | .LBrace => { d += 1u32 }
+            .RParen | .RBracket | .RBrace => { d -= 1u32 }
+            .Eof => { return p }
+            _ => {}
+        }
+        p += 1u64
+    }
+    p
+}
+
+priv fn skip_expr_to_delim(tokens: [Token], start: u64) -> u64 {
+    let p = start
+    let d: u32 = 0u32
+    while p < tokens.len() {
+        match tokens[p].kind {
+            .LParen | .LBracket | .LBrace => { d += 1u32 }
+            .RParen | .RBracket | .RBrace => {
+                if d == 0u32 { return p }
+                d -= 1u32
+            }
+            .Comma => {
+                if d == 0u32 { return p }
+            }
+            .Eof => { return p }
+            _ => {}
+        }
+        p += 1u64
+    }
+    p
+}
+
+priv enum BindNodeKind {
+    Ident(str)
+    Arr { elem_ids: Vec<Option<u32>>, rest: Option<str> }
+    Obj { keys: Vec<str>, val_ids: Vec<u32>, rest: Option<str> }
+}
+
+priv struct BindNode {
+    pub kind: BindNodeKind
+    pub has_default: bool
+    pub def_start: u64
+}
+
+priv fn parse_bind_node(mut c: Compiler, mut nodes: Vec<BindNode>, allow_default: bool) -> u32 {
+    if c.has_err || c.depth >= MAX_PARSE_DEPTH {
+        c_fail(mut c, "Max parse depth exceeded")
+        let bad = nodes.len().to_u32()
+        nodes.push(BindNode { kind: .Ident(""), has_default: false, def_start: 0u64 })
+        return bad
+    }
+    c.depth += 1u32
+    let kind: BindNodeKind = if c_match(mut c, .LBracket) {
+        let elem_ids: Vec<Option<u32>> = []
+        let rest: Option<str> = .None
+        while !c_is(c, .RBracket) && !c_is(c, .Eof) && !c.has_err {
+            if c_match(mut c, .Comma) {
+                elem_ids.push(.None)
+                continue
+            }
+            if c_match(mut c, .DotDotDot) {
+                let .Ident(rname) = c_peek(c) else {
+                    c_fail(mut c, "Expected rest binding identifier")
+                    break
+                }
+                c.pos += 1u64
+                rest = .Some(move rname)
+                let _ = c_match(mut c, .Comma)
+                break
+            }
+            let eid = parse_bind_node(mut c, mut nodes, true)
+            elem_ids.push(.Some(eid))
+            if !c_match(mut c, .Comma) {
+                break
+            }
+        }
+        c_expect(mut c, .RBracket, "Expected ']' in array binding pattern")
+        .Arr { elem_ids: move elem_ids, rest: move rest }
+    } else if c_match(mut c, .LBrace) {
+        let keys: Vec<str> = []
+        let val_ids: Vec<u32> = []
+        let rest: Option<str> = .None
+        while !c_is(c, .RBrace) && !c_is(c, .Eof) && !c.has_err {
+            if c_match(mut c, .DotDotDot) {
+                let .Ident(rname) = c_peek(c) else {
+                    c_fail(mut c, "Expected rest binding identifier")
+                    break
+                }
+                c.pos += 1u64
+                rest = .Some(move rname)
+                let _ = c_match(mut c, .Comma)
+                break
+            }
+            let .Some(key) = parse_prop_name(mut c) else {
+                c_fail(mut c, "Expected property name in object binding pattern")
+                break
+            }
+            let vid = if c_match(mut c, .Colon) {
+                parse_bind_node(mut c, mut nodes, true)
+            } else {
+                let has_def = false
+                let dstart: u64 = 0u64
+                if c_match(mut c, .Eq) {
+                    has_def = true
+                    dstart = c.pos
+                    c.pos = skip_expr_to_delim(c.tokens.view_of(), c.pos)
+                }
+                let id = nodes.len().to_u32()
+                nodes.push(BindNode { kind: .Ident(key.clone()), has_default: has_def, def_start: dstart })
+                id
+            }
+            keys.push(move key)
+            val_ids.push(vid)
+            if !c_match(mut c, .Comma) {
+                break
+            }
+        }
+        c_expect(mut c, .RBrace, "Expected '}' in object binding pattern")
+        .Obj { keys: move keys, val_ids: move val_ids, rest: move rest }
+    } else {
+        let .Ident(name) = c_peek(c) else {
+            c_fail(mut c, "Expected variable name")
+            c.depth -= 1u32
+            let bad = nodes.len().to_u32()
+            nodes.push(BindNode { kind: .Ident(""), has_default: false, def_start: 0u64 })
+            return bad
+        }
+        c.pos += 1u64
+        .Ident(move name)
+    }
+    let has_def = false
+    let dstart: u64 = 0u64
+    if allow_default && c_match(mut c, .Eq) {
+        has_def = true
+        dstart = c.pos
+        c.pos = skip_expr_to_delim(c.tokens.view_of(), c.pos)
+    }
+    c.depth -= 1u32
+    let idx = nodes.len().to_u32()
+    nodes.push(BindNode { kind: move kind, has_default: has_def, def_start: dstart })
+    idx
+}
+
+priv fn emit_bind_node(mut c: Compiler, mut chunk: Chunk, nodes: [BindNode], id: u32, is_const: bool, is_block: bool) {
+    let idx = id.to_u64()
+    if idx >= nodes.len() {
+        chunk.emit(.Pop)
+        return
+    }
+    let has_def = nodes[idx].has_default
+    let def_start = nodes[idx].def_start
+    if has_def {
+        chunk.emit(.Dup)
+        chunk.emit(.PushUndefined)
+        chunk.emit(.BinOp(.StrictEq))
+        let j_keep = chunk.emit(.JumpIfFalse(0u32))
+        chunk.emit(.Pop)
+        let saved_pos = c.pos
+        c.pos = def_start
+        compile_assignment(mut c, mut chunk)
+        c.pos = saved_pos
+        patch_jump(mut chunk, j_keep, chunk.code.len().to_u32())
+    }
+    match nodes[idx].kind.clone() {
+        .Ident(name) => {
+            let ni = chunk.add_name(name)
+            chunk.emit(.DeclVar { name: ni, is_const: is_const, is_block: is_block })
+        }
+        .Arr { elem_ids, rest } => {
+            let tmp_name = next_tmp_name(mut c, "d")
+            let tmp_ni = chunk.add_name(tmp_name)
+            chunk.emit(.DeclVar { name: tmp_ni, is_const: true, is_block: true })
+            for ei in 0..elem_ids.len() {
+                if elem_ids[ei] is .Some(eid) {
+                    chunk.emit(.LoadVar(tmp_ni))
+                    let ici = chunk.add_const(.Num(ei.to_f64()))
+                    chunk.emit(.PushConst(ici))
+                    chunk.emit(.GetIndex)
+                    emit_bind_node(mut c, mut chunk, nodes, eid, is_const, is_block)
+                }
+            }
+            if rest is .Some(rname) {
+                chunk.emit(.LoadVar(tmp_ni))
+                let ici = chunk.add_const(.Num(elem_ids.len().to_f64()))
+                chunk.emit(.PushConst(ici))
+                let sni = chunk.add_name("slice")
+                chunk.emit(.CallMethod { name: sni, argc: 1u32 })
+                let rni = chunk.add_name(rname)
+                chunk.emit(.DeclVar { name: rni, is_const: is_const, is_block: is_block })
+            }
+        }
+        .Obj { keys, val_ids, rest } => {
+            let tmp_name = next_tmp_name(mut c, "d")
+            let tmp_ni = chunk.add_name(tmp_name)
+            chunk.emit(.DeclVar { name: tmp_ni, is_const: true, is_block: true })
+            for ki in 0..keys.len() {
+                chunk.emit(.LoadVar(tmp_ni))
+                let kni = chunk.add_name(keys[ki])
+                chunk.emit(.GetProp(kni))
+                emit_bind_node(mut c, mut chunk, nodes, val_ids[ki], is_const, is_block)
+            }
+            if rest is .Some(rname) {
+                chunk.emit(.LoadVar(tmp_ni))
+                for ki in 0..keys.len() {
+                    let kci = chunk.add_const(.Str(keys[ki].clone()))
+                    chunk.emit(.PushConst(kci))
+                }
+                chunk.emit(.MakeArr(keys.len().to_u32()))
+                chunk.emit(.ObjRest)
+                let rni = chunk.add_name(rname)
+                chunk.emit(.DeclVar { name: rni, is_const: is_const, is_block: is_block })
+            }
+        }
+    }
+    ()
+}
+
+priv fn lookahead_is_for_in_of(c: Compiler) -> bool {
+    let p = c.pos
+    if p >= c.tokens.len() {
+        return false
+    }
+    if token_is(c.tokens[p].clone(), .KwVar) || token_is(c.tokens[p].clone(), .KwLet) || token_is(c.tokens[p].clone(), .KwConst) {
+        p += 1u64
+        if p >= c.tokens.len() {
+            return false
+        }
+        match c.tokens[p].kind {
+            .Ident(_) => { p += 1u64 }
+            .LBracket | .LBrace => { p = skip_balanced_from(c.tokens.view_of(), p) }
+            _ => { return false }
+        }
+    } else if c.tokens[p].kind is .Ident(_) {
+        p += 1u64
+    } else {
+        return false
+    }
+    if p >= c.tokens.len() {
+        return false
+    }
+    if token_is(c.tokens[p].clone(), .KwIn) {
+        return true
+    }
+    match c.tokens[p].kind.clone() {
+        .Ident(s) => s == "of",
+        _ => false,
     }
 }
 
 priv fn c_fail(mut c: Compiler, msg: str) {
     if !c.has_err {
         c.has_err = true
-        c.err = msg.clone()
+        let ln = if c.pos < c.tokens.len() { c.tokens[c.pos].line } else { 0u32 }
+        c.err = "L$ln: $msg"
     }
 }
 
@@ -123,6 +414,8 @@ priv fn patch_jump(mut chunk: Chunk, pc: u32, target: u32) {
         .JumpIfTrue(_) => { chunk.code[idx] = .JumpIfTrue(target) }
         .JumpIfFalseKeep(_) => { chunk.code[idx] = .JumpIfFalseKeep(target) }
         .JumpIfTrueKeep(_) => { chunk.code[idx] = .JumpIfTrueKeep(target) }
+        .JumpIfNullishKeep(_) => { chunk.code[idx] = .JumpIfNullishKeep(target) }
+        .JumpIfNotNullishKeep(_) => { chunk.code[idx] = .JumpIfNotNullishKeep(target) }
         _ => {}
     }
 }
@@ -199,6 +492,10 @@ priv fn lookahead_is_arrow_params(c: Compiler) -> bool {
 }
 
 priv fn compile_func_body(mut c: Compiler, name: str, params_raw: [str], is_arrow: bool, is_expr_body: bool) -> u32 {
+    compile_func_body_ex(mut c, name, params_raw, is_arrow, is_expr_body, false)
+}
+
+priv fn compile_func_body_ex(mut c: Compiler, name: str, params_raw: [str], is_arrow: bool, is_expr_body: bool, is_async: bool) -> u32 {
     if c.depth >= MAX_PARSE_DEPTH {
         c_fail(mut c, "Max parse depth exceeded")
         return 0u32
@@ -210,9 +507,14 @@ priv fn compile_func_body(mut c: Compiler, name: str, params_raw: [str], is_arro
         param_ids.push(fchunk.add_name(params_raw[i]))
     }
     let saved_loops = std.mem.take(mut c.loops)
+    let saved_async = c.in_async
     c.loops = []
+    c.in_async = is_async
     if is_expr_body {
         compile_assignment(mut c, mut fchunk)
+        if is_async {
+            fchunk.emit(.MakePromise)
+        }
         fchunk.emit(.Return)
     } else {
         if c_expect(mut c, .LBrace, "Expected '{' before function body") {
@@ -222,9 +524,13 @@ priv fn compile_func_body(mut c: Compiler, name: str, params_raw: [str], is_arro
             c_expect(mut c, .RBrace, "Expected '}' after function body")
         }
         fchunk.emit(.PushUndefined)
+        if is_async {
+            fchunk.emit(.MakePromise)
+        }
         fchunk.emit(.Return)
     }
     c.loops = move saved_loops
+    c.in_async = saved_async
     c.depth -= 1u32
     let fid = c.base_func_id + c.funcs.len().to_u32()
     c.funcs.push(FuncProto {
@@ -285,6 +591,147 @@ priv fn compile_call_args(mut c: Compiler, mut chunk: Chunk) -> u32 {
     argc
 }
 
+priv fn compile_call_args_spread(mut c: Compiler, mut chunk: Chunk) {
+    chunk.emit(.MakeArr(0u32))
+    if !c_is(c, .RParen) {
+        loop {
+            if c_match(mut c, .DotDotDot) {
+                compile_assignment(mut c, mut chunk)
+                chunk.emit(.ArrSpread)
+            } else {
+                compile_assignment(mut c, mut chunk)
+                chunk.emit(.ArrPush)
+            }
+            if c.has_err || !c_match(mut c, .Comma) {
+                break
+            }
+            if c_is(c, .RParen) {
+                break
+            }
+        }
+    }
+    let _ = c_expect(mut c, .RParen, "Expected ')' after arguments")
+}
+
+priv fn compile_class_body(mut c: Compiler, mut chunk: Chunk, is_decl: bool) -> str {
+    let cls_name = if c_peek(c) is .Ident(cn) {
+        c.pos += 1u64
+        cn
+    } else {
+        ""
+    }
+    if is_decl && cls_name == "" {
+        c_fail(mut c, "Expected class name")
+    }
+    let has_super = false
+    let sup_tmp = ""
+    let sup_ni: u32 = 0u32
+    if c_match(mut c, .KwExtends) {
+        has_super = true
+        sup_tmp = next_tmp_name(mut c, "sup")
+        sup_ni = chunk.add_name(sup_tmp)
+        compile_postfix(mut c, mut chunk)
+        chunk.emit(.DeclVar { name: sup_ni, is_const: true, is_block: true })
+    }
+    let cls_ni = chunk.add_name(next_tmp_name(mut c, "cls"))
+    let proto_ni = chunk.add_name(next_tmp_name(mut c, "prt"))
+    chunk.emit(.MakeObj(0u32))
+    chunk.emit(.DeclVar { name: cls_ni, is_const: true, is_block: true })
+    chunk.emit(.MakeObj(0u32))
+    chunk.emit(.DeclVar { name: proto_ni, is_const: true, is_block: true })
+    if has_super {
+        let po_ni = chunk.add_name("__proto_obj")
+        chunk.emit(.LoadVar(proto_ni))
+        chunk.emit(.LoadVar(sup_ni))
+        chunk.emit(.GetProp(po_ni))
+        chunk.emit(.SetProto)
+        chunk.emit(.Pop)
+        chunk.emit(.LoadVar(cls_ni))
+        chunk.emit(.LoadVar(sup_ni))
+        chunk.emit(.SetProto)
+        chunk.emit(.Pop)
+    }
+    let po_ci = chunk.add_const(.Str("__proto_obj"))
+    chunk.emit(.LoadVar(cls_ni))
+    chunk.emit(.PushConst(po_ci))
+    chunk.emit(.LoadVar(proto_ni))
+    chunk.emit(.ObjSet)
+    chunk.emit(.Pop)
+
+    let saved_super = c.super_var.clone()
+    if has_super {
+        c.super_var = sup_tmp.clone()
+    }
+    if c_expect(mut c, .LBrace, "Expected '{' before class body") {
+        while !c_is(c, .RBrace) && !c_is(c, .Eof) && !c.has_err {
+            if c_match(mut c, .Semi) {
+                continue
+            }
+            let is_static = c_match(mut c, .KwStatic)
+            let is_async = false
+            if c_peek(c) is .Ident(akw) && akw == "async" {
+                let nxt = c_peek_at(c, 1u64)
+                let nxt_is_delim = token_is(Token { kind: nxt.clone(), had_newline_before: false, line: 0u32 }, .LParen)
+                    || token_is(Token { kind: nxt.clone(), had_newline_before: false, line: 0u32 }, .Eq)
+                    || token_is(Token { kind: nxt.clone(), had_newline_before: false, line: 0u32 }, .Semi)
+                    || token_is(Token { kind: nxt, had_newline_before: false, line: 0u32 }, .RBrace)
+                if !nxt_is_delim {
+                    c.pos += 1u64
+                    is_async = true
+                }
+            }
+            if c_peek(c) is .Ident(gkw) && (gkw == "get" || gkw == "set") {
+                let nxt = c_peek_at(c, 1u64)
+                let nxt_is_delim = token_is(Token { kind: nxt.clone(), had_newline_before: false, line: 0u32 }, .LParen)
+                    || token_is(Token { kind: nxt.clone(), had_newline_before: false, line: 0u32 }, .Eq)
+                    || token_is(Token { kind: nxt.clone(), had_newline_before: false, line: 0u32 }, .Semi)
+                if !nxt_is_delim {
+                    c.pos += 1u64
+                }
+            }
+            let mname_opt: Option<str> = match c_peek(c) {
+                .Num(nv) => { c.pos += 1u64; .Some(std.text.show(nv)) }
+                _ => parse_prop_name(mut c),
+            }
+            let .Some(mname) = mname_opt else {
+                c_fail(mut c, "Expected class member name")
+                break
+            }
+            if c_is(c, .LParen) {
+                let params = parse_param_list(mut c)
+                let fid = compile_func_body_ex(mut c, mname, params.view_of(), false, false, is_async)
+                let target_ni = if is_static || mname == "constructor" { cls_ni } else { proto_ni }
+                let key_s = if !is_static && mname == "constructor" { "__ctor" } else { mname }
+                let kci = chunk.add_const(.Str(key_s))
+                chunk.emit(.LoadVar(target_ni))
+                chunk.emit(.PushConst(kci))
+                chunk.emit(.MakeClosure(fid))
+                chunk.emit(.ObjSet)
+                chunk.emit(.Pop)
+            } else {
+                if c_match(mut c, .Eq) {
+                    if is_static {
+                        let kci = chunk.add_const(.Str(mname))
+                        chunk.emit(.LoadVar(cls_ni))
+                        chunk.emit(.PushConst(kci))
+                        compile_assignment(mut c, mut chunk)
+                        chunk.emit(.ObjSet)
+                        chunk.emit(.Pop)
+                    } else {
+                        let dummy = Chunk.new()
+                        compile_assignment(mut c, mut dummy)
+                    }
+                }
+                c_expect_semi(mut c)
+            }
+        }
+        c_expect(mut c, .RBrace, "Expected '}' after class body")
+    }
+    c.super_var = saved_super
+    chunk.emit(.LoadVar(cls_ni))
+    cls_name
+}
+
 priv fn compile_primary(mut c: Compiler, mut chunk: Chunk) {
     if c.has_err || c.depth >= MAX_PARSE_DEPTH {
         if c.depth >= MAX_PARSE_DEPTH {
@@ -292,6 +739,44 @@ priv fn compile_primary(mut c: Compiler, mut chunk: Chunk) {
         }
         chunk.emit(.PushUndefined)
         return
+    }
+    // `async function`, `async x => ...`, `async (...) => ...`
+    if c_peek(c) is .Ident(akw) && akw == "async" {
+        if token_is(Token { kind: c_peek_at(c, 1u64), had_newline_before: false, line: 0u32 }, .KwFunction) {
+            c.pos += 2u64
+            let fname = if c_peek(c) is .Ident(fn_id) {
+                c.pos += 1u64
+                fn_id
+            } else {
+                ""
+            }
+            let params = parse_param_list(mut c)
+            let fid = compile_func_body_ex(mut c, fname, params.view_of(), false, false, true)
+            chunk.emit(.MakeClosure(fid))
+            return
+        }
+        if c_peek_at(c, 1u64) is .Ident(pname) && token_is(Token { kind: c_peek_at(c, 2u64), had_newline_before: false, line: 0u32 }, .Arrow) {
+            c.pos += 3u64
+            let params: Vec<str> = []
+            params.push(move pname)
+            let is_expr = !c_is(c, .LBrace)
+            let fid = compile_func_body_ex(mut c, "", params.view_of(), true, is_expr, true)
+            chunk.emit(.MakeClosure(fid))
+            return
+        }
+        if token_is(Token { kind: c_peek_at(c, 1u64), had_newline_before: false, line: 0u32 }, .LParen) {
+            let saved = c.pos
+            c.pos += 1u64
+            if lookahead_is_arrow_params(c) {
+                let params = parse_param_list(mut c)
+                c_match(mut c, .Arrow)
+                let is_expr = !c_is(c, .LBrace)
+                let fid = compile_func_body_ex(mut c, "", params.view_of(), true, is_expr, true)
+                chunk.emit(.MakeClosure(fid))
+                return
+            }
+            c.pos = saved
+        }
     }
     // Single-identifier arrow function: `x => ...`
     if c_peek(c) is .Ident(pname) && token_is(Token { kind: c_peek_at(c, 1u64), had_newline_before: false, line: 0u32 }, .Arrow) {
@@ -323,6 +808,11 @@ priv fn compile_primary(mut c: Compiler, mut chunk: Chunk) {
             let ci = chunk.add_const(.Str(move s))
             chunk.emit(.PushConst(ci))
         }
+        .Regex { pattern, flags } => {
+            let pi = chunk.add_const(.Str(move pattern))
+            let fi = chunk.add_const(.Str(move flags))
+            chunk.emit(.MakeRegex { pattern: pi, flags: fi })
+        }
         .KwTrue => { chunk.emit(.PushBool(true)) }
         .KwFalse => { chunk.emit(.PushBool(false)) }
         .KwNull => { chunk.emit(.PushNull) }
@@ -353,48 +843,117 @@ priv fn compile_primary(mut c: Compiler, mut chunk: Chunk) {
             chunk.emit(.MakeClosure(fid))
         }
         .LBracket => {
-            let count: u32 = 0u32
-            if !c_is(c, .RBracket) {
-                loop {
-                    if c_is(c, .Comma) {
-                        chunk.emit(.PushUndefined)
-                    } else {
-                        compile_assignment(mut c, mut chunk)
-                    }
-                    count += 1u32
-                    if c.has_err || !c_match(mut c, .Comma) {
-                        break
-                    }
-                    if c_is(c, .RBracket) {
-                        break
+            if lookahead_has_spread_after_open(c, .RBracket) {
+                chunk.emit(.MakeArr(0u32))
+                if !c_is(c, .RBracket) {
+                    loop {
+                        if c_is(c, .Comma) {
+                            chunk.emit(.PushUndefined)
+                            chunk.emit(.ArrPush)
+                        } else if c_match(mut c, .DotDotDot) {
+                            compile_assignment(mut c, mut chunk)
+                            chunk.emit(.ArrSpread)
+                        } else {
+                            compile_assignment(mut c, mut chunk)
+                            chunk.emit(.ArrPush)
+                        }
+                        if c.has_err || !c_match(mut c, .Comma) {
+                            break
+                        }
+                        if c_is(c, .RBracket) {
+                            break
+                        }
                     }
                 }
+                c_expect(mut c, .RBracket, "Expected ']'")
+            } else {
+                let count: u32 = 0u32
+                if !c_is(c, .RBracket) {
+                    loop {
+                        if c_is(c, .Comma) {
+                            chunk.emit(.PushUndefined)
+                        } else {
+                            compile_assignment(mut c, mut chunk)
+                        }
+                        count += 1u32
+                        if c.has_err || !c_match(mut c, .Comma) {
+                            break
+                        }
+                        if c_is(c, .RBracket) {
+                            break
+                        }
+                    }
+                }
+                c_expect(mut c, .RBracket, "Expected ']'")
+                chunk.emit(.MakeArr(count))
             }
-            c_expect(mut c, .RBracket, "Expected ']'")
-            chunk.emit(.MakeArr(count))
         }
         .LBrace => {
+            let use_ops = lookahead_has_spread_after_open(c, .RBrace)
+            if use_ops {
+                chunk.emit(.MakeObj(0u32))
+            }
             let count: u32 = 0u32
             if !c_is(c, .RBrace) {
                 loop {
-                    let key_opt: Option<str> = match c_peek(c) {
-                        .Num(nv) => { c.pos += 1u64; .Some(std.text.show(nv)) }
-                        _ => parse_prop_name(mut c),
-                    }
-                    let .Some(key) = key_opt else {
-                        c_fail(mut c, "Expected object property key")
-                        break
-                    }
-                    let kci = chunk.add_const(.Str(key.clone()))
-                    chunk.emit(.PushConst(kci))
-                    if c_match(mut c, .Colon) {
+                    if use_ops && c_match(mut c, .DotDotDot) {
                         compile_assignment(mut c, mut chunk)
+                        chunk.emit(.ObjSpread)
                     } else {
-                        // ES6 shorthand `{ foo }`
-                        let ni = chunk.add_name(key)
-                        chunk.emit(.LoadVar(ni))
+                        let is_async_m = false
+                        if c_peek(c) is .Ident(akw) && akw == "async" {
+                            let nxt = c_peek_at(c, 1u64)
+                            let is_plain = token_is(Token { kind: nxt.clone(), had_newline_before: false, line: 0u32 }, .Colon)
+                                || token_is(Token { kind: nxt.clone(), had_newline_before: false, line: 0u32 }, .Comma)
+                                || token_is(Token { kind: nxt.clone(), had_newline_before: false, line: 0u32 }, .RBrace)
+                                || token_is(Token { kind: nxt, had_newline_before: false, line: 0u32 }, .LParen)
+                            if !is_plain {
+                                c.pos += 1u64
+                                is_async_m = true
+                            }
+                        }
+                        if c_match(mut c, .LBracket) {
+                            compile_assignment(mut c, mut chunk)
+                            let _ = c_expect(mut c, .RBracket, "Expected ']' in computed property key")
+                            if c_match(mut c, .Colon) {
+                                compile_assignment(mut c, mut chunk)
+                            } else if c_is(c, .LParen) {
+                                let params = parse_param_list(mut c)
+                                let fid = compile_func_body_ex(mut c, "", params.view_of(), false, false, is_async_m)
+                                chunk.emit(.MakeClosure(fid))
+                            } else {
+                                c_fail(mut c, "Expected ':' or '(' after computed property key")
+                                chunk.emit(.PushUndefined)
+                            }
+                        } else {
+                            let key_opt: Option<str> = match c_peek(c) {
+                                .Num(nv) => { c.pos += 1u64; .Some(std.text.show(nv)) }
+                                _ => parse_prop_name(mut c),
+                            }
+                            let .Some(key) = key_opt else {
+                                c_fail(mut c, "Expected object property key")
+                                break
+                            }
+                            let kci = chunk.add_const(.Str(key.clone()))
+                            chunk.emit(.PushConst(kci))
+                            if c_match(mut c, .Colon) {
+                                compile_assignment(mut c, mut chunk)
+                            } else if c_is(c, .LParen) {
+                                let params = parse_param_list(mut c)
+                                let fid = compile_func_body_ex(mut c, key, params.view_of(), false, false, is_async_m)
+                                chunk.emit(.MakeClosure(fid))
+                            } else {
+                                // ES6 shorthand `{ foo }`
+                                let ni = chunk.add_name(key)
+                                chunk.emit(.LoadVar(ni))
+                            }
+                        }
+                        if use_ops {
+                            chunk.emit(.ObjSet)
+                        } else {
+                            count += 1u32
+                        }
                     }
-                    count += 1u32
                     if c.has_err || !c_match(mut c, .Comma) {
                         break
                     }
@@ -404,10 +963,87 @@ priv fn compile_primary(mut c: Compiler, mut chunk: Chunk) {
                 }
             }
             c_expect(mut c, .RBrace, "Expected '}'")
-            chunk.emit(.MakeObj(count))
+            if !use_ops {
+                chunk.emit(.MakeObj(count))
+            }
+        }
+        .KwClass => {
+            let _ = compile_class_body(mut c, mut chunk, false)
+        }
+        .KwSuper => {
+            if c.super_var == "" {
+                chunk.emit(.PushUndefined)
+            } else {
+                let sup_ni = chunk.add_name(c.super_var)
+                let this_ni = chunk.add_name("this")
+                let call_ni = chunk.add_name("call")
+                if c_match(mut c, .Dot) {
+                    let .Some(mname) = parse_prop_name(mut c) else {
+                        c_fail(mut c, "Expected property name after 'super.'")
+                        chunk.emit(.PushUndefined)
+                        return
+                    }
+                    let po_ni = chunk.add_name("__proto_obj")
+                    let mni = chunk.add_name(mname)
+                    chunk.emit(.LoadVar(sup_ni))
+                    chunk.emit(.GetProp(po_ni))
+                    chunk.emit(.GetProp(mni))
+                    if c_match(mut c, .LParen) {
+                        chunk.emit(.MakeArr(0u32))
+                        chunk.emit(.LoadVar(this_ni))
+                        chunk.emit(.ArrPush)
+                        if !c_is(c, .RParen) {
+                            loop {
+                                if c_match(mut c, .DotDotDot) {
+                                    compile_assignment(mut c, mut chunk)
+                                    chunk.emit(.ArrSpread)
+                                } else {
+                                    compile_assignment(mut c, mut chunk)
+                                    chunk.emit(.ArrPush)
+                                }
+                                if c.has_err || !c_match(mut c, .Comma) {
+                                    break
+                                }
+                                if c_is(c, .RParen) {
+                                    break
+                                }
+                            }
+                        }
+                        let _ = c_expect(mut c, .RParen, "Expected ')' after super arguments")
+                        chunk.emit(.CallMethodSpread(call_ni))
+                    }
+                } else if c_match(mut c, .LParen) {
+                    let ctor_ni = chunk.add_name("__ctor")
+                    chunk.emit(.LoadVar(sup_ni))
+                    chunk.emit(.GetProp(ctor_ni))
+                    chunk.emit(.MakeArr(0u32))
+                    chunk.emit(.LoadVar(this_ni))
+                    chunk.emit(.ArrPush)
+                    if !c_is(c, .RParen) {
+                        loop {
+                            if c_match(mut c, .DotDotDot) {
+                                compile_assignment(mut c, mut chunk)
+                                chunk.emit(.ArrSpread)
+                            } else {
+                                compile_assignment(mut c, mut chunk)
+                                chunk.emit(.ArrPush)
+                            }
+                            if c.has_err || !c_match(mut c, .Comma) {
+                                break
+                            }
+                            if c_is(c, .RParen) {
+                                break
+                            }
+                        }
+                    }
+                    let _ = c_expect(mut c, .RParen, "Expected ')' after super arguments")
+                    chunk.emit(.CallMethodSpread(call_ni))
+                } else {
+                    chunk.emit(.LoadVar(sup_ni))
+                }
+            }
         }
         .KwNew => {
-            // Best-effort `new Foo(args...)`: evaluate callee + call.
             compile_primary(mut c, mut chunk)
             while c_is(c, .Dot) {
                 c.pos += 1u64
@@ -419,10 +1055,15 @@ priv fn compile_primary(mut c: Compiler, mut chunk: Chunk) {
                 }
             }
             if c_match(mut c, .LParen) {
-                let argc = compile_call_args(mut c, mut chunk)
-                chunk.emit(.Call(argc))
+                if lookahead_has_spread_after_open(c, .RParen) {
+                    compile_call_args_spread(mut c, mut chunk)
+                    chunk.emit(.ConstructSpread)
+                } else {
+                    let argc = compile_call_args(mut c, mut chunk)
+                    chunk.emit(.Construct(argc))
+                }
             } else {
-                chunk.emit(.Call(0u32))
+                chunk.emit(.Construct(0u32))
             }
         }
         _ => {
@@ -435,6 +1076,7 @@ priv fn compile_primary(mut c: Compiler, mut chunk: Chunk) {
 
 priv fn compile_postfix(mut c: Compiler, mut chunk: Chunk) {
     compile_primary(mut c, mut chunk)
+    let opt_jumps: Vec<u32> = []
     while !c.has_err {
         if c_match(mut c, .Dot) {
             let .Some(pname) = parse_prop_name(mut c) else {
@@ -443,18 +1085,60 @@ priv fn compile_postfix(mut c: Compiler, mut chunk: Chunk) {
             }
             let ni = chunk.add_name(pname)
             if c_match(mut c, .LParen) {
-                let argc = compile_call_args(mut c, mut chunk)
-                chunk.emit(.CallMethod { name: ni, argc: argc })
+                if lookahead_has_spread_after_open(c, .RParen) {
+                    compile_call_args_spread(mut c, mut chunk)
+                    chunk.emit(.CallMethodSpread(ni))
+                } else {
+                    let argc = compile_call_args(mut c, mut chunk)
+                    chunk.emit(.CallMethod { name: ni, argc: argc })
+                }
             } else {
                 chunk.emit(.GetProp(ni))
+            }
+        } else if c_match(mut c, .QuestionDot) {
+            opt_jumps.push(chunk.emit(.JumpIfNullishKeep(0u32)))
+            if c_match(mut c, .LBracket) {
+                compile_expr(mut c, mut chunk)
+                c_expect(mut c, .RBracket, "Expected ']'")
+                chunk.emit(.GetIndex)
+            } else if c_match(mut c, .LParen) {
+                if lookahead_has_spread_after_open(c, .RParen) {
+                    compile_call_args_spread(mut c, mut chunk)
+                    chunk.emit(.CallSpread)
+                } else {
+                    let argc = compile_call_args(mut c, mut chunk)
+                    chunk.emit(.Call(argc))
+                }
+            } else {
+                let .Some(pname) = parse_prop_name(mut c) else {
+                    c_fail(mut c, "Expected property name after '?.'")
+                    break
+                }
+                let ni = chunk.add_name(pname)
+                if c_match(mut c, .LParen) {
+                    if lookahead_has_spread_after_open(c, .RParen) {
+                        compile_call_args_spread(mut c, mut chunk)
+                        chunk.emit(.CallMethodSpread(ni))
+                    } else {
+                        let argc = compile_call_args(mut c, mut chunk)
+                        chunk.emit(.CallMethod { name: ni, argc: argc })
+                    }
+                } else {
+                    chunk.emit(.GetProp(ni))
+                }
             }
         } else if c_match(mut c, .LBracket) {
             compile_expr(mut c, mut chunk)
             c_expect(mut c, .RBracket, "Expected ']'")
             chunk.emit(.GetIndex)
         } else if c_match(mut c, .LParen) {
-            let argc = compile_call_args(mut c, mut chunk)
-            chunk.emit(.Call(argc))
+            if lookahead_has_spread_after_open(c, .RParen) {
+                compile_call_args_spread(mut c, mut chunk)
+                chunk.emit(.CallSpread)
+            } else {
+                let argc = compile_call_args(mut c, mut chunk)
+                chunk.emit(.Call(argc))
+            }
         } else if !c_had_nl(c) && (c_is(c, .PlusPlus) || c_is(c, .MinusMinus)) {
             let is_inc = c_is(c, .PlusPlus)
             c.pos += 1u64
@@ -474,6 +1158,16 @@ priv fn compile_postfix(mut c: Compiler, mut chunk: Chunk) {
         } else {
             break
         }
+    }
+    if !opt_jumps.is_empty() {
+        let j_end = chunk.emit(.Jump(0u32))
+        let short_pc = chunk.code.len().to_u32()
+        for ji in 0..opt_jumps.len() {
+            patch_jump(mut chunk, opt_jumps[ji], short_pc)
+        }
+        chunk.emit(.Pop)
+        chunk.emit(.PushUndefined)
+        patch_jump(mut chunk, j_end, chunk.code.len().to_u32())
     }
 }
 
@@ -498,10 +1192,19 @@ priv fn compile_unary(mut c: Compiler, mut chunk: Chunk) {
         compile_unary(mut c, mut chunk)
         chunk.emit(.UnaryOp(.Void))
         ()
+    } else if c_match(mut c, .Tilde) {
+        compile_unary(mut c, mut chunk)
+        chunk.emit(.UnaryOp(.BitNot))
+        ()
     } else if c_match(mut c, .KwDelete) {
         compile_unary(mut c, mut chunk)
         chunk.emit(.Pop)
         chunk.emit(.PushBool(true))
+        ()
+    } else if c.in_async && c_peek(c) is .Ident(aw) && aw == "await" {
+        c.pos += 1u64
+        compile_unary(mut c, mut chunk)
+        chunk.emit(.AwaitVal)
         ()
     } else if c_is(c, .PlusPlus) || c_is(c, .MinusMinus) {
         let is_inc = c_is(c, .PlusPlus)
@@ -522,17 +1225,25 @@ priv fn compile_unary(mut c: Compiler, mut chunk: Chunk) {
     }
 }
 
-priv fn compile_mul(mut c: Compiler, mut chunk: Chunk) {
+priv fn compile_pow(mut c: Compiler, mut chunk: Chunk) {
     compile_unary(mut c, mut chunk)
+    if c_match(mut c, .StarStar) && !c.has_err {
+        compile_pow(mut c, mut chunk)
+        let _ = chunk.emit(.BinOp(.Pow))
+    }
+}
+
+priv fn compile_mul(mut c: Compiler, mut chunk: Chunk) {
+    compile_pow(mut c, mut chunk)
     while !c.has_err {
         if c_match(mut c, .Star) {
-            compile_unary(mut c, mut chunk)
+            compile_pow(mut c, mut chunk)
             chunk.emit(.BinOp(.Mul))
         } else if c_match(mut c, .Slash) {
-            compile_unary(mut c, mut chunk)
+            compile_pow(mut c, mut chunk)
             chunk.emit(.BinOp(.Div))
         } else if c_match(mut c, .Percent) {
-            compile_unary(mut c, mut chunk)
+            compile_pow(mut c, mut chunk)
             chunk.emit(.BinOp(.Mod))
         } else {
             break
@@ -555,24 +1266,45 @@ priv fn compile_add(mut c: Compiler, mut chunk: Chunk) {
     }
 }
 
-priv fn compile_rel(mut c: Compiler, mut chunk: Chunk) {
+priv fn compile_shift(mut c: Compiler, mut chunk: Chunk) {
     compile_add(mut c, mut chunk)
     while !c.has_err {
-        if c_match(mut c, .Lt) {
+        if c_match(mut c, .Shl) {
             compile_add(mut c, mut chunk)
+            chunk.emit(.BinOp(.Shl))
+        } else if c_match(mut c, .Shr) {
+            compile_add(mut c, mut chunk)
+            chunk.emit(.BinOp(.Shr))
+        } else if c_match(mut c, .UShr) {
+            compile_add(mut c, mut chunk)
+            chunk.emit(.BinOp(.UShr))
+        } else {
+            break
+        }
+    }
+}
+
+priv fn compile_rel(mut c: Compiler, mut chunk: Chunk) {
+    compile_shift(mut c, mut chunk)
+    while !c.has_err {
+        if c_match(mut c, .Lt) {
+            compile_shift(mut c, mut chunk)
             chunk.emit(.BinOp(.Lt))
         } else if c_match(mut c, .LtEq) {
-            compile_add(mut c, mut chunk)
+            compile_shift(mut c, mut chunk)
             chunk.emit(.BinOp(.Lte))
         } else if c_match(mut c, .Gt) {
-            compile_add(mut c, mut chunk)
+            compile_shift(mut c, mut chunk)
             chunk.emit(.BinOp(.Gt))
         } else if c_match(mut c, .GtEq) {
-            compile_add(mut c, mut chunk)
+            compile_shift(mut c, mut chunk)
             chunk.emit(.BinOp(.Gte))
         } else if c_match(mut c, .KwIn) {
-            compile_add(mut c, mut chunk)
+            compile_shift(mut c, mut chunk)
             chunk.emit(.BinOp(.In))
+        } else if c_match(mut c, .KwInstanceof) {
+            compile_shift(mut c, mut chunk)
+            chunk.emit(.BinOp(.Instanceof))
         } else {
             break
         }
@@ -600,12 +1332,36 @@ priv fn compile_eq(mut c: Compiler, mut chunk: Chunk) {
     }
 }
 
-priv fn compile_and(mut c: Compiler, mut chunk: Chunk) {
+priv fn compile_bit_and(mut c: Compiler, mut chunk: Chunk) {
     compile_eq(mut c, mut chunk)
+    while c_match(mut c, .Amp) && !c.has_err {
+        compile_eq(mut c, mut chunk)
+        chunk.emit(.BinOp(.BitAnd))
+    }
+}
+
+priv fn compile_bit_xor(mut c: Compiler, mut chunk: Chunk) {
+    compile_bit_and(mut c, mut chunk)
+    while c_match(mut c, .Caret) && !c.has_err {
+        compile_bit_and(mut c, mut chunk)
+        chunk.emit(.BinOp(.BitXor))
+    }
+}
+
+priv fn compile_bit_or(mut c: Compiler, mut chunk: Chunk) {
+    compile_bit_xor(mut c, mut chunk)
+    while c_match(mut c, .Pipe) && !c.has_err {
+        compile_bit_xor(mut c, mut chunk)
+        chunk.emit(.BinOp(.BitOr))
+    }
+}
+
+priv fn compile_and(mut c: Compiler, mut chunk: Chunk) {
+    compile_bit_or(mut c, mut chunk)
     while c_match(mut c, .AmpAmp) && !c.has_err {
         let j = chunk.emit(.JumpIfFalseKeep(0u32))
         chunk.emit(.Pop)
-        compile_eq(mut c, mut chunk)
+        compile_bit_or(mut c, mut chunk)
         let end_pc = chunk.code.len().to_u32()
         patch_jump(mut chunk, j, end_pc)
     }
@@ -622,8 +1378,19 @@ priv fn compile_or(mut c: Compiler, mut chunk: Chunk) {
     }
 }
 
-priv fn compile_ternary(mut c: Compiler, mut chunk: Chunk) {
+priv fn compile_nullish(mut c: Compiler, mut chunk: Chunk) {
     compile_or(mut c, mut chunk)
+    while c_match(mut c, .QuestionQuestion) && !c.has_err {
+        let j = chunk.emit(.JumpIfNotNullishKeep(0u32))
+        chunk.emit(.Pop)
+        compile_or(mut c, mut chunk)
+        let end_pc = chunk.code.len().to_u32()
+        patch_jump(mut chunk, j, end_pc)
+    }
+}
+
+priv fn compile_ternary(mut c: Compiler, mut chunk: Chunk) {
+    compile_nullish(mut c, mut chunk)
     if c_match(mut c, .Question) {
         let j_else = chunk.emit(.JumpIfFalse(0u32))
         compile_assignment(mut c, mut chunk)
@@ -638,9 +1405,19 @@ priv fn compile_ternary(mut c: Compiler, mut chunk: Chunk) {
 priv fn compile_assignment(mut c: Compiler, mut chunk: Chunk) {
     let before = chunk.code.len()
     compile_ternary(mut c, mut chunk)
-    if c_is(c, .Eq) || c_is(c, .PlusEq) || c_is(c, .MinusEq) {
+    if c_is(c, .Eq) || c_is(c, .PlusEq) || c_is(c, .MinusEq) || c_is(c, .StarEq) || c_is(c, .SlashEq) || c_is(c, .PercentEq) {
         let is_plain = c_is(c, .Eq)
-        let is_plus = c_is(c, .PlusEq)
+        let bop: BinOpKind = if c_is(c, .PlusEq) {
+            .Add
+        } else if c_is(c, .MinusEq) {
+            .Sub
+        } else if c_is(c, .StarEq) {
+            .Mul
+        } else if c_is(c, .SlashEq) {
+            .Div
+        } else {
+            .Mod
+        }
         c.pos += 1u64
         let after = chunk.code.len()
         if after > before {
@@ -654,7 +1431,7 @@ priv fn compile_assignment(mut c: Compiler, mut chunk: Chunk) {
                         ()
                     } else {
                         compile_assignment(mut c, mut chunk)
-                        chunk.emit(.BinOp(if is_plus { .Add } else { .Sub }))
+                        chunk.emit(.BinOp(bop))
                         chunk.emit(.StoreVar(ni))
                         ()
                     }
@@ -670,7 +1447,7 @@ priv fn compile_assignment(mut c: Compiler, mut chunk: Chunk) {
                         chunk.emit(.Dup)
                         chunk.emit(.GetProp(ni))
                         compile_assignment(mut c, mut chunk)
-                        chunk.emit(.BinOp(if is_plus { .Add } else { .Sub }))
+                        chunk.emit(.BinOp(bop))
                         chunk.emit(.SetProp(ni))
                         ()
                     }
@@ -707,19 +1484,30 @@ priv fn compile_expr(mut c: Compiler, mut chunk: Chunk) {
 
 priv fn compile_var_decl(mut c: Compiler, mut chunk: Chunk, is_const: bool, is_block: bool) {
     loop {
-        let k = c_peek(c)
-        let .Ident(name) = k else {
-            c_fail(mut c, "Expected variable name")
-            break
-        }
-        c.pos += 1u64
-        let ni = chunk.add_name(name)
-        if c_match(mut c, .Eq) {
-            compile_assignment(mut c, mut chunk)
+        if c_is(c, .LBracket) || c_is(c, .LBrace) {
+            let nodes: Vec<BindNode> = []
+            let root = parse_bind_node(mut c, mut nodes, false)
+            if c_match(mut c, .Eq) {
+                compile_assignment(mut c, mut chunk)
+            } else {
+                chunk.emit(.PushUndefined)
+            }
+            emit_bind_node(mut c, mut chunk, nodes.view_of(), root, is_const, is_block)
         } else {
-            chunk.emit(.PushUndefined)
+            let k = c_peek(c)
+            let .Ident(name) = k else {
+                c_fail(mut c, "Expected variable name")
+                break
+            }
+            c.pos += 1u64
+            let ni = chunk.add_name(name)
+            if c_match(mut c, .Eq) {
+                compile_assignment(mut c, mut chunk)
+            } else {
+                chunk.emit(.PushUndefined)
+            }
+            chunk.emit(.DeclVar { name: ni, is_const: is_const, is_block: is_block })
         }
-        chunk.emit(.DeclVar { name: ni, is_const: is_const, is_block: is_block })
         if !c_match(mut c, .Comma) || c.has_err {
             break
         }
@@ -773,6 +1561,30 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
         c_expect_semi(mut c)
         return
     }
+    if c_match(mut c, .KwClass) {
+        let cname = compile_class_body(mut c, mut chunk, true)
+        if cname != "" {
+            let ni = chunk.add_name(cname)
+            chunk.emit(.DeclVar { name: ni, is_const: false, is_block: true })
+        } else {
+            chunk.emit(.Pop)
+        }
+        return
+    }
+    if c_peek(c) is .Ident(akw) && akw == "async" && token_is(Token { kind: c_peek_at(c, 1u64), had_newline_before: false, line: 0u32 }, .KwFunction) {
+        c.pos += 2u64
+        let .Ident(fname) = c_peek(c) else {
+            c_fail(mut c, "Expected function name")
+            return
+        }
+        c.pos += 1u64
+        let ni = chunk.add_name(fname)
+        let params = parse_param_list(mut c)
+        let fid = compile_func_body_ex(mut c, fname, params.view_of(), false, false, true)
+        chunk.emit(.MakeClosure(fid))
+        chunk.emit(.DeclVar { name: ni, is_const: false, is_block: false })
+        return
+    }
     if c_match(mut c, .KwFunction) {
         let .Ident(fname) = c_peek(c) else {
             c_fail(mut c, "Expected function name")
@@ -806,6 +1618,29 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
         }
         return
     }
+    if c_match(mut c, .KwDo) {
+        let body_pc = chunk.code.len().to_u32()
+        c.loops.push(LoopCtx { breaks: [], continues: [], continue_target: 0u32, is_switch: false })
+        c.depth += 1u32
+        compile_stmt(mut c, mut chunk)
+        c.depth -= 1u32
+        let cond_pc = chunk.code.len().to_u32()
+        c_expect(mut c, .KwWhile, "Expected 'while' after do body")
+        c_expect(mut c, .LParen, "Expected '(' after 'while'")
+        compile_expr(mut c, mut chunk)
+        c_expect(mut c, .RParen, "Expected ')' after do-while condition")
+        c_match(mut c, .Semi)
+        chunk.emit(.JumpIfTrue(body_pc))
+        let end_pc = chunk.code.len().to_u32()
+        let lctx = c.loops.pop() catch { NotFound { .. } => LoopCtx { breaks: [], continues: [], continue_target: 0u32, is_switch: false } }
+        for bi in 0..lctx.breaks.len() {
+            patch_jump(mut chunk, lctx.breaks[bi], end_pc)
+        }
+        for ci in 0..lctx.continues.len() {
+            patch_jump(mut chunk, lctx.continues[ci], cond_pc)
+        }
+        return
+    }
     if c_match(mut c, .KwWhile) {
         let loop_start = chunk.code.len().to_u32()
         c_expect(mut c, .LParen, "Expected '(' after 'while'")
@@ -831,6 +1666,87 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
     if c_match(mut c, .KwFor) {
         c_expect(mut c, .LParen, "Expected '(' after 'for'")
         chunk.emit(.PushScope)
+        if lookahead_is_for_in_of(c) {
+            let is_decl = false
+            let is_const = false
+            let is_block = false
+            if c_match(mut c, .KwVar) {
+                is_decl = true
+            } else if c_match(mut c, .KwLet) {
+                is_decl = true
+                is_block = true
+            } else if c_match(mut c, .KwConst) {
+                is_decl = true
+                is_const = true
+                is_block = true
+            }
+            let nodes: Vec<BindNode> = []
+            let root = parse_bind_node(mut c, mut nodes, false)
+            let is_of = if c_match(mut c, .KwIn) {
+                false
+            } else if c_peek(c) is .Ident(okw) && okw == "of" {
+                c.pos += 1u64
+                true
+            } else {
+                c_fail(mut c, "Expected 'in' or 'of' in for loop")
+                false
+            }
+            compile_expr(mut c, mut chunk)
+            c_expect(mut c, .RParen, "Expected ')' after for-in/of clause")
+            if is_of {
+                chunk.emit(.ToIterArr)
+            } else {
+                chunk.emit(.ObjKeys)
+            }
+            let iter_ni = chunk.add_name(next_tmp_name(mut c, "it"))
+            let idx_ni = chunk.add_name(next_tmp_name(mut c, "i"))
+            chunk.emit(.DeclVar { name: iter_ni, is_const: true, is_block: true })
+            let zero_ci = chunk.add_const(.Num(0.0))
+            chunk.emit(.PushConst(zero_ci))
+            chunk.emit(.DeclVar { name: idx_ni, is_const: false, is_block: true })
+            let len_ni = chunk.add_name("length")
+            let cond_pc = chunk.code.len().to_u32()
+            chunk.emit(.LoadVar(idx_ni))
+            chunk.emit(.LoadVar(iter_ni))
+            chunk.emit(.GetProp(len_ni))
+            chunk.emit(.BinOp(.Lt))
+            let j_exit = chunk.emit(.JumpIfFalse(0u32))
+            chunk.emit(.LoadVar(iter_ni))
+            chunk.emit(.LoadVar(idx_ni))
+            chunk.emit(.GetIndex)
+            if is_decl {
+                emit_bind_node(mut c, mut chunk, nodes.view_of(), root, is_const, is_block)
+            } else if nodes[root.to_u64()].kind.clone() is .Ident(bname) {
+                let bni = chunk.add_name(bname)
+                chunk.emit(.StoreVar(bni))
+                chunk.emit(.Pop)
+            } else {
+                chunk.emit(.Pop)
+            }
+            c.loops.push(LoopCtx { breaks: [], continues: [], continue_target: 0u32, is_switch: false })
+            c.depth += 1u32
+            compile_stmt(mut c, mut chunk)
+            c.depth -= 1u32
+            let update_pc = chunk.code.len().to_u32()
+            chunk.emit(.LoadVar(idx_ni))
+            let one_ci = chunk.add_const(.Num(1.0))
+            chunk.emit(.PushConst(one_ci))
+            chunk.emit(.BinOp(.Add))
+            chunk.emit(.StoreVar(idx_ni))
+            chunk.emit(.Pop)
+            chunk.emit(.Jump(cond_pc))
+            let end_pc = chunk.code.len().to_u32()
+            patch_jump(mut chunk, j_exit, end_pc)
+            let lctx = c.loops.pop() catch { NotFound { .. } => LoopCtx { breaks: [], continues: [], continue_target: 0u32, is_switch: false } }
+            for bi in 0..lctx.breaks.len() {
+                patch_jump(mut chunk, lctx.breaks[bi], end_pc)
+            }
+            for ci in 0..lctx.continues.len() {
+                patch_jump(mut chunk, lctx.continues[ci], update_pc)
+            }
+            chunk.emit(.PopScope)
+            return
+        }
         if !c_match(mut c, .Semi) {
             if c_match(mut c, .KwVar) {
                 compile_var_decl(mut c, mut chunk, false, false)
@@ -1016,11 +1932,17 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
         if c_is(c, .Semi) || c_is(c, .RBrace) || c_is(c, .Eof) || c_had_nl(c) {
             c_match(mut c, .Semi)
             chunk.emit(.PushUndefined)
+            if c.in_async {
+                chunk.emit(.MakePromise)
+            }
             chunk.emit(.Return)
             return
         }
         compile_expr(mut c, mut chunk)
         c_expect_semi(mut c)
+        if c.in_async {
+            chunk.emit(.MakePromise)
+        }
         chunk.emit(.Return)
         return
     }

@@ -13,19 +13,16 @@ priv fn jp_read_u16_be(data: [u8], pos: u64) -> u16 {
     (data[pos].to_u16() << 8) | data[pos + 1].to_u16()
 }
 
-priv fn jp_zigzag_to_nat(k: u64) -> u64 {
-    let zz: [u64; 64] = [
-         0,  1,  8, 16,  9,  2,  3, 10,
-        17, 24, 32, 25, 18, 11,  4,  5,
-        12, 19, 26, 33, 40, 48, 41, 34,
-        27, 20, 13,  6,  7, 14, 21, 28,
-        35, 42, 49, 56, 57, 50, 43, 36,
-        29, 22, 15, 23, 30, 37, 44, 51,
-        58, 59, 52, 45, 38, 31, 39, 46,
-        53, 60, 61, 54, 47, 55, 62, 63,
-    ]
-    zz[k]
-}
+priv const JP_ZIGZAG: [u64; 64] = [
+     0,  1,  8, 16,  9,  2,  3, 10,
+    17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63,
+]
 
 // Precomputed scaled IDCT basis: alpha(u) * 0.5 * cos((2*x + 1) * u * pi / 16).
 priv fn idct_cos_table() -> Vec<f64> {
@@ -65,15 +62,47 @@ priv fn jp_clamp_u8(v: f64) -> u8 {
 }
 
 // Separable 2D 8x8 IDCT writing spatial values (shifted +128, clamped 0..255).
-priv fn idct_8x8(block: [f64], cos_t: [f64], mut out_px: Vec<u8>, out_stride: u64, ox: u64, oy: u64) {
-    let tmp: Vec<f64> = Vec.filled(64, 0.0)
+// Uses caller-owned scratch `tmp` and skips zero coefficients (bit-identical IEEE-754 order).
+@overflow(wrap)
+priv fn idct_8x8(block: [f64], has_ac: bool, cos_t: [f64], mut tmp: Vec<f64>, mut out_px: Vec<u8>, out_stride: u64, ox: u64, oy: u64) {
+    if (!has_ac) {
+        let dc = jp_clamp_u8((block[0] * cos_t[0]) * cos_t[0] + 128.0)
+        for y in 0..8u64 {
+            let dst_off = (oy + y) * out_stride + ox
+            out_px[dst_off] = dc
+            out_px[dst_off + 1] = dc
+            out_px[dst_off + 2] = dc
+            out_px[dst_off + 3] = dc
+            out_px[dst_off + 4] = dc
+            out_px[dst_off + 5] = dc
+            out_px[dst_off + 6] = dc
+            out_px[dst_off + 7] = dc
+        }
+        return
+    }
     // 1D IDCT along rows
     for y in 0..8u64 {
         let row_off = y * 8
+        let any_nz = for u in 0..8u64 {
+            if (block[row_off + u] != 0.0) {
+                break true
+            }
+        } else {
+            false
+        }
+        if (!any_nz) {
+            for x in 0..8u64 {
+                tmp[row_off + x] = 0.0
+            }
+            continue
+        }
         for x in 0..8u64 {
             let s = 0.0
             for u in 0..8u64 {
-                s += block[row_off + u] * cos_t[u * 8 + x]
+                let bv = block[row_off + u]
+                if (bv != 0.0) {
+                    s += bv * cos_t[u * 8 + x]
+                }
             }
             tmp[row_off + x] = s
         }
@@ -84,7 +113,10 @@ priv fn idct_8x8(block: [f64], cos_t: [f64], mut out_px: Vec<u8>, out_stride: u6
         for x in 0..8u64 {
             let s = 0.0
             for v in 0..8u64 {
-                s += tmp[v * 8 + x] * cos_t[v * 8 + y]
+                let tv = tmp[v * 8 + x]
+                if (tv != 0.0) {
+                    s += tv * cos_t[v * 8 + y]
+                }
             }
             out_px[dst_off + x] = jp_clamp_u8(s + 128.0)
         }
@@ -95,6 +127,7 @@ priv struct JpegHuff {
     valid: bool
     counts: [u32; 17]
     symbols: Vec<u8>
+    fast: Vec<i32>
 }
 
 priv fn jp_huff_empty() -> JpegHuff {
@@ -102,7 +135,32 @@ priv fn jp_huff_empty() -> JpegHuff {
         valid: false,
         counts: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         symbols: [],
+        fast: [],
     }
+}
+
+priv fn jp_build_huff_fast(counts: [u32; 17], symbols: [u8]) -> Vec<i32> {
+    let fast: Vec<i32> = Vec.filled(512u64, -1i32)
+    let code: u32 = 0
+    let idx: u64 = 0
+    for len in 1..=9u64 {
+        let cnt = counts[len]
+        let shift = (9u64 - len).to_u32()
+        for _ in 0..cnt {
+            if (idx >= symbols.len()) { break }
+            let sym = symbols[idx].to_i32()
+            let entry = (sym << 4) | len.to_i32()
+            let start = (code << shift).to_u64()
+            let end = ((code + 1u32) << shift).to_u64()
+            for k in start..end {
+                fast[k] = entry
+            }
+            code += 1u32
+            idx += 1u64
+        }
+        code = code << 1
+    }
+    fast
 }
 
 @derive(Copy)
@@ -126,6 +184,7 @@ priv fn jbr_new(src: [u8], pos: u64) -> JpegBitReader {
     }
 }
 
+@overflow(wrap)
 priv fn jbr_fill(mut br: JpegBitReader, need: u64) {
     while (br.bit_count < need && !br.eof && br.hit_marker == 0) {
         if (br.pos >= br.src.len()) {
@@ -159,13 +218,16 @@ priv fn jbr_fill(mut br: JpegBitReader, need: u64) {
     }
 }
 
+@overflow(wrap)
 priv fn jbr_read_bits(mut br: JpegBitReader, n: u64) -> Result<u32, str> {
     if (n == 0) {
         return .Ok(0)
     }
-    jbr_fill(mut br, n)
     if (br.bit_count < n) {
-        return .Err("unexpected EOF in JPEG entropy stream")
+        jbr_fill(mut br, n)
+        if (br.bit_count < n) {
+            return .Err("unexpected EOF in JPEG entropy stream")
+        }
     }
     let shift = br.bit_count - n
     let mask = (1u64 << n) - 1
@@ -202,9 +264,23 @@ priv fn jbr_consume_restart(mut br: JpegBitReader) {
     br.eof = true
 }
 
+@overflow(wrap)
 priv fn jp_huff_decode(mut br: JpegBitReader, tbl: JpegHuff) -> Result<u8, str> {
     if (!tbl.valid) {
         return .Err("missing JPEG Huffman table")
+    }
+    if (br.bit_count < 9) {
+        jbr_fill(mut br, 9)
+    }
+    if (br.bit_count >= 9) {
+        let peek = ((br.bit_buf >> (br.bit_count - 9)) & 0x1FFu64)
+        let entry = tbl.fast[peek]
+        if (entry >= 0) {
+            let len = (entry & 0x0Fi32).to_u64()
+            br.bit_count -= len
+            br.bit_buf = if (br.bit_count > 0) { br.bit_buf & ((1u64 << br.bit_count) - 1) } else { 0 }
+            return .Ok((entry >> 4).to_u8())
+        }
     }
     let code: u32 = 0
     let first: u32 = 0
@@ -226,6 +302,7 @@ priv fn jp_huff_decode(mut br: JpegBitReader, tbl: JpegHuff) -> Result<u8, str> 
     .Err("invalid JPEG Huffman code")
 }
 
+@overflow(wrap)
 priv fn jp_receive_extend(mut br: JpegBitReader, s: u64) -> Result<i32, str> {
     if (s == 0) {
         return .Ok(0)
@@ -242,6 +319,7 @@ priv fn jp_receive_extend(mut br: JpegBitReader, s: u64) -> Result<i32, str> {
     }
 }
 
+@overflow(wrap)
 priv fn jp_decode_block(
     mut br: JpegBitReader,
     dc_tbl: JpegHuff,
@@ -249,7 +327,7 @@ priv fn jp_decode_block(
     qt: [u16],
     dc_pred: i32,
     mut block: Vec<f64>,
-) -> Result<i32, str> {
+) -> Result<(i32, bool), str> {
     for i in 0..64u64 {
         block[i] = 0.0
     }
@@ -264,6 +342,7 @@ priv fn jp_decode_block(
 
     // AC coefficients
     let k: u64 = 1
+    let has_ac = false
     while (k < 64) {
         let rs = jp_huff_decode(mut br, ac_tbl)?
         let r = (rs >> 4).to_u64()
@@ -283,12 +362,16 @@ priv fn jp_decode_block(
                 return .Err("invalid JPEG AC category")
             }
             let val = jp_receive_extend(mut br, s)?
-            let nat = jp_zigzag_to_nat(k)
-            block[nat] = (val * qt[k].to_i32()).to_f64()
+            let nat = JP_ZIGZAG[k]
+            let coeff = (val * qt[k].to_i32()).to_f64()
+            block[nat] = coeff
+            if (coeff != 0.0) {
+                has_ac = true
+            }
             k += 1
         }
     }
-    .Ok(new_dc)
+    .Ok((new_dc, has_ac))
 }
 
 @derive(Copy)
@@ -423,7 +506,8 @@ pub fn decode_jpeg_result(bytes: [u8]) -> Result<DecodedImage, str> {
                     syms.push(bytes[p])
                     p += 1
                 }
-                let tbl = JpegHuff { valid: true, counts: counts, symbols: syms }
+                let fast = jp_build_huff_fast(counts, syms.view_of())
+                let tbl = JpegHuff { valid: true, counts: counts, symbols: syms, fast: fast }
                 if (tc == 0) {
                     dc_tbls[th] = tbl
                 } else {
@@ -541,6 +625,7 @@ pub fn decode_jpeg_result(bytes: [u8]) -> Result<DecodedImage, str> {
     let br = jbr_new(bytes, scan_pos)
     let dc_pred: [i32; 3] = [0, 0, 0]
     let block: Vec<f64> = Vec.filled(64, 0.0)
+    let idct_tmp: Vec<f64> = Vec.filled(64, 0.0)
     let plane_w: [u64; 3] = [
         mcu_cols * comps[0].h_samp * 8,
         mcu_cols * comps[1].h_samp * 8,
@@ -575,7 +660,7 @@ pub fn decode_jpeg_result(bytes: [u8]) -> Result<DecodedImage, str> {
                 let base_by = my * comp.v_samp * 8
                 for by in 0..comp.v_samp {
                     for bx in 0..comp.h_samp {
-                        let new_dc = jp_decode_block(
+                        let (new_dc, has_ac) = jp_decode_block(
                             mut br,
                             dc_tbls[comp.dc_tbl_id],
                             ac_tbls[comp.ac_tbl_id],
@@ -584,7 +669,7 @@ pub fn decode_jpeg_result(bytes: [u8]) -> Result<DecodedImage, str> {
                             mut block,
                         )?
                         dc_pred[c] = new_dc
-                        idct_8x8(block.view_of(), cos_t.view_of(), mut planes[c], cw, base_bx + bx * 8, base_by + by * 8)
+                        idct_8x8(block.view_of(), has_ac, cos_t.view_of(), mut idct_tmp, mut planes[c], cw, base_bx + bx * 8, base_by + by * 8)
                     }
                 }
             }
@@ -592,8 +677,8 @@ pub fn decode_jpeg_result(bytes: [u8]) -> Result<DecodedImage, str> {
         }
     }
 
-    let rgba: Vec<u8> = Vec.filled(w * h * 4, 255u8)
     if (num_comp == 1) {
+        let rgba: Vec<u8> = Vec.filled(w * h * 4, 255u8)
         let cw0 = plane_w[0]
         for y in 0..h {
             let src_row = y * cw0
@@ -607,32 +692,60 @@ pub fn decode_jpeg_result(bytes: [u8]) -> Result<DecodedImage, str> {
                 rgba[di + 3] = 255
             }
         }
-    } else {
-        let cw0 = plane_w[0]
-        let cw1 = plane_w[1]
-        let cw2 = plane_w[2]
-        let ch1 = (h * comps[1].v_samp + max_v - 1) / max_v
-        let ch2 = (h * comps[2].v_samp + max_v - 1) / max_v
-        let max_cx1 = (w * comps[1].h_samp + max_h - 1) / max_h
-        let max_cx2 = (w * comps[2].h_samp + max_h - 1) / max_h
-        for y in 0..h {
-            let src_y0 = (y * comps[0].v_samp) / max_v
-            let row0 = src_y0 * cw0
-            let dst_row = y * w * 4
-            for x in 0..w {
-                let src_x0 = (x * comps[0].h_samp) / max_h
-                let yv = planes[0][row0 + src_x0].to_f64()
-                let cb = jp_sample_bilinear(planes[1].view_of(), cw1, max_cx1, ch1, x, y, comps[1].h_samp, comps[1].v_samp, max_h, max_v) - 128.0
-                let cr = jp_sample_bilinear(planes[2].view_of(), cw2, max_cx2, ch2, x, y, comps[2].h_samp, comps[2].v_samp, max_h, max_v) - 128.0
-                let r = yv + 1.402 * cr
-                let g = yv - 0.344136 * cb - 0.714136 * cr
-                let b = yv + 1.772 * cb
-                let di = dst_row + x * 4
-                rgba[di] = jp_clamp_u8(r)
-                rgba[di + 1] = jp_clamp_u8(g)
-                rgba[di + 2] = jp_clamp_u8(b)
-                rgba[di + 3] = 255
-            }
+        return .Ok(DecodedImage {
+            width: width,
+            height: height,
+            rgba: rgba,
+        })
+    }
+    let cw0 = plane_w[0]
+    let cw1 = plane_w[1]
+    let cw2 = plane_w[2]
+    let ch1 = (h * comps[1].v_samp + max_v - 1) / max_v
+    let ch2 = (h * comps[2].v_samp + max_v - 1) / max_v
+    let max_cx1 = (w * comps[1].h_samp + max_h - 1) / max_h
+    let max_cx2 = (w * comps[2].h_samp + max_h - 1) / max_h
+    let is_420 = comps[0].h_samp == max_h && comps[0].v_samp == max_v
+        && comps[1].h_samp * 2 == max_h && comps[1].v_samp * 2 == max_v
+        && comps[2].h_samp * 2 == max_h && comps[2].v_samp * 2 == max_v
+        && max_cx1 == max_cx2 && ch1 == ch2
+    if (is_420) {
+        let out_420 = jp_420_to_rgba(
+            planes[0].view_of(),
+            planes[1].view_of(),
+            planes[2].view_of(),
+            w,
+            h,
+            cw0,
+            cw1,
+            cw2,
+            max_cx1,
+            ch1,
+        )
+        return .Ok(DecodedImage {
+            width: width,
+            height: height,
+            rgba: move out_420,
+        })
+    }
+    let rgba: Vec<u8> = Vec.filled(w * h * 4, 255u8)
+    for y in 0..h {
+        let src_y0 = (y * comps[0].v_samp) / max_v
+        let row0 = src_y0 * cw0
+        let dst_row = y * w * 4
+        for x in 0..w {
+            let src_x0 = (x * comps[0].h_samp) / max_h
+            let yv = planes[0][row0 + src_x0].to_f64()
+            let cb = jp_sample_bilinear(planes[1].view_of(), cw1, max_cx1, ch1, x, y, comps[1].h_samp, comps[1].v_samp, max_h, max_v) - 128.0
+            let cr = jp_sample_bilinear(planes[2].view_of(), cw2, max_cx2, ch2, x, y, comps[2].h_samp, comps[2].v_samp, max_h, max_v) - 128.0
+            let r = yv + 1.402 * cr
+            let g = yv - 0.344136 * cb - 0.714136 * cr
+            let b = yv + 1.772 * cb
+            let di = dst_row + x * 4
+            rgba[di] = jp_clamp_u8(r)
+            rgba[di + 1] = jp_clamp_u8(g)
+            rgba[di + 2] = jp_clamp_u8(b)
+            rgba[di + 3] = 255
         }
     }
 
@@ -697,6 +810,57 @@ priv fn jp_sample_bilinear(
     let top = p00 * (1.0 - wx) + p10 * wx
     let bot = p01 * (1.0 - wx) + p11 * wx
     top * (1.0 - wy) + bot * wy
+}
+
+@overflow(wrap)
+priv fn jp_420_to_rgba(
+    y_plane: [u8],
+    cb_plane: [u8],
+    cr_plane: [u8],
+    w: u64,
+    h: u64,
+    cw0: u64,
+    cw1: u64,
+    cw2: u64,
+    max_cx1: u64,
+    ch1: u64,
+) -> Vec<u8> {
+    let rgba = std.bytes.Bytes.with_capacity(w * h * 4u64)
+    let sx_lim = if (max_cx1 > 0u64) { max_cx1 - 1u64 } else { 0u64 }
+    let sy_lim = if (ch1 > 0u64) { ch1 - 1u64 } else { 0u64 }
+    for y in 0..h {
+        let row0 = y * cw0
+        let sy0 = y >> 1
+        let sy1 = if ((y & 1u64) == 0u64) {
+            if (sy0 > 0u64) { sy0 - 1u64 } else { 0u64 }
+        } else {
+            if (sy0 < sy_lim) { sy0 + 1u64 } else { sy0 }
+        }
+        let r1a = sy0 * cw1
+        let r1b = sy1 * cw1
+        let r2a = sy0 * cw2
+        let r2b = sy1 * cw2
+        for x in 0..w {
+            let sx0 = x >> 1
+            let sx1 = if ((x & 1u64) == 0u64) {
+                if (sx0 > 0u64) { sx0 - 1u64 } else { 0u64 }
+            } else {
+                if (sx0 < sx_lim) { sx0 + 1u64 } else { sx0 }
+            }
+            let yv = y_plane[row0 + x].to_f64()
+            let cb_top = cb_plane[r1a + sx0].to_f64() * 0.75 + cb_plane[r1a + sx1].to_f64() * 0.25
+            let cb_bot = cb_plane[r1b + sx0].to_f64() * 0.75 + cb_plane[r1b + sx1].to_f64() * 0.25
+            let cb = (cb_top * 0.75 + cb_bot * 0.25) - 128.0
+            let cr_top = cr_plane[r2a + sx0].to_f64() * 0.75 + cr_plane[r2a + sx1].to_f64() * 0.25
+            let cr_bot = cr_plane[r2b + sx0].to_f64() * 0.75 + cr_plane[r2b + sx1].to_f64() * 0.25
+            let cr = (cr_top * 0.75 + cr_bot * 0.25) - 128.0
+            let r = jp_clamp_u8(yv + 1.402 * cr).to_u32()
+            let g = jp_clamp_u8(yv - 0.344136 * cb - 0.714136 * cr).to_u32()
+            let b = jp_clamp_u8(yv + 1.772 * cb).to_u32()
+            rgba.push_u32_le(r | (g << 8) | (b << 16) | 0xFF00_0000u32)
+        }
+    }
+    std.bytes.Bytes.into_vec(move rgba)
 }
 
 /// Decodes a baseline DCT JPEG byte slice into an RGBA8 `DecodedImage`.

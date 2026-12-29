@@ -305,9 +305,12 @@ pub fn prepare_profile_for_launch(
     let holders: Vec<u32> = Vec.new()
     let has_headless_or_stuck = false
 
-    if (read_symlink_target(lock_path) is .Some(target)) {
+    let lock_target = read_symlink_target(lock_path)
+    let lock_pid_alive = false
+    if (lock_target is .Some(target)) {
         if (parse_firefox_lock_pid(target) is .Some(lpid)) {
             if (lpid != my_pid && pid_is_alive(lpid)) {
+                lock_pid_alive = true
                 let raw = std.sys.Fs.read("/proc/$lpid/cmdline") catch { std.sys.IoError { .. } => Vec.new() }
                 let cmd = parse_cmdline_display(raw.view_of())
                 if (cmd.contains(profile_dir) || cmd.contains("firefox") || cmd.contains("fireblood") || cmd.contains("octopus")) {
@@ -320,35 +323,44 @@ pub fn prepare_profile_for_launch(
         }
     }
 
+    // Fast path: when neither lock symlink nor .parentlock holds a live session (and not --replace),
+    // skip scanning every PID in /proc (cuts ~3,800 syscalls on clean launches).
+    if (!force_replace && !lock_pid_alive && !fs_exists_quiet(parentlock_path)) {
+        if (lock_target.is_some()) {
+            unlink_quiet(lock_path)
+        }
+        return
+    }
+
     let entries = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => Vec.new() }
+    let all_stats: Vec<ProcStat> = Vec.new()
     for e in entries {
         if (!is_numeric_pid(e.name)) {
             continue
         }
-        let pid_u64 = parse_u64_or(e.name, 0u64)
-        if (pid_u64 == 0u64 || pid_u64 > 2147483647u64) {
+        let .Some(st_txt) = read_proc_text("/proc/${e.name}/stat") else { continue }
+        let .Some(st) = parse_proc_stat(st_txt) else { continue }
+        let pid = st.pid
+        let state_ch = st.state
+        let is_kthread = pid == 2u32 || st.ppid == 2u32
+        let comm_hint = st.comm.clone()
+        all_stats.push(move st)
+        if (is_kthread || pid == my_pid || holders.contains(pid)) {
             continue
         }
-        let pid = pid_u64.to_u32()
-        if (pid == my_pid || holders.contains(pid)) {
+        let cl = to_ascii_lower(comm_hint)
+        if (!cl.contains("fire") && !cl.contains("octo") && !cl.contains("gecko") && !cl.contains("main")) {
             continue
         }
-        let raw = std.sys.Fs.read("/proc/${e.name}/cmdline") catch { std.sys.IoError { .. } => continue }
+        let raw = std.sys.Fs.read("/proc/$pid/cmdline") catch { std.sys.IoError { .. } => continue }
         let cmd = parse_cmdline_display(raw.view_of())
         if (!cmd.contains(profile_dir) || cmd.contains("-contentproc")) {
             continue
         }
         if (cmd.contains("firefox") || cmd.contains("fireblood") || cmd.contains("octopus")) {
             holders.push(pid)
-            if (cmd.contains("--headless") || cmd.contains("--marionette")) {
+            if (cmd.contains("--headless") || cmd.contains("--marionette") || state_ch == 'Z' || state_ch == 'T') {
                 has_headless_or_stuck = true
-            }
-            if (read_proc_text("/proc/${e.name}/stat") is .Some(st_txt)) {
-                if (parse_proc_stat(st_txt) is .Some(st)) {
-                    if (st.state == 'Z' || st.state == 'T') {
-                        has_headless_or_stuck = true
-                    }
-                }
             }
         }
     }
@@ -370,16 +382,7 @@ pub fn prepare_profile_for_launch(
         return
     }
 
-    // Collect holder trees so child processes do not outlive the old session.
-    let all_stats: Vec<ProcStat> = Vec.new()
-    for e in entries {
-        if (!is_numeric_pid(e.name)) { continue }
-        if (read_proc_text("/proc/${e.name}/stat") is .Some(st_txt)) {
-            if (parse_proc_stat(st_txt) is .Some(st)) {
-                all_stats.push(move st)
-            }
-        }
-    }
+    // Reuse all_stats snapshot so child processes do not outlive the old session.
     let kill_targets: Vec<u32> = Vec.new()
     for i in 0..holders.len() {
         let tree = collect_tree_pids(all_stats.view_of(), holders[i])
@@ -447,17 +450,20 @@ pub fn foxopus_easter_egg_css(active: bool) -> str {
 }
 
 /// Ensures `chrome/foxopus-easter-egg.png` exists and rolls `chrome/foxopus-easter-egg.css`
-/// on every browser launch (even when `.fireblood-assets-stamp` already matches).
-pub fn apply_foxopus_easter_egg(profile_dir: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, LaunchSys } {
+/// on every browser launch (skips re-reading the PNG when `force_egg_sync` is false and it
+/// already exists, and skips atomic rename when the CSS text is unchanged).
+pub fn apply_foxopus_easter_egg(profile_dir: str, force_egg_sync: bool) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, LaunchSys } {
     let chrome_dir = "$profile_dir/chrome"
-    std.sys.Fs.make_dir_all(chrome_dir) catch { std.sys.IoError { .. } => return .Err("failed to create $chrome_dir") }
-
-    let egg_len = LaunchSys.foxopus_egg_len()
-    if (egg_len > 0) {
-        let egg_path = "$chrome_dir/foxopus-easter-egg.png"
-        let egg_data = read_embedded(LaunchSys.foxopus_egg_ptr(), egg_len)
-        if (!write_bytes_if_needed(egg_path, egg_data.view_of(), false)) {
-            return .Err("failed to write foxopus-easter-egg.png")
+    let egg_path = "$chrome_dir/foxopus-easter-egg.png"
+    let egg_missing = !fs_exists_quiet(egg_path)
+    if (force_egg_sync || egg_missing) {
+        std.sys.Fs.make_dir_all(chrome_dir) catch { std.sys.IoError { .. } => return .Err("failed to create $chrome_dir") }
+        let egg_len = LaunchSys.foxopus_egg_len()
+        if (egg_len > 0) {
+            let egg_data = read_embedded(LaunchSys.foxopus_egg_ptr(), egg_len)
+            if (!write_bytes_if_needed(egg_path, egg_data.view_of(), false)) {
+                return .Err("failed to write foxopus-easter-egg.png")
+            }
         }
     }
 
@@ -465,9 +471,21 @@ pub fn apply_foxopus_easter_egg(profile_dir: str) -> Result<(), str> needs { std
     let ns_u = (ns & 9223372036854775807i64).to_u64()
     let pid_u = LaunchSys.getpid().to_u64()
     let active = roll_foxopus_easter_egg(std.sys.Env.var("OCTOPUS_FOXOPUS"), ns_u ^ pid_u)
-    let css_bytes = std.bytes.of_str(foxopus_easter_egg_css(active))
-    if (!write_bytes_always("$chrome_dir/foxopus-easter-egg.css", css_bytes.view_of(), false)) {
-        return .Err("failed to write foxopus-easter-egg.css")
+    let css_text = foxopus_easter_egg_css(active)
+    let css_path = "$chrome_dir/foxopus-easter-egg.css"
+    let cur_css = if (fs_exists_quiet(css_path)) {
+        std.sys.Fs.read_text(css_path) catch {
+            std.sys.IoError { .. } => "<missing>"
+            std.Malformed { .. } => "<corrupt>"
+        }
+    } else {
+        "<missing>"
+    }
+    if (cur_css != css_text) {
+        let css_bytes = std.bytes.of_str(css_text)
+        if (!write_bytes_always(css_path, css_bytes.view_of(), false)) {
+            return .Err("failed to write foxopus-easter-egg.css")
+        }
     }
     .Ok(())
 }
@@ -559,8 +577,9 @@ priv fn sync_custom_profile_overrides(profile_dir: str, apply_theme: bool) needs
 }
 
 /// Seeds the isolated Fireblood profile (`~/.fireblood/default` by default).
+/// Returns `.Ok(true)` if profile assets were rewritten, `.Ok(false)` on a warm stamp hit.
 /// Preserves Tor PAC if `~/.config/fireblood-tor.pac` exists.
-pub fn ensure_fireblood_profile(profile_dir: str, apply_theme: bool) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, LaunchSys } {
+pub fn ensure_fireblood_profile(profile_dir: str, apply_theme: bool) -> Result<bool, str> needs { std.sys.Env, std.sys.Fs, LaunchSys } {
     std.sys.Fs.make_dir_all(profile_dir) catch { std.sys.IoError { .. } => return .Err("failed to create profile dir $profile_dir") }
 
     let home = std.sys.Env.var("HOME") ?? ""
@@ -584,7 +603,7 @@ pub fn ensure_fireblood_profile(profile_dir: str, apply_theme: bool) -> Result<(
         }
         if (cur_stamp.trim() == expected_stamp) {
             sync_custom_profile_overrides(profile_dir, apply_theme)
-            return .Ok(())
+            return .Ok(false)
         }
     }
 
@@ -631,7 +650,7 @@ pub fn ensure_fireblood_profile(profile_dir: str, apply_theme: bool) -> Result<(
     let stamp_bytes = std.bytes.of_str("$expected_stamp\n")
     let _ = write_bytes_always(stamp_path, stamp_bytes.view_of(), false)
     sync_custom_profile_overrides(profile_dir, apply_theme)
-    .Ok(())
+    .Ok(true)
 }
 
 priv fn set_env_var(name: str, val: str, overwrite: bool) needs { LaunchSys } {
@@ -860,15 +879,15 @@ pub fn run_launch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.St
             maybe_auto_import(profile_dir)
         }
         maybe_migrate_waterfox_storage(profile_dir)
-        match ensure_fireblood_profile(profile_dir, apply_theme) {
-            .Ok(_) => ()
+        let profile_updated = match ensure_fireblood_profile(profile_dir, apply_theme) {
+            .Ok(u) => u
             .Err(e) => {
                 std.sys.Stdio.eprintln("fireblood: $e")
                 return 1
             }
         }
         if (apply_theme) {
-            match apply_foxopus_easter_egg(profile_dir) {
+            match apply_foxopus_easter_egg(profile_dir, profile_updated) {
                 .Ok(_) => ()
                 .Err(e) => {
                     std.sys.Stdio.eprintln("fireblood: $e")
