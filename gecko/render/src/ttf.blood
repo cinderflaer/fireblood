@@ -118,9 +118,9 @@ priv fn tag_eq(d: [u8], off: u64, a: u8, b: u8, c: u8, e: u8) -> bool {
     d[off] == a && d[off + 1] == b && d[off + 2] == c && d[off + 3] == e
 }
 
-priv fn find_table(d: [u8], num_tables: u64, a: u8, b: u8, c: u8, e: u8) -> Option<u64> {
+priv fn find_table_at(d: [u8], sfnt_off: u64, num_tables: u64, a: u8, b: u8, c: u8, e: u8) -> Option<u64> {
     for i in 0..num_tables {
-        let rec = 12 + i * 16
+        let rec = sfnt_off + 12 + i * 16
         if (rec + 16 > d.len()) {
             return .None
         }
@@ -129,6 +129,91 @@ priv fn find_table(d: [u8], num_tables: u64, a: u8, b: u8, c: u8, e: u8) -> Opti
         }
     }
     .None
+}
+
+// Returns the number of font faces in a TrueType Collection (`.ttc`, tag `'ttcf'`).
+// Returns 0 if `bytes` is not a valid `.ttc` header.
+pub fn ttc_face_count(bytes: [u8]) -> u32 {
+    if (bytes.len() < 12) {
+        return 0u32
+    }
+    // 'ttcf' = 0x74746366
+    if (read_u32(bytes, 0) != 0x7474_6366u32) {
+        return 0u32
+    }
+    let maj = read_u16(bytes, 4)
+    if (maj != 1u16 && maj != 2u16) {
+        return 0u32
+    }
+    let n = read_u32(bytes, 8)
+    if (12 + n.to_u64() * 4 > bytes.len()) {
+        return 0u32
+    }
+    n
+}
+
+// Returns the absolute sfnt offset table byte offset for face `index` inside a `.ttc` file.
+pub fn ttc_face_offset(bytes: [u8], index: u32) -> Option<u64> {
+    let n = ttc_face_count(bytes)
+    if (index >= n) {
+        return .None
+    }
+    let off = read_u32(bytes, 12 + index.to_u64() * 4).to_u64()
+    if (off + 12 > bytes.len()) {
+        return .None
+    }
+    .Some(off)
+}
+
+// Extracts one face from a TrueType Collection (`.ttc`) into a standalone valid `.ttf`/`.otf` sfnt buffer.
+// Note: table offsets inside a `.ttc` are absolute from byte 0 of the collection file.
+pub fn ttc_extract_sfnt(bytes: [u8], index: u32) -> Option<Vec<u8>> {
+    let .Some(sfnt_off) = ttc_face_offset(bytes, index) else { return .None }
+    let num_tables = read_u16(bytes, sfnt_off + 4).to_u64()
+    if (num_tables == 0 || sfnt_off + 12 + num_tables * 16 > bytes.len()) {
+        return .None
+    }
+    let dir_end = 12 + num_tables * 16
+    let total_size = dir_end
+    for i in 0..num_tables {
+        let rec = sfnt_off + 12 + i * 16
+        let t_off = read_u32(bytes, rec + 8).to_u64()
+        let t_len = read_u32(bytes, rec + 12).to_u64()
+        if (t_off + t_len > bytes.len()) {
+            return .None
+        }
+        let padded = (t_len + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+        total_size += padded
+    }
+    let out = std.bytes.Bytes.with_capacity(total_size)
+    // Copy 12-byte sfnt offset table header.
+    for i in 0..12 {
+        out.push_byte(bytes[sfnt_off + i])
+    }
+    let cursor = dir_end
+    // Write updated table directory with new relative offsets.
+    for i in 0..num_tables {
+        let rec = sfnt_off + 12 + i * 16
+        for j in 0..8 {
+            out.push_byte(bytes[rec + j])
+        }
+        let t_len = read_u32(bytes, rec + 12).to_u64()
+        out.push_u32_be(cursor.to_u32())
+        out.push_u32_be(t_len.to_u32())
+        cursor += (t_len + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    }
+    // Copy each table payload with 4-byte zero padding.
+    for i in 0..num_tables {
+        let rec = sfnt_off + 12 + i * 16
+        let t_off = read_u32(bytes, rec + 8).to_u64()
+        let t_len = read_u32(bytes, rec + 12).to_u64()
+        out.push_bytes(bytes[t_off..t_off + t_len])
+        let pad = ((t_len + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64) - t_len
+        for _ in 0..pad {
+            out.push_byte(0u8)
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
 }
 
 priv fn find_cmap_format4(d: [u8], cmap_off: u64) -> Option<u64> {
@@ -544,26 +629,47 @@ priv fn gpos_pair_pos_x_advance(
     .None
 }
 
-// Parses a TrueType (.ttf) sfnt font from raw bytes. Returns .None on invalid/unsupported fonts.
+// Parses a TrueType (.ttf), OpenType CFF (.otf), or face 0 of a TrueType Collection (.ttc).
+// Returns .None on invalid/unsupported fonts.
 pub fn ttf_parse(bytes: [u8]) -> Option<TtfFont> {
+    ttf_parse_face(bytes, 0u32)
+}
+
+// Parses face `face_index` from a `.ttc` collection, or the sole font for `.ttf`/`.otf` when `face_index == 0`.
+pub fn ttf_parse_face(bytes: [u8], face_index: u32) -> Option<TtfFont> {
     if (bytes.len() < 12) {
         return .None
     }
-    let sfnt = read_u32(bytes, 0)
+    if (read_u32(bytes, 0) == 0x7474_6366u32) {
+        let .Some(off) = ttc_face_offset(bytes, face_index) else { return .None }
+        return ttf_parse_at(bytes, off)
+    }
+    if (face_index != 0u32) {
+        return .None
+    }
+    ttf_parse_at(bytes, 0)
+}
+
+// Parses an sfnt font whose offset table starts at `sfnt_off` (supports `.ttc` collections zero-copy).
+pub fn ttf_parse_at(bytes: [u8], sfnt_off: u64) -> Option<TtfFont> {
+    if (sfnt_off + 12 > bytes.len()) {
+        return .None
+    }
+    let sfnt = read_u32(bytes, sfnt_off)
     // Accept TrueType 1.0 (0x00010000), 'true' (0x74727565), or OpenType CFF 'OTTO' (0x4F54544F).
     if (sfnt != 0x0001_0000 && sfnt != 0x7472_7565 && sfnt != 0x4F54_544F) {
         return .None
     }
-    let num_tables = read_u16(bytes, 4).to_u64()
-    if (12 + num_tables * 16 > bytes.len()) {
+    let num_tables = read_u16(bytes, sfnt_off + 4).to_u64()
+    if (sfnt_off + 12 + num_tables * 16 > bytes.len()) {
         return .None
     }
 
-    let .Some(head_rec) = find_table(bytes, num_tables, 104, 101, 97, 100) else { return .None }
-    let .Some(hhea_rec) = find_table(bytes, num_tables, 104, 104, 101, 97) else { return .None }
-    let .Some(hmtx_rec) = find_table(bytes, num_tables, 104, 109, 116, 120) else { return .None }
-    let .Some(maxp_rec) = find_table(bytes, num_tables, 109, 97, 120, 112) else { return .None }
-    let .Some(cmap_rec) = find_table(bytes, num_tables, 99, 109, 97, 112) else { return .None }
+    let .Some(head_rec) = find_table_at(bytes, sfnt_off, num_tables, 104, 101, 97, 100) else { return .None }
+    let .Some(hhea_rec) = find_table_at(bytes, sfnt_off, num_tables, 104, 104, 101, 97) else { return .None }
+    let .Some(hmtx_rec) = find_table_at(bytes, sfnt_off, num_tables, 104, 109, 116, 120) else { return .None }
+    let .Some(maxp_rec) = find_table_at(bytes, sfnt_off, num_tables, 109, 97, 120, 112) else { return .None }
+    let .Some(cmap_rec) = find_table_at(bytes, sfnt_off, num_tables, 99, 109, 97, 112) else { return .None }
 
     let loca_off: u64 = 0
     let loca_len: u64 = 0
@@ -572,11 +678,11 @@ pub fn ttf_parse(bytes: [u8]) -> Option<TtfFont> {
     let cff_slot: Vec<CffFont> = []
     let is_cff = false
     if (sfnt == 0x4F54_544F) {
-        let .Some(cf) = parse_cff_font(bytes) else { return .None }
+        let .Some(cf) = parse_cff_font_at(bytes, sfnt_off) else { return .None }
         cff_slot.push(move cf)
         is_cff = true
-    } else if (find_table(bytes, num_tables, 108, 111, 99, 97) is .Some(loca_rec)) {
-        if (find_table(bytes, num_tables, 103, 108, 121, 102) is .Some(glyf_rec)) {
+    } else if (find_table_at(bytes, sfnt_off, num_tables, 108, 111, 99, 97) is .Some(loca_rec)) {
+        if (find_table_at(bytes, sfnt_off, num_tables, 103, 108, 121, 102) is .Some(glyf_rec)) {
             loca_off = read_u32(bytes, loca_rec + 8).to_u64()
             loca_len = read_u32(bytes, loca_rec + 12).to_u64()
             glyf_off = read_u32(bytes, glyf_rec + 8).to_u64()
@@ -585,7 +691,7 @@ pub fn ttf_parse(bytes: [u8]) -> Option<TtfFont> {
             return .None
         }
     } else {
-        let .Some(cf) = parse_cff_font(bytes) else { return .None }
+        let .Some(cf) = parse_cff_font_at(bytes, sfnt_off) else { return .None }
         cff_slot.push(move cf)
         is_cff = true
     }
@@ -617,7 +723,7 @@ pub fn ttf_parse(bytes: [u8]) -> Option<TtfFont> {
     let kern_pairs_off: u64 = 0
     let kern_num_pairs: u32 = 0
     let has_kern = false
-    if (find_table(bytes, num_tables, 107, 101, 114, 110) is .Some(kern_rec)) {
+    if (find_table_at(bytes, sfnt_off, num_tables, 107, 101, 114, 110) is .Some(kern_rec)) {
         let k_off = read_u32(bytes, kern_rec + 8).to_u64()
         let k_len = read_u32(bytes, kern_rec + 12).to_u64()
         if (k_off + 4 <= bytes.len() && k_len >= 4) {
@@ -651,7 +757,7 @@ pub fn ttf_parse(bytes: [u8]) -> Option<TtfFont> {
 
     let gpos_kern_subs: Vec<GposKernSub> = []
     let gpos_end: u64 = 0
-    if (find_table(bytes, num_tables, 71, 80, 79, 83) is .Some(gpos_rec)) {
+    if (find_table_at(bytes, sfnt_off, num_tables, 71, 80, 79, 83) is .Some(gpos_rec)) {
         let gp_off = read_u32(bytes, gpos_rec + 8).to_u64()
         let gp_len = read_u32(bytes, gpos_rec + 12).to_u64()
         let (parsed_subs, parsed_end) = collect_gpos_kern_subs(bytes, gp_off, gp_len)

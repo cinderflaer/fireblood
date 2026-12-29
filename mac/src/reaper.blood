@@ -1,0 +1,202 @@
+namespace fireblood_mac
+
+/// Per-PID idle & cooldown tracking for the macOS memory reaper.
+@derive(Copy)
+pub struct MacTrimState {
+    pub last_cpu_ms: u64
+    pub idle_ms: u64
+    pub age_ms: u64
+    pub has_trimmed: bool
+    pub last_trim_ms: u64
+}
+
+/// Collected telemetry row for one Octopus macOS process.
+pub struct MacReportRow {
+    pub pid: u32
+    pub is_root: bool
+    pub exe: str
+    pub rss_kb: u64
+    pub idle: bool
+    pub action: str
+}
+
+/// Idle CPU threshold per 2s poll: 50ms of CPU.
+const IDLE_CPU_MAX_MS: u64 = 50u64
+
+pub fn to_ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 'A' && b <= 'Z') {
+            buf.push_byte(b + 32)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn collect_tree_pids(procs: [MacProc], root_pid: u32) -> Set<u32> {
+    let children: Map<u32, Vec<u32>> = Map.new()
+    let present: Set<u32> = Set.new()
+    for p in procs {
+        let _ = present.insert(p.pid)
+        if (children.lookup(p.ppid) is .Some(list)) {
+            list.push(p.pid)
+            children.insert(p.ppid, move list)
+        } else {
+            let v: Vec<u32> = []
+            v.push(p.pid)
+            children.insert(p.ppid, move v)
+        }
+    }
+    let out: Set<u32> = Set.new()
+    if (!present.contains(root_pid)) {
+        return out
+    }
+    let q: Vec<u32> = []
+    q.push(root_pid)
+    let _ = out.insert(root_pid)
+    let head: u64 = 0
+    while (head < q.len()) {
+        let cur = q[head]
+        head += 1
+        if (children.get_view(cur) is .Some(kids)) {
+            for i in 0..kids.len() {
+                let k = kids[i]
+                if (!out.contains(k)) {
+                    let _ = out.insert(k)
+                    q.push(k)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn is_octopus_exe(exe: str) -> bool {
+    let lo = to_ascii_lower(exe)
+    lo == "octopus-browser" || lo == "octopus" || lo == "fireblood-browser" || lo == "waterfox"
+}
+
+pub fn advance_trim_state(prev: Option<MacTrimState>, cpu_ms: u64, elapsed_ms: u64) -> MacTrimState {
+    match prev {
+        .Some(p) => {
+            let delta = if (cpu_ms >= p.last_cpu_ms) { cpu_ms - p.last_cpu_ms } else { 0u64 }
+            let next_idle = if (delta > IDLE_CPU_MAX_MS) { 0u64 } else { p.idle_ms + elapsed_ms }
+            MacTrimState {
+                last_cpu_ms: cpu_ms,
+                idle_ms: next_idle,
+                age_ms: p.age_ms + elapsed_ms,
+                has_trimmed: p.has_trimmed,
+                last_trim_ms: p.last_trim_ms,
+            }
+        }
+        .None => MacTrimState {
+            last_cpu_ms: cpu_ms,
+            idle_ms: 0u64,
+            age_ms: 0u64,
+            has_trimmed: false,
+            last_trim_ms: 0u64,
+        }
+    }
+}
+
+pub fn fmt_mib(kb: u64) -> str {
+    let tenths = (kb * 10u64 + 512u64) / 1024u64
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "$whole.$frac"
+}
+
+@derive(Copy)
+pub struct MacTickConfig {
+    pub root_pid: Option<u32>
+    pub target_mb: u64
+    pub grace_secs: u64
+    pub cooldown_secs: u64
+    pub reap_parent: bool
+    pub do_trim: bool
+}
+
+/// Evaluates one reaper scan over live processes and signals idle children with `SIGUSR2` when over budget.
+pub fn run_mac_tick_on(
+    procs: [MacProc],
+    cfg: MacTickConfig,
+    mut tracker: Map<u32, MacTrimState>,
+    elapsed_ms: u64,
+    now_ms: u64,
+    allow_signal: bool,
+) -> (Vec<MacReportRow>, u64, u32) needs { MacSys } {
+    let tree = match cfg.root_pid {
+        .Some(r) => collect_tree_pids(procs, r)
+        .None => Set.new()
+    }
+    let rows: Vec<MacReportRow> = []
+    let total_kb: u64 = 0u64
+    let live: Set<u32> = Set.new()
+
+    for p in procs {
+        let in_scope = match cfg.root_pid {
+            .Some(_) => tree.contains(p.pid)
+            .None => is_octopus_exe(p.exe)
+        }
+        if (!in_scope) { continue }
+        let _ = live.insert(p.pid)
+        total_kb += p.rss_kb
+        let is_root = match cfg.root_pid {
+            .Some(r) => p.pid == r
+            .None => false
+        }
+        let prev = tracker.lookup(p.pid)
+        let st = advance_trim_state(prev, p.cpu_ms, elapsed_ms)
+        let idle = st.idle_ms >= cfg.grace_secs * 1000u64
+        tracker.insert(p.pid, st)
+        rows.push(MacReportRow {
+            pid: p.pid,
+            is_root: is_root,
+            exe: p.exe.clone(),
+            rss_kb: p.rss_kb,
+            idle: idle,
+            action: "keep",
+        })
+    }
+
+    let over_budget = total_kb > cfg.target_mb * 1024u64
+    let signaled: u32 = 0u32
+    if (cfg.do_trim && over_budget) {
+        let cooldown_ms = cfg.cooldown_secs * 1000u64
+        for i in 0..rows.len() {
+            if (rows[i].is_root && !cfg.reap_parent) { continue }
+            if (!rows[i].idle) { continue }
+            if (tracker.lookup(rows[i].pid) is .Some(st)) {
+                let cooled = !st.has_trimmed || (now_ms >= st.last_trim_ms + cooldown_ms)
+                if (cooled) {
+                    let ok = if (allow_signal) { send_sigusr2(rows[i].pid) } else { true }
+                    if (ok) {
+                        rows[i].action = "sigusr2"
+                        signaled += 1u32
+                        tracker.insert(rows[i].pid, MacTrimState {
+                            last_cpu_ms: st.last_cpu_ms,
+                            idle_ms: 0u64,
+                            age_ms: st.age_ms,
+                            has_trimmed: true,
+                            last_trim_ms: now_ms,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    (rows, total_kb, signaled)
+}
+
+pub fn run_mac_tick(
+    cfg: MacTickConfig,
+    mut tracker: Map<u32, MacTrimState>,
+    elapsed_ms: u64,
+    now_ms: u64,
+) -> (Vec<MacReportRow>, u64, u32) needs { MacSys, std.sys.Process } {
+    let procs = snapshot_processes()
+    run_mac_tick_on(procs.view_of(), cfg, mut tracker, elapsed_ms, now_ms, true)
+}
