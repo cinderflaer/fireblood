@@ -5,6 +5,13 @@ namespace fireblood_gecko_render
 // simple & compound glyf outlines, implied Bezier midpoints, and glyph caching.
 
 pub const MAX_GLYPH_CACHE: u64 = 1024
+pub const SUBPIXEL_PHASES: i64 = 4
+
+@derive(Copy, Eq)
+priv struct GposKernSub {
+    sub_off: u32
+    lookup_idx: u16
+}
 
 pub struct GlyphBitmap {
     pub glyph_id: u16
@@ -46,6 +53,9 @@ pub struct TtfFont {
     priv kern_pairs_off: u64
     priv kern_num_pairs: u32
     pub has_kern: bool
+    priv gpos_end: u64
+    priv gpos_kern_subs: Vec<GposKernSub>
+    pub has_gpos_kern: bool
 }
 
 @derive(Copy, Eq)
@@ -160,6 +170,378 @@ priv fn find_cmap_format4(d: [u8], cmap_off: u64) -> Option<u64> {
     .None
 }
 
+priv fn popcount_u16(v: u16) -> u64 {
+    let x = v.to_u32()
+    let c: u64 = 0
+    for b in 0..16 {
+        if ((x & (1u32 << b.to_u32())) != 0) {
+            c += 1
+        }
+    }
+    c
+}
+
+priv fn push_unique_u16(mut list: Vec<u16>, val: u16) {
+    let found = for i in 0..list.len() {
+        if (list[i] == val) {
+            break true
+        }
+    } else {
+        false
+    }
+    if (!found) {
+        list.push(val)
+    }
+}
+
+priv fn collect_langsys_kern_lookups(
+    d: [u8],
+    ls_off: u64,
+    feat_list_off: u64,
+    feat_count: u64,
+    gpos_end: u64,
+    mut out_lookups: Vec<u16>,
+) {
+    if (ls_off + 6 > gpos_end) {
+        return
+    }
+    let fidx_count = read_u16(d, ls_off + 4).to_u64()
+    if (ls_off + 6 + fidx_count * 2 > gpos_end) {
+        return
+    }
+    for i in 0..fidx_count {
+        let fi = read_u16(d, ls_off + 6 + i * 2).to_u64()
+        if (fi >= feat_count) {
+            continue
+        }
+        let frec = feat_list_off + 2 + fi * 6
+        if (frec + 6 > gpos_end) {
+            continue
+        }
+        // 'kern' = 107, 101, 114, 110
+        if (!tag_eq(d, frec, 107, 101, 114, 110)) {
+            continue
+        }
+        let ft_off = feat_list_off + read_u16(d, frec + 4).to_u64()
+        if (ft_off + 4 > gpos_end) {
+            continue
+        }
+        let lcnt = read_u16(d, ft_off + 2).to_u64()
+        if (ft_off + 4 + lcnt * 2 > gpos_end) {
+            continue
+        }
+        for j in 0..lcnt {
+            let li = read_u16(d, ft_off + 4 + j * 2)
+            push_unique_u16(mut out_lookups, li)
+        }
+    }
+}
+
+priv fn collect_gpos_kern_subs(d: [u8], gpos_off: u64, gpos_len: u64) -> (Vec<GposKernSub>, u64) {
+    let subs: Vec<GposKernSub> = []
+    if (gpos_len < 10 || gpos_off + 10 > d.len()) {
+        return (subs, 0)
+    }
+    let gpos_end = if (gpos_off + gpos_len <= d.len()) { gpos_off + gpos_len } else { d.len() }
+    let maj = read_u16(d, gpos_off)
+    if (maj != 1) {
+        return (subs, 0)
+    }
+    let script_rel = read_u16(d, gpos_off + 4).to_u64()
+    let feat_rel = read_u16(d, gpos_off + 6).to_u64()
+    let lookup_rel = read_u16(d, gpos_off + 8).to_u64()
+    let feat_off = gpos_off + feat_rel
+    let lookup_off = gpos_off + lookup_rel
+    if (feat_off + 2 > gpos_end || lookup_off + 2 > gpos_end) {
+        return (subs, 0)
+    }
+    let feat_count = read_u16(d, feat_off).to_u64()
+    let lookup_count = read_u16(d, lookup_off).to_u64()
+    let kern_lookups: Vec<u16> = []
+
+    // Prefer OpenType 'latn' DefaultLangSys; fall back to 'DFLT', then all 'kern' features.
+    let script_off = gpos_off + script_rel
+    let found_latn = false
+    let dflt_ls_off: u64 = 0
+    let has_dflt = false
+    if (script_rel > 0 && script_off + 2 <= gpos_end) {
+        let scnt = read_u16(d, script_off).to_u64()
+        if (script_off + 2 + scnt * 6 <= gpos_end) {
+            for i in 0..scnt {
+                let srec = script_off + 2 + i * 6
+                let st_off = script_off + read_u16(d, srec + 4).to_u64()
+                if (st_off + 2 > gpos_end) {
+                    continue
+                }
+                let dls_rel = read_u16(d, st_off).to_u64()
+                if (dls_rel == 0) {
+                    continue
+                }
+                let ls_off = st_off + dls_rel
+                // 'latn' = 108, 97, 116, 110
+                if (tag_eq(d, srec, 108, 97, 116, 110)) {
+                    found_latn = true
+                    collect_langsys_kern_lookups(d, ls_off, feat_off, feat_count, gpos_end, mut kern_lookups)
+                } else if (tag_eq(d, srec, 68, 70, 76, 84)) {
+                    has_dflt = true
+                    dflt_ls_off = ls_off
+                }
+            }
+        }
+    }
+    if (kern_lookups.is_empty() && has_dflt) {
+        collect_langsys_kern_lookups(d, dflt_ls_off, feat_off, feat_count, gpos_end, mut kern_lookups)
+    }
+    if (kern_lookups.is_empty() && !found_latn && !has_dflt) {
+        for fi in 0..feat_count {
+            let frec = feat_off + 2 + fi * 6
+            if (frec + 6 > gpos_end) {
+                break
+            }
+            if (!tag_eq(d, frec, 107, 101, 114, 110)) {
+                continue
+            }
+            let ft_off = feat_off + read_u16(d, frec + 4).to_u64()
+            if (ft_off + 4 > gpos_end) {
+                continue
+            }
+            let lcnt = read_u16(d, ft_off + 2).to_u64()
+            if (ft_off + 4 + lcnt * 2 > gpos_end) {
+                continue
+            }
+            for j in 0..lcnt {
+                push_unique_u16(mut kern_lookups, read_u16(d, ft_off + 4 + j * 2))
+            }
+        }
+    }
+
+    for k in 0..kern_lookups.len() {
+        let li_u16 = kern_lookups[k]
+        let li = li_u16.to_u64()
+        if (li >= lookup_count || lookup_off + 2 + li * 2 + 2 > gpos_end) {
+            continue
+        }
+        let lt_off = lookup_off + read_u16(d, lookup_off + 2 + li * 2).to_u64()
+        if (lt_off + 6 > gpos_end) {
+            continue
+        }
+        let ltype = read_u16(d, lt_off)
+        let scnt = read_u16(d, lt_off + 4).to_u64()
+        if (lt_off + 6 + scnt * 2 > gpos_end) {
+            continue
+        }
+        for si in 0..scnt {
+            let st_off = lt_off + read_u16(d, lt_off + 6 + si * 2).to_u64()
+            let eff_type = ltype
+            if (ltype == 9) {
+                // Extension Positioning format 1
+                if (st_off + 8 > gpos_end) {
+                    continue
+                }
+                let ext_fmt = read_u16(d, st_off)
+                if (ext_fmt != 1) {
+                    continue
+                }
+                eff_type = read_u16(d, st_off + 2)
+                let ext_rel = read_u32(d, st_off + 4).to_u64()
+                st_off = st_off + ext_rel
+            }
+            if (eff_type == 2 && st_off + 10 <= gpos_end && st_off <= 0xFFFF_FFFFu64) {
+                let pfmt = read_u16(d, st_off)
+                if (pfmt == 1 || (pfmt == 2 && st_off + 16 <= gpos_end)) {
+                    subs.push(GposKernSub {
+                        sub_off: st_off.to_u32(),
+                        lookup_idx: li_u16,
+                    })
+                }
+            }
+        }
+    }
+    (subs, gpos_end)
+}
+
+priv fn gpos_coverage_index(d: [u8], cov_off: u64, gpos_end: u64, gid: u16) -> i64 {
+    if (cov_off + 4 > gpos_end) {
+        return -1
+    }
+    let fmt = read_u16(d, cov_off)
+    let count = read_u16(d, cov_off + 2).to_u64()
+    if (fmt == 1) {
+        if (cov_off + 4 + count * 2 > gpos_end) {
+            return -1
+        }
+        let lo: u64 = 0
+        let hi: u64 = count
+        while (lo < hi) {
+            let mid = lo + (hi - lo) / 2
+            let g = read_u16(d, cov_off + 4 + mid * 2)
+            if (g == gid) {
+                return mid.to_i64()
+            }
+            if (g < gid) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return -1
+    }
+    if (fmt == 2) {
+        if (cov_off + 4 + count * 6 > gpos_end) {
+            return -1
+        }
+        let lo: u64 = 0
+        let hi: u64 = count
+        while (lo < hi) {
+            let mid = lo + (hi - lo) / 2
+            let rec = cov_off + 4 + mid * 6
+            let s_gid = read_u16(d, rec)
+            let e_gid = read_u16(d, rec + 2)
+            if (gid < s_gid) {
+                hi = mid
+            } else if (gid > e_gid) {
+                lo = mid + 1
+            } else {
+                let start_idx = read_u16(d, rec + 4).to_i64()
+                return start_idx + (gid.to_i64() - s_gid.to_i64())
+            }
+        }
+    }
+    -1
+}
+
+priv fn gpos_class_of(d: [u8], cd_off: u64, gpos_end: u64, gid: u16) -> u16 {
+    if (cd_off + 4 > gpos_end) {
+        return 0
+    }
+    let fmt = read_u16(d, cd_off)
+    if (fmt == 1) {
+        if (cd_off + 6 > gpos_end) {
+            return 0
+        }
+        let start_gid = read_u16(d, cd_off + 2)
+        let count = read_u16(d, cd_off + 4).to_u64()
+        if (gid < start_gid) {
+            return 0
+        }
+        let idx = (gid - start_gid).to_u64()
+        if (idx >= count || cd_off + 6 + idx * 2 + 2 > gpos_end) {
+            return 0
+        }
+        return read_u16(d, cd_off + 6 + idx * 2)
+    }
+    if (fmt == 2) {
+        let count = read_u16(d, cd_off + 2).to_u64()
+        if (cd_off + 4 + count * 6 > gpos_end) {
+            return 0
+        }
+        let lo: u64 = 0
+        let hi: u64 = count
+        while (lo < hi) {
+            let mid = lo + (hi - lo) / 2
+            let rec = cd_off + 4 + mid * 6
+            let s_gid = read_u16(d, rec)
+            let e_gid = read_u16(d, rec + 2)
+            if (gid < s_gid) {
+                hi = mid
+            } else if (gid > e_gid) {
+                lo = mid + 1
+            } else {
+                return read_u16(d, rec + 4)
+            }
+        }
+    }
+    0
+}
+
+priv fn gpos_pair_pos_x_advance(
+    d: [u8],
+    st_off: u64,
+    gpos_end: u64,
+    left_gid: u16,
+    right_gid: u16,
+) -> Option<i64> {
+    if (st_off + 10 > gpos_end) {
+        return .None
+    }
+    let fmt = read_u16(d, st_off)
+    let cov_off = st_off + read_u16(d, st_off + 2).to_u64()
+    let vf1 = read_u16(d, st_off + 4)
+    let vf2 = read_u16(d, st_off + 6)
+    let rec1_sz = popcount_u16(vf1) * 2
+    let rec2_sz = popcount_u16(vf2) * 2
+    let x_adv_bit = (vf1 & 0x0004) != 0
+    let x_adv_off1 = popcount_u16(vf1 & 0x0003) * 2
+
+    if (fmt == 1) {
+        let cov_idx = gpos_coverage_index(d, cov_off, gpos_end, left_gid)
+        if (cov_idx < 0) {
+            return .None
+        }
+        let ps_count = read_u16(d, st_off + 8).to_u64()
+        let ci = cov_idx.to_u64()
+        if (ci >= ps_count || st_off + 10 + ci * 2 + 2 > gpos_end) {
+            return .None
+        }
+        let ps_off = st_off + read_u16(d, st_off + 10 + ci * 2).to_u64()
+        if (ps_off + 2 > gpos_end) {
+            return .None
+        }
+        let pv_count = read_u16(d, ps_off).to_u64()
+        let entry_sz = 2 + rec1_sz + rec2_sz
+        if (ps_off + 2 + pv_count * entry_sz > gpos_end) {
+            return .None
+        }
+        let lo: u64 = 0
+        let hi: u64 = pv_count
+        while (lo < hi) {
+            let mid = lo + (hi - lo) / 2
+            let rec = ps_off + 2 + mid * entry_sz
+            let g2 = read_u16(d, rec)
+            if (g2 == right_gid) {
+                if (x_adv_bit && rec + 2 + x_adv_off1 + 2 <= gpos_end) {
+                    return .Some(read_i16(d, rec + 2 + x_adv_off1).to_i64())
+                }
+                return .Some(0)
+            }
+            if (g2 < right_gid) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return .None
+    }
+
+    if (fmt == 2) {
+        if (st_off + 16 > gpos_end) {
+            return .None
+        }
+        if (gpos_coverage_index(d, cov_off, gpos_end, left_gid) < 0) {
+            return .None
+        }
+        let cd1_off = st_off + read_u16(d, st_off + 8).to_u64()
+        let cd2_off = st_off + read_u16(d, st_off + 10).to_u64()
+        let c1_count = read_u16(d, st_off + 12).to_u64()
+        let c2_count = read_u16(d, st_off + 14).to_u64()
+        let c1 = gpos_class_of(d, cd1_off, gpos_end, left_gid).to_u64()
+        let c2 = gpos_class_of(d, cd2_off, gpos_end, right_gid).to_u64()
+        if (c1 >= c1_count || c2 >= c2_count) {
+            return .None
+        }
+        let rec_sz = rec1_sz + rec2_sz
+        let rec_off = st_off + 16 + (c1 * c2_count + c2) * rec_sz
+        if (rec_off + rec_sz > gpos_end) {
+            return .None
+        }
+        if (x_adv_bit && rec_off + x_adv_off1 + 2 <= gpos_end) {
+            return .Some(read_i16(d, rec_off + x_adv_off1).to_i64())
+        }
+        return .Some(0)
+    }
+    .None
+}
+
 // Parses a TrueType (.ttf) sfnt font from raw bytes. Returns .None on invalid/unsupported fonts.
 pub fn ttf_parse(bytes: [u8]) -> Option<TtfFont> {
     if (bytes.len() < 12) {
@@ -246,6 +628,17 @@ pub fn ttf_parse(bytes: [u8]) -> Option<TtfFont> {
         }
     }
 
+    let gpos_kern_subs: Vec<GposKernSub> = []
+    let gpos_end: u64 = 0
+    if (find_table(bytes, num_tables, 71, 80, 79, 83) is .Some(gpos_rec)) {
+        let gp_off = read_u32(bytes, gpos_rec + 8).to_u64()
+        let gp_len = read_u32(bytes, gpos_rec + 12).to_u64()
+        let (parsed_subs, parsed_end) = collect_gpos_kern_subs(bytes, gp_off, gp_len)
+        gpos_kern_subs = move parsed_subs
+        gpos_end = parsed_end
+    }
+    let has_gpos_kern = !gpos_kern_subs.is_empty()
+
     let copy = std.bytes.Bytes.with_capacity(bytes.len())
     copy.push_bytes(bytes)
 
@@ -278,6 +671,9 @@ pub fn ttf_parse(bytes: [u8]) -> Option<TtfFont> {
         kern_pairs_off: kern_pairs_off,
         kern_num_pairs: kern_num_pairs,
         has_kern: has_kern,
+        gpos_end: gpos_end,
+        gpos_kern_subs: move gpos_kern_subs,
+        has_gpos_kern: has_gpos_kern,
     })
 }
 
@@ -400,13 +796,33 @@ pub fn ttf_advance_px(font: TtfFont, glyph_id: u16, px_size: i64) -> f64 {
     adv_u * px_size.to_f64() / font.units_per_em.to_f64()
 }
 
-/// Binary-searches the OpenType format-0 `kern` pair table for `(left_gid, right_gid)`
-/// and returns the horizontal kerning adjustment in pixels (0.0 when absent).
+/// Returns the horizontal kerning adjustment in pixels for `(left_gid, right_gid)`.
+/// Prefers OpenType `GPOS` LookupType 2 (`PairPos` Format 1 & 2) `'kern'` feature lookups
+/// when present (matching HarfBuzz/Gecko), falling back to legacy `kern` format-0 otherwise.
 pub fn ttf_kern_px(font: TtfFont, left_gid: u16, right_gid: u16, px_size: i64) -> f64 {
-    if (!font.has_kern || left_gid == 0 || right_gid == 0 || font.kern_num_pairs == 0) {
+    if (left_gid == 0 || right_gid == 0) {
         return 0.0
     }
     let d = font.data.view_of()
+    if (font.has_gpos_kern) {
+        let total: i64 = 0
+        let last_lu: i64 = -1
+        for i in 0..font.gpos_kern_subs.len() {
+            let sub = font.gpos_kern_subs[i]
+            let lu = sub.lookup_idx.to_i64()
+            if (lu == last_lu) {
+                continue
+            }
+            if (gpos_pair_pos_x_advance(d, sub.sub_off.to_u64(), font.gpos_end, left_gid, right_gid) is .Some(adj)) {
+                total += adj
+                last_lu = lu
+            }
+        }
+        return total.to_f64() * px_size.to_f64() / font.units_per_em.to_f64()
+    }
+    if (!font.has_kern || font.kern_num_pairs == 0) {
+        return 0.0
+    }
     let target = (left_gid.to_u32() << 16) | right_gid.to_u32()
     let base = font.kern_pairs_off
     let lo: u64 = 0
@@ -899,14 +1315,35 @@ priv fn clamp_stretch_pct(stretch_pct: i64) -> i64 {
     }
 }
 
-priv fn rasterize_glyph_stretched(font: TtfFont, glyph_id: u16, px_size: i64, stretch_pct: i64) -> GlyphBitmap {
+// Quantizes fractional pen position to WebRender's 1/4-pixel grid:
+// returns `(int_origin_x, phase)` where `phase` is in `0..4` (`dx = phase * 0.25`).
+pub fn quantize_subpixel_x(pen: f64) -> (i64, i64) {
+    let q = floor_f64(pen * 4.0 + 0.5)
+    let base = q / 4
+    let rem = q - base * 4
+    if (rem < 0) {
+        (base - 1, rem + 4)
+    } else {
+        (base, rem)
+    }
+}
+
+priv fn rasterize_glyph_stretched_phase(
+    font: TtfFont,
+    glyph_id: u16,
+    px_size: i64,
+    stretch_pct: i64,
+    phase: i64,
+) -> GlyphBitmap {
     let sp = clamp_stretch_pct(stretch_pct)
     let sx = if (sp == 100) { 1.0 } else { sp.to_f64() / 100.0 }
     let adv_f = ttf_advance_px(font, glyph_id, px_size) * sx
     let adv = (adv_f + 0.5).to_i64()
     let scale = px_size.to_f64() / font.units_per_em.to_f64()
+    let ph = if (phase >= 0 && phase < SUBPIXEL_PHASES) { phase } else { 0 }
+    let tx_units = if (ph == 0 || scale <= 0.0) { 0.0 } else { (ph.to_f64() * 0.25) / scale }
     let segs: Vec<Seg2D> = []
-    decode_glyph_segs(font, glyph_id, scale, sx, 0.0, 0.0, 1.0, 0.0, 0.0, mut segs, 0)
+    decode_glyph_segs(font, glyph_id, scale, sx, 0.0, 0.0, 1.0, tx_units, 0.0, mut segs, 0)
 
     if (segs.is_empty()) {
         return GlyphBitmap {
@@ -969,22 +1406,28 @@ priv fn rasterize_glyph_stretched(font: TtfFont, glyph_id: u16, px_size: i64, st
     }
 }
 
-priv fn get_cached_glyph_stretched(mut font: TtfFont, glyph_id: u16, px_size: i64, stretch_pct: i64) -> u64 {
+priv fn get_cached_glyph_stretched_phase(
+    mut font: TtfFont,
+    glyph_id: u16,
+    px_size: i64,
+    stretch_pct: i64,
+    phase: i64,
+) -> u64 {
     let sp = clamp_stretch_pct(stretch_pct)
-    let key = if (sp == 100) {
-        (glyph_id.to_u64() << 32) | px_size.to_u64()
-    } else {
-        (glyph_id.to_u64() << 32) | ((sp.to_u64() & 0xFFFFu64) << 16) | (px_size.to_u64() & 0xFFFFu64)
-    }
+    let ph = if (phase >= 0 && phase < SUBPIXEL_PHASES) { phase.to_u64() } else { 0u64 }
+    let key = (glyph_id.to_u64() << 32)
+        | (ph << 28)
+        | ((sp.to_u64() & 0x0FFFu64) << 16)
+        | (px_size.to_u64() & 0xFFFFu64)
     if (font.cache_idx.lookup(key) is .Some(idx)) {
         return idx
     }
-    // Cap glyph cache to prevent unbounded memory growth on pathological documents.
-    if (font.cache.len() >= MAX_GLYPH_CACHE) {
+    // 4 subpixel phases × MAX_GLYPH_CACHE logical glyph slots keeps cache thrashing zero.
+    if (font.cache.len() >= MAX_GLYPH_CACHE * SUBPIXEL_PHASES.to_u64()) {
         font.cache.clear()
         font.cache_idx = Map.new()
     }
-    let bmp = rasterize_glyph_stretched(font, glyph_id, px_size, sp)
+    let bmp = rasterize_glyph_stretched_phase(font, glyph_id, px_size, sp, ph.to_i64())
     let idx = font.cache.len()
     font.cache.push(move bmp)
     font.cache_idx.insert(key, idx)
@@ -1043,7 +1486,7 @@ pub fn ttf_measure_text_stretched(font: TtfFont, px_size: i64, text: str, letter
                 continue
             }
         }
-        if (prev_gid != 0 && font.has_kern) {
+        if (prev_gid != 0 && (font.has_gpos_kern || font.has_kern)) {
             pen += ttf_kern_px(font, prev_gid, gid, sz) * sx
         }
         pen += ttf_advance_px(font, gid, sz) * sx
@@ -1073,7 +1516,7 @@ pub fn ttf_measure_text_spaced(font: TtfFont, px_size: i64, text: str, letter_sp
                 continue
             }
         }
-        if (prev_gid != 0 && font.has_kern) {
+        if (prev_gid != 0 && (font.has_gpos_kern || font.has_kern)) {
             pen += ttf_kern_px(font, prev_gid, gid, sz)
         }
         pen += ttf_advance_px(font, gid, sz)
@@ -1128,8 +1571,9 @@ pub fn ttf_draw_text_aa_styled_spaced_stretched_clipped(
             }
         }
         if (use_fb) {
-            let fidx = get_cached_glyph_stretched(mut font.fallback[0], fb_gid, sz, sp)
-            let fgx = (pen + 0.5).to_i64() + font.fallback[0].cache[fidx].bearing_x
+            let (pen_x, phase) = quantize_subpixel_x(pen)
+            let fidx = get_cached_glyph_stretched_phase(mut font.fallback[0], fb_gid, sz, sp, phase)
+            let fgx = pen_x + font.fallback[0].cache[fidx].bearing_x
             let fgy = baseline + font.fallback[0].cache[fidx].bearing_y
             let fgw = font.fallback[0].cache[fidx].width
             let fgh = font.fallback[0].cache[fidx].height
@@ -1153,11 +1597,12 @@ pub fn ttf_draw_text_aa_styled_spaced_stretched_clipped(
             prev_gid = 0
             continue
         }
-        if (prev_gid != 0 && font.has_kern) {
+        if (prev_gid != 0 && (font.has_gpos_kern || font.has_kern)) {
             pen += ttf_kern_px(font, prev_gid, gid, sz) * sx
         }
-        let idx = get_cached_glyph_stretched(mut font, gid, sz, sp)
-        let gx = (pen + 0.5).to_i64() + font.cache[idx].bearing_x
+        let (pen_x, phase) = quantize_subpixel_x(pen)
+        let idx = get_cached_glyph_stretched_phase(mut font, gid, sz, sp, phase)
+        let gx = pen_x + font.cache[idx].bearing_x
         let gy = baseline + font.cache[idx].bearing_y
         let gw = font.cache[idx].width
         let gh = font.cache[idx].height
