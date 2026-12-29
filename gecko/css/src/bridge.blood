@@ -166,6 +166,33 @@ pub fn extract_document_stylesheets(doc: fireblood_gecko_html5.HtmlDocument) -> 
     sheets
 }
 
+// Filters `<style media="...">` against `media` per HTML/CSS Media Queries L4 before parsing
+// (e.g. skips `<style media="print">` and honors `<style media="(prefers-color-scheme: dark)">`).
+pub fn extract_document_stylesheets_for_media(
+    doc: fireblood_gecko_html5.HtmlDocument,
+    media: MediaContext,
+) -> Vec<Stylesheet> {
+    let sheets: Vec<Stylesheet> = []
+    let style_nodes = fireblood_gecko_html5.query_by_tag(doc, "style")
+    for i in 0..style_nodes.len() {
+        if fireblood_gecko_html5.node_attr(doc, style_nodes[i], "media") is .Some(media_attr) {
+            let trimmed = media_attr.trim()
+            if !trimmed.is_empty() {
+                let mq_toks = tokenize_css(trimmed)
+                let mq_list = parse_media_query_list(mq_toks.view_of())
+                if !eval_media_queries(mq_list.view_of(), media) {
+                    continue
+                }
+            }
+        }
+        let css_text = fireblood_gecko_html5.text_content(doc, style_nodes[i])
+        if !css_text.is_empty() {
+            sheets.push(parse_stylesheet(css_text))
+        }
+    }
+    sheets
+}
+
 priv fn split_shorthand_values(raw: str) -> Vec<str> {
     let toks = tokenize_css(raw)
     let parts: Vec<str> = []
@@ -1493,7 +1520,7 @@ priv fn resolve_document_styles_impl(
     if !ua_css.is_empty() {
         sheets.push(parse_ua_stylesheet(ua_css))
     }
-    let author_sheets = extract_document_stylesheets(doc)
+    let author_sheets = extract_document_stylesheets_for_media(doc, media)
     let prop_regs: Map<str, PropertyRegistration> = Map.new()
     for i in 0..author_sheets.len() {
         let ps = author_sheets[i].properties.view_of()
@@ -1618,6 +1645,115 @@ priv fn parse_pseudo_arg_name(raw: str) -> PseudoElement {
     }
 }
 
+pub struct DocumentStylesWithPseudos {
+    pub bridge: BridgedDom
+    pub styles: Vec<ComputedDecls>
+    pub befores: Vec<PseudoStyleEntry>
+    pub afters: Vec<PseudoStyleEntry>
+}
+
+// Single-pass document resolver: parses `<style>` sheets ONCE (respecting `<style media="...">`),
+// builds ONE `CssDom`, computes `AncestorBloom` ONCE, and resolves main styles + `::before` + `::after`
+// together (skipping pseudo `RuleSet` builds completely when zero rules declare `content`!).
+pub fn resolve_document_styles_and_pseudos(
+    doc: fireblood_gecko_html5.HtmlDocument,
+    ua_css: str,
+    media: MediaContext,
+) -> DocumentStylesWithPseudos {
+    let bridge = build_css_dom_with_map(doc)
+    let elem_count = bridge.dom.elems.len()
+    let sheets: Vec<Stylesheet> = []
+    if !ua_css.is_empty() {
+        sheets.push(parse_ua_stylesheet(ua_css))
+    }
+    let author_sheets = extract_document_stylesheets_for_media(doc, media)
+    let prop_regs: Map<str, PropertyRegistration> = Map.new()
+    for i in 0..author_sheets.len() {
+        let ps = author_sheets[i].properties.view_of()
+        for j in 0..ps.len() {
+            prop_regs.insert(ps[j].name.clone(), ps[j].clone())
+        }
+        sheets.push(author_sheets[i].clone())
+    }
+
+    let main_rs = RuleSet.build(sheets.view_of(), media, .None)
+    let before_rs: Option<RuleSet> = if has_pseudo_content_rule(sheets.view_of(), media, .Before) {
+        .Some(RuleSet.build(sheets.view_of(), media, .Before))
+    } else {
+        .None
+    }
+    let after_rs: Option<RuleSet> = if has_pseudo_content_rule(sheets.view_of(), media, .After) {
+        .Some(RuleSet.build(sheets.view_of(), media, .After))
+    } else {
+        .None
+    }
+
+    let styles = Vec.with_capacity<ComputedDecls>(elem_count)
+    let blooms = Vec.with_capacity<AncestorBloom>(elem_count)
+    let befores: Vec<PseudoStyleEntry> = []
+    let afters: Vec<PseudoStyleEntry> = []
+    let empty_styles: Vec<ComputedDecls> = []
+
+    for i in 0..elem_count {
+        let eid = i.to_u32()
+        let p = bridge.dom.elems[i].parent
+        let bloom = if p != NO_ELEM && p.to_u64() < blooms.len() {
+            let b = blooms[p.to_u64()]
+            b.insert_elem(bridge.dom.elems[p.to_u64()])
+            b
+        } else {
+            AncestorBloom.empty()
+        }
+        blooms.push(bloom)
+
+        let inline_decls = read_inline_decls(bridge.dom.elems[i])
+        let cd = compute_cascade_with_ruleset(
+            bridge.dom,
+            eid,
+            .None,
+            bloom,
+            main_rs,
+            inline_decls.view_of(),
+        )
+        set_inherited_var_refs(mut cd, styles.view_of(), p, prop_regs)
+        apply_logical_ltr_aliases(mut cd)
+        apply_decl_shorthands_in_place(mut cd, styles.view_of(), p, prop_regs, media)
+        styles.push(move cd)
+
+        if before_rs is .Some(brs) {
+            let bcd = compute_cascade_with_ruleset(bridge.dom, eid, .Before, bloom, brs, [])
+            if bcd.matched_rule_count > 0u32 {
+                set_inherited_var_refs(mut bcd, empty_styles.view_of(), NO_ELEM, prop_regs)
+                apply_logical_ltr_aliases(mut bcd)
+                apply_decl_shorthands_in_place(mut bcd, empty_styles.view_of(), NO_ELEM, prop_regs, media)
+                befores.push(PseudoStyleEntry {
+                    html_node: bridge.css_to_html[i],
+                    styles: move bcd,
+                })
+            }
+        }
+        if after_rs is .Some(ars) {
+            let acd = compute_cascade_with_ruleset(bridge.dom, eid, .After, bloom, ars, [])
+            if acd.matched_rule_count > 0u32 {
+                set_inherited_var_refs(mut acd, empty_styles.view_of(), NO_ELEM, prop_regs)
+                apply_logical_ltr_aliases(mut acd)
+                apply_decl_shorthands_in_place(mut acd, empty_styles.view_of(), NO_ELEM, prop_regs, media)
+                afters.push(PseudoStyleEntry {
+                    html_node: bridge.css_to_html[i],
+                    styles: move acd,
+                })
+            }
+        }
+    }
+
+    DocumentStylesWithPseudos {
+        bridge: move bridge,
+        styles: move styles,
+        befores: move befores,
+        afters: move afters,
+    }
+}
+
 pub fn resolve_document_pseudos(
     doc: fireblood_gecko_html5.HtmlDocument,
     sheets: [Stylesheet],
@@ -1627,6 +1763,10 @@ pub fn resolve_document_pseudos(
     let target_pseudo = parse_pseudo_arg_name(pseudo_name)
     let out: Vec<PseudoStyleEntry> = []
     if target_pseudo == .None {
+        return out
+    }
+    // Fast-reject in O(rules) without building `CssDom` or `RuleSet` when no rule generates content.
+    if !has_pseudo_content_rule(sheets, media, target_pseudo) {
         return out
     }
     let ruleset = RuleSet.build(sheets, media, target_pseudo)
