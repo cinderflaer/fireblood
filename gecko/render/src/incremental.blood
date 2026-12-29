@@ -21,6 +21,7 @@ pub struct CachedTopBlock {
     pub y0: i64
     pub y1: i64
     pub blit_safe: bool
+    pub offscreen: bool
 }
 
 pub struct IncrementalFrameState {
@@ -252,7 +253,7 @@ priv fn hash_node_ext_style_subtree(
 /// Computes conservative vertical pixel bounds `(y0, y1, safe)` across a layout subtree.
 /// Returns `safe == false` if any descendant uses shadows, transforms, filters, outlines,
 /// clip-path, negative offsets, or out-of-flow positioning that could paint outside `[y0, y1)`.
-priv fn compute_subtree_y_bounds(tree: LayoutTree, box_id: u32) -> (i64, i64, bool) {
+priv fn compute_subtree_y_bounds_mode(tree: LayoutTree, box_id: u32, allow_root_oof: bool) -> (i64, i64, bool) {
     let bi = box_id.to_u64()
     if (bi >= tree.boxes.len()) {
         return (0, 0, false)
@@ -272,7 +273,7 @@ priv fn compute_subtree_y_bounds(tree: LayoutTree, box_id: u32) -> (i64, i64, bo
         }
         let b = tree.boxes[ci]
         let st = b.style
-        if (b.is_out_of_flow) {
+        if (b.is_out_of_flow && !(allow_root_oof && cur == box_id)) {
             return (0, 0, false)
         }
         if (st.shadow.active || !st.extra_shadows.is_empty()
@@ -297,6 +298,78 @@ priv fn compute_subtree_y_bounds(tree: LayoutTree, box_id: u32) -> (i64, i64, bo
         return (0, 0, false)
     }
     (min_y, max_y, true)
+}
+
+priv fn compute_subtree_y_bounds(tree: LayoutTree, box_id: u32) -> (i64, i64, bool) {
+    compute_subtree_y_bounds_mode(tree, box_id, false)
+}
+
+/// Computes conservative vertical `[y0, y1)` bands for every overlay box in `tree.overlay_boxes`.
+/// Returns `(bands, all_known)`; when `all_known == false`, overlay bleed is unbounded so callers
+/// conservatively fall back to full paint for bit-exactness.
+priv fn compute_overlay_y_bands(tree: LayoutTree) -> (Vec<(i64, i64)>, bool) {
+    let bands: Vec<(i64, i64)> = []
+    for i in 0..tree.overlay_boxes.len() {
+        let oid = tree.overlay_boxes[i]
+        if (oid.to_u64() < tree.boxes.len() && tree.boxes[oid.to_u64()].style.z_index < 0) {
+            return (move bands, false)
+        }
+        let (oy0, oy1, ok) = compute_subtree_y_bounds_mode(tree, oid, true)
+        if (!ok) {
+            return (move bands, false)
+        }
+        bands.push((oy0, oy1))
+    }
+    (move bands, true)
+}
+
+priv fn band_hits_any_overlay(y0: i64, y1: i64, ov_bands: [(i64, i64)]) -> bool {
+    for i in 0..ov_bands.len() {
+        let (oy0, oy1) = ov_bands[i]
+        if (y0 < oy1 && y1 > oy0) {
+            return true
+        }
+    }
+    false
+}
+
+/// Drills down up to 4 levels through single-child transparent wrapper boxes (`#app`, `.wrapper`)
+/// so real sites wrapping the entire page in a single root `<div>` still reuse sibling blocks.
+priv fn find_block_container_id(tree: LayoutTree, body_box_id: u32, canvas_bg: Color) -> u32 {
+    if (body_box_id == NO_BOX || body_box_id.to_u64() >= tree.boxes.len()) {
+        return NO_BOX
+    }
+    let cur = body_box_id
+    let depth: u64 = 0u64
+    while (depth < 4u64) {
+        let cb = tree.boxes[cur.to_u64()]
+        if (cb.children.len() != 1u64) {
+            return cur
+        }
+        let only = cb.children[0]
+        if (only.to_u64() >= tree.boxes.len()) {
+            return cur
+        }
+        let ob = tree.boxes[only.to_u64()]
+        let ost = ob.style
+        let (bt, br, bb, bl) = resolve_border_sides(ost)
+        let is_plain_wrapper = !ob.is_text && !ob.is_img && !ob.is_svg && !ob.is_out_of_flow
+            && ost.bg_image_url.is_empty() && !ost.gradient.active
+            && bt == 0 && br == 0 && bb == 0 && bl == 0
+            && !ost.shadow.active && ost.extra_shadows.is_empty()
+            && ost.border_radius == 0 && !ost.overflow_hidden
+            && ost.transform_rotate_deg == 0.0 && ost.transform_skew_x_deg == 0.0
+            && ost.filter_invert_bp == 0 && ost.filter_hue_deg == 0
+            && ost.opacity >= 0.999
+            && (!ost.has_bg || ost.bg == canvas_bg || ost.bg.a == 0u8)
+            && ob.children.len() >= 1u64
+        if (!is_plain_wrapper) {
+            return cur
+        }
+        cur = only
+        depth += 1u64
+    }
+    cur
 }
 
 priv fn find_body_box_id(tree: LayoutTree, doc: fireblood_gecko_html5.HtmlDocument) -> u32 {
@@ -327,10 +400,14 @@ priv fn collect_top_blocks(
     tree: LayoutTree,
     hashes: [u64],
     body_box_id: u32,
+    container_box_id: u32,
     height: u32,
+    ov_bands: [(i64, i64)],
+    ov_known: bool,
 ) -> (Vec<CachedTopBlock>, bool, bool) {
     let out: Vec<CachedTopBlock> = []
-    if (body_box_id == NO_BOX || body_box_id.to_u64() >= tree.boxes.len()) {
+    if (body_box_id == NO_BOX || body_box_id.to_u64() >= tree.boxes.len()
+        || container_box_id == NO_BOX || container_box_id.to_u64() >= tree.boxes.len()) {
         return (move out, false, false)
     }
     let bb = tree.boxes[body_box_id.to_u64()]
@@ -339,12 +416,13 @@ priv fn collect_top_blocks(
     let body_has_non_bg = b_bt > 0 || b_br > 0 || b_bb > 0 || b_bl > 0
         || bb.style.shadow.active || !bb.style.extra_shadows.is_empty()
         || bb.style.border_radius > 0 || bb.style.overflow_hidden
-    if (body_has_bg_img || body_has_non_bg || !tree.overlay_boxes.is_empty()) {
+    if (body_has_bg_img || body_has_non_bg || !ov_known) {
         return (move out, body_has_bg_img, body_has_non_bg)
     }
+    let cb_root = tree.boxes[container_box_id.to_u64()]
     let h_i = height.to_u64().to_i64()
-    for i in 0..bb.children.len() {
-        let cid = bb.children[i]
+    for i in 0..cb_root.children.len() {
+        let cid = cb_root.children[i]
         let ci = cid.to_u64()
         if (ci >= tree.boxes.len()) { continue }
         let cb = tree.boxes[ci]
@@ -360,13 +438,16 @@ priv fn collect_top_blocks(
                 y0: 0,
                 y1: 0,
                 blit_safe: false,
+                offscreen: false,
             })
             continue
         }
         let (y0, y1, safe) = compute_subtree_y_bounds(tree, cid)
-        let sh = if (safe) { hash_node_ext_style_subtree(doc, ext, cb.node_id, cb.style, 0u64) } else { 0u64 }
+        let off_vp = safe && y1 >= y0 && (y0 >= h_i || y1 <= 0)
+        let sh = if (safe && !off_vp) { hash_node_ext_style_subtree(doc, ext, cb.node_id, cb.style, 0u64) } else { 0u64 }
         let in_vp = y0 >= 0 && y1 <= h_i && y1 >= y0
-        let final_safe = safe && sh != 0u64 && in_vp
+        let hits_ov = if (safe && in_vp) { band_hits_any_overlay(y0, y1, ov_bands) } else { true }
+        let final_safe = safe && sh != 0u64 && in_vp && !hits_ov
         out.push(CachedTopBlock {
             node_id: cb.node_id,
             node_hash: hashes[cb.node_id.to_u64()],
@@ -378,6 +459,7 @@ priv fn collect_top_blocks(
             y0: y0,
             y1: y1,
             blit_safe: final_safe,
+            offscreen: off_vp,
         })
     }
     // Disallow blitting any block whose vertical band overlaps any sibling's band.
@@ -523,12 +605,14 @@ priv fn render_document_incremental_hashed(
         session.seen_cssom_hashes.insert(cssom_hash, root_hash)
     }
 
-    let ext = build_external_styles_from_css(doc, width, height, dark)
+    let ext = build_external_styles_from_css_cached(doc, width, height, dark, cssom_hash, mut session.cssom_cache)
     let canvas_bg = resolve_canvas_bg(doc, ext, dark)
     let tree = layout_document_full_mode(doc, session.fonts, ext, width, height, dark)
     let body_box_id = find_body_box_id(tree, doc)
+    let container_box_id = find_block_container_id(tree, body_box_id, canvas_bg)
+    let (ov_bands, ov_known) = compute_overlay_y_bands(tree)
     let (new_blocks, body_has_bg_img, body_has_non_bg) = collect_top_blocks(
-        doc, ext, tree, hashes.view_of(), body_box_id, height,
+        doc, ext, tree, hashes.view_of(), body_box_id, container_box_id, height, ov_bands.view_of(), ov_known,
     )
     let box_cnt = tree.boxes.len()
     let ov_cnt = tree.overlay_boxes.len()
@@ -552,39 +636,45 @@ priv fn render_document_incremental_hashed(
         && prev.height == height
         && !prev.body_has_bg_img
         && !prev.body_has_non_bg_box
-        && prev.overlay_count == 0u64
         && !body_has_bg_img
         && !body_has_non_bg
-        && ov_cnt == 0u64
+        && ov_known
         && body_box_id != NO_BOX
+        && container_box_id != NO_BOX
         && new_blocks.len() > 0u64
         && prev.top_blocks.len() > 0u64) {
-        let bb_kids = tree.boxes[body_box_id.to_u64()].children.view_of()
+        let bb_kids = tree.boxes[container_box_id.to_u64()].children.view_of()
         let dirty_ids: Vec<u32> = []
         let match_idx: Vec<i64> = []
         let all_kids_safe = bb_kids.len() == new_blocks.len()
         if (all_kids_safe) {
             for i in 0..new_blocks.len() {
-                let mi = find_matching_prev_block(prev.top_blocks.view_of(), new_blocks[i])
-                match_idx.push(mi)
-                if (mi >= 0) {
+                let nb = new_blocks[i]
+                if (nb.offscreen) {
+                    // Completely outside [0, height) with bounded subtree: zero pixels to blit or paint!
+                    match_idx.push(-2)
                     reused += 1u64
                 } else {
-                    dirty += 1u64
-                    dirty_ids.push(bb_kids[i])
+                    let mi = find_matching_prev_block(prev.top_blocks.view_of(), nb)
+                    match_idx.push(mi)
+                    if (mi >= 0) {
+                        reused += 1u64
+                    } else {
+                        dirty += 1u64
+                        dirty_ids.push(bb_kids[i])
+                    }
                 }
             }
-            // Only take partial path when at least 1 block can be blitted directly AND
-            // body itself has no background/border that could paint under blitted bands.
+            // Only take partial path when at least 1 visible block was blitted directly (or all
+            // visible blocks are unchanged) AND body itself has no background/border.
             let body_st = tree.boxes[body_box_id.to_u64()].style
             let body_transparent = !body_st.has_bg || body_st.bg == canvas_bg || body_st.bg.a == 0u8
-            if (reused > 0u64 && body_transparent) {
+            let any_blitted_or_skipped = reused > 0u64
+            if (any_blitted_or_skipped && body_transparent) {
                 // Ensure no dirty block's painted area can overwrite any blitted clean band.
                 let safe_order = true
                 for i in 0..new_blocks.len() {
-                    if (match_idx[i] >= 0) { continue }
-                    let di = dirty_ids.len()
-                    let _ = di
+                    if (match_idx[i] >= 0 || match_idx[i] == -2) { continue }
                     let dy0 = new_blocks[i].y0
                     let dy1 = new_blocks[i].y1
                     if (dy1 <= dy0 && new_blocks[i].h > 0) {
