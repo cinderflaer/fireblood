@@ -1,0 +1,501 @@
+namespace fireblood_daemon
+
+// Pure-Blood WebExtension Native Messaging host for `octopus_renderer`.
+// Invoked via `fireblood render-host` or arg0 symlink `octopus-render-host`.
+// Spawns `fireblood-tool render --no-js` inside a 0700 per-request temp dir
+// and streams base64 PNG chunks <= 512 KiB (under Gecko's 1 MiB NM limit).
+
+pub const RENDER_HOST_NAME: str = "octopus_renderer"
+pub const PLUGIN_RENDERER_ID: str = "octopus-renderer@fireblood.local"
+pub const RENDERER_WIDGET_ID: str = "octopus-renderer_fireblood_local-browser-action"
+pub const RENDER_HOST_LINK_NAME: str = "octopus-render-host"
+pub const MAX_RENDER_IN_BYTES: u64 = 16777216u64
+pub const MAX_RENDER_OUT_BYTES: u64 = 1048576u64
+pub const RENDER_CHUNK_B64_BYTES: u64 = 524288u64
+pub const MIN_RENDER_DIM: u64 = 64u64
+pub const MAX_RENDER_DIM: u64 = 4096u64
+priv const MODE_0700: u32 = 448u32
+priv const B64_TABLE: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+pub fn is_render_host_arg0() -> bool needs { std.sys.Fs } {
+    let data = std.sys.Fs.read("/proc/self/cmdline") catch { std.sys.IoError { .. } => return false }
+    let end: u64 = 0u64
+    while (end < data.len() && data[end] != 0u8) {
+        end += 1u64
+    }
+    if (end == 0u64) {
+        return false
+    }
+    let slice = data.slice(0u64, end)
+    let arg0 = std.text.from_utf8(slice) catch { std.Malformed { .. } => return false }
+    let parts = arg0.split("/")
+    let leaf = parts[parts.len() - 1u64]
+    leaf == RENDER_HOST_LINK_NAME
+}
+
+pub fn render_nm_renderer_manifest_json(host_path: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n  \"name\": ")
+    push_nm_json_str(mut b, RENDER_HOST_NAME)
+    b.push_str(",\n  \"description\": \"Octopus Pure-Blood live renderer native messaging host\",\n  \"path\": ")
+    push_nm_json_str(mut b, host_path)
+    b.push_str(",\n  \"type\": \"stdio\",\n  \"allowed_extensions\": [")
+    push_nm_json_str(mut b, PLUGIN_RENDERER_ID)
+    b.push_str("]\n}\n")
+    b.to_str() catch { std.Malformed { .. } => "{}\n" }
+}
+
+pub fn decode_render_nm_in_length(hdr: [u8]) -> Result<u32, str> {
+    if (hdr.len() != 4u64) {
+        return .Err("invalid native messaging header length")
+    }
+    let len = hdr[0u64].to_u32()
+        | (hdr[1u64].to_u32() << 8u32)
+        | (hdr[2u64].to_u32() << 16u32)
+        | (hdr[3u64].to_u32() << 24u32)
+    if (len == 0u32) {
+        return .Err("empty native messaging frame")
+    }
+    if (len.to_u64() > MAX_RENDER_IN_BYTES) {
+        return .Err("native messaging request exceeds 16 MiB limit")
+    }
+    .Ok(len)
+}
+
+pub fn base64_encode(data: [u8]) -> str {
+    let n = data.len()
+    if (n == 0u64) {
+        return ""
+    }
+    let out_cap = ((n + 2u64) / 3u64) * 4u64
+    let out = std.bytes.Bytes.with_capacity(out_cap)
+    let i: u64 = 0u64
+    while (i + 3u64 <= n) {
+        let a = data[i].to_u32()
+        let b = data[i + 1u64].to_u32()
+        let c = data[i + 2u64].to_u32()
+        let triple = (a << 16u32) | (b << 8u32) | c
+        out.push_byte(B64_TABLE.byte(((triple >> 18u32) & 63u32).to_u64()))
+        out.push_byte(B64_TABLE.byte(((triple >> 12u32) & 63u32).to_u64()))
+        out.push_byte(B64_TABLE.byte(((triple >> 6u32) & 63u32).to_u64()))
+        out.push_byte(B64_TABLE.byte((triple & 63u32).to_u64()))
+        i += 3u64
+    }
+    let rem = n - i
+    if (rem == 1u64) {
+        let a = data[i].to_u32()
+        let triple = a << 16u32
+        out.push_byte(B64_TABLE.byte(((triple >> 18u32) & 63u32).to_u64()))
+        out.push_byte(B64_TABLE.byte(((triple >> 12u32) & 63u32).to_u64()))
+        out.push_byte('=')
+        out.push_byte('=')
+    } else if (rem == 2u64) {
+        let a = data[i].to_u32()
+        let b = data[i + 1u64].to_u32()
+        let triple = (a << 16u32) | (b << 8u32)
+        out.push_byte(B64_TABLE.byte(((triple >> 18u32) & 63u32).to_u64()))
+        out.push_byte(B64_TABLE.byte(((triple >> 12u32) & 63u32).to_u64()))
+        out.push_byte(B64_TABLE.byte(((triple >> 6u32) & 63u32).to_u64()))
+        out.push_byte('=')
+    }
+    out.to_str() catch { std.Malformed { .. } => "<base64-err>" }
+}
+
+pub fn chunk_base64_png(b64: str, max_chunk: u64) -> Vec<str> {
+    let eff = if (max_chunk == 0u64) { RENDER_CHUNK_B64_BYTES } else { max_chunk }
+    let out: Vec<str> = Vec.new()
+    if (b64.is_empty()) {
+        out.push("")
+        return out
+    }
+    let pos: u64 = 0u64
+    let n = b64.len()
+    while (pos < n) {
+        let end = if (pos + eff > n) { n } else { pos + eff }
+        out.push(b64[pos..end].clone())
+        pos = end
+    }
+    out
+}
+
+pub fn parse_render_ms_from_stdout(stdout: str) -> u64 {
+    let ms_idx = stdout.find(" ms") catch { NotFound { .. } => return 0u64 }
+    if (ms_idx == 0u64) {
+        return 0u64
+    }
+    let start = ms_idx
+    while (start > 0u64) {
+        let c = stdout.byte(start - 1u64)
+        let is_num = (c >= 48u8 && c <= 57u8) || c == 46u8
+        if (!is_num) {
+            break
+        }
+        start -= 1u64
+    }
+    if (start >= ms_idx) {
+        return 0u64
+    }
+    let tok = stdout[start..ms_idx]
+    let whole: u64 = 0u64
+    let frac: u64 = 0u64
+    let dot_pos = tok.find(".") catch { NotFound { .. } => tok.len() }
+    if (dot_pos > 0u64) {
+        whole = std.num.parse_u64(tok[0u64..dot_pos]) catch {
+            std.Malformed { .. } => 0u64
+            std.Overflow { .. } => 0u64
+        }
+    }
+    if (dot_pos + 1u64 < tok.len()) {
+        let fstr = tok[(dot_pos + 1u64)..tok.len()]
+        let d0 = fstr.byte(0u64)
+        if (d0 >= 48u8 && d0 <= 57u8) {
+            frac = (d0 - 48u8).to_u64()
+        }
+    }
+    if (frac >= 5u64) { whole + 1u64 } else { whole }
+}
+
+pub fn clamp_render_dim(raw: u64, fallback: u64) -> u64 {
+    if (raw == 0u64) {
+        return fallback
+    }
+    if (raw < MIN_RENDER_DIM) {
+        return MIN_RENDER_DIM
+    }
+    if (raw > MAX_RENDER_DIM) {
+        return MAX_RENDER_DIM
+    }
+    raw
+}
+
+pub fn build_render_ping_json(req_id: str, tool_available: bool) -> str {
+    let b = std.bytes.Bytes.with_capacity(160u64)
+    b.push_str("{\"ok\":true,\"engine\":\"pure-blood\",\"tool_available\":")
+    b.push_str(if (tool_available) { "true" } else { "false" })
+    b.push_str(",\"req_id\":")
+    push_nm_json_str(mut b, req_id)
+    b.push_str("}")
+    b.to_str() catch { std.Malformed { .. } => "{\"ok\":true,\"engine\":\"pure-blood\"}" }
+}
+
+pub fn build_render_error_json(req_id: str, msg: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(msg.len() + req_id.len() + 64u64)
+    b.push_str("{\"ok\":false,\"req_id\":")
+    push_nm_json_str(mut b, req_id)
+    b.push_str(",\"error\":")
+    push_nm_json_str(mut b, msg)
+    b.push_str("}")
+    b.to_str() catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"render error\"}" }
+}
+
+pub fn build_render_chunk_json(
+    req_id: str,
+    idx: u64,
+    total: u64,
+    render_ms: u64,
+    width: u64,
+    height: u64,
+    chunk_b64: str,
+) -> str {
+    let b = std.bytes.Bytes.with_capacity(chunk_b64.len() + req_id.len() + 160u64)
+    b.push_str("{\"ok\":true,\"req_id\":")
+    push_nm_json_str(mut b, req_id)
+    b.push_str(",\"chunk_idx\":")
+    b.push_u64(idx)
+    b.push_str(",\"chunk_total\":")
+    b.push_u64(total)
+    b.push_str(",\"render_ms\":")
+    b.push_u64(render_ms)
+    b.push_str(",\"width\":")
+    b.push_u64(width)
+    b.push_str(",\"height\":")
+    b.push_u64(height)
+    b.push_str(",\"data_b64\":")
+    push_nm_json_str(mut b, chunk_b64)
+    b.push_str("}")
+    b.to_str() catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"encode error\"}" }
+}
+
+/// Non-destructively inserts `octopus-renderer_fireblood_local-browser-action` into an
+/// existing `browser.uiCustomization.state` line in `prefs.js`, immediately before
+/// `downloads-button` (or after `urlbar-container` if `downloads-button` is absent).
+pub fn patch_ui_customization_prefs_js(prefs_js: str) -> (str, bool) {
+    if (prefs_js.contains(RENDERER_WIDGET_ID)) {
+        return (prefs_js.clone(), false)
+    }
+    let key_needle = "user_pref(\"browser.uiCustomization.state\""
+    let line_start = prefs_js.find(key_needle) catch { NotFound { .. } => return (prefs_js.clone(), false) }
+    let line_end_rel = prefs_js[line_start..prefs_js.len()].find("\n") catch { NotFound { .. } => prefs_js.len() - line_start }
+    let line_end = line_start + line_end_rel
+    let line = prefs_js[line_start..line_end]
+
+    let nav_needle = "\\\"nav-bar\\\":["
+    let nav_pos = line.find(nav_needle) catch { NotFound { .. } => return (prefs_js.clone(), false) }
+    let arr_start = nav_pos + nav_needle.len()
+    let arr_end_rel = line[arr_start..line.len()].find("]") catch { NotFound { .. } => return (prefs_js.clone(), false) }
+    let arr_end = arr_start + arr_end_rel
+    let arr_body = line[arr_start..arr_end]
+
+    let widget_esc = "\\\"${RENDERER_WIDGET_ID}\\\""
+    let dl_needle = "\\\"downloads-button\\\""
+    let url_needle = "\\\"urlbar-container\\\""
+    let patched_line = if (arr_body.contains(dl_needle)) {
+        let dl_pos = arr_body.find(dl_needle) catch { NotFound { .. } => return (prefs_js.clone(), false) }
+        let abs_pos = arr_start + dl_pos
+        "${line[0u64..abs_pos]}${widget_esc},${line[abs_pos..line.len()]}"
+    } else if (arr_body.contains(url_needle)) {
+        let url_pos = arr_body.find(url_needle) catch { NotFound { .. } => return (prefs_js.clone(), false) }
+        let after_url = arr_start + url_pos + url_needle.len()
+        let sep = if (after_url < arr_end && line.byte(after_url) == ',') { "" } else if (after_url < arr_end) { "," } else { "" }
+        let lead = if (after_url < arr_end && line.byte(after_url) == ',') { ",${widget_esc}" } else { ",${widget_esc}${sep}" }
+        "${line[0u64..after_url]}${lead}${line[after_url..line.len()]}"
+    } else if (arr_body.is_empty()) {
+        "${line[0u64..arr_start]}${widget_esc}${line[arr_start..line.len()]}"
+    } else {
+        "${line[0u64..arr_end]},${widget_esc}${line[arr_end..line.len()]}"
+    }
+
+    let out = "${prefs_js[0u64..line_start]}${patched_line}${prefs_js[line_end..prefs_js.len()]}"
+    (out, true)
+}
+
+priv fn find_executable_in_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    let dirs = path_env.split(":")
+    for i in 0u64..dirs.len() {
+        let d = dirs[i].trim()
+        if (d.is_empty()) {
+            continue
+        }
+        let cand = std.path.join(d, name)
+        if (fs_exists_quiet(cand)) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+pub fn resolve_fireblood_tool_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let self_opt: Option<str> = try { .Some(std.sys.Fs.resolve("/proc/self/exe")?) } catch { std.sys.IoError { .. } => .None }
+    if (self_opt is .Some(self_exe)) {
+        let dir_opt: Option<str> = try { .Some(std.path.parent(self_exe)?) } catch { NotFound { .. } => .None }
+        if (dir_opt is .Some(dir) && !dir.is_empty()) {
+            let sibling = std.path.join(dir, "fireblood-tool")
+            if (fs_exists_quiet(sibling)) {
+                return .Some(sibling)
+            }
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let installed = std.path.join(home, ".local/share/fireblood/fireblood-tool")
+    if (fs_exists_quiet(installed)) {
+        return .Some(installed)
+    }
+    find_executable_in_path("fireblood-tool")
+}
+
+priv fn write_render_nm_message(json: str) needs { std.sys.Stdio } {
+    let payload = std.bytes.of_str(json)
+    let len = payload.len()
+    if (len > MAX_RENDER_OUT_BYTES) {
+        std.sys.Stdio.eprintln("octopus render-host: outbound frame exceeds 1 MiB limit")
+        return
+    }
+    let frame = std.bytes.Bytes.with_capacity(len + 4u64)
+    frame.push_u32_le(len.to_u32())
+    frame.push_bytes(payload.view_of())
+    std.sys.Stdio.write_out(frame.view_of()) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("octopus render-host: stdout write failed")
+    }
+}
+
+priv fn pop_render_prefix(mut rx: Vec<u8>, n: u64) -> Vec<u8> {
+    let head = rx.slice(0u64, n)
+    let tail = rx.slice(n, rx.len())
+    rx = tail
+    head
+}
+
+priv fn read_render_nm_message(mut rx: Vec<u8>) -> Result<Option<str>, str> needs { std.sys.Stdio } {
+    let tmp = std.bytes.Bytes.with_capacity(16384u64)
+    while (rx.len() < 4u64) {
+        tmp.clear()
+        let got = std.sys.Stdio.read_in(mut tmp) catch { std.sys.IoError { .. } => return .Err("stdin read error") }
+        if (got == 0u64) {
+            if (rx.is_empty()) {
+                return .Ok(.None)
+            }
+            return .Err("truncated native messaging header")
+        }
+        let view = tmp.view_of()
+        for i in 0u64..view.len() {
+            rx.push(view[i])
+        }
+    }
+    let hdr = pop_render_prefix(mut rx, 4u64)
+    let len = decode_render_nm_in_length(hdr.view_of())?.to_u64()
+    while (rx.len() < len) {
+        tmp.clear()
+        let got = std.sys.Stdio.read_in(mut tmp) catch { std.sys.IoError { .. } => return .Err("stdin read error") }
+        if (got == 0u64) {
+            return .Err("truncated native messaging body")
+        }
+        let view = tmp.view_of()
+        for i in 0u64..view.len() {
+            rx.push(view[i])
+        }
+    }
+    let body = pop_render_prefix(mut rx, len)
+    let text = std.text.from_utf8(body) catch { std.Malformed { .. } => return .Err("invalid UTF-8 in request") }
+    .Ok(.Some(text))
+}
+
+priv fn temp_render_base_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_RUNTIME_DIR") {
+        .Some(rd) if !rd.is_empty() => rd
+        _ => "/tmp"
+    }
+}
+
+priv fn chmod_0700(path: str) needs { LaunchSys } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return }
+        let _ = LaunchSys.chmod(cs, MODE_0700)
+    }
+}
+
+priv fn cleanup_render_tmp(dir: str, html_path: str, png_path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(html_path)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.remove(png_path)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.remove(dir)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn handle_render_action(req_id: str, obj: view std.json.Value, seq: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, LaunchSys } {
+    let html = json_str_or(obj, "html", "")
+    if (html.is_empty()) {
+        write_render_nm_message(build_render_error_json(req_id, "missing html payload"))
+        return
+    }
+    let width = clamp_render_dim(json_u64_or(obj, "width", 1280u64), 1280u64)
+    let height = clamp_render_dim(json_u64_or(obj, "height", 800u64), 800u64)
+    let dark = json_bool_or(obj, "dark", true)
+
+    let tool_bin = match resolve_fireblood_tool_bin() {
+        .Some(p) => p
+        .None => {
+            write_render_nm_message(build_render_error_json(req_id, "fireblood-tool not found next to fireblood, in ~/.local/share/fireblood, or on PATH"))
+            return
+        }
+    }
+
+    let pid = LaunchSys.getpid()
+    let tmp_dir = std.path.join(temp_render_base_dir(), "octopus-render-${pid}-${seq}")
+    std.sys.Fs.make_dir_all(tmp_dir) catch {
+        std.sys.IoError { .. } => {
+            write_render_nm_message(build_render_error_json(req_id, "failed to create temp render dir"))
+            return
+        }
+    }
+    chmod_0700(tmp_dir)
+    let html_path = std.path.join(tmp_dir, "page.html")
+    let png_path = std.path.join(tmp_dir, "out.png")
+
+    let html_bytes = std.bytes.of_str(html)
+    std.sys.Fs.write_atomic(html_path, html_bytes.view_of()) catch {
+        std.sys.IoError { .. } => {
+            cleanup_render_tmp(tmp_dir, html_path, png_path)
+            write_render_nm_message(build_render_error_json(req_id, "failed to write temp html"))
+            return
+        }
+    }
+
+    let cmd = std.sys.command(tool_bin)
+    cmd.args.push("render")
+    cmd.args.push(html_path.clone())
+    cmd.args.push(png_path.clone())
+    cmd.args.push("--width")
+    cmd.args.push("$width")
+    cmd.args.push("--height")
+    cmd.args.push("$height")
+    cmd.args.push(if (dark) { "--dark" } else { "--light" })
+    cmd.args.push("--no-js")
+
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => {
+            cleanup_render_tmp(tmp_dir, html_path, png_path)
+            write_render_nm_message(build_render_error_json(req_id, "failed to spawn fireblood-tool render"))
+            return
+        }
+    }
+
+    let ok_exit = match out.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+    if (!ok_exit) {
+        cleanup_render_tmp(tmp_dir, html_path, png_path)
+        let err_msg = if (!out.stderr.trim().is_empty()) { out.stderr.trim() } else { "fireblood-tool render failed" }
+        write_render_nm_message(build_render_error_json(req_id, err_msg))
+        return
+    }
+
+    let png_bytes = std.sys.Fs.read(png_path) catch {
+        std.sys.IoError { .. } => {
+            cleanup_render_tmp(tmp_dir, html_path, png_path)
+            write_render_nm_message(build_render_error_json(req_id, "failed to read rendered PNG"))
+            return
+        }
+    }
+    cleanup_render_tmp(tmp_dir, html_path, png_path)
+
+    if (png_bytes.is_empty()) {
+        write_render_nm_message(build_render_error_json(req_id, "rendered PNG was empty"))
+        return
+    }
+    let render_ms = parse_render_ms_from_stdout(out.stdout)
+    let b64 = base64_encode(png_bytes.view_of())
+    let chunks = chunk_base64_png(b64, RENDER_CHUNK_B64_BYTES)
+    let total = chunks.len()
+    for i in 0u64..total {
+        write_render_nm_message(build_render_chunk_json(req_id, i, total, render_ms, width, height, chunks[i]))
+    }
+}
+
+pub fn run_render_host() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, LaunchSys } {
+    let rx: Vec<u8> = Vec.new()
+    let seq: u64 = 0u64
+    while (true) {
+        let msg = match read_render_nm_message(mut rx) {
+            .Ok(.Some(s)) => s
+            .Ok(.None) => return 0u8
+            .Err(e) => {
+                write_render_nm_message(build_render_error_json("", e))
+                return 1u8
+            }
+        }
+        let obj = try {
+            let v = std.json.Value.parse(msg)?
+            if (!v.is_object()) {
+                write_render_nm_message(build_render_error_json("", "JSON root must be an object"))
+                continue
+            }
+            v
+        } catch {
+            std.json.Bad { .. } => {
+                write_render_nm_message(build_render_error_json("", "invalid JSON request"))
+                continue
+            }
+        }
+        let req_id = json_str_or(obj, "req_id", "")
+        let action = json_str_or(obj, "action", "")
+        if (action == "ping") {
+            write_render_nm_message(build_render_ping_json(req_id, resolve_fireblood_tool_bin().is_some()))
+        } else if (action == "render") {
+            seq += 1u64
+            handle_render_action(req_id, obj, seq)
+        } else {
+            write_render_nm_message(build_render_error_json(req_id, "unknown action: $action"))
+        }
+    }
+    0u8
+}
