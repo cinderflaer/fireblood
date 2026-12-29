@@ -1842,7 +1842,303 @@ pub fn render_blood_bg_runtime_js() -> str {
   const REQ_BUF_CAP = 8192;
   const storageCache = new Map();
   const assetCache = new Map();
+  const isShieldBg = typeof browser !== "undefined" && browser.runtime && browser.runtime.id === "fireblood-shield@fireblood.local";
   let lastActiveTabUrl = "";
+
+  // Smart Auto-Unload state (active only inside fireblood-shield@fireblood.local).
+  const KEY_UNLOAD_MINS = "shield_unload_mins";
+  const KEY_UNLOAD_COUNT = "shield_unload_count";
+  const KEY_SHIELD_ALLOWLIST = "shield_allowlist";
+  const DEFAULT_UNLOAD_MINS = 5;
+  const UNLOAD_SCAN_INTERVAL_MS = 30000;
+  const MAX_SCROLL_SNAPSHOTS = 100;
+  const SCROLL_QUERY_TIMEOUT_MS = 50;
+  const MAX_PRECONNECT_ORIGINS = 16;
+  const tabLastActive = new Map();
+  const discardedTabIds = new Set();
+  const scrollSnapshots = new Map();
+  const pendingScrollRestore = new Map();
+  const preconnectTimers = new Map();
+  let unloadScanInFlight = false;
+  let unloadControllerReady = false;
+
+  function unloadIsHttpUrl(raw) {
+    return typeof raw === "string" && (raw.startsWith("http://") || raw.startsWith("https://"));
+  }
+
+  function unloadExtractHost(raw) {
+    try {
+      return new URL(String(raw || "")).hostname.toLowerCase();
+    } catch (_e) {
+      return "";
+    }
+  }
+
+  function unloadHostAllowlisted(host) {
+    if (!host) return false;
+    const csv = String(storageCache.get(KEY_SHIELD_ALLOWLIST) || "");
+    if (!csv) return false;
+    const parts = csv.split(",");
+    for (let i = 0; i < parts.length; i++) {
+      const entry = parts[i].trim().toLowerCase();
+      if (!entry) continue;
+      if (host === entry || host.endsWith("." + entry)) return true;
+    }
+    return false;
+  }
+
+  function getUnloadMins() {
+    const raw = storageCache.get(KEY_UNLOAD_MINS);
+    if (raw === undefined || raw === null || String(raw).trim() === "") return DEFAULT_UNLOAD_MINS;
+    const n = parseInt(String(raw), 10);
+    if (n === 0 || n === 2 || n === 5 || n === 15) return n;
+    return DEFAULT_UNLOAD_MINS;
+  }
+
+  function getUnloadCount() {
+    const n = parseInt(String(storageCache.get(KEY_UNLOAD_COUNT) || "0"), 10);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
+  function setUnloadCount(n) {
+    const safe = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    const s = String(safe);
+    storageCache.set(KEY_UNLOAD_COUNT, s);
+    try {
+      if (typeof browser !== "undefined" && browser.storage && browser.storage.local) {
+        const obj = {};
+        obj[KEY_UNLOAD_COUNT] = s;
+        browser.storage.local.set(obj).catch(function () {});
+      }
+    } catch (_e) {}
+  }
+
+  function saveScrollSnapshot(url, x, y) {
+    if (!unloadIsHttpUrl(url)) return;
+    const sx = Math.max(0, Math.floor(Number(x) || 0));
+    const sy = Math.max(0, Math.floor(Number(y) || 0));
+    if (scrollSnapshots.has(url)) scrollSnapshots.delete(url);
+    scrollSnapshots.set(url, { x: sx, y: sy });
+    while (scrollSnapshots.size > MAX_SCROLL_SNAPSHOTS) {
+      const oldest = scrollSnapshots.keys().next().value;
+      if (oldest === undefined) break;
+      scrollSnapshots.delete(oldest);
+    }
+  }
+
+  function preconnectOrigin(url) {
+    if (!unloadIsHttpUrl(url) || typeof document === "undefined" || !document.head) return;
+    let origin = "";
+    try {
+      origin = new URL(url).origin;
+    } catch (_e) {
+      return;
+    }
+    if (!origin || origin === "null" || preconnectTimers.has(origin) || preconnectTimers.size >= MAX_PRECONNECT_ORIGINS) return;
+    try {
+      const link = document.createElement("link");
+      link.rel = "preconnect";
+      link.href = origin;
+      link.crossOrigin = "anonymous";
+      document.head.appendChild(link);
+      const tid = setTimeout(function () {
+        preconnectTimers.delete(origin);
+        try { if (link.parentNode) link.parentNode.removeChild(link); } catch (_re) {}
+      }, 10000);
+      preconnectTimers.set(origin, tid);
+    } catch (_pe) {}
+  }
+
+  function captureTabScroll(tabId) {
+    if (typeof browser === "undefined" || !browser.tabs || typeof browser.tabs.executeScript !== "function") {
+      return Promise.resolve(null);
+    }
+    return new Promise(function (resolve) {
+      let settled = false;
+      const timer = setTimeout(function () {
+        if (!settled) {
+          settled = true;
+          resolve(null);
+        }
+      }, SCROLL_QUERY_TIMEOUT_MS);
+      try {
+        browser.tabs.executeScript(tabId, {
+          code: "({x:window.scrollX||0,y:window.scrollY||0})"
+        }).then(function (res) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          const pos = Array.isArray(res) && res[0] && typeof res[0] === "object" ? res[0] : null;
+          if (pos && Number.isFinite(Number(pos.x)) && Number.isFinite(Number(pos.y))) {
+            resolve({ x: Math.max(0, Math.floor(Number(pos.x))), y: Math.max(0, Math.floor(Number(pos.y))) });
+          } else {
+            resolve(null);
+          }
+        }).catch(function () {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(null);
+          }
+        });
+      } catch (_se) {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(null);
+        }
+      }
+    });
+  }
+
+  function restoreTabScroll(tabId, pos) {
+    if (typeof browser === "undefined" || !browser.tabs || typeof browser.tabs.executeScript !== "function") return;
+    const sx = Math.max(0, Math.floor(Number(pos && pos.x) || 0));
+    const sy = Math.max(0, Math.floor(Number(pos && pos.y) || 0));
+    if (sx === 0 && sy === 0) return;
+    const code = "(function(){var x=" + sx + ",y=" + sy + ";try{window.scrollTo({left:x,top:y,behavior:'instant'});}catch(_e){window.scrollTo(x,y);}setTimeout(function(){if(Math.abs((window.scrollY||0)-y)>8||Math.abs((window.scrollX||0)-x)>8){try{window.scrollTo({left:x,top:y,behavior:'instant'});}catch(_e){window.scrollTo(x,y);}}},120);})();";
+    try {
+      browser.tabs.executeScript(tabId, { code: code }).catch(function () {});
+    } catch (_re) {}
+  }
+
+  function isTabEligibleForUnload(tab) {
+    if (!tab || tab.id === undefined || tab.id === null || tab.id < 0) return false;
+    if (tab.active || tab.pinned || tab.audible || tab.discarded) return false;
+    if (!unloadIsHttpUrl(tab.url)) return false;
+    if (unloadHostAllowlisted(unloadExtractHost(tab.url))) return false;
+    return true;
+  }
+
+  async function discardTabSafely(tab) {
+    if (!isTabEligibleForUnload(tab) || typeof browser === "undefined" || !browser.tabs || typeof browser.tabs.discard !== "function") {
+      return false;
+    }
+    const pos = await captureTabScroll(tab.id);
+    if (pos) saveScrollSnapshot(tab.url, pos.x, pos.y);
+    try {
+      await browser.tabs.discard(tab.id);
+      if (!discardedTabIds.has(tab.id)) {
+        discardedTabIds.add(tab.id);
+        setUnloadCount(getUnloadCount() + 1);
+      }
+      return true;
+    } catch (_de) {
+      return false;
+    }
+  }
+
+  async function scanAndUnloadTabs(forceImmediate) {
+    if (!isShieldBg || unloadScanInFlight) return 0;
+    if (typeof browser === "undefined" || !browser.tabs || typeof browser.tabs.query !== "function" || typeof browser.tabs.discard !== "function") {
+      return 0;
+    }
+    const mins = getUnloadMins();
+    if (!forceImmediate && mins <= 0) return 0;
+    unloadScanInFlight = true;
+    let unloadedNow = 0;
+    try {
+      const now = Date.now();
+      const thresholdMs = mins * 60000;
+      const tabs = await browser.tabs.query({});
+      for (let i = 0; i < tabs.length; i++) {
+        const tab = tabs[i];
+        if (!tab || tab.id === undefined || tab.id === null) continue;
+        if (tab.discarded) {
+          discardedTabIds.add(tab.id);
+          continue;
+        }
+        if (tab.active || !tabLastActive.has(tab.id)) {
+          tabLastActive.set(tab.id, now);
+        }
+        if (!isTabEligibleForUnload(tab)) continue;
+        const last = tabLastActive.get(tab.id) || now;
+        if (forceImmediate || (now - last >= thresholdMs)) {
+          const ok = await discardTabSafely(tab);
+          if (ok) unloadedNow++;
+        }
+      }
+    } catch (_qe) {
+    } finally {
+      unloadScanInFlight = false;
+    }
+    return unloadedNow;
+  }
+
+  function initSmartAutoUnload() {
+    if (!isShieldBg || unloadControllerReady) return;
+    if (typeof browser === "undefined" || !browser.tabs) return;
+    unloadControllerReady = true;
+    const now = Date.now();
+    if (typeof browser.tabs.query === "function") {
+      browser.tabs.query({}).then(function (tabs) {
+        for (let i = 0; i < tabs.length; i++) {
+          const t = tabs[i];
+          if (!t || t.id === undefined) continue;
+          tabLastActive.set(t.id, now);
+          if (t.discarded) discardedTabIds.add(t.id);
+        }
+      }).catch(function () {});
+    }
+    if (browser.tabs.onActivated && browser.tabs.onActivated.addListener) {
+      browser.tabs.onActivated.addListener(function (info) {
+        if (!info || info.tabId === undefined) return;
+        const tid = info.tabId;
+        tabLastActive.set(tid, Date.now());
+        if (typeof browser.tabs.get !== "function") return;
+        const wasDiscarded = discardedTabIds.has(tid);
+        browser.tabs.get(tid).then(function (tab) {
+          if (!tab) return;
+          if (wasDiscarded || tab.discarded) {
+            discardedTabIds.delete(tid);
+            if (unloadIsHttpUrl(tab.url)) {
+              preconnectOrigin(tab.url);
+              const snap = scrollSnapshots.get(tab.url);
+              if (snap) {
+                pendingScrollRestore.set(tid, { url: tab.url, x: snap.x, y: snap.y });
+              }
+            }
+          }
+        }).catch(function () {});
+      });
+    }
+    if (browser.tabs.onUpdated && browser.tabs.onUpdated.addListener) {
+      browser.tabs.onUpdated.addListener(function (tabId, changeInfo, tab) {
+        if (tabId === undefined || tabId === null) return;
+        if (changeInfo && changeInfo.discarded === true) {
+          if (!discardedTabIds.has(tabId)) {
+            discardedTabIds.add(tabId);
+            setUnloadCount(getUnloadCount() + 1);
+          }
+        }
+        if (tab && tab.active) {
+          tabLastActive.set(tabId, Date.now());
+        } else if (!tabLastActive.has(tabId)) {
+          tabLastActive.set(tabId, Date.now());
+        }
+        if (changeInfo && changeInfo.status === "complete" && pendingScrollRestore.has(tabId)) {
+          const pending = pendingScrollRestore.get(tabId);
+          const curUrl = (tab && tab.url) || changeInfo.url || "";
+          if (!curUrl || curUrl === pending.url) {
+            pendingScrollRestore.delete(tabId);
+            restoreTabScroll(tabId, pending);
+          } else if (curUrl !== "about:blank") {
+            pendingScrollRestore.delete(tabId);
+          }
+        }
+      });
+    }
+    if (browser.tabs.onRemoved && browser.tabs.onRemoved.addListener) {
+      browser.tabs.onRemoved.addListener(function (tabId) {
+        tabLastActive.delete(tabId);
+        discardedTabIds.delete(tabId);
+        pendingScrollRestore.delete(tabId);
+      });
+    }
+    setInterval(function () {
+      scanAndUnloadTabs(false).catch(function () {});
+    }, UNLOAD_SCAN_INTERVAL_MS);
+  }
   let memory = null;
   let exportsObj = null;
   let urlPtr = 0;
@@ -2515,6 +2811,23 @@ ${helpers}
       } else if (msg.type === "fb:lyrics-fetch") {
         return handleBgLyricsFetch(msg);
       } else if (msg.type === "fb:msg") {
+        if (isShieldBg && msg.req === "unload_now") {
+          return scanAndUnloadTabs(true).then(function (n) {
+            return { reply: JSON.stringify({ ok: true, unloaded: n, totalUnloaded: getUnloadCount() }) };
+          });
+        }
+        if (isShieldBg && msg.req === "unload_status") {
+          return Promise.resolve({
+            reply: JSON.stringify({
+              ok: true,
+              unloadMins: getUnloadMins(),
+              totalUnloaded: getUnloadCount(),
+              trackedTabs: tabLastActive.size,
+              discardedTabs: discardedTabIds.size,
+              scrollSnapshots: scrollSnapshots.size
+            })
+          });
+        }
         const reply = callOnMessage(String(msg.req || ""));
         return Promise.resolve({ reply: reply });
       }
@@ -2523,6 +2836,7 @@ ${helpers}
 
   async function boot() {
     await preloadCaches();
+    initSmartAutoUnload();
     const url = browser.runtime.getURL("plugin.wasm");
     const imports = makeImports();
     let result = null;
@@ -2914,6 +3228,12 @@ ${helpers}
                 if (sr) {
                   const szEl = sr.querySelector(".size-pill");
                   if (szEl && nv) szEl.textContent = String(nv);
+                }
+              } else if (k === "shield_unload_count") {
+                const uc = document.getElementById("unload-count");
+                if (uc) {
+                  const n = Math.max(0, parseInt(String(nv || "0"), 10) || 0);
+                  uc.textContent = n === 1 ? "1 tab unloaded" : (String(n) + " tabs unloaded");
                 }
               }
             }
