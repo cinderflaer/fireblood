@@ -1,0 +1,708 @@
+namespace fireblood_gecko_img
+
+// Pure-Blood, zero-C baseline DCT JPEG (ITU-T T.81 SOF0) decoder.
+// Supports JFIF/Exif markers, 8/16-bit DQT, DC/AC DHT, DRI/RST0..RST7,
+// byte unstuffing (FF 00), 1-component grayscale, 3-component YCbCr with
+// 4:4:4 / 4:2:2 / 4:2:0 subsampling, separable 8x8 f64 IDCT, and BT.601 RGBA.
+
+priv const MAX_JPEG_MCUS: u64 = 262_144
+priv const MAX_JPEG_BLOCKS_PER_COMP: u64 = 16
+
+priv fn jp_read_u16_be(data: [u8], pos: u64) -> u16 {
+    if (pos + 2 > data.len()) { return 0 }
+    (data[pos].to_u16() << 8) | data[pos + 1].to_u16()
+}
+
+priv fn jp_zigzag_to_nat(k: u64) -> u64 {
+    let zz: [u64; 64] = [
+         0,  1,  8, 16,  9,  2,  3, 10,
+        17, 24, 32, 25, 18, 11,  4,  5,
+        12, 19, 26, 33, 40, 48, 41, 34,
+        27, 20, 13,  6,  7, 14, 21, 28,
+        35, 42, 49, 56, 57, 50, 43, 36,
+        29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46,
+        53, 60, 61, 54, 47, 55, 62, 63,
+    ]
+    zz[k]
+}
+
+// Precomputed scaled IDCT basis: alpha(u) * 0.5 * cos((2*x + 1) * u * pi / 16).
+priv fn idct_cos_table() -> Vec<f64> {
+    let pi_16 = 0.19634954084936207
+    let t: Vec<f64> = Vec.with_capacity(64)
+    for u in 0..8u64 {
+        let scale = if (u == 0) { 0.3535533905932738 } else { 0.5 }
+        for x in 0..8u64 {
+            let ang = ((2 * x + 1) * u).to_f64() * pi_16
+            t.push(scale * jp_cos(ang))
+        }
+    }
+    t
+}
+
+// Range-reduced Taylor cosine (max |ang| <= 7*15*pi/16 < 21 rad, wrapped to [-pi, pi]).
+priv fn jp_cos(raw: f64) -> f64 {
+    let two_pi = 6.283185307179586
+    let pi = 3.141592653589793
+    let x = raw
+    while (x > pi) { x -= two_pi }
+    while (x < -pi) { x += two_pi }
+    let x2 = x * x
+    let term = 1.0
+    let sum = 1.0
+    for k in 1..=10u64 {
+        let denom = ((2 * k - 1) * (2 * k)).to_f64()
+        term = -term * x2 / denom
+        sum += term
+    }
+    sum
+}
+
+priv fn jp_clamp_u8(v: f64) -> u8 {
+    let r = if (v >= 0.0) { (v + 0.5).to_i64() } else { 0 }
+    if (r < 0) { 0 } else if (r > 255) { 255 } else { r.to_u8() }
+}
+
+// Separable 2D 8x8 IDCT writing spatial values (shifted +128, clamped 0..255).
+priv fn idct_8x8(block: [f64], cos_t: [f64], mut out_px: Vec<u8>, out_stride: u64, ox: u64, oy: u64) {
+    let tmp: Vec<f64> = Vec.filled(64, 0.0)
+    // 1D IDCT along rows
+    for y in 0..8u64 {
+        let row_off = y * 8
+        for x in 0..8u64 {
+            let s = 0.0
+            for u in 0..8u64 {
+                s += block[row_off + u] * cos_t[u * 8 + x]
+            }
+            tmp[row_off + x] = s
+        }
+    }
+    // 1D IDCT along columns
+    for y in 0..8u64 {
+        let dst_off = (oy + y) * out_stride + ox
+        for x in 0..8u64 {
+            let s = 0.0
+            for v in 0..8u64 {
+                s += tmp[v * 8 + x] * cos_t[v * 8 + y]
+            }
+            out_px[dst_off + x] = jp_clamp_u8(s + 128.0)
+        }
+    }
+}
+
+priv struct JpegHuff {
+    valid: bool
+    counts: [u32; 17]
+    symbols: Vec<u8>
+}
+
+priv fn jp_huff_empty() -> JpegHuff {
+    JpegHuff {
+        valid: false,
+        counts: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        symbols: [],
+    }
+}
+
+@derive(Copy)
+priv struct JpegBitReader {
+    src: [u8]
+    pos: u64
+    bit_buf: u64
+    bit_count: u64
+    hit_marker: u8
+    eof: bool
+}
+
+priv fn jbr_new(src: [u8], pos: u64) -> JpegBitReader {
+    JpegBitReader {
+        src: src,
+        pos: pos,
+        bit_buf: 0,
+        bit_count: 0,
+        hit_marker: 0,
+        eof: false,
+    }
+}
+
+priv fn jbr_fill(mut br: JpegBitReader, need: u64) {
+    while (br.bit_count < need && !br.eof && br.hit_marker == 0) {
+        if (br.pos >= br.src.len()) {
+            br.eof = true
+            return
+        }
+        let b = br.src[br.pos]
+        br.pos += 1
+        if (b == 0xFF) {
+            if (br.pos >= br.src.len()) {
+                br.eof = true
+                return
+            }
+            let next = br.src[br.pos]
+            br.pos += 1
+            if (next == 0x00) {
+                br.bit_buf = (br.bit_buf << 8) | 0xFF
+                br.bit_count += 8
+            } else if (next == 0xFF) {
+                // Fill byte: step back one so loop re-checks the second 0xFF.
+                br.pos -= 1
+            } else {
+                // Marker encountered (e.g. RST0..RST7 or EOI).
+                br.hit_marker = next
+                return
+            }
+        } else {
+            br.bit_buf = (br.bit_buf << 8) | b.to_u64()
+            br.bit_count += 8
+        }
+    }
+}
+
+priv fn jbr_read_bits(mut br: JpegBitReader, n: u64) -> Result<u32, str> {
+    if (n == 0) {
+        return .Ok(0)
+    }
+    jbr_fill(mut br, n)
+    if (br.bit_count < n) {
+        return .Err("unexpected EOF in JPEG entropy stream")
+    }
+    let shift = br.bit_count - n
+    let mask = (1u64 << n) - 1
+    let val = ((br.bit_buf >> shift) & mask).to_u32()
+    br.bit_count -= n
+    br.bit_buf = if (br.bit_count > 0) { br.bit_buf & ((1u64 << br.bit_count) - 1) } else { 0 }
+    .Ok(val)
+}
+
+priv fn jbr_consume_restart(mut br: JpegBitReader) {
+    br.bit_buf = 0
+    br.bit_count = 0
+    if (br.hit_marker >= 0xD0 && br.hit_marker <= 0xD7) {
+        br.hit_marker = 0
+        return
+    }
+    while (br.pos + 1 < br.src.len()) {
+        if (br.src[br.pos] == 0xFF) {
+            let m = br.src[br.pos + 1]
+            if (m == 0xFF) {
+                br.pos += 1
+                continue
+            }
+            if (m >= 0xD0 && m <= 0xD7) {
+                br.pos += 2
+                br.hit_marker = 0
+                return
+            }
+            br.hit_marker = m
+            return
+        }
+        br.pos += 1
+    }
+    br.eof = true
+}
+
+priv fn jp_huff_decode(mut br: JpegBitReader, tbl: JpegHuff) -> Result<u8, str> {
+    if (!tbl.valid) {
+        return .Err("missing JPEG Huffman table")
+    }
+    let code: u32 = 0
+    let first: u32 = 0
+    let index: u64 = 0
+    for len in 1..=16u64 {
+        let bit = jbr_read_bits(mut br, 1)?
+        code = (code << 1) | bit
+        let cnt = tbl.counts[len]
+        if (code < first + cnt) {
+            let si = index + (code - first).to_u64()
+            if (si >= tbl.symbols.len()) {
+                return .Err("invalid JPEG Huffman symbol index")
+            }
+            return .Ok(tbl.symbols[si])
+        }
+        index += cnt.to_u64()
+        first = (first + cnt) << 1
+    }
+    .Err("invalid JPEG Huffman code")
+}
+
+priv fn jp_receive_extend(mut br: JpegBitReader, s: u64) -> Result<i32, str> {
+    if (s == 0) {
+        return .Ok(0)
+    }
+    if (s > 15) {
+        return .Err("invalid JPEG magnitude bit count")
+    }
+    let v = jbr_read_bits(mut br, s)?.to_i32()
+    let vt = 1i32 << (s - 1).to_i32()
+    if (v < vt) {
+        .Ok(v + ((-1i32 << s.to_i32()) + 1))
+    } else {
+        .Ok(v)
+    }
+}
+
+priv fn jp_decode_block(
+    mut br: JpegBitReader,
+    dc_tbl: JpegHuff,
+    ac_tbl: JpegHuff,
+    qt: [u16],
+    dc_pred: i32,
+    mut block: Vec<f64>,
+) -> Result<i32, str> {
+    for i in 0..64u64 {
+        block[i] = 0.0
+    }
+    // DC coefficient
+    let s_dc = jp_huff_decode(mut br, dc_tbl)?.to_u64()
+    if (s_dc > 11) {
+        return .Err("invalid JPEG DC category")
+    }
+    let diff = jp_receive_extend(mut br, s_dc)?
+    let new_dc = dc_pred + diff
+    block[0] = (new_dc * qt[0].to_i32()).to_f64()
+
+    // AC coefficients
+    let k: u64 = 1
+    while (k < 64) {
+        let rs = jp_huff_decode(mut br, ac_tbl)?
+        let r = (rs >> 4).to_u64()
+        let s = (rs & 0x0F).to_u64()
+        if (s == 0) {
+            if (r == 15) {
+                k += 16
+            } else {
+                break
+            }
+        } else {
+            k += r
+            if (k >= 64) {
+                return .Err("JPEG AC coefficient index out of range")
+            }
+            if (s > 10) {
+                return .Err("invalid JPEG AC category")
+            }
+            let val = jp_receive_extend(mut br, s)?
+            let nat = jp_zigzag_to_nat(k)
+            block[nat] = (val * qt[k].to_i32()).to_f64()
+            k += 1
+        }
+    }
+    .Ok(new_dc)
+}
+
+@derive(Copy)
+priv struct JpegComp {
+    id: u8
+    h_samp: u64
+    v_samp: u64
+    qt_id: u64
+    dc_tbl_id: u64
+    ac_tbl_id: u64
+}
+
+priv fn jp_comp_default() -> JpegComp {
+    JpegComp { id: 0, h_samp: 1, v_samp: 1, qt_id: 0, dc_tbl_id: 0, ac_tbl_id: 0 }
+}
+
+/// Decodes a baseline DCT JPEG (SOF0) byte slice with full error reporting.
+pub fn decode_jpeg_result(bytes: [u8]) -> Result<DecodedImage, str> {
+    if (bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8) {
+        return .Err("invalid JPEG SOI marker")
+    }
+
+    let qtables: Vec<Vec<u16>> = [
+        Vec.filled(64, 1u16),
+        Vec.filled(64, 1u16),
+        Vec.filled(64, 1u16),
+        Vec.filled(64, 1u16),
+    ]
+    let qvalid: [bool; 4] = [false, false, false, false]
+    let dc_tbls: Vec<JpegHuff> = [jp_huff_empty(), jp_huff_empty(), jp_huff_empty(), jp_huff_empty()]
+    let ac_tbls: Vec<JpegHuff> = [jp_huff_empty(), jp_huff_empty(), jp_huff_empty(), jp_huff_empty()]
+
+    let comps: Vec<JpegComp> = [jp_comp_default(), jp_comp_default(), jp_comp_default()]
+    let num_comp: u64 = 0
+    let width: u32 = 0
+    let height: u32 = 0
+    let restart_interval: u64 = 0
+    let saw_sof = false
+    let pos: u64 = 2
+    let scan_pos: u64 = 0
+    let saw_sos = false
+
+    while (pos + 1 < bytes.len()) {
+        if (bytes[pos] != 0xFF) {
+            return .Err("expected JPEG marker prefix")
+        }
+        while (pos < bytes.len() && bytes[pos] == 0xFF) {
+            pos += 1
+        }
+        if (pos >= bytes.len()) {
+            break
+        }
+        let marker = bytes[pos]
+        pos += 1
+        if (marker == 0x00) {
+            continue
+        }
+        if (marker == 0xD9) {
+            break
+        }
+        if (marker == 0xD8 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+            continue
+        }
+        if (pos + 2 > bytes.len()) {
+            return .Err("truncated JPEG marker length")
+        }
+        let seg_len = jp_read_u16_be(bytes, pos).to_u64()
+        if (seg_len < 2 || pos + seg_len > bytes.len()) {
+            return .Err("invalid or truncated JPEG marker segment")
+        }
+        let seg_start = pos + 2
+        let seg_end = pos + seg_len
+
+        if (marker == 0xDB) {
+            // DQT: Quantization tables
+            let p = seg_start
+            while (p < seg_end) {
+                let pq_tq = bytes[p]
+                p += 1
+                let pq = pq_tq >> 4
+                let tq = (pq_tq & 0x0F).to_u64()
+                if (tq >= 4 || pq > 1) {
+                    return .Err("invalid JPEG DQT header")
+                }
+                if (pq == 0) {
+                    if (p + 64 > seg_end) { return .Err("truncated 8-bit JPEG DQT") }
+                    for i in 0..64u64 {
+                        let qv = bytes[p + i].to_u16()
+                        qtables[tq][i] = if (qv == 0) { 1 } else { qv }
+                    }
+                    p += 64
+                } else {
+                    if (p + 128 > seg_end) { return .Err("truncated 16-bit JPEG DQT") }
+                    for i in 0..64u64 {
+                        let qv = jp_read_u16_be(bytes, p + i * 2)
+                        qtables[tq][i] = if (qv == 0) { 1 } else { qv }
+                    }
+                    p += 128
+                }
+                qvalid[tq] = true
+            }
+        } else if (marker == 0xC4) {
+            // DHT: Huffman tables
+            let p = seg_start
+            while (p < seg_end) {
+                if (p + 17 > seg_end) { return .Err("truncated JPEG DHT header") }
+                let tc_th = bytes[p]
+                p += 1
+                let tc = tc_th >> 4
+                let th = (tc_th & 0x0F).to_u64()
+                if (tc > 1 || th >= 4) {
+                    return .Err("invalid JPEG DHT class/id")
+                }
+                let counts: [u32; 17] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                let total: u64 = 0
+                let left: i64 = 1
+                for len in 1..=16u64 {
+                    let c = bytes[p].to_u32()
+                    p += 1
+                    counts[len] = c
+                    total += c.to_u64()
+                    left = left * 2 - c.to_i64()
+                    if (left < 0) {
+                        return .Err("oversubscribed JPEG Huffman table")
+                    }
+                }
+                if (total > 256 || p + total > seg_end) {
+                    return .Err("truncated JPEG DHT symbols")
+                }
+                let syms: Vec<u8> = Vec.with_capacity(total)
+                for _ in 0..total {
+                    syms.push(bytes[p])
+                    p += 1
+                }
+                let tbl = JpegHuff { valid: true, counts: counts, symbols: syms }
+                if (tc == 0) {
+                    dc_tbls[th] = tbl
+                } else {
+                    ac_tbls[th] = tbl
+                }
+            }
+        } else if (marker == 0xDD) {
+            if (seg_len != 4) { return .Err("invalid JPEG DRI length") }
+            restart_interval = jp_read_u16_be(bytes, seg_start).to_u64()
+        } else if (marker == 0xC0) {
+            // SOF0: Baseline DCT
+            if (saw_sof || seg_len < 11) { return .Err("invalid JPEG SOF0") }
+            let prec = bytes[seg_start]
+            height = jp_read_u16_be(bytes, seg_start + 1).to_u32()
+            width = jp_read_u16_be(bytes, seg_start + 3).to_u32()
+            num_comp = bytes[seg_start + 5].to_u64()
+            if (prec != 8) { return .Err("only 8-bit JPEG precision supported") }
+            if (width == 0 || height == 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM) {
+                return .Err("JPEG dimensions out of allowed range")
+            }
+            if (width.to_u64() * height.to_u64() > MAX_IMAGE_PIXELS) {
+                return .Err("JPEG pixel count exceeds limit")
+            }
+            if (num_comp != 1 && num_comp != 3) {
+                return .Err("only 1- or 3-component JPEGs supported")
+            }
+            if (seg_start + 6 + num_comp * 3 > seg_end) {
+                return .Err("truncated JPEG SOF0 components")
+            }
+            for c in 0..num_comp {
+                let off = seg_start + 6 + c * 3
+                let cid = bytes[off]
+                let hv = bytes[off + 1]
+                let hs = (hv >> 4).to_u64()
+                let vs = (hv & 0x0F).to_u64()
+                let qid = bytes[off + 2].to_u64()
+                if (hs == 0 || vs == 0 || hs > 4 || vs > 4 || hs * vs > MAX_JPEG_BLOCKS_PER_COMP || qid >= 4) {
+                    return .Err("invalid JPEG component sampling factor")
+                }
+                comps[c] = JpegComp {
+                    id: cid,
+                    h_samp: hs,
+                    v_samp: vs,
+                    qt_id: qid,
+                    dc_tbl_id: 0,
+                    ac_tbl_id: 0,
+                }
+            }
+            saw_sof = true
+        } else if (marker == 0xC1 || marker == 0xC2 || marker == 0xC3 || marker == 0xC9 || marker == 0xCA) {
+            return .Err("only baseline DCT (SOF0) JPEG supported")
+        } else if (marker == 0xDA) {
+            // SOS: Start of Scan
+            if (!saw_sof) { return .Err("JPEG SOS before SOF0") }
+            let ns = bytes[seg_start].to_u64()
+            if (ns != num_comp || seg_start + 1 + ns * 2 + 3 > seg_end) {
+                return .Err("unsupported or truncated JPEG SOS")
+            }
+            for i in 0..ns {
+                let cs = bytes[seg_start + 1 + i * 2]
+                let td_ta = bytes[seg_start + 2 + i * 2]
+                let td = (td_ta >> 4).to_u64()
+                let ta = (td_ta & 0x0F).to_u64()
+                if (td >= 4 || ta >= 4) {
+                    return .Err("invalid JPEG SOS Huffman selector")
+                }
+                let matched = for c in 0..num_comp {
+                    if (comps[c].id == cs) {
+                        comps[c].dc_tbl_id = td
+                        comps[c].ac_tbl_id = ta
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if (!matched) {
+                    return .Err("JPEG SOS references unknown component")
+                }
+            }
+            scan_pos = seg_end
+            saw_sos = true
+            break
+        }
+
+        pos = seg_end
+    }
+
+    if (!saw_sof || !saw_sos) {
+        return .Err("incomplete JPEG headers")
+    }
+    for c in 0..num_comp {
+        if (!qvalid[comps[c].qt_id]) {
+            return .Err("JPEG references missing quantization table")
+        }
+    }
+
+    let max_h: u64 = 1
+    let max_v: u64 = 1
+    for c in 0..num_comp {
+        if (comps[c].h_samp > max_h) { max_h = comps[c].h_samp }
+        if (comps[c].v_samp > max_v) { max_v = comps[c].v_samp }
+    }
+    let mcu_w = max_h * 8
+    let mcu_h = max_v * 8
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let mcu_cols = (w + mcu_w - 1) / mcu_w
+    let mcu_rows = (h + mcu_h - 1) / mcu_h
+    let total_mcus = mcu_cols * mcu_rows
+    if (total_mcus > MAX_JPEG_MCUS) {
+        return .Err("JPEG MCU count exceeds safety limit")
+    }
+
+    let cos_t = idct_cos_table()
+    let br = jbr_new(bytes, scan_pos)
+    let dc_pred: [i32; 3] = [0, 0, 0]
+    let block: Vec<f64> = Vec.filled(64, 0.0)
+    let plane_w: [u64; 3] = [
+        mcu_cols * comps[0].h_samp * 8,
+        mcu_cols * comps[1].h_samp * 8,
+        mcu_cols * comps[2].h_samp * 8,
+    ]
+    let plane_h: [u64; 3] = [
+        mcu_rows * comps[0].v_samp * 8,
+        mcu_rows * comps[1].v_samp * 8,
+        mcu_rows * comps[2].v_samp * 8,
+    ]
+    let planes: Vec<Vec<u8>> = [
+        Vec.filled(plane_w[0] * plane_h[0], 0u8),
+        if (num_comp == 3) { Vec.filled(plane_w[1] * plane_h[1], 128u8) } else { [] },
+        if (num_comp == 3) { Vec.filled(plane_w[2] * plane_h[2], 128u8) } else { [] },
+    ]
+    let mcus_since_rst: u64 = 0
+
+    for my in 0..mcu_rows {
+        for mx in 0..mcu_cols {
+            if (restart_interval > 0 && mcus_since_rst == restart_interval) {
+                jbr_consume_restart(mut br)
+                dc_pred[0] = 0
+                dc_pred[1] = 0
+                dc_pred[2] = 0
+                mcus_since_rst = 0
+            }
+
+            for c in 0..num_comp {
+                let comp = comps[c]
+                let cw = plane_w[c]
+                let base_bx = mx * comp.h_samp * 8
+                let base_by = my * comp.v_samp * 8
+                for by in 0..comp.v_samp {
+                    for bx in 0..comp.h_samp {
+                        let new_dc = jp_decode_block(
+                            mut br,
+                            dc_tbls[comp.dc_tbl_id],
+                            ac_tbls[comp.ac_tbl_id],
+                            qtables[comp.qt_id].view_of(),
+                            dc_pred[c],
+                            mut block,
+                        )?
+                        dc_pred[c] = new_dc
+                        idct_8x8(block.view_of(), cos_t.view_of(), mut planes[c], cw, base_bx + bx * 8, base_by + by * 8)
+                    }
+                }
+            }
+            mcus_since_rst += 1
+        }
+    }
+
+    let rgba: Vec<u8> = Vec.filled(w * h * 4, 255u8)
+    if (num_comp == 1) {
+        let cw0 = plane_w[0]
+        for y in 0..h {
+            let src_row = y * cw0
+            let dst_row = y * w * 4
+            for x in 0..w {
+                let yv = planes[0][src_row + x]
+                let di = dst_row + x * 4
+                rgba[di] = yv
+                rgba[di + 1] = yv
+                rgba[di + 2] = yv
+                rgba[di + 3] = 255
+            }
+        }
+    } else {
+        let cw0 = plane_w[0]
+        let cw1 = plane_w[1]
+        let cw2 = plane_w[2]
+        let ch1 = (h * comps[1].v_samp + max_v - 1) / max_v
+        let ch2 = (h * comps[2].v_samp + max_v - 1) / max_v
+        let max_cx1 = (w * comps[1].h_samp + max_h - 1) / max_h
+        let max_cx2 = (w * comps[2].h_samp + max_h - 1) / max_h
+        for y in 0..h {
+            let src_y0 = (y * comps[0].v_samp) / max_v
+            let row0 = src_y0 * cw0
+            let dst_row = y * w * 4
+            for x in 0..w {
+                let src_x0 = (x * comps[0].h_samp) / max_h
+                let yv = planes[0][row0 + src_x0].to_f64()
+                let cb = jp_sample_bilinear(planes[1].view_of(), cw1, max_cx1, ch1, x, y, comps[1].h_samp, comps[1].v_samp, max_h, max_v) - 128.0
+                let cr = jp_sample_bilinear(planes[2].view_of(), cw2, max_cx2, ch2, x, y, comps[2].h_samp, comps[2].v_samp, max_h, max_v) - 128.0
+                let r = yv + 1.402 * cr
+                let g = yv - 0.344136 * cb - 0.714136 * cr
+                let b = yv + 1.772 * cb
+                let di = dst_row + x * 4
+                rgba[di] = jp_clamp_u8(r)
+                rgba[di + 1] = jp_clamp_u8(g)
+                rgba[di + 2] = jp_clamp_u8(b)
+                rgba[di + 3] = 255
+            }
+        }
+    }
+
+    .Ok(DecodedImage {
+        width: width,
+        height: height,
+        rgba: rgba,
+    })
+}
+
+// Triangle/bilinear chroma upsampling matching libjpeg's fancy upsampler (9:3:3:1).
+priv fn jp_sample_bilinear(
+    plane: [u8],
+    stride: u64,
+    valid_w: u64,
+    valid_h: u64,
+    x: u64,
+    y: u64,
+    hs: u64,
+    vs: u64,
+    max_h: u64,
+    max_v: u64,
+) -> f64 {
+    if (hs == max_h && vs == max_v) {
+        return plane[y * stride + x].to_f64()
+    }
+    let rx = max_h / hs
+    let ry = max_v / vs
+    let sx0 = x / rx
+    let sy0 = y / ry
+    let sx_lim = if (valid_w > 0) { valid_w - 1 } else { 0 }
+    let sy_lim = if (valid_h > 0) { valid_h - 1 } else { 0 }
+
+    let x0 = sx0
+    let x1 = sx0
+    let wx: f64 = 0.0
+    if (rx == 2) {
+        if ((x & 1) == 0) {
+            x1 = if (sx0 > 0) { sx0 - 1 } else { 0 }
+        } else {
+            x1 = if (sx0 < sx_lim) { sx0 + 1 } else { sx0 }
+        }
+        wx = 0.25
+    }
+
+    let y0 = sy0
+    let y1 = sy0
+    let wy: f64 = 0.0
+    if (ry == 2) {
+        if ((y & 1) == 0) {
+            y1 = if (sy0 > 0) { sy0 - 1 } else { 0 }
+        } else {
+            y1 = if (sy0 < sy_lim) { sy0 + 1 } else { sy0 }
+        }
+        wy = 0.25
+    }
+
+    let p00 = plane[y0 * stride + x0].to_f64()
+    let p10 = plane[y0 * stride + x1].to_f64()
+    let p01 = plane[y1 * stride + x0].to_f64()
+    let p11 = plane[y1 * stride + x1].to_f64()
+    let top = p00 * (1.0 - wx) + p10 * wx
+    let bot = p01 * (1.0 - wx) + p11 * wx
+    top * (1.0 - wy) + bot * wy
+}
+
+/// Decodes a baseline DCT JPEG byte slice into an RGBA8 `DecodedImage`.
+pub fn decode_jpeg(bytes: [u8]) -> Option<DecodedImage> {
+    match decode_jpeg_result(bytes) {
+        .Ok(img) => .Some(img)
+        .Err(_) => .None
+    }
+}
