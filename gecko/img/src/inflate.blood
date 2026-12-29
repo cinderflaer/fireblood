@@ -1,0 +1,358 @@
+namespace fireblood_gecko_img
+
+// Pure-Blood RFC 1950 (zlib) + RFC 1951 (DEFLATE) decompressor with strict
+// bounds checks and configurable output cap (default `MAX_DECOMPRESSED_BYTES`).
+
+priv const MAX_HUFF_BITS: u64 = 15
+priv const MAX_LITLEN_SYMS: u64 = 288
+priv const MAX_DIST_SYMS: u64 = 32
+priv const MAX_CL_SYMS: u64 = 19
+
+/// Computes RFC 1950 Adler-32 checksum.
+pub fn adler32(data: [u8]) -> u32 {
+    let s1: u32 = 1
+    let s2: u32 = 0
+    for i in 0..data.len() {
+        s1 = (s1 + data[i].to_u32()) % 65521
+        s2 = (s2 + s1) % 65521
+    }
+    (s2 << 16) | s1
+}
+
+@derive(Copy)
+priv struct BitReader {
+    src: [u8]
+    byte_pos: u64
+    bit_buf: u64
+    bit_count: u64
+}
+
+priv fn br_new(src: [u8]) -> BitReader {
+    BitReader {
+        src: src,
+        byte_pos: 0,
+        bit_buf: 0,
+        bit_count: 0,
+    }
+}
+
+priv fn br_ensure(mut br: BitReader, need: u64) -> bool {
+    while (br.bit_count < need && br.byte_pos < br.src.len()) {
+        br.bit_buf = br.bit_buf | (br.src[br.byte_pos].to_u64() << br.bit_count)
+        br.byte_pos += 1
+        br.bit_count += 8
+    }
+    br.bit_count >= need
+}
+
+priv fn br_read_bits(mut br: BitReader, n: u64) -> Result<u32, str> {
+    if (n == 0) {
+        return .Ok(0)
+    }
+    if (!br_ensure(mut br, n)) {
+        return .Err("unexpected EOF in DEFLATE bitstream")
+    }
+    let mask = (1u64 << n) - 1
+    let val = (br.bit_buf & mask).to_u32()
+    br.bit_buf = br.bit_buf >> n
+    br.bit_count -= n
+    .Ok(val)
+}
+
+priv fn br_align_byte(mut br: BitReader) {
+    let skip = br.bit_count & 7
+    if (skip > 0) {
+        br.bit_buf = br.bit_buf >> skip
+        br.bit_count -= skip
+    }
+}
+
+priv fn br_read_aligned_bytes(mut br: BitReader, count: u64) -> Result<Vec<u8>, str> {
+    let out = std.bytes.Bytes.with_capacity(count)
+    let left = count
+    while (left > 0 && br.bit_count >= 8) {
+        out.push_byte((br.bit_buf & 0xFF).to_u8())
+        br.bit_buf = br.bit_buf >> 8
+        br.bit_count -= 8
+        left -= 1
+    }
+    if (br.byte_pos + left > br.src.len()) {
+        return .Err("unexpected EOF in stored DEFLATE block")
+    }
+    for _ in 0..left {
+        out.push_byte(br.src[br.byte_pos])
+        br.byte_pos += 1
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv struct HuffTable {
+    counts: [u32; 16]
+    symbols: Vec<u16>
+}
+
+priv fn huff_build(lengths: [u8]) -> Result<HuffTable, str> {
+    let counts: [u32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..lengths.len() {
+        let len = lengths[i].to_u64()
+        if (len > MAX_HUFF_BITS) {
+            return .Err("Huffman code length exceeds 15 bits")
+        }
+        if (len > 0) {
+            counts[len] += 1
+        }
+    }
+
+    // Reject oversubscribed Huffman trees (RFC 1951 §3.2.2).
+    let left: i64 = 1
+    for bits in 1..=MAX_HUFF_BITS {
+        left = left * 2 - counts[bits].to_i64()
+        if (left < 0) {
+            return .Err("oversubscribed Huffman table")
+        }
+    }
+
+    let offsets: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let total: u64 = 0
+    for bits in 1..=MAX_HUFF_BITS {
+        offsets[bits] = total
+        total += counts[bits].to_u64()
+    }
+    let symbols: Vec<u16> = Vec.filled(total, 0u16)
+    for sym in 0..lengths.len() {
+        let len = lengths[sym].to_u64()
+        if (len > 0) {
+            let pos = offsets[len]
+            symbols[pos] = sym.to_u16()
+            offsets[len] = pos + 1
+        }
+    }
+    .Ok(HuffTable { counts: counts, symbols: symbols })
+}
+
+priv fn huff_decode(mut br: BitReader, tbl: HuffTable) -> Result<u32, str> {
+    let code: u32 = 0
+    let first: u32 = 0
+    let index: u64 = 0
+    for len in 1..=MAX_HUFF_BITS {
+        let bit = br_read_bits(mut br, 1)?
+        code = (code << 1) | bit
+        let cnt = tbl.counts[len]
+        if (code < first + cnt) {
+            let sym_idx = index + (code - first).to_u64()
+            if (sym_idx >= tbl.symbols.len()) {
+                return .Err("invalid Huffman symbol index")
+            }
+            return .Ok(tbl.symbols[sym_idx].to_u32())
+        }
+        index += cnt.to_u64()
+        first = (first + cnt) << 1
+    }
+    .Err("invalid Huffman code")
+}
+
+priv fn build_fixed_litlen() -> Result<HuffTable, str> {
+    let lens: Vec<u8> = Vec.filled(MAX_LITLEN_SYMS, 0u8)
+    for i in 0..=143u64 { lens[i] = 8 }
+    for i in 144..=255u64 { lens[i] = 9 }
+    for i in 256..=279u64 { lens[i] = 7 }
+    for i in 280..=287u64 { lens[i] = 8 }
+    huff_build(lens.view_of())
+}
+
+priv fn build_fixed_dist() -> Result<HuffTable, str> {
+    let lens: Vec<u8> = Vec.filled(MAX_DIST_SYMS, 5u8)
+    huff_build(lens.view_of())
+}
+
+priv fn decode_dynamic_tables(mut br: BitReader) -> Result<(HuffTable, HuffTable), str> {
+    let hlit = br_read_bits(mut br, 5)?.to_u64() + 257
+    let hdist = br_read_bits(mut br, 5)?.to_u64() + 1
+    let hclen = br_read_bits(mut br, 4)?.to_u64() + 4
+    if (hlit > 286 || hdist > 30 || hclen > MAX_CL_SYMS) {
+        return .Err("invalid dynamic Huffman header counts")
+    }
+
+    let cl_order: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    let cl_lens: Vec<u8> = Vec.filled(MAX_CL_SYMS, 0u8)
+    for i in 0..hclen {
+        cl_lens[cl_order[i]] = br_read_bits(mut br, 3)?.to_u8()
+    }
+    let cl_tbl = huff_build(cl_lens.view_of())?
+
+    let total = hlit + hdist
+    let all_lens: Vec<u8> = Vec.with_capacity(total)
+    while (all_lens.len() < total) {
+        let sym = huff_decode(mut br, cl_tbl)?
+        if (sym < 16) {
+            all_lens.push(sym.to_u8())
+        } else if (sym == 16) {
+            if (all_lens.is_empty()) {
+                return .Err("Huffman repeat code 16 with no previous length")
+            }
+            let prev = all_lens[all_lens.len() - 1]
+            let rep = br_read_bits(mut br, 2)?.to_u64() + 3
+            if (all_lens.len() + rep > total) {
+                return .Err("Huffman repeat code 16 overflows table")
+            }
+            for _ in 0..rep { all_lens.push(prev) }
+        } else if (sym == 17) {
+            let rep = br_read_bits(mut br, 3)?.to_u64() + 3
+            if (all_lens.len() + rep > total) {
+                return .Err("Huffman repeat code 17 overflows table")
+            }
+            for _ in 0..rep { all_lens.push(0) }
+        } else if (sym == 18) {
+            let rep = br_read_bits(mut br, 7)?.to_u64() + 11
+            if (all_lens.len() + rep > total) {
+                return .Err("Huffman repeat code 18 overflows table")
+            }
+            for _ in 0..rep { all_lens.push(0) }
+        } else {
+            return .Err("invalid code-length symbol")
+        }
+    }
+
+    let lit_lens = all_lens.slice(0, hlit)
+    let dist_lens = all_lens.slice(hlit, total)
+    let lit_tbl = huff_build(lit_lens.view_of())?
+    let dist_tbl = huff_build(dist_lens.view_of())?
+    .Ok((lit_tbl, dist_tbl))
+}
+
+priv fn inflate_huffman_block(
+    mut br: BitReader,
+    lit_tbl: HuffTable,
+    dist_tbl: HuffTable,
+    mut out: std.bytes.Bytes,
+    max_out: u64,
+) -> Result<(), str> {
+    let len_base: [u32; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+    ]
+    let len_extra: [u64; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ]
+    let dist_base: [u32; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ]
+    let dist_extra: [u64; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+    ]
+
+    loop {
+        let sym = huff_decode(mut br, lit_tbl)?
+        if (sym < 256) {
+            if (out.len() >= max_out) {
+                return .Err("DEFLATE output exceeds size limit")
+            }
+            out.push_byte(sym.to_u8())
+        } else if (sym == 256) {
+            return .Ok(())
+        } else if (sym <= 285) {
+            let lidx = (sym - 257).to_u64()
+            let length = len_base[lidx].to_u64() + br_read_bits(mut br, len_extra[lidx])?.to_u64()
+            let dsym = huff_decode(mut br, dist_tbl)?
+            if (dsym >= 30) {
+                return .Err("invalid DEFLATE distance symbol")
+            }
+            let didx = dsym.to_u64()
+            let dist = dist_base[didx].to_u64() + br_read_bits(mut br, dist_extra[didx])?.to_u64()
+            if (dist == 0 || dist > out.len()) {
+                return .Err("DEFLATE back-reference out of bounds")
+            }
+            if (length > max_out || out.len() + length > max_out) {
+                return .Err("DEFLATE output exceeds size limit")
+            }
+            for _ in 0..length {
+                let v = out.view_of()
+                let b = v[v.len() - dist]
+                out.push_byte(b)
+            }
+        } else {
+            return .Err("invalid DEFLATE literal/length symbol")
+        }
+    }
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE stream capped at `max_out` bytes.
+pub fn inflate_deflate(src: [u8], max_out: u64) -> Result<Vec<u8>, str> {
+    let br = br_new(src)
+    let out = std.bytes.Bytes.new()
+    let cap = if (max_out > MAX_DECOMPRESSED_BYTES) { MAX_DECOMPRESSED_BYTES } else { max_out }
+
+    loop {
+        let bfinal = br_read_bits(mut br, 1)?
+        let btype = br_read_bits(mut br, 2)?
+
+        if (btype == 0) {
+            br_align_byte(mut br)
+            let hdr = br_read_aligned_bytes(mut br, 4)?
+            let len = hdr[0].to_u64() | (hdr[1].to_u64() << 8)
+            let nlen = hdr[2].to_u64() | (hdr[3].to_u64() << 8)
+            if ((len ^ 0xFFFF) != nlen) {
+                return .Err("invalid stored DEFLATE block LEN/NLEN")
+            }
+            if (len > cap || out.len() + len > cap) {
+                return .Err("DEFLATE output exceeds size limit")
+            }
+            let raw = br_read_aligned_bytes(mut br, len)?
+            out.push_bytes(raw.view_of())
+        } else if (btype == 1) {
+            let lit_tbl = build_fixed_litlen()?
+            let dist_tbl = build_fixed_dist()?
+            inflate_huffman_block(mut br, lit_tbl, dist_tbl, mut out, cap)?
+        } else if (btype == 2) {
+            let (lit_tbl, dist_tbl) = decode_dynamic_tables(mut br)?
+            inflate_huffman_block(mut br, lit_tbl, dist_tbl, mut out, cap)?
+        } else {
+            return .Err("reserved DEFLATE block type 3")
+        }
+
+        if (bfinal == 1) {
+            break
+        }
+    }
+
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Decompresses an RFC 1950 zlib stream with header and Adler-32 verification.
+pub fn inflate_zlib(src: [u8], max_out: u64) -> Result<Vec<u8>, str> {
+    if (src.len() < 6) {
+        return .Err("zlib stream too short")
+    }
+    let cmf = src[0].to_u32()
+    let flg = src[1].to_u32()
+    if ((cmf & 0x0F) != 8) {
+        return .Err("unsupported zlib compression method")
+    }
+    if ((cmf >> 4) > 7) {
+        return .Err("invalid zlib window size")
+    }
+    if (((cmf << 8) | flg) % 31 != 0) {
+        return .Err("invalid zlib header checksum")
+    }
+    if ((flg & 0x20) != 0) {
+        return .Err("preset zlib dictionary not supported")
+    }
+
+    let n = src.len()
+    let trailer = n - 4
+    let expected_adler =
+        (src[trailer].to_u32() << 24) |
+        (src[trailer + 1].to_u32() << 16) |
+        (src[trailer + 2].to_u32() << 8) |
+        src[trailer + 3].to_u32()
+
+    let out = inflate_deflate(src[2..trailer], max_out)?
+    let got_adler = adler32(out.view_of())
+    if (got_adler != expected_adler) {
+        return .Err("zlib Adler-32 checksum mismatch")
+    }
+    .Ok(out)
+}
