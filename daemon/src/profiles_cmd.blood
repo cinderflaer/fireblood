@@ -1,0 +1,644 @@
+namespace fireblood_daemon
+
+// Safe, non-destructive Profile Manager under `$HOME/.fireblood`.
+// Never permanently deletes user data: `archive_profile` moves profiles to
+// `.archived/<name>-<ts>` so they can always be inspected or restored.
+
+pub const ARCHIVED_DIR_NAME: str = ".archived"
+pub const MAX_PROFILE_SLUG_LEN: u64 = 64u64
+pub const MAX_THEME_FILE_BYTES: u64 = 262144u64
+
+@derive(std.Eq, std.Show)
+pub struct ProfileInfo {
+    pub name: str
+    pub path: str
+    pub has_bookmarks: bool
+    pub has_extensions: bool
+    pub size_hint: u64
+    pub archived: bool
+}
+
+priv fn is_slug_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+}
+
+/// Validates a safe profile slug (`[a-zA-Z0-9_-]`, non-empty, <=64 bytes, no leading `-`).
+/// Rejects path traversal (`..`, `/`, `\`), dotfiles (`.archived`), and shell/flag hazards.
+pub fn is_valid_profile_slug(name: str) -> bool {
+    if (name.is_empty() || name.len() > MAX_PROFILE_SLUG_LEN) {
+        return false
+    }
+    if (name.byte(0u64) == 45u8) {
+        return false
+    }
+    for i in 0u64..name.len() {
+        if (!is_slug_byte(name.byte(i))) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn default_profiles_base_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    std.path.join(home, ".fireblood")
+}
+
+priv fn dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind == .Dir
+}
+
+priv fn is_skipped_clone_entry(name: str) -> bool {
+    name == "lock"
+        || name == ".parentlock"
+        || name == "parent.lock"
+        || name == "startupCache"
+        || name == "cache2"
+}
+
+priv fn dir_has_entries(dir: str) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return false }
+    entries.len() > 0u64
+}
+
+priv fn dir_size_bounded(dir: str, depth: u64, remaining: u64) -> u64 needs { std.sys.Fs } {
+    if (depth > 6u64 || remaining == 0u64) {
+        return 0u64
+    }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return 0u64 }
+    let total: u64 = 0u64
+    let budget = remaining
+    for i in 0u64..entries.len() {
+        if (budget == 0u64) {
+            break
+        }
+        budget -= 1u64
+        let e = entries[i]
+        let p = std.path.join(dir, e.name)
+        let st = std.sys.Fs.lstat(p) catch { std.sys.IoError { .. } => continue }
+        if (st.kind == .File) {
+            total += st.len
+        } else if (st.kind == .Dir) {
+            total += dir_size_bounded(p, depth + 1u64, budget)
+        }
+    }
+    total
+}
+
+priv fn inspect_profile_dir(name: str, path: str, archived: bool) -> ProfileInfo needs { std.sys.Fs } {
+    let has_bookmarks = fs_exists_quiet(std.path.join(path, "places.sqlite"))
+    let has_ext_json = fs_exists_quiet(std.path.join(path, "extensions.json"))
+    let has_ext_dir = dir_has_entries(std.path.join(path, "extensions"))
+    let size_hint = dir_size_bounded(path, 0u64, 512u64)
+    ProfileInfo {
+        name: name.clone(),
+        path: path.clone(),
+        has_bookmarks: has_bookmarks,
+        has_extensions: has_ext_json || has_ext_dir,
+        size_hint: size_hint,
+        archived: archived,
+    }
+}
+
+/// Lists active profiles under `base_dir` followed by archived profiles under `base_dir/.archived`.
+pub fn list_profiles(base_dir: str) -> Vec<ProfileInfo> needs { std.sys.Fs } {
+    let out: Vec<ProfileInfo> = Vec.new()
+    if (dir_exists(base_dir)) {
+        let entries = std.sys.Fs.list(base_dir) catch { std.sys.IoError { .. } => [] }
+        for i in 0u64..entries.len() {
+            let e = entries[i]
+            if (e.name.starts_with(".")) {
+                continue
+            }
+            let p = std.path.join(base_dir, e.name)
+            if (dir_exists(p)) {
+                out.push(inspect_profile_dir(e.name, p, false))
+            }
+        }
+    }
+    let arch_dir = std.path.join(base_dir, ARCHIVED_DIR_NAME)
+    if (dir_exists(arch_dir)) {
+        let arch_entries = std.sys.Fs.list(arch_dir) catch { std.sys.IoError { .. } => [] }
+        for j in 0u64..arch_entries.len() {
+            let ae = arch_entries[j]
+            if (ae.name.starts_with(".")) {
+                continue
+            }
+            let ap = std.path.join(arch_dir, ae.name)
+            if (dir_exists(ap)) {
+                out.push(inspect_profile_dir(ae.name, ap, true))
+            }
+        }
+    }
+    out
+}
+
+/// Creates a new profile directory with `chrome/` and `extensions/` subdirectories.
+pub fn create_profile(base_dir: str, name: str) -> Result<str, str> needs { std.sys.Fs } {
+    if (!is_valid_profile_slug(name)) {
+        return .Err("invalid profile name '$name': use [a-zA-Z0-9_-], max 64 chars, no leading '-'")
+    }
+    let path = std.path.join(base_dir, name)
+    if (fs_exists_quiet(path)) {
+        return .Err("profile '$name' already exists")
+    }
+    std.sys.Fs.make_dir_all(std.path.join(path, "chrome")) catch {
+        std.sys.IoError { .. } => return .Err("failed to create profile chrome dir: $path")
+    }
+    std.sys.Fs.make_dir_all(std.path.join(path, "extensions")) catch {
+        std.sys.IoError { .. } => return .Err("failed to create profile extensions dir: $path")
+    }
+    .Ok(path)
+}
+
+priv fn copy_file_if_exists_safe(src: str, dst: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(src) catch { std.sys.IoError { .. } => return .Ok(()) }
+    if (st.kind != .File) {
+        return .Ok(())
+    }
+    let _ = std.sys.Fs.copy_file(src, dst) catch {
+        std.sys.IoError { .. } => return .Err("failed to copy $src -> $dst")
+    }
+    .Ok(())
+}
+
+priv fn copy_tree_clean(src_dir: str, dst_dir: str, depth: u64) -> Result<(), str> needs { std.sys.Fs } {
+    if (depth > 8u64) {
+        return .Ok(())
+    }
+    if (!dir_exists(src_dir)) {
+        return .Ok(())
+    }
+    std.sys.Fs.make_dir_all(dst_dir) catch {
+        std.sys.IoError { .. } => return .Err("failed to create directory: $dst_dir")
+    }
+    let entries = std.sys.Fs.list(src_dir) catch {
+        std.sys.IoError { .. } => return .Err("failed to list directory: $src_dir")
+    }
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if (is_skipped_clone_entry(e.name)) {
+            continue
+        }
+        let s = std.path.join(src_dir, e.name)
+        let d = std.path.join(dst_dir, e.name)
+        let st = std.sys.Fs.lstat(s) catch { std.sys.IoError { .. } => continue }
+        if (st.kind == .Dir) {
+            match copy_tree_clean(s, d, depth + 1u64) {
+                .Ok(_) => ()
+                .Err(err) => return .Err(err)
+            }
+        } else if (st.kind == .File) {
+            let _ = std.sys.Fs.copy_file(s, d) catch {
+                std.sys.IoError { .. } => return .Err("failed to copy $s -> $d")
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Clones `chrome/`, `extensions/`, `user.js`, `customize.json`, and `places.sqlite`
+/// (+ WAL/SHM companions) from `src_name` into a fresh `dst_name` profile.
+/// Never copies `lock`, `.parentlock`, `parent.lock`, `cache2`, or `startupCache`.
+pub fn clone_profile(base_dir: str, src_name: str, dst_name: str) -> Result<str, str> needs { std.sys.Fs } {
+    if (!is_valid_profile_slug(src_name)) {
+        return .Err("invalid source profile name '$src_name'")
+    }
+    if (!is_valid_profile_slug(dst_name)) {
+        return .Err("invalid destination profile name '$dst_name'")
+    }
+    if (src_name == dst_name) {
+        return .Err("source and destination profile names must differ")
+    }
+    let src = std.path.join(base_dir, src_name)
+    let dst = std.path.join(base_dir, dst_name)
+    if (!dir_exists(src)) {
+        return .Err("source profile '$src_name' does not exist")
+    }
+    if (fs_exists_quiet(dst)) {
+        return .Err("destination profile '$dst_name' already exists")
+    }
+    std.sys.Fs.make_dir_all(dst) catch {
+        std.sys.IoError { .. } => return .Err("failed to create destination profile: $dst")
+    }
+
+    match copy_tree_clean(std.path.join(src, "chrome"), std.path.join(dst, "chrome"), 0u64) {
+        .Ok(_) => ()
+        .Err(err) => return .Err(err)
+    }
+    match copy_tree_clean(std.path.join(src, "extensions"), std.path.join(dst, "extensions"), 0u64) {
+        .Ok(_) => ()
+        .Err(err) => return .Err(err)
+    }
+
+    let files: Vec<str> = [
+        "user.js",
+        "customize.json",
+        "places.sqlite",
+        "places.sqlite-wal",
+        "places.sqlite-shm",
+    ]
+    for i in 0u64..files.len() {
+        let fname = files[i]
+        match copy_file_if_exists_safe(std.path.join(src, fname), std.path.join(dst, fname)) {
+            .Ok(_) => ()
+            .Err(err) => return .Err(err)
+        }
+    }
+
+    .Ok(dst)
+}
+
+priv fn compact_utc_timestamp() -> str needs { std.sys.Clock } {
+    let raw = std.time.format_rfc3339(std.sys.Clock.wall())
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0u64..raw.len() {
+        let ch = raw.byte(i)
+        if ((ch >= 48u8 && ch <= 57u8) || ch == 84u8 || ch == 90u8) {
+            b.push_byte(ch)
+        } else if (ch == 46u8) {
+            // Stop at fractional seconds and append Z
+            b.push_byte(90u8)
+            break
+        }
+    }
+    let out = b.to_str() catch { std.Malformed { .. } => "0" }
+    if (out.is_empty()) { "0" } else { out }
+}
+
+/// Non-destructively archives `name` by moving it to `base_dir/.archived/<name>-<ts>`.
+/// Never permanently deletes user data.
+pub fn archive_profile(base_dir: str, name: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    if (!is_valid_profile_slug(name)) {
+        return .Err("invalid profile name '$name'")
+    }
+    let src = std.path.join(base_dir, name)
+    if (!dir_exists(src)) {
+        return .Err("profile '$name' does not exist")
+    }
+    let arch_dir = std.path.join(base_dir, ARCHIVED_DIR_NAME)
+    std.sys.Fs.make_dir_all(arch_dir) catch {
+        std.sys.IoError { .. } => return .Err("failed to create archive directory: $arch_dir")
+    }
+    let ts = compact_utc_timestamp()
+    let dst = std.path.join(arch_dir, "$name-$ts")
+    let suffix: u64 = 1u64
+    while (fs_exists_quiet(dst) && suffix < 1000u64) {
+        dst = std.path.join(arch_dir, "$name-$ts-$suffix")
+        suffix += 1u64
+    }
+    if (fs_exists_quiet(dst)) {
+        return .Err("could not allocate unique archive name for '$name'")
+    }
+    std.sys.Fs.rename(src, dst) catch {
+        std.sys.IoError { .. } => return .Err("failed to archive '$src' -> '$dst'")
+    }
+    .Ok(dst)
+}
+
+/// Restores an archived profile from `base_dir/.archived/<archived_name>` to `base_dir/<target_name>`.
+pub fn restore_profile(base_dir: str, archived_name: str, target_name: str) -> Result<str, str> needs { std.sys.Fs } {
+    if (!is_valid_profile_slug(archived_name)) {
+        return .Err("invalid archived profile name '$archived_name'")
+    }
+    if (!is_valid_profile_slug(target_name)) {
+        return .Err("invalid target profile name '$target_name'")
+    }
+    let src = std.path.join(std.path.join(base_dir, ARCHIVED_DIR_NAME), archived_name)
+    let dst = std.path.join(base_dir, target_name)
+    if (!dir_exists(src)) {
+        return .Err("archived profile '$archived_name' does not exist")
+    }
+    if (fs_exists_quiet(dst)) {
+        return .Err("target profile '$target_name' already exists")
+    }
+    std.sys.Fs.rename(src, dst) catch {
+        std.sys.IoError { .. } => return .Err("failed to restore '$src' -> '$dst'")
+    }
+    .Ok(dst)
+}
+
+/// Exports `<base_dir>/<name>/customize.json` atomically to `out_path`.
+pub fn export_theme(base_dir: str, name: str, out_path: str) -> Result<u64, str> needs { std.sys.Fs } {
+    if (!is_valid_profile_slug(name)) {
+        return .Err("invalid profile name '$name'")
+    }
+    let src = std.path.join(std.path.join(base_dir, name), "customize.json")
+    let data = std.sys.Fs.read_regular_bounded_nofollow(src, MAX_THEME_FILE_BYTES) catch {
+        std.sys.IoError { .. } => return .Err("failed to read theme file: $src")
+    }
+    std.sys.Fs.write_atomic(out_path, data.view_of()) catch {
+        std.sys.IoError { .. } => return .Err("failed to write theme file: $out_path")
+    }
+    .Ok(data.len())
+}
+
+/// Imports a JSON theme object from `in_path` into `<base_dir>/<name>/customize.json`.
+pub fn import_theme(base_dir: str, name: str, in_path: str) -> Result<u64, str> needs { std.sys.Fs } {
+    if (!is_valid_profile_slug(name)) {
+        return .Err("invalid profile name '$name'")
+    }
+    let profile_dir = std.path.join(base_dir, name)
+    if (!dir_exists(profile_dir)) {
+        return .Err("profile '$name' does not exist")
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(in_path, MAX_THEME_FILE_BYTES) catch {
+        std.sys.IoError { .. } => return .Err("failed to read theme file: $in_path")
+    }
+    let parsed = std.json.Value.parse_bytes(data.view_of()) catch {
+        e => return .Err("invalid theme JSON: ${e.format()}")
+    }
+    if (!parsed.is_object()) {
+        return .Err("theme JSON root must be an object")
+    }
+    let dst = std.path.join(profile_dir, "customize.json")
+    std.sys.Fs.write_atomic(dst, data.view_of()) catch {
+        std.sys.IoError { .. } => return .Err("failed to write theme file: $dst")
+    }
+    .Ok(data.len())
+}
+
+priv fn profiles_usage_text() -> str {
+    "Usage: fireblood profiles [--base-dir DIR] <list|create|clone|archive|restore|export-theme|import-theme> ...\n"
+}
+
+pub fn run_profiles_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let base_dir = default_profiles_base_dir()
+    let pos: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--base-dir" && i + 1u64 < args.len()) {
+            i += 1u64
+            base_dir = args[i].clone()
+        } else if (a == "-h" || a == "--help") {
+            write_stdout_line(profiles_usage_text())
+            return 0u8
+        } else {
+            pos.push(a.clone())
+        }
+        i += 1u64
+    }
+
+    let sub = if (pos.len() > 0u64) { pos[0].clone() } else { "list" }
+
+    if (sub == "list") {
+        let items = list_profiles(base_dir)
+        if (items.len() == 0u64) {
+            write_stdout_line("No profiles found under $base_dir\n")
+            return 0u8
+        }
+        for k in 0u64..items.len() {
+            let p = items[k]
+            let status = if (p.archived) { "archived" } else { "active" }
+            let bm = if (p.has_bookmarks) { "bookmarks" } else { "-" }
+            let ex = if (p.has_extensions) { "extensions" } else { "-" }
+            write_stdout_line("${p.name}\t$status\t$bm\t$ex\t${p.size_hint}B\t${p.path}\n")
+        }
+        return 0u8
+    }
+
+    if (sub == "create") {
+        if (pos.len() < 2u64) {
+            std.sys.Stdio.eprintln("fireblood profiles create: missing <name>")
+            return 2u8
+        }
+        match create_profile(base_dir, pos[1]) {
+            .Ok(p) => {
+                write_stdout_line("Created profile: $p\n")
+                return 0u8
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("fireblood profiles: $e")
+                return 1u8
+            }
+        }
+    }
+
+    if (sub == "clone") {
+        if (pos.len() < 3u64) {
+            std.sys.Stdio.eprintln("fireblood profiles clone: missing <src> <dst>")
+            return 2u8
+        }
+        match clone_profile(base_dir, pos[1], pos[2]) {
+            .Ok(p) => {
+                write_stdout_line("Cloned profile: $p\n")
+                return 0u8
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("fireblood profiles: $e")
+                return 1u8
+            }
+        }
+    }
+
+    if (sub == "archive") {
+        if (pos.len() < 2u64) {
+            std.sys.Stdio.eprintln("fireblood profiles archive: missing <name>")
+            return 2u8
+        }
+        match archive_profile(base_dir, pos[1]) {
+            .Ok(p) => {
+                write_stdout_line("Archived profile: $p\n")
+                return 0u8
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("fireblood profiles: $e")
+                return 1u8
+            }
+        }
+    }
+
+    if (sub == "restore") {
+        if (pos.len() < 3u64) {
+            std.sys.Stdio.eprintln("fireblood profiles restore: missing <archived-name> <target-name>")
+            return 2u8
+        }
+        match restore_profile(base_dir, pos[1], pos[2]) {
+            .Ok(p) => {
+                write_stdout_line("Restored profile: $p\n")
+                return 0u8
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("fireblood profiles: $e")
+                return 1u8
+            }
+        }
+    }
+
+    if (sub == "export-theme") {
+        if (pos.len() < 3u64) {
+            std.sys.Stdio.eprintln("fireblood profiles export-theme: missing <name> <out-path>")
+            return 2u8
+        }
+        match export_theme(base_dir, pos[1], pos[2]) {
+            .Ok(n) => {
+                write_stdout_line("Exported theme (${n}B): ${pos[2]}\n")
+                return 0u8
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("fireblood profiles: $e")
+                return 1u8
+            }
+        }
+    }
+
+    if (sub == "import-theme") {
+        if (pos.len() < 3u64) {
+            std.sys.Stdio.eprintln("fireblood profiles import-theme: missing <name> <in-path>")
+            return 2u8
+        }
+        match import_theme(base_dir, pos[1], pos[2]) {
+            .Ok(n) => {
+                write_stdout_line("Imported theme (${n}B) into ${pos[1]}\n")
+                return 0u8
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("fireblood profiles: $e")
+                return 1u8
+            }
+        }
+    }
+
+    std.sys.Stdio.eprintln("fireblood profiles: unknown subcommand '$sub'")
+    2u8
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "profiles_cmd rejects path traversal and invalid slugs" {
+    assert(is_valid_profile_slug("default"))
+    assert(is_valid_profile_slug("work_2026-main"))
+    assert(!is_valid_profile_slug(""))
+    assert(!is_valid_profile_slug(".."))
+    assert(!is_valid_profile_slug("../evil"))
+    assert(!is_valid_profile_slug("a/b"))
+    assert(!is_valid_profile_slug("a\\b"))
+    assert(!is_valid_profile_slug(".archived"))
+    assert(!is_valid_profile_slug("-flag"))
+    assert(!is_valid_profile_slug("has space"))
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("octopus-prof-trav-")?
+        let base = td.path().clone()
+        assert(create_profile(base, "../evil").is_err())
+        assert(create_profile(base, "bad/name").is_err())
+        assert(clone_profile(base, "../evil", "ok").is_err())
+        assert(archive_profile(base, "../evil").is_err())
+        assert(restore_profile(base, "../evil", "ok").is_err())
+        td.close_quiet()
+    }
+}
+
+test "profiles_cmd create, list, clone skips locks, archive preserves data, restore" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("octopus-prof-life-")?
+        let base = td.path().clone()
+        let ok = try {
+            // Create source profile
+            let work_path = match create_profile(base, "work") {
+                .Ok(p) => p
+                .Err(_) => {
+                    assert(false)
+                    ""
+                }
+            }
+            assert(dir_exists(std.path.join(work_path, "chrome")))
+            assert(dir_exists(std.path.join(work_path, "extensions")))
+            assert(create_profile(base, "work").is_err())
+
+            // Populate user data + volatile lock/cache files that must NOT be cloned
+            std.sys.Fs.write_atomic(std.path.join(work_path, "customize.json"), std.bytes.of_str("{\"accent_hex\":\"#3b82f6\"}").view_of())?
+            std.sys.Fs.write_atomic(std.path.join(work_path, "user.js"), std.bytes.of_str("user_pref(\"x\", 1);\n").view_of())?
+            std.sys.Fs.write_atomic(std.path.join(work_path, "places.sqlite"), std.bytes.of_str("bookmarks-db").view_of())?
+            std.sys.Fs.write_atomic(std.path.join(std.path.join(work_path, "chrome"), "userChrome.css"), std.bytes.of_str("#nav-bar { order: 1; }").view_of())?
+            std.sys.Fs.write_atomic(std.path.join(std.path.join(work_path, "extensions"), "ext.xpi"), std.bytes.of_str("xpi-data").view_of())?
+            std.sys.Fs.write_atomic(std.path.join(work_path, "lock"), std.bytes.of_str("lock").view_of())?
+            std.sys.Fs.write_atomic(std.path.join(work_path, ".parentlock"), std.bytes.of_str("plock").view_of())?
+            std.sys.Fs.make_dir_all(std.path.join(work_path, "startupCache"))?
+            std.sys.Fs.write_atomic(std.path.join(std.path.join(work_path, "startupCache"), "sc.bin"), std.bytes.of_str("cache").view_of())?
+
+            // Clone work -> personal
+            let personal_path = match clone_profile(base, "work", "personal") {
+                .Ok(p) => p
+                .Err(_) => {
+                    assert(false)
+                    ""
+                }
+            }
+            assert(fs_exists_quiet(std.path.join(personal_path, "customize.json")))
+            assert(fs_exists_quiet(std.path.join(personal_path, "user.js")))
+            assert(fs_exists_quiet(std.path.join(personal_path, "places.sqlite")))
+            assert(fs_exists_quiet(std.path.join(std.path.join(personal_path, "chrome"), "userChrome.css")))
+            assert(fs_exists_quiet(std.path.join(std.path.join(personal_path, "extensions"), "ext.xpi")))
+            assert(!fs_exists_quiet(std.path.join(personal_path, "lock")))
+            assert(!fs_exists_quiet(std.path.join(personal_path, ".parentlock")))
+            assert(!fs_exists_quiet(std.path.join(personal_path, "startupCache")))
+
+            // List verifies metadata
+            let listed = list_profiles(base)
+            assert(listed.len() == 2u64)
+            assert(listed[0].name == "personal")
+            assert(!listed[0].archived)
+            assert(listed[0].has_bookmarks)
+            assert(listed[0].has_extensions)
+            assert(listed[0].size_hint > 0u64)
+            assert(listed[1].name == "work")
+            assert(!listed[1].archived)
+
+            // Archive personal (never permanently deletes)
+            let archived_path = match archive_profile(base, "personal") {
+                .Ok(p) => p
+                .Err(_) => {
+                    assert(false)
+                    ""
+                }
+            }
+            assert(!dir_exists(personal_path))
+            assert(dir_exists(archived_path))
+            assert(fs_exists_quiet(std.path.join(archived_path, "customize.json")))
+            assert(fs_exists_quiet(std.path.join(archived_path, "places.sqlite")))
+
+            // Extract archived directory basename from list_profiles
+            let after_arch = list_profiles(base)
+            assert(after_arch.len() == 2u64)
+            assert(!after_arch[0].archived)
+            assert(after_arch[0].name == "work")
+            assert(after_arch[1].archived)
+            assert(after_arch[1].name.starts_with("personal-"))
+            let arch_name = after_arch[1].name.clone()
+
+            // Restore archived profile to a new name
+            let restored_path = match restore_profile(base, arch_name, "personal-restored") {
+                .Ok(p) => p
+                .Err(_) => {
+                    assert(false)
+                    ""
+                }
+            }
+            assert(!dir_exists(archived_path))
+            assert(dir_exists(restored_path))
+            assert(fs_exists_quiet(std.path.join(restored_path, "customize.json")))
+
+            // Export and import theme JSON
+            let export_file = std.path.join(base, "exported-theme.json")
+            assert(export_theme(base, "work", export_file).is_ok())
+            assert(import_theme(base, "personal-restored", export_file).is_ok())
+            let bad_file = std.path.join(base, "bad-theme.json")
+            std.sys.Fs.write_atomic(bad_file, std.bytes.of_str("not json").view_of())?
+            assert(import_theme(base, "personal-restored", bad_file).is_err())
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        td.close_quiet()
+        assert(ok)
+    }
+}
