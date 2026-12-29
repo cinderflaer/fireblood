@@ -15,6 +15,10 @@ priv fn nm_manifest_path() -> str needs { std.sys.Env, std.sys.Fs } {
     std.path.join(nm_host_dir(), "${DL_HOST_NAME}.json")
 }
 
+priv fn nm_renderer_manifest_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    std.path.join(nm_host_dir(), "${RENDER_HOST_NAME}.json")
+}
+
 priv fn host_link_dir() -> str needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? "/tmp"
     if (is_darwin_host()) {
@@ -25,6 +29,14 @@ priv fn host_link_dir() -> str needs { std.sys.Env, std.sys.Fs } {
 
 priv fn host_link_path() -> str needs { std.sys.Env, std.sys.Fs } {
     std.path.join(host_link_dir(), "fireblood-dl-host")
+}
+
+priv fn render_host_link_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    std.path.join(host_link_dir(), RENDER_HOST_LINK_NAME)
+}
+
+priv fn tool_link_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    std.path.join(host_link_dir(), "fireblood-tool")
 }
 
 pub fn render_nm_manifest_json(host_path: str) -> str {
@@ -87,6 +99,134 @@ priv fn file_size_quiet(path: str) -> u64 needs { std.sys.Fs } {
     st.len
 }
 
+priv fn install_renderer_nm_host_and_pin(profile_dir: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, LaunchSys } {
+    let nm_dir = nm_host_dir()
+    let link_dir = host_link_dir()
+    std.sys.Fs.make_dir_all(nm_dir) catch {
+        std.sys.IoError { .. } => return .Err("failed to create $nm_dir")
+    }
+    std.sys.Fs.make_dir_all(link_dir) catch {
+        std.sys.IoError { .. } => return .Err("failed to create $link_dir")
+    }
+    let self_exe = read_self_exe_path()?
+    let render_link_path = render_host_link_path()
+    if (!recreate_symlink(self_exe, render_link_path)) {
+        return .Err("failed to symlink $render_link_path -> $self_exe")
+    }
+    let self_dir_opt: Option<str> = try { .Some(std.path.parent(self_exe)?) } catch { NotFound { .. } => .None }
+    if (self_dir_opt is .Some(self_dir) && !self_dir.is_empty()) {
+        let sib_tool = std.path.join(self_dir, "fireblood-tool")
+        if (fs_exists_quiet(sib_tool)) {
+            let _ = recreate_symlink(sib_tool, tool_link_path())
+        }
+    }
+    let nm_render_path = nm_renderer_manifest_path()
+    let render_manifest = render_nm_renderer_manifest_json(render_link_path)
+    let rbytes = std.bytes.of_str(render_manifest)
+    let need_manifest = if (fs_exists_quiet(nm_render_path)) {
+        let cur_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(nm_render_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        match cur_opt {
+            .Some(cur) => cur != render_manifest
+            .None => true
+        }
+    } else {
+        true
+    }
+    if (need_manifest && !write_bytes_always(nm_render_path, rbytes.view_of(), false)) {
+        return .Err("failed to write $nm_render_path")
+    }
+
+    let prefs_path = std.path.join(profile_dir, "prefs.js")
+    if (fs_exists_quiet(prefs_path)) {
+        let prefs_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(prefs_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        if (prefs_opt is .Some(prefs_raw) && !prefs_raw.is_empty()) {
+            let (patched, changed) = patch_ui_customization_prefs_js(prefs_raw)
+            if (changed) {
+                let pbytes = std.bytes.of_str(patched)
+                let _ = write_bytes_always(prefs_path, pbytes.view_of(), false)
+            }
+        }
+    } else {
+        // Fresh profile: seed `browser.uiCustomization.state` before first Gecko boot so the
+        // Live Renderer Switch pins right between the URL bar star and Downloads immediately.
+        let seed = "user_pref(\"browser.uiCustomization.state\", \"{\\\"placements\\\":{\\\"widget-overflow-fixed-list\\\":[],\\\"unified-extensions-area\\\":[],\\\"nav-bar\\\":[\\\"sidebar-button\\\",\\\"back-button\\\",\\\"forward-button\\\",\\\"stop-reload-button\\\",\\\"customizableui-special-spring1\\\",\\\"vertical-spacer\\\",\\\"urlbar-container\\\",\\\"customizableui-special-spring2\\\",\\\"${RENDERER_WIDGET_ID}\\\",\\\"downloads-button\\\",\\\"fxa-toolbar-menu-button\\\",\\\"reset-pbm-toolbar-button\\\",\\\"alltabs-button\\\",\\\"smartwindow-group-tabs-button\\\",\\\"ai-window-toggle\\\",\\\"unified-extensions-button\\\"],\\\"toolbar-menubar\\\":[\\\"menubar-items\\\"],\\\"TabsToolbar\\\":[],\\\"vertical-tabs\\\":[\\\"tabbrowser-tabs\\\"],\\\"PersonalToolbar\\\":[\\\"personal-bookmarks\\\"]},\\\"seen\\\":[\\\"${RENDERER_WIDGET_ID}\\\"],\\\"dirtyAreaCache\\\":[\\\"nav-bar\\\"],\\\"currentVersion\\\":28,\\\"newElementCount\\\":1}\");\n"
+        let sbytes = std.bytes.of_str(seed)
+        let _ = write_bytes_always(prefs_path, sbytes.view_of(), false)
+    }
+    .Ok(())
+}
+
+/// Ensures the embedded Live Renderer Switch XPI, `octopus_renderer` native messaging
+/// host manifest/symlink, and non-destructive `prefs.js` toolbar pin are installed for
+/// `profile_dir` (both fresh and existing profiles). Zero redundant writes on warm launches.
+pub fn ensure_renderer_switch_installed(profile_dir: str) needs { std.sys.Env, std.sys.Fs, LaunchSys } {
+    let emb_len = LaunchSys.plugin_renderer_xpi_len()
+    if (emb_len == 0u64) {
+        return
+    }
+    let ext_dir = std.path.join(profile_dir, "extensions")
+    let xpi_path = std.path.join(ext_dir, "${PLUGIN_RENDERER_ID}.xpi")
+    let nm_render_path = nm_renderer_manifest_path()
+    let render_link_path = render_host_link_path()
+    let hash = embedded_asset_hash()
+    let stamp_path = std.path.join(profile_dir, ".fireblood-renderer-stamp")
+    let prefs_path = std.path.join(profile_dir, "prefs.js")
+    let stamp_hit = if (fs_exists_quiet(xpi_path) && fs_exists_quiet(nm_render_path) && fs_exists_quiet(render_link_path)) {
+        let cur_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(stamp_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        match cur_opt {
+            .Some(cur) => cur.trim() == hash && file_size_quiet(xpi_path) == emb_len
+            .None => false
+        }
+    } else {
+        false
+    }
+    if (stamp_hit) {
+        // Still run the cheap idempotent prefs.js pin check once if prefs.js just appeared.
+        if (fs_exists_quiet(prefs_path)) {
+            let prefs_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_text(prefs_path)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+                std.Malformed { .. } => .None
+            }
+            if (prefs_opt is .Some(prefs_raw) && !prefs_raw.contains(RENDERER_WIDGET_ID)) {
+                let (patched, changed) = patch_ui_customization_prefs_js(prefs_raw)
+                if (changed) {
+                    let pbytes = std.bytes.of_str(patched)
+                    let _ = write_bytes_always(prefs_path, pbytes.view_of(), false)
+                }
+            }
+        }
+        return
+    }
+    std.sys.Fs.make_dir_all(ext_dir) catch {
+        std.sys.IoError { .. } => return
+    }
+    let xpi_data = read_embedded(LaunchSys.plugin_renderer_xpi_ptr(), emb_len)
+    if (!write_bytes_always(xpi_path, xpi_data.view_of(), false)) {
+        return
+    }
+    if (install_renderer_nm_host_and_pin(profile_dir) is .Ok(_)) {
+        let sb = std.bytes.of_str("$hash\n")
+        let _ = write_bytes_always(stamp_path, sb.view_of(), false)
+    }
+}
+
 pub fn run_plugins_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, LaunchSys } {
     let sub = if (args.len() > 0) { args[0].clone() } else { "list" }
     let profile_dir = default_profile_dir()
@@ -108,18 +248,22 @@ pub fn run_plugins_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
 
     let ext_dir = std.path.join(profile_dir, "extensions")
     let nm_path = nm_manifest_path()
+    let nm_render_path = nm_renderer_manifest_path()
     let link_path = host_link_path()
+    let render_link_path = render_host_link_path()
 
     if (sub == "list") {
         let dl_len = LaunchSys.plugin_downloader_xpi_len()
         let sw_len = LaunchSys.plugin_ytm_slowed_xpi_len()
         let lc_len = LaunchSys.plugin_link_cleaner_xpi_len()
         let sh_len = LaunchSys.plugin_shield_xpi_len()
+        let rn_len = LaunchSys.plugin_renderer_xpi_len()
         write_stdout_line("Fireblood WebExtension Plugins:\n")
         write_stdout_line("  1. Fireblood Media Downloader  (${PLUGIN_DOWNLOADER_ID})  embedded=${dl_len}B  host=${DL_HOST_NAME}\n")
         write_stdout_line("  2. ${PLUGIN_YTM_SLOWED_NAME}              (${PLUGIN_YTM_SLOWED_ID})  embedded=${sw_len}B\n")
         write_stdout_line("  3. ${PLUGIN_LINK_CLEANER_NAME}    (${PLUGIN_LINK_CLEANER_ID})  embedded=${lc_len}B\n")
         write_stdout_line("  4. ${PLUGIN_SHIELD_NAME}          (${PLUGIN_SHIELD_ID})  embedded=${sh_len}B\n")
+        write_stdout_line("  5. Octopus Live Renderer       (${PLUGIN_RENDERER_ID})  embedded=${rn_len}B  host=${RENDER_HOST_NAME}\n")
         return 0
     }
 
@@ -128,13 +272,17 @@ pub fn run_plugins_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
         let sw_xpi = std.path.join(ext_dir, "${PLUGIN_YTM_SLOWED_ID}.xpi")
         let lc_xpi = std.path.join(ext_dir, "${PLUGIN_LINK_CLEANER_ID}.xpi")
         let sh_xpi = std.path.join(ext_dir, "${PLUGIN_SHIELD_ID}.xpi")
+        let rn_xpi = std.path.join(ext_dir, "${PLUGIN_RENDERER_ID}.xpi")
         write_stdout_line("profile=$profile_dir\n")
         write_stdout_line("downloader_xpi=${if (fs_exists_quiet(dl_xpi)) { "installed (${file_size_quiet(dl_xpi)}B)" } else { "missing" }}\n")
         write_stdout_line("music_tweaks_xpi=${if (fs_exists_quiet(sw_xpi)) { "installed (${file_size_quiet(sw_xpi)}B)" } else { "missing" }}\n")
         write_stdout_line("link_cleaner_xpi=${if (fs_exists_quiet(lc_xpi)) { "installed (${file_size_quiet(lc_xpi)}B)" } else { "missing" }}\n")
         write_stdout_line("shield_xpi=${if (fs_exists_quiet(sh_xpi)) { "installed (${file_size_quiet(sh_xpi)}B)" } else { "missing" }}\n")
+        write_stdout_line("renderer_xpi=${if (fs_exists_quiet(rn_xpi)) { "installed (${file_size_quiet(rn_xpi)}B)" } else { "missing" }}\n")
         write_stdout_line("native_host_link=${if (fs_exists_quiet(link_path)) { link_path } else { "missing" }}\n")
         write_stdout_line("native_host_manifest=${if (fs_exists_quiet(nm_path)) { nm_path } else { "missing" }}\n")
+        write_stdout_line("render_host_link=${if (fs_exists_quiet(render_link_path)) { render_link_path } else { "missing" }}\n")
+        write_stdout_line("render_host_manifest=${if (fs_exists_quiet(nm_render_path)) { nm_render_path } else { "missing" }}\n")
         return 0
     }
 
@@ -144,8 +292,11 @@ pub fn run_plugins_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
             std.path.join(ext_dir, "${PLUGIN_YTM_SLOWED_ID}.xpi"),
             std.path.join(ext_dir, "${PLUGIN_LINK_CLEANER_ID}.xpi"),
             std.path.join(ext_dir, "${PLUGIN_SHIELD_ID}.xpi"),
+            std.path.join(ext_dir, "${PLUGIN_RENDERER_ID}.xpi"),
             nm_path.clone(),
+            nm_render_path.clone(),
             link_path.clone(),
+            render_link_path.clone(),
         ]
         for k in 0..targets.len() {
             if (fs_exists_quiet(targets[k])) {
@@ -205,6 +356,14 @@ pub fn run_plugins_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
             }
         }
 
+        match install_one_xpi(ext_dir, from_dir, PLUGIN_RENDERER_ID, LaunchSys.plugin_renderer_xpi_ptr(), LaunchSys.plugin_renderer_xpi_len()) {
+            .Ok(sz) => write_stdout_line("installed ${PLUGIN_RENDERER_ID}.xpi (${sz}B)\n")
+            .Err(e) => {
+                std.sys.Stdio.eprintln("fireblood plugins: $e")
+                return 1
+            }
+        }
+
         let self_exe = match read_self_exe_path() {
             .Ok(p) => p
             .Err(e) => {
@@ -223,6 +382,14 @@ pub fn run_plugins_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
             return 1
         }
         write_stdout_line("installed native messaging host: $nm_path -> $link_path\n")
+
+        match install_renderer_nm_host_and_pin(profile_dir) {
+            .Ok(_) => write_stdout_line("installed render native messaging host: $nm_render_path -> $render_link_path\n")
+            .Err(e) => {
+                std.sys.Stdio.eprintln("fireblood plugins: $e")
+                return 1
+            }
+        }
         return 0
     }
 

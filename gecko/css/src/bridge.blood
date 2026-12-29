@@ -90,9 +90,19 @@ pub fn build_css_dom_with_map(doc: fireblood_gecko_html5.HtmlDocument) -> Bridge
         let has_href_attr = false
         let has_style_attr = false
 
+        let all_attrs_lower = true
         for a in 0..hnode.attrs.len() {
             let aname = hnode.attrs[a].name
             let aval = hnode.attrs[a].value
+            if all_attrs_lower {
+                for ak in 0..aname.len() {
+                    let ab = aname.byte(ak)
+                    if ab >= 65u8 && ab <= 90u8 {
+                        all_attrs_lower = false
+                        break
+                    }
+                }
+            }
             if aname == "id" && id_val.is_empty() {
                 id_val = aval.clone()
             } else if aname == "class" {
@@ -130,6 +140,20 @@ pub fn build_css_dom_with_map(doc: fireblood_gecko_html5.HtmlDocument) -> Bridge
         }
         if has_style_attr {
             state_flags = state_flags | STATE_HAS_STYLE
+        }
+        let tag_lower_ok = for tk in 0..hnode.tag.len() {
+            let tb = hnode.tag.byte(tk)
+            if tb >= 65u8 && tb <= 90u8 {
+                break false
+            }
+        } else {
+            true
+        }
+        if tag_lower_ok {
+            state_flags = state_flags | STATE_TAG_LOWER
+        }
+        if all_attrs_lower {
+            state_flags = state_flags | STATE_ATTR_LOWER
         }
 
         elems.push(CssElem {
@@ -2386,9 +2410,11 @@ priv fn apply_decl_shorthands_in_place_flags(
     if get_decl_lc(cd, "border") is .Some(brd) {
         let val = maybe_expand_vars(flags, cd.props, all_styles, parent_idx, prop_regs, brd.value)
         let parts = split_shorthand_values(val)
+        let saw_style = false
         for i in 0..parts.len() {
             let pt = parts[i]
             if is_border_style_token(pt) {
+                saw_style = true
                 set_longhand_if_wins(mut cd.props, "border-top-style", pt, brd)
                 set_longhand_if_wins(mut cd.props, "border-right-style", pt, brd)
                 set_longhand_if_wins(mut cd.props, "border-bottom-style", pt, brd)
@@ -2405,6 +2431,13 @@ priv fn apply_decl_shorthands_in_place_flags(
                 set_longhand_if_wins(mut cd.props, "border-bottom-color", norm, brd)
                 set_longhand_if_wins(mut cd.props, "border-left-color", norm, brd)
             }
+        }
+        if (!saw_style && !parts.is_empty()) {
+            // CSS Backgrounds & Borders L3 §3.3: omitting border-style resets it to `none`.
+            set_longhand_if_wins(mut cd.props, "border-top-style", "none", brd)
+            set_longhand_if_wins(mut cd.props, "border-right-style", "none", brd)
+            set_longhand_if_wins(mut cd.props, "border-bottom-style", "none", brd)
+            set_longhand_if_wins(mut cd.props, "border-left-style", "none", brd)
         }
     }
     if get_decl_lc(cd, "border-width") is .Some(bwd) {
@@ -3198,6 +3231,7 @@ pub fn resolve_document_styles_and_pseudos(
             inline_decls.view_of(),
             mut match_buf,
             mut main_flags_cache,
+            false,
         )
         let p_dark = if p != NO_ELEM && p.to_u64() < elem_darks.len() { elem_darks[p.to_u64()] } else { root_dark }
         let e_dark = p_dark
@@ -3225,7 +3259,7 @@ pub fn resolve_document_styles_and_pseudos(
         styles.push(move cd)
 
         if before_rs is .Some(brs) {
-            let bcd = compute_cascade_with_ruleset_impl(bridge.dom, eid, .Before, bloom, brs, [], mut match_buf, mut before_flags_cache)
+            let bcd = compute_cascade_with_ruleset_impl(bridge.dom, eid, .Before, bloom, brs, [], mut match_buf, mut before_flags_cache, true)
             if bcd.matched_rule_count > 0u32 && (bcd.rule_flags & PF_CONTENT) != 0u64 {
                 let bflags = if (bcd.rule_flags & PF_HAS_VAR) != 0u64 {
                     resolve_vars_and_scan_flags(mut bcd, styles.view_of(), eid, prop_regs, root_font_px != 16.0)
@@ -3245,7 +3279,7 @@ pub fn resolve_document_styles_and_pseudos(
             }
         }
         if after_rs is .Some(ars) {
-            let acd = compute_cascade_with_ruleset_impl(bridge.dom, eid, .After, bloom, ars, [], mut match_buf, mut after_flags_cache)
+            let acd = compute_cascade_with_ruleset_impl(bridge.dom, eid, .After, bloom, ars, [], mut match_buf, mut after_flags_cache, true)
             if acd.matched_rule_count > 0u32 && (acd.rule_flags & PF_CONTENT) != 0u64 {
                 let aflags = if (acd.rule_flags & PF_HAS_VAR) != 0u64 {
                     resolve_vars_and_scan_flags(mut acd, styles.view_of(), eid, prop_regs, root_font_px != 16.0)
@@ -3272,6 +3306,255 @@ pub fn resolve_document_styles_and_pseudos(
     DocumentStylesWithPseudos {
         bridge: move bridge,
         styles: move styles,
+        befores: move befores,
+        afters: move afters,
+    }
+}
+
+pub struct DocumentStylesFlat {
+    pub entries: Vec<FlatStyleEntry>
+    pub befores: Vec<PseudoStyleEntry>
+    pub afters: Vec<PseudoStyleEntry>
+}
+
+priv fn drain_props_to_flat(props: Map<str, WinningDecl>) -> Vec<FlatStyleDecl> {
+    let keys = props.keys_view()
+    let out = Vec.with_capacity<FlatStyleDecl>(keys.len())
+    for k in 0..keys.len() {
+        let name = keys[k]
+        if name.starts_with("--") {
+            continue
+        }
+        if props.get_view(name) is .Some(wd) {
+            out.push(FlatStyleDecl {
+                prop: name.clone(),
+                value: wd.value.clone(),
+            })
+        }
+    }
+    out
+}
+
+// Flat zero-copy resolver for `gecko/render`: bypasses `Map<str, WinningDecl>` completely
+// on single-rule unique-prop elements with no var()/shorthand/custom props, and only keeps
+// `ComputedDecls.props` in the parent chain when an element declares `--*` custom properties.
+pub fn resolve_document_styles_flat(
+    doc: fireblood_gecko_html5.HtmlDocument,
+    ua_css: str,
+    media: MediaContext,
+) -> DocumentStylesFlat {
+    if doc_has_shadow_root(doc) {
+        let full = resolve_document_styles_and_pseudos(doc, ua_css, media)
+        let fcount = full.styles.len()
+        let entries = Vec.with_capacity<FlatStyleEntry>(fcount)
+        for i in 0..fcount {
+            if full.styles[i].props.len() > 0u64 {
+                let fdecls = drain_props_to_flat(full.styles[i].props)
+                if !fdecls.is_empty() {
+                    entries.push(FlatStyleEntry {
+                        node_id: full.bridge.css_to_html[i],
+                        decls: move fdecls,
+                    })
+                }
+            }
+        }
+        return DocumentStylesFlat {
+            entries: move entries,
+            befores: move full.befores,
+            afters: move full.afters,
+        }
+    }
+    let bridge = build_css_dom_with_map(doc)
+    let elem_count = bridge.dom.elems.len()
+    let sheets: Vec<Stylesheet> = []
+    if !ua_css.is_empty() {
+        sheets.push(parse_ua_stylesheet(ua_css))
+    }
+    let author_sheets = extract_document_stylesheets_for_media(doc, media)
+    let prop_regs: Map<str, PropertyRegistration> = Map.new()
+    let rev_sheets = Vec.with_capacity<Stylesheet>(author_sheets.len())
+    loop {
+        let sh = author_sheets.pop() catch { NotFound { .. } => break }
+        rev_sheets.push(move sh)
+    }
+    loop {
+        let sh = rev_sheets.pop() catch { NotFound { .. } => break }
+        let ps = sh.properties.view_of()
+        for j in 0..ps.len() {
+            prop_regs.insert(ps[j].name.clone(), ps[j].clone())
+        }
+        sheets.push(move sh)
+    }
+
+    let main_rs = RuleSet.build(sheets.view_of(), media, .None)
+    let main_flags_cache: Vec<u64> = Vec.filled(main_rs.indexed_rule_count(), PF_UNCOMPUTED)
+    let before_rs: Option<RuleSet> = if has_pseudo_content_rule(sheets.view_of(), media, .Before) {
+        .Some(RuleSet.build(sheets.view_of(), media, .Before))
+    } else {
+        .None
+    }
+    let before_flags_cache: Vec<u64> = if before_rs is .Some(br) {
+        Vec.filled(br.indexed_rule_count(), PF_UNCOMPUTED)
+    } else {
+        []
+    }
+    let after_rs: Option<RuleSet> = if has_pseudo_content_rule(sheets.view_of(), media, .After) {
+        .Some(RuleSet.build(sheets.view_of(), media, .After))
+    } else {
+        .None
+    }
+    let after_flags_cache: Vec<u64> = if after_rs is .Some(ar) {
+        Vec.filled(ar.indexed_rule_count(), PF_UNCOMPUTED)
+    } else {
+        []
+    }
+
+    let entries = Vec.with_capacity<FlatStyleEntry>(elem_count)
+    let styles = Vec.with_capacity<ComputedDecls>(elem_count)
+    let blooms = Vec.with_capacity<AncestorBloom>(elem_count)
+    let elem_darks = Vec.with_capacity<bool>(elem_count)
+    let root_dark = media.color_scheme == .Dark
+    let root_font_px: f64 = 16.0
+    let match_buf: Vec<MatchedRuleRef> = Vec.with_capacity<MatchedRuleRef>(16u64)
+    let inline_cache: Map<str, Vec<Declaration>> = Map.new()
+    let prev_parent: u32 = NO_ELEM
+    let prev_parent_bloom = AncestorBloom.empty()
+    let befores: Vec<PseudoStyleEntry> = []
+    let afters: Vec<PseudoStyleEntry> = []
+
+    for i in 0..elem_count {
+        let eid = i.to_u32()
+        let html_id = bridge.css_to_html[i]
+        let p = bridge.dom.elems[i].parent
+        let is_html = html_id == doc.html_node
+        let bloom = if p != NO_ELEM && p.to_u64() < blooms.len() {
+            if p == prev_parent {
+                prev_parent_bloom
+            } else {
+                let b = blooms[p.to_u64()]
+                b.insert_elem(bridge.dom.elems[p.to_u64()])
+                prev_parent = p
+                prev_parent_bloom = b
+                b
+            }
+        } else {
+            AncestorBloom.empty()
+        }
+        blooms.push(bloom)
+
+        let p_dark = if p != NO_ELEM && p.to_u64() < elem_darks.len() { elem_darks[p.to_u64()] } else { root_dark }
+        let e_dark = p_dark
+        let inline_decls = if (bridge.dom.elems[i].state_flags & STATE_HAS_STYLE) != 0u32 {
+            read_inline_decls_cached(bridge.dom.elems[i], mut inline_cache)
+        } else {
+            []
+        }
+
+        let flat_fast = try_flat_single_rule(
+            bridge.dom,
+            eid,
+            bloom,
+            main_rs,
+            inline_decls.view_of(),
+            mut match_buf,
+            mut main_flags_cache,
+        )
+        if flat_fast is .Some(fdecls) {
+            if !fdecls.is_empty() {
+                entries.push(FlatStyleEntry {
+                    node_id: html_id,
+                    decls: move fdecls,
+                })
+            }
+            elem_darks.push(e_dark)
+            styles.push(ComputedDecls { props: Map.new(), matched_rule_count: 0u32, parent_idx: p, rule_flags: 0u64 })
+        } else {
+            let cd = compute_cascade_from_matches(
+                p,
+                .None,
+                main_rs,
+                inline_decls.view_of(),
+                mut match_buf,
+                mut main_flags_cache,
+                false,
+            )
+            let pflags = cd.rule_flags
+            if cd.props.len() > 0u64 {
+                let eff_root_font_px = if is_html { 16.0 } else { root_font_px }
+                if (cd.rule_flags & PF_HAS_VAR) != 0u64 {
+                    pflags = resolve_vars_and_scan_flags(mut cd, styles.view_of(), p, prop_regs, eff_root_font_px != 16.0)
+                }
+                if (pflags & PF_LOGICAL) != 0u64 {
+                    apply_logical_ltr_aliases(mut cd)
+                }
+                if (pflags & PF_COLOR_SCHEME) != 0u64 {
+                    e_dark = resolve_effective_dark(cd, p_dark, media)
+                }
+                if (pflags & PF_SHORTHAND_MASK) != 0u64 {
+                    apply_decl_shorthands_in_place_flags(mut cd, pflags, styles.view_of(), p, prop_regs, media, e_dark, eff_root_font_px)
+                }
+                let fdecls = drain_props_to_flat(cd.props)
+                if !fdecls.is_empty() {
+                    entries.push(FlatStyleEntry {
+                        node_id: html_id,
+                        decls: move fdecls,
+                    })
+                }
+            }
+            elem_darks.push(e_dark)
+            if is_html && (cd.rule_flags & PF_FONT_SIZE) != 0u64 {
+                root_font_px = parse_root_font_size_px(cd)
+            }
+            if (cd.rule_flags & PF_CUSTOM_PROP) != 0u64 {
+                styles.push(move cd)
+            } else {
+                styles.push(ComputedDecls { props: Map.new(), matched_rule_count: 0u32, parent_idx: p, rule_flags: 0u64 })
+            }
+        }
+
+        if before_rs is .Some(brs) {
+            let bcd = compute_cascade_with_ruleset_impl(bridge.dom, eid, .Before, bloom, brs, [], mut match_buf, mut before_flags_cache, true)
+            if bcd.matched_rule_count > 0u32 && (bcd.rule_flags & PF_CONTENT) != 0u64 {
+                let bflags = if (bcd.rule_flags & PF_HAS_VAR) != 0u64 {
+                    resolve_vars_and_scan_flags(mut bcd, styles.view_of(), eid, prop_regs, root_font_px != 16.0)
+                } else {
+                    bcd.rule_flags
+                }
+                if (bflags & PF_LOGICAL) != 0u64 {
+                    apply_logical_ltr_aliases(mut bcd)
+                }
+                if (bflags & PF_SHORTHAND_MASK) != 0u64 {
+                    apply_decl_shorthands_in_place_flags(mut bcd, bflags, styles.view_of(), eid, prop_regs, media, e_dark, root_font_px)
+                }
+                befores.push(PseudoStyleEntry {
+                    html_node: html_id,
+                    styles: move bcd,
+                })
+            }
+        }
+        if after_rs is .Some(ars) {
+            let acd = compute_cascade_with_ruleset_impl(bridge.dom, eid, .After, bloom, ars, [], mut match_buf, mut after_flags_cache, true)
+            if acd.matched_rule_count > 0u32 && (acd.rule_flags & PF_CONTENT) != 0u64 {
+                let aflags = if (acd.rule_flags & PF_HAS_VAR) != 0u64 {
+                    resolve_vars_and_scan_flags(mut acd, styles.view_of(), eid, prop_regs, root_font_px != 16.0)
+                } else {
+                    acd.rule_flags
+                }
+                if (aflags & PF_LOGICAL) != 0u64 {
+                    apply_logical_ltr_aliases(mut acd)
+                }
+                if (aflags & PF_SHORTHAND_MASK) != 0u64 {
+                    apply_decl_shorthands_in_place_flags(mut acd, aflags, styles.view_of(), eid, prop_regs, media, e_dark, root_font_px)
+                }
+                afters.push(PseudoStyleEntry {
+                    html_node: html_id,
+                    styles: move acd,
+                })
+            }
+        }
+    }
+    DocumentStylesFlat {
+        entries: move entries,
         befores: move befores,
         afters: move afters,
     }
