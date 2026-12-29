@@ -1,9 +1,8 @@
 namespace fireblood_gecko_render
 
-// Pure-Blood W3C WOFF2 §5 header and table-directory parser (zero C dependencies).
-// Full sfnt reconstruction additionally requires a pure-Blood Brotli decoder and
-// WOFF2 §5.1 `glyf`/`loca`/`hmtx` transform decoding when remote/embedded WOFF2
-// webfonts are decoded at runtime.
+// Pure-Blood W3C WOFF2 §5 header, table-directory, and full SFNT reconstructor
+// (zero C dependencies, zero external packages). Uses `brotli.blood` (RFC 7932)
+// and implements WOFF2 §5.1 `glyf`/`loca` and §5.4 `hmtx` transform decoding.
 
 pub struct Woff2TableEntry {
     pub flags: u8
@@ -179,4 +178,603 @@ pub fn parse_woff2_header(bytes: [u8]) -> Option<Woff2Header> {
         data_offset: pos,
         tables: move tables,
     })
+}
+
+
+priv fn w2_i16_be(b: [u8], off: u64) -> i64 {
+    let u = w2_u16_be(b, off).to_i64()
+    if (u >= 32768) { u - 65536 } else { u }
+}
+
+priv fn w2_push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8) & 255u16).to_u8())
+    out.push((v & 255u16).to_u8())
+}
+
+priv fn w2_push_i16_be(mut out: Vec<u8>, v: i64) {
+    let u = (v & 65535i64).to_u16()
+    w2_push_u16_be(mut out, u)
+}
+
+priv fn w2_push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 255u32).to_u8())
+    out.push(((v >> 16) & 255u32).to_u8())
+    out.push(((v >> 8) & 255u32).to_u8())
+    out.push((v & 255u32).to_u8())
+}
+
+@overflow(wrap)
+priv fn w2_u32_add(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn w2_u32_sub(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+priv fn w2_calc_checksum(bytes: [u8], start: u64, len: u64) -> u32 {
+    let sum: u32 = 0
+    let end = start + len
+    let p = start
+    while (p < end) {
+        let b0 = if (p < end) { bytes[p].to_u32() } else { 0u32 }
+        let b1 = if (p + 1 < end) { bytes[p + 1].to_u32() } else { 0u32 }
+        let b2 = if (p + 2 < end) { bytes[p + 2].to_u32() } else { 0u32 }
+        let b3 = if (p + 3 < end) { bytes[p + 3].to_u32() } else { 0u32 }
+        let w = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        sum = w2_u32_add(sum, w)
+        p += 4
+    }
+    sum
+}
+
+priv fn w2_read_255_ushort(b: [u8], off: u64, limit: u64) -> Option<(u16, u64)> {
+    if (off >= limit) { return .None }
+    let code = b[off]
+    let p = off + 1
+    if (code == 253u8) {
+        if (p + 2 > limit) { return .None }
+        return .Some((w2_u16_be(b, p), p + 2))
+    }
+    if (code == 255u8) {
+        if (p >= limit) { return .None }
+        return .Some((253u16 + b[p].to_u16(), p + 1))
+    }
+    if (code == 254u8) {
+        if (p >= limit) { return .None }
+        return .Some((506u16 + b[p].to_u16(), p + 1))
+    }
+    .Some((code.to_u16(), p))
+}
+
+priv fn w2_with_sign(flag: u64, base: i64) -> i64 {
+    if ((flag & 1u64) != 0) { base } else { -base }
+}
+
+priv fn w2_read_triplet(flag: u8, gbuf: [u8], gpos: u64, gend: u64) -> Option<(bool, i64, i64, u64)> {
+    let idx = (flag & 127u8).to_u64()
+    let on_curve = (flag & 128u8) == 0u8
+    if (idx < 10) {
+        if (gpos >= gend) { return .None }
+        let mag = ((idx & 14u64) << 7).to_i64() + gbuf[gpos].to_i64()
+        return .Some((on_curve, 0, w2_with_sign(idx, mag), gpos + 1))
+    }
+    if (idx < 20) {
+        if (gpos >= gend) { return .None }
+        let mag = (((idx - 10) & 14u64) << 7).to_i64() + gbuf[gpos].to_i64()
+        return .Some((on_curve, w2_with_sign(idx, mag), 0, gpos + 1))
+    }
+    if (idx < 84) {
+        if (gpos >= gend) { return .None }
+        let b0 = idx - 20
+        let b1 = gbuf[gpos].to_u64()
+        let dx_mag = (1 + (b0 & 48u64) + (b1 >> 4)).to_i64()
+        let dy_mag = (1 + ((b0 & 12u64) << 2) + (b1 & 15u64)).to_i64()
+        return .Some((on_curve, w2_with_sign(idx, dx_mag), w2_with_sign(idx >> 1, dy_mag), gpos + 1))
+    }
+    if (idx < 120) {
+        if (gpos + 2 > gend) { return .None }
+        let b0 = idx - 84
+        let b1 = gbuf[gpos].to_u64()
+        let b2 = gbuf[gpos + 1].to_u64()
+        let dx_mag = (1 + ((b0 / 12) << 8) + b1).to_i64()
+        let dy_mag = (1 + (((b0 % 12) >> 2) << 8) + b2).to_i64()
+        return .Some((on_curve, w2_with_sign(idx, dx_mag), w2_with_sign(idx >> 1, dy_mag), gpos + 2))
+    }
+    if (idx < 124) {
+        if (gpos + 3 > gend) { return .None }
+        let b1 = gbuf[gpos].to_u64()
+        let b2 = gbuf[gpos + 1].to_u64()
+        let b3 = gbuf[gpos + 2].to_u64()
+        let dx_mag = ((b1 << 4) + (b2 >> 4)).to_i64()
+        let dy_mag = (((b2 & 15u64) << 8) + b3).to_i64()
+        return .Some((on_curve, w2_with_sign(idx, dx_mag), w2_with_sign(idx >> 1, dy_mag), gpos + 3))
+    }
+    if (gpos + 4 > gend) { return .None }
+    let dx_mag = w2_u16_be(gbuf, gpos).to_i64()
+    let dy_mag = w2_u16_be(gbuf, gpos + 2).to_i64()
+    .Some((on_curve, w2_with_sign(idx, dx_mag), w2_with_sign(idx >> 1, dy_mag), gpos + 4))
+}
+
+priv struct W2GlyfResult {
+    glyf: Vec<u8>
+    loca: Vec<u8>
+    x_mins: Vec<i64>
+    has_bbox_flags: Vec<bool>
+}
+
+priv fn w2_reconstruct_glyf_loca(src: [u8], off: u64, len: u64) -> Option<W2GlyfResult> {
+    if (len < 36 || off + len > src.len()) { return .None }
+    let option_flags = w2_u16_be(src, off + 2)
+    let ng = w2_u16_be(src, off + 4).to_u64()
+    let idx_fmt = w2_u16_be(src, off + 6)
+    if (idx_fmt > 1u16) { return .None }
+
+    let s0 = w2_u32_be(src, off + 8).to_u64()
+    let s1 = w2_u32_be(src, off + 12).to_u64()
+    let s2 = w2_u32_be(src, off + 16).to_u64()
+    let s3 = w2_u32_be(src, off + 20).to_u64()
+    let s4 = w2_u32_be(src, off + 24).to_u64()
+    let s5 = w2_u32_be(src, off + 28).to_u64()
+    let s6 = w2_u32_be(src, off + 32).to_u64()
+
+    let nc_off = off + 36
+    let np_off = nc_off + s0
+    let fl_off = np_off + s1
+    let gl_off = fl_off + s2
+    let co_off = gl_off + s3
+    let bb_off = co_off + s4
+    let in_off = bb_off + s5
+    let ov_off = in_off + s6
+    let has_ov = (option_flags & 1u16) != 0u16
+    let ov_len: u64 = if (has_ov) { (ng + 7) / 8 } else { 0 }
+    if (ov_off + ov_len > off + len) { return .None }
+
+    let bmap_len = ((ng + 31) >> 5) * 4
+    if (bmap_len > s5) { return .None }
+
+    let nc_p = nc_off
+    let np_p = np_off
+    let fl_p = fl_off
+    let gl_p = gl_off
+    let co_p = co_off
+    let bb_p = bb_off + bmap_len
+    let in_p = in_off
+
+    let glyf_out: Vec<u8> = Vec.with_capacity(len + 256)
+    let loca_offsets: Vec<u64> = Vec.with_capacity(ng + 1)
+    let x_mins: Vec<i64> = Vec.with_capacity(ng)
+    let has_bbox_flags: Vec<bool> = Vec.with_capacity(ng)
+
+    for g in 0..ng {
+        loca_offsets.push(glyf_out.len())
+        if (nc_p + 2 > np_off) { return .None }
+        let nc = w2_i16_be(src, nc_p)
+        nc_p += 2
+        let has_bbox = (src[bb_off + (g >> 3)] & (128u8 >> (g & 7u64).to_u8())) != 0u8
+        has_bbox_flags.push(has_bbox)
+
+        if (nc == 0) {
+            if (has_bbox) { return .None }
+            x_mins.push(0)
+            continue
+        }
+        if (nc == -1) {
+            if (!has_bbox || bb_p + 8 > in_off) { return .None }
+            x_mins.push(w2_i16_be(src, bb_p))
+            w2_push_i16_be(mut glyf_out, -1)
+            for bi in 0..8 { glyf_out.push(src[bb_p + bi]) }
+            bb_p += 8
+
+            let has_inst = false
+            while (true) {
+                if (co_p + 4 > bb_off) { return .None }
+                let cfl = w2_u16_be(src, co_p)
+                if ((cfl & 256u16) != 0u16) { has_inst = true }
+                let arg_sz: u64 = if ((cfl & 1u16) != 0u16) { 4 } else { 2 }
+                let xf_sz: u64 = if ((cfl & 128u16) != 0u16) {
+                    8
+                } else if ((cfl & 64u16) != 0u16) {
+                    4
+                } else if ((cfl & 8u16) != 0u16) {
+                    2
+                } else {
+                    0
+                }
+                let rec_sz = 4 + arg_sz + xf_sz
+                if (co_p + rec_sz > bb_off) { return .None }
+                for ri in 0..rec_sz { glyf_out.push(src[co_p + ri]) }
+                co_p += rec_sz
+                if ((cfl & 32u16) == 0u16) { break }
+            }
+            if (has_inst) {
+                let .Some((ilen, gp2)) = w2_read_255_ushort(src, gl_p, co_off) else { return .None }
+                gl_p = gp2
+                let il = ilen.to_u64()
+                if (in_p + il > ov_off) { return .None }
+                w2_push_u16_be(mut glyf_out, ilen)
+                for ii in 0..il { glyf_out.push(src[in_p + ii]) }
+                in_p += il
+            }
+        } else if (nc > 0) {
+            let ncu = nc.to_u64()
+            let ends: Vec<u16> = Vec.with_capacity(ncu)
+            let total_pts: u64 = 0
+            for _ in 0..ncu {
+                let .Some((npc, np2)) = w2_read_255_ushort(src, np_p, fl_off) else { return .None }
+                np_p = np2
+                total_pts += npc.to_u64()
+                if (total_pts == 0 || total_pts > 65536) { return .None }
+                ends.push((total_pts - 1).to_u16())
+            }
+            let on_vec: Vec<bool> = Vec.with_capacity(total_pts)
+            let dx_vec: Vec<i64> = Vec.with_capacity(total_pts)
+            let dy_vec: Vec<i64> = Vec.with_capacity(total_pts)
+            let cx: i64 = 0
+            let cy: i64 = 0
+            let min_x: i64 = 32767
+            let max_x: i64 = -32768
+            let min_y: i64 = 32767
+            let max_y: i64 = -32768
+            for _ in 0..total_pts {
+                if (fl_p >= gl_off) { return .None }
+                let fl = src[fl_p]
+                fl_p += 1
+                let .Some((on, dx, dy, gp2)) = w2_read_triplet(fl, src, gl_p, co_off) else { return .None }
+                gl_p = gp2
+                cx += dx
+                cy += dy
+                if (cx < min_x) { min_x = cx }
+                if (cx > max_x) { max_x = cx }
+                if (cy < min_y) { min_y = cy }
+                if (cy > max_y) { max_y = cy }
+                on_vec.push(on)
+                dx_vec.push(dx)
+                dy_vec.push(dy)
+            }
+            let .Some((ilen, gp2)) = w2_read_255_ushort(src, gl_p, co_off) else { return .None }
+            gl_p = gp2
+            let il = ilen.to_u64()
+            if (in_p + il > ov_off) { return .None }
+
+            let bx0 = min_x
+            let by0 = min_y
+            let bx1 = max_x
+            let by1 = max_y
+            if (has_bbox) {
+                if (bb_p + 8 > in_off) { return .None }
+                bx0 = w2_i16_be(src, bb_p)
+                by0 = w2_i16_be(src, bb_p + 2)
+                bx1 = w2_i16_be(src, bb_p + 4)
+                by1 = w2_i16_be(src, bb_p + 6)
+                bb_p += 8
+            }
+            x_mins.push(bx0)
+
+            w2_push_i16_be(mut glyf_out, nc)
+            w2_push_i16_be(mut glyf_out, bx0)
+            w2_push_i16_be(mut glyf_out, by0)
+            w2_push_i16_be(mut glyf_out, bx1)
+            w2_push_i16_be(mut glyf_out, by1)
+            for ei in 0..ends.len() { w2_push_u16_be(mut glyf_out, ends[ei]) }
+            w2_push_u16_be(mut glyf_out, ilen)
+            for ii in 0..il { glyf_out.push(src[in_p + ii]) }
+            in_p += il
+
+            let overlap = has_ov && (src[ov_off + (g >> 3)] & (128u8 >> (g & 7u64).to_u8())) != 0u8
+            let xbuf: Vec<u8> = Vec.with_capacity(total_pts * 2)
+            let ybuf: Vec<u8> = Vec.with_capacity(total_pts * 2)
+            for pi in 0..total_pts {
+                let f: u8 = if (on_vec[pi]) { 1u8 } else { 0u8 }
+                if (pi == 0 && overlap) { f = f | 64u8 }
+                let dx = dx_vec[pi]
+                if (dx == 0) {
+                    f = f | 16u8
+                } else if (dx >= -255 && dx <= 255) {
+                    f = f | 2u8
+                    if (dx > 0) {
+                        f = f | 16u8
+                        xbuf.push(dx.to_u8())
+                    } else {
+                        xbuf.push((-dx).to_u8())
+                    }
+                } else {
+                    w2_push_i16_be(mut xbuf, dx)
+                }
+                let dy = dy_vec[pi]
+                if (dy == 0) {
+                    f = f | 32u8
+                } else if (dy >= -255 && dy <= 255) {
+                    f = f | 4u8
+                    if (dy > 0) {
+                        f = f | 32u8
+                        ybuf.push(dy.to_u8())
+                    } else {
+                        ybuf.push((-dy).to_u8())
+                    }
+                } else {
+                    w2_push_i16_be(mut ybuf, dy)
+                }
+                glyf_out.push(f)
+            }
+            for xi in 0..xbuf.len() { glyf_out.push(xbuf[xi]) }
+            for yi in 0..ybuf.len() { glyf_out.push(ybuf[yi]) }
+        } else {
+            return .None
+        }
+
+        if (idx_fmt == 0u16 && (glyf_out.len() & 1u64) != 0) {
+            glyf_out.push(0u8)
+        }
+    }
+    loca_offsets.push(glyf_out.len())
+
+    let loca_out: Vec<u8> = Vec.with_capacity(loca_offsets.len() * (if (idx_fmt == 0u16) { 2 } else { 4 }))
+    for li in 0..loca_offsets.len() {
+        let lv = loca_offsets[li]
+        if (idx_fmt == 0u16) {
+            if (lv / 2 > 65535) { return .None }
+            w2_push_u16_be(mut loca_out, (lv / 2).to_u16())
+        } else {
+            w2_push_u32_be(mut loca_out, lv.to_u32())
+        }
+    }
+
+    .Some(W2GlyfResult {
+        glyf: move glyf_out,
+        loca: move loca_out,
+        x_mins: move x_mins,
+        has_bbox_flags: move has_bbox_flags,
+    })
+}
+
+priv fn w2_reconstruct_hmtx(
+    src: [u8],
+    off: u64,
+    len: u64,
+    num_glyphs: u64,
+    num_hmetrics: u64,
+    x_mins: [i64],
+) -> Option<Vec<u8>> {
+    if (len < 1 || off + len > src.len() || num_hmetrics > num_glyphs) { return .None }
+    let flags = src[off]
+    let omit_prop = (flags & 1u8) != 0u8
+    let omit_mono = (flags & 2u8) != 0u8
+    let p = off + 1
+    let end = off + len
+    if (p + num_hmetrics * 2 > end) { return .None }
+    let adv_off = p
+    p += num_hmetrics * 2
+
+    let prop_lsb_off = p
+    if (!omit_prop) {
+        if (p + num_hmetrics * 2 > end) { return .None }
+        p += num_hmetrics * 2
+    }
+    let n_mono = num_glyphs - num_hmetrics
+    let mono_lsb_off = p
+    if (!omit_mono) {
+        if (p + n_mono * 2 > end) { return .None }
+        p += n_mono * 2
+    }
+    let out: Vec<u8> = Vec.with_capacity(num_hmetrics * 4 + n_mono * 2)
+    for g in 0..num_hmetrics {
+        let aw = w2_u16_be(src, adv_off + g * 2)
+        w2_push_u16_be(mut out, aw)
+        let lsb = if (omit_prop) {
+            if (g < x_mins.len()) { x_mins[g] } else { 0 }
+        } else {
+            w2_i16_be(src, prop_lsb_off + g * 2)
+        }
+        w2_push_i16_be(mut out, lsb)
+    }
+    for m in 0..n_mono {
+        let gi = num_hmetrics + m
+        let lsb = if (omit_mono) {
+            if (gi < x_mins.len()) { x_mins[gi] } else { 0 }
+        } else {
+            w2_i16_be(src, mono_lsb_off + m * 2)
+        }
+        w2_push_i16_be(mut out, lsb)
+    }
+    .Some(move out)
+}
+
+priv struct W2SfntTable {
+    tag0: u8
+    tag1: u8
+    tag2: u8
+    tag3: u8
+    data: Vec<u8>
+}
+
+priv fn w2_tag_bytes(tag: str) -> (u8, u8, u8, u8) {
+    let b0 = if (tag.len() > 0) { tag.byte(0) } else { 32u8 }
+    let b1 = if (tag.len() > 1) { tag.byte(1) } else { 32u8 }
+    let b2 = if (tag.len() > 2) { tag.byte(2) } else { 32u8 }
+    let b3 = if (tag.len() > 3) { tag.byte(3) } else { 32u8 }
+    (b0, b1, b2, b3)
+}
+
+priv fn w2_tag_lt(a: W2SfntTable, b: W2SfntTable) -> bool {
+    let ua = (a.tag0.to_u32() << 24) | (a.tag1.to_u32() << 16) | (a.tag2.to_u32() << 8) | a.tag3.to_u32()
+    let ub = (b.tag0.to_u32() << 24) | (b.tag1.to_u32() << 16) | (b.tag2.to_u32() << 8) | b.tag3.to_u32()
+    ua < ub
+}
+
+/// Decodes a complete W3C WOFF2 font stream (Brotli + `glyf`/`loca`/`hmtx` transforms)
+/// into a valid OpenType/TrueType SFNT byte vector suitable for `ttf_parse(...)`.
+pub fn decode_woff2_to_sfnt(bytes: [u8]) -> Option<Vec<u8>> {
+    let .Some(hdr) = parse_woff2_header(bytes) else { return .None }
+    if (hdr.data_offset + hdr.total_compressed_size > bytes.len()) { return .None }
+    let comp = bytes[hdr.data_offset..(hdr.data_offset + hdr.total_compressed_size)]
+    // Cap decoded Brotli stream at 32 MiB to prevent decompression bombs.
+    let .Some(payload) = brotli_decompress_capped(comp, 33554432u64) else { return .None }
+
+    let offsets: Vec<u64> = Vec.with_capacity(hdr.tables.len())
+    let cur: u64 = 0
+    for i in 0..hdr.tables.len() {
+        offsets.push(cur)
+        cur += hdr.tables[i].transform_length
+    }
+    if (cur > payload.len()) { return .None }
+
+    // Pre-scan `maxp` (numGlyphs) and `hhea` (numOfLongHorMetrics) for transformed `hmtx`.
+    let num_glyphs: u64 = 0
+    let num_hmetrics: u64 = 0
+    for i in 0..hdr.tables.len() {
+        let t = hdr.tables[i]
+        let toff = offsets[i]
+        if (t.tag == "maxp" && t.transform_length >= 6 && toff + 6 <= payload.len()) {
+            num_glyphs = w2_u16_be(payload.view_of(), toff + 4).to_u64()
+        } else if (t.tag == "hhea" && t.transform_length >= 36 && toff + 36 <= payload.len()) {
+            num_hmetrics = w2_u16_be(payload.view_of(), toff + 34).to_u64()
+        }
+    }
+
+    // Decode transformed `glyf` + `loca` if present.
+    let has_xform_glyf = false
+    let glyf_data: Vec<u8> = []
+    let loca_data: Vec<u8> = []
+    let x_mins: Vec<i64> = []
+    for i in 0..hdr.tables.len() {
+        let t = hdr.tables[i]
+        if (t.tag == "glyf" && t.transform_version == 0u8) {
+            let .Some(res) = w2_reconstruct_glyf_loca(payload.view_of(), offsets[i], t.transform_length) else { return .None }
+            glyf_data = move res.glyf
+            loca_data = move res.loca
+            x_mins = move res.x_mins
+            has_xform_glyf = true
+        }
+    }
+
+    let out_tables: Vec<W2SfntTable> = Vec.with_capacity(hdr.tables.len())
+    for i in 0..hdr.tables.len() {
+        let t = hdr.tables[i]
+        let (b0, b1, b2, b3) = w2_tag_bytes(t.tag)
+        if (t.tag == "glyf" && t.transform_version == 0u8 && has_xform_glyf) {
+            out_tables.push(W2SfntTable { tag0: b0, tag1: b1, tag2: b2, tag3: b3, data: move glyf_data })
+            glyf_data = []
+        } else if (t.tag == "loca" && t.transform_version == 0u8 && has_xform_glyf) {
+            out_tables.push(W2SfntTable { tag0: b0, tag1: b1, tag2: b2, tag3: b3, data: move loca_data })
+            loca_data = []
+        } else if (t.tag == "hmtx" && t.transform_version == 1u8) {
+            let .Some(hdata) = w2_reconstruct_hmtx(payload.view_of(), offsets[i], t.transform_length, num_glyphs, num_hmetrics, x_mins.view_of()) else { return .None }
+            out_tables.push(W2SfntTable { tag0: b0, tag1: b1, tag2: b2, tag3: b3, data: move hdata })
+        } else {
+            let toff = offsets[i]
+            let tlen = t.transform_length
+            if (toff + tlen > payload.len()) { return .None }
+            let raw: Vec<u8> = Vec.with_capacity(tlen)
+            for j in 0..tlen { raw.push(payload[toff + j]) }
+            out_tables.push(W2SfntTable { tag0: b0, tag1: b1, tag2: b2, tag3: b3, data: move raw })
+        }
+    }
+
+    // Sort table directory ascending by 4-byte tag (OpenType spec).
+    let n = out_tables.len()
+    for i in 1..n {
+        let j = i
+        while (j > 0 && w2_tag_lt(out_tables[j], out_tables[j - 1])) {
+            let tmp = out_tables[j].data.clone()
+            let t0 = out_tables[j].tag0
+            let t1 = out_tables[j].tag1
+            let t2 = out_tables[j].tag2
+            let t3 = out_tables[j].tag3
+            out_tables[j] = W2SfntTable {
+                tag0: out_tables[j - 1].tag0,
+                tag1: out_tables[j - 1].tag1,
+                tag2: out_tables[j - 1].tag2,
+                tag3: out_tables[j - 1].tag3,
+                data: out_tables[j - 1].data.clone(),
+            }
+            out_tables[j - 1] = W2SfntTable { tag0: t0, tag1: t1, tag2: t2, tag3: t3, data: move tmp }
+            j -= 1
+        }
+    }
+
+    // Compute OpenType offset table header fields.
+    let entry_selector: u16 = 0
+    let max_pow2: u64 = 1
+    while (max_pow2 * 2 <= n) {
+        max_pow2 *= 2
+        entry_selector += 1u16
+    }
+    let search_range: u16 = (max_pow2 * 16).to_u16()
+    let range_shift: u16 = (n * 16 - max_pow2 * 16).to_u16()
+
+    let header_sz = 12 + n * 16
+    let total_est = header_sz
+    for i in 0..n {
+        total_est += (out_tables[i].data.len() + 3) & (std.u64.MAX - 3u64)
+    }
+    let sfnt: Vec<u8> = Vec.with_capacity(total_est)
+    w2_push_u32_be(mut sfnt, hdr.flavor)
+    w2_push_u16_be(mut sfnt, n.to_u16())
+    w2_push_u16_be(mut sfnt, search_range)
+    w2_push_u16_be(mut sfnt, entry_selector)
+    w2_push_u16_be(mut sfnt, range_shift)
+    for _ in 0..(n * 16) { sfnt.push(0u8) }
+
+    let head_data_off: u64 = 0
+    let has_head = false
+    for i in 0..n {
+        let off = sfnt.len()
+        let is_head = out_tables[i].tag0 == 104u8
+            && out_tables[i].tag1 == 101u8
+            && out_tables[i].tag2 == 97u8
+            && out_tables[i].tag3 == 100u8
+        if (is_head && out_tables[i].data.len() >= 12) {
+            head_data_off = off
+            has_head = true
+        }
+        let dlen = out_tables[i].data.len()
+        for j in 0..dlen { sfnt.push(out_tables[i].data[j]) }
+        if (is_head && dlen >= 12) {
+            // Zero `head.checkSumAdjustment` before computing table & file checksums.
+            sfnt[off + 8] = 0u8
+            sfnt[off + 9] = 0u8
+            sfnt[off + 10] = 0u8
+            sfnt[off + 11] = 0u8
+        }
+        while ((sfnt.len() & 3u64) != 0) { sfnt.push(0u8) }
+        let csum = w2_calc_checksum(sfnt.view_of(), off, dlen)
+        let rec = 12 + i * 16
+        sfnt[rec] = out_tables[i].tag0
+        sfnt[rec + 1] = out_tables[i].tag1
+        sfnt[rec + 2] = out_tables[i].tag2
+        sfnt[rec + 3] = out_tables[i].tag3
+        sfnt[rec + 4] = ((csum >> 24) & 255u32).to_u8()
+        sfnt[rec + 5] = ((csum >> 16) & 255u32).to_u8()
+        sfnt[rec + 6] = ((csum >> 8) & 255u32).to_u8()
+        sfnt[rec + 7] = (csum & 255u32).to_u8()
+        let off32 = off.to_u32()
+        sfnt[rec + 8] = ((off32 >> 24) & 255u32).to_u8()
+        sfnt[rec + 9] = ((off32 >> 16) & 255u32).to_u8()
+        sfnt[rec + 10] = ((off32 >> 8) & 255u32).to_u8()
+        sfnt[rec + 11] = (off32 & 255u32).to_u8()
+        let len32 = dlen.to_u32()
+        sfnt[rec + 12] = ((len32 >> 24) & 255u32).to_u8()
+        sfnt[rec + 13] = ((len32 >> 16) & 255u32).to_u8()
+        sfnt[rec + 14] = ((len32 >> 8) & 255u32).to_u8()
+        sfnt[rec + 15] = (len32 & 255u32).to_u8()
+    }
+
+    if (has_head) {
+        let total_csum = w2_calc_checksum(sfnt.view_of(), 0, sfnt.len())
+        let adj = w2_u32_sub(2981146554u32, total_csum)
+        sfnt[head_data_off + 8] = ((adj >> 24) & 255u32).to_u8()
+        sfnt[head_data_off + 9] = ((adj >> 16) & 255u32).to_u8()
+        sfnt[head_data_off + 10] = ((adj >> 8) & 255u32).to_u8()
+        sfnt[head_data_off + 11] = (adj & 255u32).to_u8()
+    }
+
+    .Some(move sfnt)
+}
+
+/// Decodes a WOFF2 font stream directly into a parsed `TtfFont`.
+pub fn woff2_to_ttf_font(bytes: [u8]) -> Option<TtfFont> {
+    let .Some(sfnt) = decode_woff2_to_sfnt(bytes) else { return .None }
+    ttf_parse(sfnt.view_of())
 }
