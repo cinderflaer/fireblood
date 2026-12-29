@@ -32,12 +32,14 @@ pub shareable extern service LaunchSys {
     fn setenv(name: std.ffi.CStr, val: std.ffi.CStr, overwrite: i32) -> i32 = "setenv"
     fn chmod(path: std.ffi.CStr, mode: u32) -> i32 = "chmod"
     fn symlink(target: std.ffi.CStr, linkpath: std.ffi.CStr) -> i32 = "symlink"
+    fn readlink(path: std.ffi.CStr, @ptr mut buf: [u8], bufsiz: u64) -> i64 = "readlink"
     fn unlink(path: std.ffi.CStr) -> i32 = "unlink"
     fn getpid() -> i32 = "getpid"
     fn raw_exit(code: i32) = "_exit"
 }
 
 priv const SIGTERM_NUM: i32 = 15
+priv const SIGKILL_NUM: i32 = 9
 priv const MODE_0755: u32 = 493
 
 priv fn read_embedded(ptr: u64, len: u64) -> Vec<u8> needs { LaunchSys } {
@@ -144,14 +146,279 @@ pub fn default_profile_dir() -> str needs { std.sys.Env } {
 }
 
 pub fn resolve_browser_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("OCTOPUS_BROWSER_BIN") {
+        .Some(p) if !p.is_empty() => return p
+        _ => ()
+    }
     match std.sys.Env.var("FIREBLOOD_BROWSER_BIN") {
         .Some(p) if !p.is_empty() => return p
         _ => ()
     }
+    if (fs_exists_quiet("/run/current-system/sw/lib/octopus-runtime/bin/octopus-browser")) {
+        return "/run/current-system/sw/lib/octopus-runtime/bin/octopus-browser"
+    }
     if (fs_exists_quiet("/run/current-system/sw/lib/fireblood-runtime/bin/fireblood-browser")) {
         return "/run/current-system/sw/lib/fireblood-runtime/bin/fireblood-browser"
     }
-    "fireblood-browser"
+    "octopus-browser"
+}
+
+/// Parses the PID embedded in Gecko's Linux profile lock symlink (`127.0.0.2:+3708991`).
+pub fn parse_firefox_lock_pid(target: str) -> Option<u32> {
+    let idx = target.find(":+") catch { NotFound { .. } => return .None }
+    let tail = target[idx + 2u64..target.len()].trim()
+    if (tail.is_empty()) {
+        return .None
+    }
+    let digits_end: u64 = 0u64
+    while (digits_end < tail.len()) {
+        let b = tail.byte(digits_end)
+        if (b >= '0' && b <= '9') {
+            digits_end += 1u64
+        } else {
+            break
+        }
+    }
+    if (digits_end == 0u64) {
+        return .None
+    }
+    let parsed = std.num.parse_u64(tail[0u64..digits_end]) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if (parsed == 0u64 || parsed > 2147483647u64) {
+        return .None
+    }
+    .Some(parsed.to_u32())
+}
+
+/// Encodes `profile_dir` into the exact Gecko DBus remoting name suffix (Base64 with `=`, `+`, `/` -> `_`).
+pub fn dbus_profile_suffix(profile_dir: str) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789__"
+    let raw = std.bytes.of_str(profile_dir)
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while (i < n) {
+        let b0 = raw[i].to_u32()
+        let b1 = if (i + 1u64 < n) { raw[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if (i + 2u64 < n) { raw[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(alphabet.byte(((triple >> 18u32) & 63u32).to_u64()))
+        out.push_byte(alphabet.byte(((triple >> 12u32) & 63u32).to_u64()))
+        if (i + 1u64 < n) {
+            out.push_byte(alphabet.byte(((triple >> 6u32) & 63u32).to_u64()))
+        } else {
+            out.push_byte('_')
+        }
+        if (i + 2u64 < n) {
+            out.push_byte(alphabet.byte((triple & 63u32).to_u64()))
+        } else {
+            out.push_byte('_')
+        }
+        i += 3u64
+    }
+    out.to_str() catch { std.Malformed { .. } => "profile" }
+}
+
+priv fn read_symlink_target(path: str) -> Option<str> needs { LaunchSys } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .None }
+        let buf: Vec<u8> = Vec.with_capacity(512u64)
+        for _ in 0..512u64 {
+            buf.push(0u8)
+        }
+        let n = LaunchSys.readlink(cs, mut buf.view_of_mut(), 512u64)
+        if (n <= 0) {
+            return .None
+        }
+        let out: Vec<u8> = Vec.with_capacity(n.to_u64())
+        for i in 0..n.to_u64() {
+            out.push(buf[i])
+        }
+        let s = std.text.from_utf8(out) catch { std.Malformed { .. } => return .None }
+        .Some(s)
+    }
+}
+
+priv fn unlink_quiet(path: str) needs { LaunchSys } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return }
+        let _ = LaunchSys.unlink(cs)
+    }
+}
+
+priv fn pid_is_alive(pid: u32) -> bool needs { PressureSys } {
+    try {
+        let _ = PressureSys.kill(pid.to_i32(), 0)?
+        true
+    } catch {
+        std.os.Errno { code } => code == std.os.EPERM
+    }
+}
+
+priv fn send_sig_quiet(pid: u32, sig: i32) needs { PressureSys } {
+    let _ = try {
+        let _ = PressureSys.kill(pid.to_i32(), sig)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+priv fn is_profile_dbus_responsive(profile_dir: str) -> bool needs { std.sys.Process } {
+    let suffix = dbus_profile_suffix(profile_dir)
+    if (suffix.is_empty()) {
+        return false
+    }
+    let svc = "org.mozilla.octopus.${suffix}"
+    let cmd = std.sys.command("busctl")
+    cmd.args.push("--user")
+    cmd.args.push("--timeout=400ms")
+    cmd.args.push("call")
+    cmd.args.push(svc)
+    cmd.args.push("/org/mozilla/octopus/Remote")
+    cmd.args.push("org.freedesktop.DBus.Peer")
+    cmd.args.push("Ping")
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.Nonzero { .. } => false
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Ensures `profile_dir` never triggers Gecko's "already running, but is not responding" dialog:
+/// - Dead/stale lock files (`lock`, `.parentlock`) are unlinked silently.
+/// - Live responsive GUI sessions (same remoting name, without `--no-remote`/`--replace`) are kept so Gecko opens a clean second window.
+/// - Stuck, headless, mismatched-remoting, or `--replace`/`--no-remote` holders are terminated (`SIGTERM` -> `SIGKILL`) and their locks removed.
+pub fn prepare_profile_for_launch(
+    profile_dir: str,
+    browser_args: [str],
+    force_replace: bool,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, PressureSys, LaunchSys } {
+    let lock_path = "$profile_dir/lock"
+    let parentlock_path = "$profile_dir/.parentlock"
+    let my_pid = LaunchSys.getpid().to_u32()
+
+    let holders: Vec<u32> = Vec.new()
+    let has_headless_or_stuck = false
+
+    if (read_symlink_target(lock_path) is .Some(target)) {
+        if (parse_firefox_lock_pid(target) is .Some(lpid)) {
+            if (lpid != my_pid && pid_is_alive(lpid)) {
+                let raw = std.sys.Fs.read("/proc/$lpid/cmdline") catch { std.sys.IoError { .. } => Vec.new() }
+                let cmd = parse_cmdline_display(raw.view_of())
+                if (cmd.contains(profile_dir) || cmd.contains("firefox") || cmd.contains("fireblood") || cmd.contains("octopus")) {
+                    holders.push(lpid)
+                    if (cmd.contains("--headless") || cmd.contains("--marionette")) {
+                        has_headless_or_stuck = true
+                    }
+                }
+            }
+        }
+    }
+
+    let entries = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => Vec.new() }
+    for e in entries {
+        if (!is_numeric_pid(e.name)) {
+            continue
+        }
+        let pid_u64 = parse_u64_or(e.name, 0u64)
+        if (pid_u64 == 0u64 || pid_u64 > 2147483647u64) {
+            continue
+        }
+        let pid = pid_u64.to_u32()
+        if (pid == my_pid || holders.contains(pid)) {
+            continue
+        }
+        let raw = std.sys.Fs.read("/proc/${e.name}/cmdline") catch { std.sys.IoError { .. } => continue }
+        let cmd = parse_cmdline_display(raw.view_of())
+        if (!cmd.contains(profile_dir) || cmd.contains("-contentproc")) {
+            continue
+        }
+        if (cmd.contains("firefox") || cmd.contains("fireblood") || cmd.contains("octopus")) {
+            holders.push(pid)
+            if (cmd.contains("--headless") || cmd.contains("--marionette")) {
+                has_headless_or_stuck = true
+            }
+            if (read_proc_text("/proc/${e.name}/stat") is .Some(st_txt)) {
+                if (parse_proc_stat(st_txt) is .Some(st)) {
+                    if (st.state == 'Z' || st.state == 'T') {
+                        has_headless_or_stuck = true
+                    }
+                }
+            }
+        }
+    }
+
+    if (holders.is_empty()) {
+        unlink_quiet(lock_path)
+        unlink_quiet(parentlock_path)
+        return
+    }
+
+    let no_remote = false
+    for bi in 0..browser_args.len() {
+        if (browser_args[bi] == "--no-remote" || browser_args[bi] == "-no-remote") {
+            no_remote = true
+        }
+    }
+    let wants_nuke = force_replace || no_remote || has_headless_or_stuck || !is_profile_dbus_responsive(profile_dir)
+    if (!wants_nuke) {
+        return
+    }
+
+    // Collect holder trees so child processes do not outlive the old session.
+    let all_stats: Vec<ProcStat> = Vec.new()
+    for e in entries {
+        if (!is_numeric_pid(e.name)) { continue }
+        if (read_proc_text("/proc/${e.name}/stat") is .Some(st_txt)) {
+            if (parse_proc_stat(st_txt) is .Some(st)) {
+                all_stats.push(move st)
+            }
+        }
+    }
+    let kill_targets: Vec<u32> = Vec.new()
+    for i in 0..holders.len() {
+        let tree = collect_tree_pids(all_stats.view_of(), holders[i])
+        if (!kill_targets.contains(holders[i])) {
+            kill_targets.push(holders[i])
+        }
+        for s in all_stats {
+            if (tree.contains(s.pid) && s.pid != my_pid && !kill_targets.contains(s.pid)) {
+                kill_targets.push(s.pid)
+            }
+        }
+    }
+
+    for i in 0..kill_targets.len() {
+        send_sig_quiet(kill_targets[i], SIGTERM_NUM)
+    }
+    let waited: u64 = 0u64
+    while (waited < 400u64) {
+        let any_alive = for i in 0..holders.len() {
+            if (pid_is_alive(holders[i])) {
+                break true
+            }
+        } else {
+            false
+        }
+        if (!any_alive) {
+            break
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 40_000_000 })
+        waited += 40u64
+    }
+    for i in 0..kill_targets.len() {
+        if (pid_is_alive(kill_targets[i])) {
+            send_sig_quiet(kill_targets[i], SIGKILL_NUM)
+        }
+    }
+    std.sys.Clock.sleep(std.time.Duration { ns: 80_000_000 })
+    unlink_quiet(lock_path)
+    unlink_quiet(parentlock_path)
 }
 
 /// Rolls the 10% startup Foxopus easter egg (override via `OCTOPUS_FOXOPUS=1/0`).
@@ -419,12 +686,16 @@ priv fn maybe_migrate_waterfox_storage(profile_dir: str) needs { std.sys.Fs, std
     }
 }
 
-pub fn run_launch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, PressureSys, LaunchSys } {
+pub fn run_launch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, PressureSys, LaunchSys } {
     let profile_dir = default_profile_dir()
     let enable_daemon = true
     let apply_theme = true
     let auto_import = true
     let reap_parent = false
+    let force_replace = match std.sys.Env.var("OCTOPUS_REPLACE") {
+        .Some(v) => v.trim() == "1" || v.trim() == "true"
+        .None => false
+    }
     let target_mb: u64 = 900
     let grace_secs: u64 = 45
     let cooldown_secs: u64 = 60
@@ -451,6 +722,8 @@ pub fn run_launch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.St
             auto_import = false
         } else if (a == "--reap-parent") {
             reap_parent = true
+        } else if (a == "--replace") {
+            force_replace = true
         } else if (a == "--profile" && i + 1 < args.len()) {
             i += 1
             profile_dir = args[i].clone()
@@ -517,10 +790,12 @@ pub fn run_launch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.St
         }
     }
 
+    prepare_profile_for_launch(profile_dir, browser_args.view_of(), force_replace)
+
     let browser_bin = resolve_browser_bin()
     let browser_pid = LaunchSys.fork()
     if (browser_pid < 0) {
-        std.sys.Stdio.eprintln("fireblood: fork failed")
+        std.sys.Stdio.eprintln("octopus: fork failed")
         return 1
     }
     if (browser_pid == 0) {
@@ -528,13 +803,13 @@ pub fn run_launch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.St
         set_env_var("FIREBLOOD_MOZ_DIRTY_MODIFIER", "-6", false)
         set_env_var("FIREBLOOD_SIGUSR2_ADVISE", "smart-pageout", false)
         set_env_var("FIREBLOOD_ADVISE_RO_FILE", "0", false)
-        set_env_var("MOZ_APP_REMOTINGNAME", "fireblood", false)
+        set_env_var("MOZ_APP_REMOTINGNAME", "octopus", false)
 
         let exec_args: Vec<str> = Vec.with_capacity(browser_args.len() + 6)
         exec_args.push("--class")
-        exec_args.push("fireblood")
+        exec_args.push("octopus")
         exec_args.push("--name")
-        exec_args.push("fireblood")
+        exec_args.push("octopus")
         if (!user_specified_profile) {
             exec_args.push("--profile")
             exec_args.push(profile_dir)
@@ -546,8 +821,8 @@ pub fn run_launch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.St
             exec_args.push(browser_args[k].clone())
         }
         let _ = exec_prog(browser_bin, exec_args.view_of())
-        std.sys.Stdio.eprintln("fireblood: failed to exec $browser_bin")
-        std.sys.Stdio.eprintln("fireblood: the browser runtime is installed separately; set FIREBLOOD_BROWSER_BIN=/path/to/firefox or put fireblood-browser on PATH (see docs/building-and-releasing.md)")
+        std.sys.Stdio.eprintln("octopus: failed to exec $browser_bin")
+        std.sys.Stdio.eprintln("octopus: the browser runtime is installed separately; set OCTOPUS_BROWSER_BIN=/path/to/firefox or put octopus-browser on PATH (see docs/building-and-releasing.md)")
         LaunchSys.raw_exit(127)
     }
 
@@ -632,5 +907,10 @@ test "embedded assets non-empty and launcher routing" {
     assert(is_pre_gargoyle_compat("[Compatibility]\nLastVersion=153.0.1_2026\n"))
     assert(is_pre_gargoyle_compat("[Compatibility]\nLastVersion=6.7.5\n"))
     assert(!is_pre_gargoyle_compat("[Compatibility]\nLastVersion=164.0a1_20261227\n"))
-    assert(!is_pre_gargoyle_compat(""))
+    assert(!is_pre_gargoyle_compat(""));
+    assert(parse_firefox_lock_pid("127.0.0.2:+3708991") == .Some(3708991u32))
+    assert(parse_firefox_lock_pid("127.0.1.1:+42") == .Some(42u32))
+    assert(parse_firefox_lock_pid("garbage").is_none())
+    assert(parse_firefox_lock_pid("").is_none())
+    assert(dbus_profile_suffix("/home/cinder/.fireblood/default") == "L2hvbWUvY2luZGVyLy5maXJlYmxvb2QvZGVmYXVsdA__")
 }
