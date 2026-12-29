@@ -154,10 +154,324 @@ pub fn build_css_dom_from_html(doc: fireblood_gecko_html5.HtmlDocument) -> CssDo
     build_css_dom_with_map(doc).dom
 }
 
+priv fn enclosing_shadow_root(doc: fireblood_gecko_html5.HtmlDocument, node_id: u32) -> u32 {
+    let n = doc.nodes.len()
+    let cur = if node_id.to_u64() < n { doc.nodes[node_id.to_u64()].parent } else { fireblood_gecko_html5.NO_NODE }
+    let guard: u64 = 0u64
+    while cur != fireblood_gecko_html5.NO_NODE && cur.to_u64() < n && guard < n {
+        if doc.nodes[cur.to_u64()].kind == .ShadowRoot {
+            return cur
+        }
+        cur = doc.nodes[cur.to_u64()].parent
+        guard += 1u64
+    }
+    fireblood_gecko_html5.NO_NODE
+}
+
+priv fn doc_has_shadow_root(doc: fireblood_gecko_html5.HtmlDocument) -> bool {
+    for i in 0..doc.nodes.len() {
+        if doc.nodes[i].kind == .ShadowRoot {
+            return true
+        }
+    }
+    false
+}
+
+priv fn selector_targets_host(sel: ComplexSelector) -> bool {
+    if sel.compounds.is_empty() {
+        return false
+    }
+    let last = sel.compounds[sel.compounds.len() - 1u64]
+    for i in 0..last.pseudos.len() {
+        match last.pseudos[i] {
+            .Host => return true,
+            .HostFunc(_) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn filter_host_only_rules(rules: [CssRule]) -> Vec<CssRule> {
+    let out: Vec<CssRule> = []
+    for i in 0..rules.len() {
+        match rules[i] {
+            .Style(sr) => {
+                let kept_sels: Vec<ComplexSelector> = []
+                for si in 0..sr.selectors.selectors.len() {
+                    if selector_targets_host(sr.selectors.selectors[si]) {
+                        kept_sels.push(sr.selectors.selectors[si].clone())
+                    }
+                }
+                if !kept_sels.is_empty() {
+                    out.push(.Style(StyleRule {
+                        selectors: SelectorList { selectors: move kept_sels },
+                        declarations: sr.declarations.clone(),
+                        layer_rank: sr.layer_rank,
+                    }))
+                }
+            }
+            .Media { queries, rules: sub } => {
+                let filtered = filter_host_only_rules(sub.view_of())
+                if !filtered.is_empty() {
+                    out.push(.Media {
+                        queries: queries.clone(),
+                        rules: move filtered,
+                    })
+                }
+            }
+            .Supports { supported, rules: sub } => {
+                let filtered = filter_host_only_rules(sub.view_of())
+                if !filtered.is_empty() {
+                    out.push(.Supports {
+                        supported: supported,
+                        rules: move filtered,
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn extract_shadow_stylesheets_for_media(
+    doc: fireblood_gecko_html5.HtmlDocument,
+    sr_id: u32,
+    media: MediaContext,
+) -> Vec<Stylesheet> {
+    let sheets: Vec<Stylesheet> = []
+    let style_nodes = fireblood_gecko_html5.query_by_tag(doc, "style")
+    for i in 0..style_nodes.len() {
+        if enclosing_shadow_root(doc, style_nodes[i]) != sr_id {
+            continue
+        }
+        if fireblood_gecko_html5.node_attr(doc, style_nodes[i], "media") is .Some(media_attr) {
+            let trimmed = media_attr.trim()
+            if !trimmed.is_empty() {
+                let mq_toks = tokenize_css(trimmed)
+                let mq_list = parse_media_query_list(mq_toks.view_of())
+                if !eval_media_queries(mq_list.view_of(), media) {
+                    continue
+                }
+            }
+        }
+        let css_text = fireblood_gecko_html5.text_content(doc, style_nodes[i])
+        if !css_text.is_empty() {
+            sheets.push(parse_stylesheet(css_text))
+        }
+    }
+    sheets
+}
+
+priv fn merge_host_shadow_decls(mut host_cd: ComputedDecls, shadow_host_cd: ComputedDecls) {
+    let keys = shadow_host_cd.props.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if shadow_host_cd.props.get_view(k) is .Some(sd) {
+            let should_apply = if host_cd.props.get_view(k) is .Some(existing) {
+                if sd.important {
+                    // CSS Scoping L1 §3.2: inner shadow `!important` beats outer context.
+                    true
+                } else if existing.important {
+                    false
+                } else {
+                    // Normal `:host` beats UA defaults and loses to light-DOM author/inline rules.
+                    existing.origin.rank() < StyleOrigin.Author.rank()
+                }
+            } else {
+                true
+            }
+            if should_apply {
+                host_cd.props.insert(k.clone(), sd.to_owned())
+            }
+        }
+    }
+}
+
+priv fn resolve_shadow_roots_in_place(
+    doc: fireblood_gecko_html5.HtmlDocument,
+    bridge: BridgedDom,
+    ua_css: str,
+    media: MediaContext,
+    mut styles: Vec<ComputedDecls>,
+    mut elem_darks: Vec<bool>,
+    base_prop_regs: Map<str, PropertyRegistration>,
+    root_dark: bool,
+    root_font_px: f64,
+) {
+    let n_nodes = doc.nodes.len()
+    let has_ua = !ua_css.is_empty()
+    let ua_sheet: Option<Stylesheet> = if has_ua {
+        .Some(parse_ua_stylesheet(ua_css))
+    } else {
+        .None
+    }
+    let elem_count = bridge.dom.elems.len()
+
+    for sr_idx in 0..n_nodes {
+        if doc.nodes[sr_idx].kind != .ShadowRoot {
+            continue
+        }
+        let sr_id = sr_idx.to_u32()
+        let host_html = doc.nodes[sr_idx].parent
+        if host_html == fireblood_gecko_html5.NO_NODE || host_html.to_u64() >= n_nodes {
+            continue
+        }
+        let host_css = bridge.html_to_css[host_html.to_u64()]
+        if host_css == NO_ELEM || host_css.to_u64() >= elem_count {
+            continue
+        }
+
+        // Collect all Element nodes strictly owned by `sr_id` in document order.
+        let local_to_global: Vec<u32> = [host_css]
+        let global_to_local: Map<u32, u32> = Map.new()
+        global_to_local.insert(host_css, 0u32)
+        for gi_u64 in 0..elem_count {
+            let h_id = bridge.css_to_html[gi_u64]
+            if enclosing_shadow_root(doc, h_id) == sr_id {
+                let gi = gi_u64.to_u32()
+                let li = local_to_global.len().to_u32()
+                local_to_global.push(gi)
+                global_to_local.insert(gi, li)
+            }
+        }
+
+        // Build isolated `shadow_dom` rooted at element 0 (clone of host with `STATE_SHADOW_HOST`).
+        let s_elems = Vec.with_capacity<CssElem>(local_to_global.len())
+        let h_src = bridge.dom.elems[host_css.to_u64()]
+        s_elems.push(CssElem {
+            tag: h_src.tag.clone(),
+            id: h_src.id.clone(),
+            classes: h_src.classes.clone(),
+            attrs: h_src.attrs.clone(),
+            parent: NO_ELEM,
+            prev_sibling: NO_ELEM,
+            next_sibling: NO_ELEM,
+            child_count: h_src.child_count,
+            state_flags: h_src.state_flags | STATE_SHADOW_HOST,
+        })
+        for li in 1..local_to_global.len() {
+            let gi = local_to_global[li].to_u64()
+            let src = bridge.dom.elems[gi]
+            let p_local = if src.parent != NO_ELEM {
+                global_to_local.get_cloned(src.parent) ?? 0u32
+            } else {
+                0u32
+            }
+            let prev_local = if src.prev_sibling != NO_ELEM {
+                global_to_local.get_cloned(src.prev_sibling) ?? NO_ELEM
+            } else {
+                NO_ELEM
+            }
+            let next_local = if src.next_sibling != NO_ELEM {
+                global_to_local.get_cloned(src.next_sibling) ?? NO_ELEM
+            } else {
+                NO_ELEM
+            }
+            s_elems.push(CssElem {
+                tag: src.tag.clone(),
+                id: src.id.clone(),
+                classes: src.classes.clone(),
+                attrs: src.attrs.clone(),
+                parent: p_local,
+                prev_sibling: prev_local,
+                next_sibling: next_local,
+                child_count: src.child_count,
+                state_flags: src.state_flags,
+            })
+        }
+        let shadow_dom = CssDom.from_elems(move s_elems, 0u32)
+
+        let sr_author_sheets = extract_shadow_stylesheets_for_media(doc, sr_id, media)
+        let sr_sheets: Vec<Stylesheet> = []
+        if ua_sheet is .Some(us) {
+            sr_sheets.push(Stylesheet {
+                origin: us.origin,
+                rules: us.rules.clone(),
+                properties: us.properties.clone(),
+            })
+        }
+        let host_only_sheets: Vec<Stylesheet> = []
+        for si in 0..sr_author_sheets.len() {
+            let ash = sr_author_sheets[si]
+            let host_rules = filter_host_only_rules(ash.rules.view_of())
+            if !host_rules.is_empty() {
+                host_only_sheets.push(Stylesheet {
+                    origin: ash.origin,
+                    rules: move host_rules,
+                    properties: ash.properties.clone(),
+                })
+            }
+            sr_sheets.push(ash.clone())
+        }
+        let sr_rs = RuleSet.build(sr_sheets.view_of(), media, .None)
+
+        // Apply `:host` / `:host(...)` rules onto `styles[host_css]` per CSS Scoping L1 §3.2.
+        let empty_bloom = AncestorBloom.empty()
+        if !host_only_sheets.is_empty() {
+            let host_rs = RuleSet.build(host_only_sheets.view_of(), media, .None)
+            let host_p = bridge.dom.elems[host_css.to_u64()].parent
+            let host_shadow_cd = compute_cascade_with_ruleset(shadow_dom, 0u32, .None, empty_bloom, host_rs, [])
+            if host_shadow_cd.matched_rule_count > 0u32 {
+                set_inherited_var_refs(mut host_shadow_cd, styles.view_of(), host_p, base_prop_regs)
+                apply_logical_ltr_aliases(mut host_shadow_cd)
+                let h_dark = elem_darks[host_css.to_u64()]
+                apply_decl_shorthands_in_place(mut host_shadow_cd, styles.view_of(), host_p, base_prop_regs, media, h_dark, root_font_px)
+                merge_host_shadow_decls(mut styles[host_css.to_u64()], host_shadow_cd)
+            }
+        }
+
+        // Resolve shadow-internal elements with isolated UA + shadow `<style>` rules,
+        // inheriting `--*` custom properties from the host (`local 0` -> `host_css`).
+        let sr_blooms: Vec<AncestorBloom> = [empty_bloom]
+        let host_dark = if host_css.to_u64() < elem_darks.len() { elem_darks[host_css.to_u64()] } else { root_dark }
+        let sr_darks: Vec<bool> = [host_dark]
+        for li in 1..local_to_global.len() {
+            let gi = local_to_global[li].to_u64()
+            let p_local = shadow_dom.elems[li].parent
+            let bloom = if p_local != NO_ELEM && p_local.to_u64() < sr_blooms.len() {
+                let b = sr_blooms[p_local.to_u64()]
+                b.insert_elem(shadow_dom.elems[p_local.to_u64()])
+                b
+            } else {
+                empty_bloom
+            }
+            sr_blooms.push(bloom)
+
+            let inline_decls = read_inline_decls(shadow_dom.elems[li])
+            let cd = compute_cascade_with_ruleset(
+                shadow_dom,
+                li.to_u32(),
+                .None,
+                bloom,
+                sr_rs,
+                inline_decls.view_of(),
+            )
+            let p_global = if p_local != NO_ELEM && p_local.to_u64() < local_to_global.len() {
+                local_to_global[p_local.to_u64()]
+            } else {
+                host_css
+            }
+            cd.parent_idx = p_global
+            set_inherited_var_refs(mut cd, styles.view_of(), p_global, base_prop_regs)
+            apply_logical_ltr_aliases(mut cd)
+            let p_dark = if p_local != NO_ELEM && p_local.to_u64() < sr_darks.len() { sr_darks[p_local.to_u64()] } else { host_dark }
+            let e_dark = resolve_effective_dark(cd, p_dark, media)
+            sr_darks.push(e_dark)
+            elem_darks[gi] = e_dark
+            apply_decl_shorthands_in_place(mut cd, styles.view_of(), p_global, base_prop_regs, media, e_dark, root_font_px)
+            styles[gi] = move cd
+        }
+    }
+}
+
 pub fn extract_document_stylesheets(doc: fireblood_gecko_html5.HtmlDocument) -> Vec<Stylesheet> {
     let sheets: Vec<Stylesheet> = []
     let style_nodes = fireblood_gecko_html5.query_by_tag(doc, "style")
     for i in 0..style_nodes.len() {
+        if enclosing_shadow_root(doc, style_nodes[i]) != fireblood_gecko_html5.NO_NODE {
+            continue
+        }
         let css_text = fireblood_gecko_html5.text_content(doc, style_nodes[i])
         if !css_text.is_empty() {
             sheets.push(parse_stylesheet(css_text))
@@ -175,6 +489,9 @@ pub fn extract_document_stylesheets_for_media(
     let sheets: Vec<Stylesheet> = []
     let style_nodes = fireblood_gecko_html5.query_by_tag(doc, "style")
     for i in 0..style_nodes.len() {
+        if enclosing_shadow_root(doc, style_nodes[i]) != fireblood_gecko_html5.NO_NODE {
+            continue
+        }
         if fireblood_gecko_html5.node_attr(doc, style_nodes[i], "media") is .Some(media_attr) {
             let trimmed = media_attr.trim()
             if !trimmed.is_empty() {
@@ -2318,10 +2635,19 @@ priv fn resolve_document_styles_impl(
     let elem_darks = Vec.with_capacity<bool>(elem_count)
     let root_dark = media.color_scheme == .Dark
     let root_font_px: f64 = 16.0
+    let has_shadow = doc_has_shadow_root(doc)
     for i in 0..elem_count {
         let eid = i.to_u32()
         let p = bridge.dom.elems[i].parent
         let is_html = eq_ascii_ci_str(bridge.dom.elems[i].tag, "html")
+        if has_shadow && enclosing_shadow_root(doc, bridge.css_to_html[i]) != fireblood_gecko_html5.NO_NODE {
+            if use_bloom {
+                blooms.push(AncestorBloom.empty())
+            }
+            elem_darks.push(root_dark)
+            styles.push(ComputedDecls { props: Map.new(), matched_rule_count: 0u32, parent_idx: p })
+            continue
+        }
         let bloom = if use_bloom {
             let bl = if p != NO_ELEM && p.to_u64() < blooms.len() {
                 let b = blooms[p.to_u64()]
@@ -2371,6 +2697,9 @@ priv fn resolve_document_styles_impl(
             root_font_px = parse_root_font_size_px(cd)
         }
         styles.push(move cd)
+    }
+    if has_shadow {
+        resolve_shadow_roots_in_place(doc, bridge, ua_css, media, mut styles, mut elem_darks, prop_regs, root_dark, root_font_px)
     }
 
     DocumentStyles {
@@ -2482,6 +2811,7 @@ pub fn resolve_document_styles_and_pseudos(
     let elem_darks = Vec.with_capacity<bool>(elem_count)
     let root_dark = media.color_scheme == .Dark
     let root_font_px: f64 = 16.0
+    let has_shadow = doc_has_shadow_root(doc)
     let befores: Vec<PseudoStyleEntry> = []
     let afters: Vec<PseudoStyleEntry> = []
 
@@ -2489,6 +2819,12 @@ pub fn resolve_document_styles_and_pseudos(
         let eid = i.to_u32()
         let p = bridge.dom.elems[i].parent
         let is_html = eq_ascii_ci_str(bridge.dom.elems[i].tag, "html")
+        if has_shadow && enclosing_shadow_root(doc, bridge.css_to_html[i]) != fireblood_gecko_html5.NO_NODE {
+            blooms.push(AncestorBloom.empty())
+            elem_darks.push(root_dark)
+            styles.push(ComputedDecls { props: Map.new(), matched_rule_count: 0u32, parent_idx: p })
+            continue
+        }
         let bloom = if p != NO_ELEM && p.to_u64() < blooms.len() {
             let b = blooms[p.to_u64()]
             b.insert_elem(bridge.dom.elems[p.to_u64()])
@@ -2543,6 +2879,9 @@ pub fn resolve_document_styles_and_pseudos(
                 })
             }
         }
+    }
+    if has_shadow {
+        resolve_shadow_roots_in_place(doc, bridge, ua_css, media, mut styles, mut elem_darks, prop_regs, root_dark, root_font_px)
     }
 
     DocumentStylesWithPseudos {
