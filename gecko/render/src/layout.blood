@@ -1,7 +1,12 @@
 namespace fireblood_gecko_render
 
-// Layout engine: Block, Inline Formatting Context (IFC), Flex (Row/Column/Wrap),
-// CSS Grid (repeat + mixed minmax/px/fr/auto tracks), and Table auto-column sizing.
+// Pure W3C/WHATWG layout engine:
+// - Block flow with CSS 2.1 `float: left | right`
+// - Out-of-flow `position: absolute | fixed` (0px in normal flow, z-index overlay list)
+// - Inline Formatting Context (IFC) with horizontal wrapping
+// - Flexbox (Row/Column, multi-line `flex-wrap: wrap`, intrinsic sizing + flex-shrink)
+// - CSS Grid (`repeat`, mixed `minmax/px/fr/auto`, named lines, `grid-template-areas`, `grid-column`)
+// - Table auto-column sizing with `<td colspan>`, `cellpadding`, and `border-spacing`
 
 pub const NO_BOX: u32 = 0xFFFF_FFFF
 
@@ -75,6 +80,7 @@ pub struct LayoutBox {
     pub is_text: bool
     pub is_svg: bool
     pub is_list_item: bool
+    pub is_out_of_flow: bool
     pub text: str
     pub lines: Vec<str>
     pub x: i64
@@ -88,6 +94,13 @@ pub struct LayoutBox {
 pub struct LayoutTree {
     pub boxes: Vec<LayoutBox>
     pub root: u32
+    pub overlay_boxes: Vec<u32>
+    pub viewport_w: i64
+    pub viewport_h: i64
+}
+
+priv fn is_out_of_flow_pos(pos: PositionMode) -> bool {
+    pos == PositionMode.Absolute || pos == PositionMode.Fixed
 }
 
 priv fn collapse_ascii_ws(s: str) -> str {
@@ -120,7 +133,6 @@ priv fn truncate_ellipsis(fonts: RenderFonts, text: str, max_w: i64, font_size: 
     let end = raw.len()
     while (end > 0) {
         end -= 1
-        // Only slice on valid UTF-8 boundary.
         if (end < raw.len() && (raw[end] & 0xC0) == 0x80) {
             continue
         }
@@ -192,6 +204,8 @@ priv fn make_text_style(parent_style: ComputedStyle) -> ComputedStyle {
     text_st.border_right_w = 0
     text_st.shadow = no_shadow()
     text_st.gradient = no_gradient()
+    text_st.position = PositionMode.Static
+    text_st.float_mode = FloatMode.None
     text_st
 }
 
@@ -257,6 +271,37 @@ priv fn compute_box_width(st: ComputedStyle, avail_w: i64) -> i64 {
         }
     }
     w
+}
+
+priv fn estimate_intrinsic_width(
+    doc: fireblood_gecko_html5.HtmlDocument,
+    fonts: RenderFonts,
+    ext: ExternalStyleMap,
+    node_id: u32,
+    parent_st: ComputedStyle,
+    max_w: i64,
+) -> i64 {
+    if (doc.nodes[node_id.to_u64()].kind == fireblood_gecko_html5.HtmlNodeKind.Text) {
+        return measure_styled_text(
+            fonts,
+            collapse_ascii_ws(doc.nodes[node_id.to_u64()].text),
+            parent_st.font_size,
+            parent_st.font_bold,
+        )
+    }
+    let cst = compute_style_with_external(doc, node_id, parent_st, ext)
+    if (cst.has_width) {
+        return compute_box_width(cst, max_w)
+    }
+    let tag = fireblood_gecko_html5.node_tag(doc, node_id)
+    if (tag == "svg") {
+        return if (cst.has_width && cst.width > 0) { cst.width } else { 16 }
+    }
+    let (_, br, _, bl) = resolve_border_sides(cst)
+    let txt = collapse_ascii_ws(fireblood_gecko_html5.text_content(doc, node_id))
+    let tw = measure_styled_text(fonts, txt, cst.font_size, cst.font_bold)
+    let w = tw + cst.padding.left + cst.padding.right + bl + br
+    if (w > max_w && max_w > 0) { max_w } else { w }
 }
 
 priv fn is_inline_display(d: DisplayMode) -> bool {
@@ -350,10 +395,18 @@ priv fn resolve_grid_tracks(
             fr_sum += 1
         } else {
             let pv = parse_px(tk)
-            is_fr.push(false)
-            fr_vals.push(0)
-            px_vals.push(pv)
-            fixed_sum += pv
+            if (pv > 0) {
+                is_fr.push(false)
+                fr_vals.push(0)
+                px_vals.push(pv)
+                fixed_sum += pv
+            } else {
+                // Never collapse an unrecognized/0px track to 0; give it a flexible share.
+                is_fr.push(true)
+                fr_vals.push(1)
+                px_vals.push(0)
+                fr_sum += 1
+            }
         }
     }
     let total_gaps = if (toks.len() > 1) { gap * (toks.len().to_i64() - 1) } else { 0 }
@@ -362,12 +415,78 @@ priv fn resolve_grid_tracks(
     let unit_fr = if (fr_sum > 0) { rem / fr_sum } else { 0 }
     for i in 0..toks.len() {
         if (is_fr[i]) {
-            out.push(unit_fr * fr_vals[i])
+            let w = unit_fr * fr_vals[i]
+            out.push(if (w > 0) { w } else { 1 })
         } else {
             out.push(px_vals[i])
         }
     }
     out
+}
+
+priv struct GridAreaRect {
+    name: str
+    col_start: i64
+    row_start: i64
+    col_span: i64
+    row_span: i64
+}
+
+priv fn parse_grid_template_areas(spec: str) -> (Vec<GridAreaRect>, i64, i64) {
+    let areas: Vec<GridAreaRect> = []
+    let raw = std.bytes.of_str(spec)
+    let row_idx: i64 = 0
+    let max_cols: i64 = 0
+    let i: u64 = 0
+    while (i < raw.len()) {
+        // Scan quoted row string `"a b c"`.
+        while (i < raw.len() && raw[i] != 34 && raw[i] != 39) {
+            i += 1
+        }
+        if (i >= raw.len()) { break }
+        let quote = raw[i]
+        i += 1
+        let start = i
+        while (i < raw.len() && raw[i] != quote) {
+            i += 1
+        }
+        let row_str = spec[start..i].clone()
+        if (i < raw.len()) { i += 1 }
+        let toks = row_str.trim().split(" ")
+        let col_idx: i64 = 0
+        for t in 0..toks.len() {
+            let name = toks[t].trim()
+            if (name.is_empty()) { continue }
+            if (name != ".") {
+                let found = for a in 0..areas.len() {
+                    if (areas[a].name == name) {
+                        if (col_idx + 1 - areas[a].col_start > areas[a].col_span) {
+                            areas[a].col_span = col_idx + 1 - areas[a].col_start
+                        }
+                        if (row_idx + 1 - areas[a].row_start > areas[a].row_span) {
+                            areas[a].row_span = row_idx + 1 - areas[a].row_start
+                        }
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if (!found) {
+                    areas.push(GridAreaRect {
+                        name: move name,
+                        col_start: col_idx,
+                        row_start: row_idx,
+                        col_span: 1,
+                        row_span: 1,
+                    })
+                }
+            }
+            col_idx += 1
+        }
+        if (col_idx > max_cols) { max_cols = col_idx }
+        row_idx += 1
+    }
+    (move areas, max_cols, row_idx)
 }
 
 // Measures intrinsic preferred content width of a table cell for auto table layout.
@@ -430,18 +549,25 @@ priv fn layout_table(
     if (rows.is_empty()) {
         return ([], 0)
     }
-    // Determine max column count and intrinsic column widths across all rows.
+    // Pass 1: measure intrinsic widths of single-column cells (respecting colspan).
     let col_widths: Vec<i64> = []
     for r in 0..rows.len() {
         let rst = compute_style_with_external(doc, rows[r], table_st, ext)
         let cells = collect_visible_children(doc, rows[r], rst, ext)
+        let col_idx: u64 = 0
         for c in 0..cells.len() {
-            let cw = measure_cell_intrinsic_w(doc, fonts, ext, cells[c], rst)
-            if (c >= col_widths.len()) {
-                col_widths.push(cw)
-            } else if (cw > col_widths[c]) {
-                col_widths[c] = cw
+            let cst = compute_style_with_external(doc, cells[c], rst, ext)
+            let span = if (cst.colspan >= 1) { cst.colspan.to_u64() } else { 1 }
+            let cw = if (span == 1) { measure_cell_intrinsic_w(doc, fonts, ext, cells[c], rst) } else { 0 }
+            for s in 0..span {
+                let idx = col_idx + s
+                if (idx >= col_widths.len()) {
+                    col_widths.push(if (span == 1) { cw } else { 8 })
+                } else if (span == 1 && cw > col_widths[idx]) {
+                    col_widths[idx] = cw
+                }
             }
+            col_idx += span
         }
     }
     let num_cols = col_widths.len()
@@ -449,12 +575,16 @@ priv fn layout_table(
         return ([], 0)
     }
 
-    // HTML/CSS default `border-spacing: 2px` when border-collapse is separate (default).
-    let cell_sp: i64 = if (table_st.border_collapse) { 0 } else { 2 }
+    let cell_sp: i64 = if (table_st.border_collapse) {
+        0
+    } else if (table_st.has_border_spacing) {
+        table_st.border_spacing_px
+    } else {
+        2
+    }
     let inner_w = content_w - cell_sp * (num_cols.to_i64() + 1)
     if (inner_w < 0) { inner_w = 0 }
 
-    // Distribute remaining table width proportionally to intrinsic widths (matching Gecko auto-table).
     let total_intrinsic: i64 = 0
     for c in 0..num_cols {
         total_intrinsic += col_widths[c]
@@ -489,7 +619,7 @@ priv fn layout_table(
         }
     }
 
-    // Layout rows directly with exact column X offsets, widths, and border-spacing.
+    // Pass 2: layout rows with exact column X offsets, colspan widths, and border-spacing.
     let row_boxes: Vec<u32> = []
     let cy = content_y + cell_sp
     for r in 0..rows.len() {
@@ -498,12 +628,26 @@ priv fn layout_table(
         let cells = collect_visible_children(doc, rid, rst, ext)
         let cell_boxes: Vec<u32> = []
         let cx = content_x + cell_sp
+        let col_idx: u64 = 0
         let max_h: i64 = 0
         for c in 0..cells.len() {
-            let cw = if (c < final_widths.len()) { final_widths[c] } else { inner_w / num_cols.to_i64() }
+            let cst = compute_style_with_external(doc, cells[c], rst, ext)
+            let span = if (cst.colspan >= 1) { cst.colspan.to_u64() } else { 1 }
+            let cw: i64 = 0
+            for s in 0..span {
+                let idx = col_idx + s
+                if (idx < final_widths.len()) {
+                    cw += final_widths[idx]
+                }
+            }
+            if (span > 1) {
+                cw += cell_sp * (span.to_i64() - 1)
+            }
+            if (cw <= 0) {
+                cw = inner_w / num_cols.to_i64()
+            }
             if (layout_node(doc, fonts, ext, mut tree, cells[c], rst, cx, cy, cw, depth + 1) is .Some(cbid)) {
                 let cb = cbid.to_u64()
-                // Force cell box width to exact column track width.
                 tree.boxes[cb].w = cw
                 if (tree.boxes[cb].h > max_h) {
                     max_h = tree.boxes[cb].h
@@ -511,8 +655,8 @@ priv fn layout_table(
                 cell_boxes.push(cbid)
             }
             cx += cw + cell_sp
+            col_idx += span
         }
-        // Stretch cells vertically to row height.
         for c in 0..cell_boxes.len() {
             tree.boxes[cell_boxes[c].to_u64()].h = max_h
         }
@@ -522,6 +666,7 @@ priv fn layout_table(
             is_text: false,
             is_svg: false,
             is_list_item: false,
+            is_out_of_flow: false,
             text: "",
             lines: [],
             x: content_x + cell_sp,
@@ -535,6 +680,62 @@ priv fn layout_table(
         cy += max_h + cell_sp
     }
     (move row_boxes, cy - content_y)
+}
+
+priv fn layout_out_of_flow(
+    doc: fireblood_gecko_html5.HtmlDocument,
+    fonts: RenderFonts,
+    ext: ExternalStyleMap,
+    mut tree: LayoutTree,
+    oof_nodes: [u32],
+    parent_st: ComputedStyle,
+    cb_x: i64,
+    cb_y: i64,
+    cb_w: i64,
+    cb_h: i64,
+    depth: u64,
+) {
+    for i in 0..oof_nodes.len() {
+        let oid = oof_nodes[i]
+        let ost = compute_style_with_external(doc, oid, parent_st, ext)
+        let is_fixed = ost.position == PositionMode.Fixed
+        let ref_x = if (is_fixed) { 0 } else { cb_x }
+        let ref_y = if (is_fixed) { 0 } else { cb_y }
+        let ref_w = if (is_fixed) { tree.viewport_w } else { cb_w }
+        let ref_h = if (is_fixed) { tree.viewport_h } else { cb_h }
+
+        // Skip zero-work layout if explicitly invisible (still occupies 0 flow height!).
+        if (ost.visibility_hidden || ost.opacity <= 0.001) {
+            continue
+        }
+        let est_w = if (ost.has_width || ost.has_width_pct) {
+            compute_box_width(ost, ref_w)
+        } else {
+            estimate_intrinsic_width(doc, fonts, ext, oid, parent_st, ref_w)
+        }
+        let ox = ref_x
+        if (ost.has_pos_left) {
+            ox = ref_x + ost.pos_left
+        } else if (ost.has_pos_right) {
+            ox = ref_x + ref_w - est_w - ost.pos_right
+        }
+        let oy = ref_y
+        if (ost.has_pos_top) {
+            oy = ref_y + ost.pos_top
+        } else if (ost.has_pos_bottom) {
+            oy = ref_y + ref_h - ost.pos_bottom
+        }
+        if (layout_node(doc, fonts, ext, mut tree, oid, parent_st, ox, oy, est_w, depth + 1) is .Some(bid)) {
+            let bi = bid.to_u64()
+            tree.boxes[bi].is_out_of_flow = true
+            // Adjust bottom-anchored boxes once actual height is known.
+            if (!ost.has_pos_top && ost.has_pos_bottom) {
+                let dy = -(tree.boxes[bi].h)
+                shift_subtree(mut tree, bid, 0, dy)
+            }
+            tree.overlay_boxes.push(bid)
+        }
+    }
 }
 
 priv fn layout_node(
@@ -585,6 +786,7 @@ priv fn layout_node(
             is_text: true,
             is_svg: false,
             is_list_item: false,
+            is_out_of_flow: false,
             text: move clean,
             lines: move lines,
             x: avail_x,
@@ -625,6 +827,7 @@ priv fn layout_node(
             is_text: false,
             is_svg: true,
             is_list_item: false,
+            is_out_of_flow: false,
             text: "",
             lines: [],
             x: avail_x + st.margin.left,
@@ -657,18 +860,17 @@ priv fn layout_node(
             wrap_text_with_fonts(fonts, txt, avail_w, st.font_size, st.font_bold)
         }
         let h = lines.len().to_i64() * lh
-        let bx_i = avail_x + st.margin.left
-        let by_i = avail_y + st.margin.top
         let bid = alloc_box(mut tree, LayoutBox {
             node_id: node_id,
             tag: move tag,
             is_text: true,
             is_svg: false,
             is_list_item: false,
+            is_out_of_flow: false,
             text: move txt,
             lines: move lines,
-            x: bx_i,
-            y: by_i,
+            x: avail_x + st.margin.left,
+            y: avail_y + st.margin.top,
             w: avail_w,
             h: h,
             style: st,
@@ -692,89 +894,237 @@ priv fn layout_node(
     }
 
     let child_boxes: Vec<u32> = []
+    let oof_kids: Vec<u32> = []
     let content_h: i64 = 0
 
-    // Dedicated CSS Table auto-column layout!
     if (tag == "table") {
         let (rows, th) = layout_table(doc, fonts, ext, mut tree, node_id, st, content_x, content_y, content_w, depth + 1)
         child_boxes = move rows
         content_h = th
     } else {
-        let kids = collect_visible_children(doc, node_id, st, ext)
+        let all_kids = collect_visible_children(doc, node_id, st, ext)
+        // Separate out-of-flow (position: absolute / fixed) children so they occupy 0px in flow!
+        let kids: Vec<u32> = []
+        for i in 0..all_kids.len() {
+            let ck = all_kids[i]
+            if (doc.nodes[ck.to_u64()].kind == fireblood_gecko_html5.HtmlNodeKind.Element) {
+                let cst = compute_style_with_external(doc, ck, st, ext)
+                if (is_out_of_flow_pos(cst.position)) {
+                    oof_kids.push(ck)
+                    continue
+                }
+            }
+            kids.push(ck)
+        }
+
         let is_row_flex = (st.display == DisplayMode.Flex || st.display == DisplayMode.InlineFlex)
             && st.flex_direction == FlexDirection.Row
 
         if (st.display == DisplayMode.Grid && kids.len() > 0) {
-            let tracks = resolve_grid_tracks(st.grid_track_spec, st.grid_cols, content_w, st.gap)
-            let cols = tracks.len().to_i64()
             let r_gap = if (st.row_gap > 0) { st.row_gap } else { st.gap }
-            let cy = content_y
-            let i: u64 = 0
-            while (i < kids.len()) {
-                let row_start = child_boxes.len()
-                let row_max_h: i64 = 0
-                let cx = content_x
-                let col: i64 = 0
-                while (col < cols && i < kids.len()) {
-                    let col_w = tracks[col.to_u64()]
-                    let ck = kids[i]
-                    if (layout_node(doc, fonts, ext, mut tree, ck, st, cx, cy, col_w, depth + 1) is .Some(cbid)) {
-                        let cb = cbid.to_u64()
-                        let ch_total = tree.boxes[cb].h + tree.boxes[cb].style.margin.top + tree.boxes[cb].style.margin.bottom
-                        if (ch_total > row_max_h) {
-                            row_max_h = ch_total
-                        }
-                        child_boxes.push(cbid)
-                        cx += col_w + st.gap
-                        col += 1
-                    }
-                    i += 1
-                }
-                for r in row_start..child_boxes.len() {
-                    let cb = child_boxes[r].to_u64()
-                    if (tree.boxes[cb].style.has_bg && !tree.boxes[cb].style.has_height && tree.boxes[cb].h < row_max_h) {
-                        tree.boxes[cb].h = row_max_h
-                    }
-                }
-                cy += row_max_h
-                if (i < kids.len()) {
-                    cy += r_gap
-                }
+            let (areas, area_cols, area_rows): (Vec<GridAreaRect>, i64, i64) = if (!st.grid_template_areas.is_empty()) {
+                parse_grid_template_areas(st.grid_template_areas)
+            } else {
+                ([], 0, 0)
             }
-            content_h = cy - content_y
+            let effective_cols = if (area_cols > 0 && st.grid_cols <= 1) { area_cols } else { st.grid_cols }
+            let tracks = resolve_grid_tracks(st.grid_track_spec, effective_cols, content_w, st.gap)
+            let cols = tracks.len().to_i64()
+
+            if (!areas.is_empty() && area_rows > 0) {
+                let row_heights: Vec<i64> = Vec.filled(area_rows.to_u64(), 0)
+                let placed: Vec<u32> = []
+                let placed_rows: Vec<i64> = []
+                let placed_spans: Vec<i64> = []
+                // First pass: place named grid-area items (and fall back sequentially for unnamed).
+                let auto_col: i64 = 0
+                let auto_row: i64 = 0
+                for i in 0..kids.len() {
+                    let ck = kids[i]
+                    let cst = if (doc.nodes[ck.to_u64()].kind == fireblood_gecko_html5.HtmlNodeKind.Element) {
+                        compute_style_with_external(doc, ck, st, ext)
+                    } else {
+                        make_text_style(st)
+                    }
+                    let cs = auto_col
+                    let rs = auto_row
+                    let csp: i64 = 1
+                    let rsp: i64 = 1
+                    let matched = false
+                    if (!cst.grid_area.is_empty()) {
+                        for a in 0..areas.len() {
+                            if (areas[a].name == cst.grid_area) {
+                                cs = areas[a].col_start
+                                rs = areas[a].row_start
+                                csp = areas[a].col_span
+                                rsp = areas[a].row_span
+                                matched = true
+                                break
+                            }
+                        }
+                    }
+                    if (!matched) {
+                        auto_col += 1
+                        if (auto_col >= cols) {
+                            auto_col = 0
+                            auto_row += 1
+                        }
+                    }
+                    let cx = content_x
+                    for c0 in 0..cs {
+                        if (c0.to_u64() < tracks.len()) { cx += tracks[c0.to_u64()] + st.gap }
+                    }
+                    let cw: i64 = 0
+                    for s0 in 0..csp {
+                        if ((cs + s0).to_u64() < tracks.len()) { cw += tracks[(cs + s0).to_u64()] }
+                    }
+                    if (csp > 1) { cw += st.gap * (csp - 1) }
+                    if (cw <= 0) { cw = content_w }
+                    if (layout_node(doc, fonts, ext, mut tree, ck, st, cx, content_y, cw, depth + 1) is .Some(cbid)) {
+                        let ch_h = tree.boxes[cbid.to_u64()].h + tree.boxes[cbid.to_u64()].style.margin.top + tree.boxes[cbid.to_u64()].style.margin.bottom
+                        while (row_heights.len() <= rs.to_u64()) {
+                            row_heights.push(0)
+                        }
+                        if (rsp == 1 && ch_h > row_heights[rs.to_u64()]) {
+                            row_heights[rs.to_u64()] = ch_h
+                        }
+                        placed.push(cbid)
+                        placed_rows.push(rs)
+                        placed_spans.push(rsp)
+                        child_boxes.push(cbid)
+                    }
+                }
+                // Shift placed boxes down to cumulative row Y offsets.
+                let row_y: Vec<i64> = []
+                let ry: i64 = 0
+                for r in 0..row_heights.len() {
+                    row_y.push(ry)
+                    ry += row_heights[r] + r_gap
+                }
+                for p in 0..placed.len() {
+                    let rs = placed_rows[p].to_u64()
+                    if (rs < row_y.len() && row_y[rs] > 0) {
+                        shift_subtree(mut tree, placed[p], 0, row_y[rs])
+                    }
+                }
+                content_h = if (ry > r_gap) { ry - r_gap } else { ry }
+            } else {
+                let cy = content_y
+                let i: u64 = 0
+                while (i < kids.len()) {
+                    let row_start = child_boxes.len()
+                    let row_max_h: i64 = 0
+                    let cx = content_x
+                    let col: i64 = 0
+                    while (col < cols && i < kids.len()) {
+                        let ck = kids[i]
+                        let cst = if (doc.nodes[ck.to_u64()].kind == fireblood_gecko_html5.HtmlNodeKind.Element) {
+                            compute_style_with_external(doc, ck, st, ext)
+                        } else {
+                            make_text_style(st)
+                        }
+                        let span = if (cst.grid_col_span >= 1 && cst.grid_col_span <= cols - col) {
+                            cst.grid_col_span
+                        } else {
+                            1
+                        }
+                        let col_w: i64 = 0
+                        for s0 in 0..span {
+                            col_w += tracks[(col + s0).to_u64()]
+                        }
+                        if (span > 1) { col_w += st.gap * (span - 1) }
+                        if (layout_node(doc, fonts, ext, mut tree, ck, st, cx, cy, col_w, depth + 1) is .Some(cbid)) {
+                            let cb = cbid.to_u64()
+                            let ch_total = tree.boxes[cb].h + tree.boxes[cb].style.margin.top + tree.boxes[cb].style.margin.bottom
+                            if (ch_total > row_max_h) { row_max_h = ch_total }
+                            child_boxes.push(cbid)
+                            cx += col_w + st.gap
+                            col += span
+                        }
+                        i += 1
+                    }
+                    for r in row_start..child_boxes.len() {
+                        let cb = child_boxes[r].to_u64()
+                        if (tree.boxes[cb].style.has_bg && !tree.boxes[cb].style.has_height && tree.boxes[cb].h < row_max_h) {
+                            tree.boxes[cb].h = row_max_h
+                        }
+                    }
+                    cy += row_max_h
+                    if (i < kids.len()) { cy += r_gap }
+                }
+                content_h = cy - content_y
+            }
         } else if (is_row_flex && kids.len() > 0) {
             let count = kids.len().to_i64()
             let total_gaps = if (count > 1) { st.gap * (count - 1) } else { 0 }
-            let fixed_w: i64 = 0
+            let item_base_w: Vec<i64> = []
+            let is_grow: Vec<bool> = []
+            let grow_vals: Vec<i64> = []
+            let fixed_sum: i64 = 0
             let total_grow: i64 = 0
-            let grow_kids: i64 = 0
 
             for i in 0..kids.len() {
                 let ck = kids[i]
-                if (doc.nodes[ck.to_u64()].kind == fireblood_gecko_html5.HtmlNodeKind.Element) {
+                let is_el = doc.nodes[ck.to_u64()].kind == fireblood_gecko_html5.HtmlNodeKind.Element
+                if (is_el) {
                     let cst = compute_style_with_external(doc, ck, st, ext)
-                    if (cst.has_width) {
-                        fixed_w += compute_box_width(cst, content_w) + cst.margin.left + cst.margin.right
+                    if (cst.has_width || cst.has_width_pct) {
+                        let fw = compute_box_width(cst, content_w) + cst.margin.left + cst.margin.right
+                        item_base_w.push(fw)
+                        is_grow.push(false)
+                        grow_vals.push(0)
+                        fixed_sum += fw
                     } else if (cst.flex_grow > 0) {
+                        item_base_w.push(0)
+                        is_grow.push(true)
+                        grow_vals.push(cst.flex_grow)
                         total_grow += cst.flex_grow
-                        grow_kids += 1
                     } else {
-                        total_grow += 1
-                        grow_kids += 1
+                        // Intrinsic content sizing so nav tabs & pills stay readable (no Co../Iss..).
+                        let iw = estimate_intrinsic_width(doc, fonts, ext, ck, st, content_w)
+                            + cst.margin.left + cst.margin.right
+                        item_base_w.push(iw)
+                        is_grow.push(false)
+                        grow_vals.push(0)
+                        fixed_sum += iw
                     }
                 } else {
-                    total_grow += 1
-                    grow_kids += 1
+                    let iw = estimate_intrinsic_width(doc, fonts, ext, ck, st, content_w)
+                    item_base_w.push(iw)
+                    is_grow.push(false)
+                    grow_vals.push(0)
+                    fixed_sum += iw
                 }
             }
 
-            let remaining_w = content_w - total_gaps - fixed_w
-            if (remaining_w < 0) { remaining_w = 0 }
-            let unit_w = if (total_grow > 0) { remaining_w / total_grow } else { content_w / count }
+            let remaining_w = content_w - total_gaps - fixed_sum
+            let item_final_w: Vec<i64> = []
+            if (total_grow > 0) {
+                let rem_pos = if (remaining_w > 0) { remaining_w } else { 0 }
+                let unit_w = rem_pos / total_grow
+                for i in 0..kids.len() {
+                    if (is_grow[i]) {
+                        item_final_w.push(unit_w * grow_vals[i])
+                    } else {
+                        item_final_w.push(item_base_w[i])
+                    }
+                }
+            } else if (remaining_w < 0 && !st.flex_wrap && fixed_sum > 0) {
+                // Shrink proportionally only when overflowing container width and nowrap.
+                let avail_no_gaps = content_w - total_gaps
+                if (avail_no_gaps < 0) { avail_no_gaps = 0 }
+                for i in 0..kids.len() {
+                    item_final_w.push((item_base_w[i] * avail_no_gaps) / fixed_sum)
+                }
+            } else {
+                for i in 0..kids.len() {
+                    item_final_w.push(item_base_w[i])
+                }
+            }
 
             let flex_gap = st.gap
             let start_x = content_x
-            if (grow_kids == 0 && remaining_w > 0 && !st.flex_wrap) {
+            if (total_grow == 0 && remaining_w > 0 && !st.flex_wrap) {
                 if (st.justify_content == JustifyContent.SpaceBetween && count > 1) {
                     flex_gap = remaining_w / (count - 1)
                 } else if (st.justify_content == JustifyContent.Center) {
@@ -792,21 +1142,8 @@ priv fn layout_node(
 
             for i in 0..kids.len() {
                 let ck = kids[i]
-                let is_el = doc.nodes[ck.to_u64()].kind == fireblood_gecko_html5.HtmlNodeKind.Element
-                let item_w = if (is_el) {
-                    let cst = compute_style_with_external(doc, ck, st, ext)
-                    if (cst.has_width) {
-                        compute_box_width(cst, content_w) + cst.margin.left + cst.margin.right
-                    } else if (cst.flex_grow > 0) {
-                        unit_w * cst.flex_grow
-                    } else {
-                        unit_w
-                    }
-                } else {
-                    unit_w
-                }
+                let item_w = item_final_w[i]
                 if (st.flex_wrap && cx > content_x && cx + item_w > content_x + content_w) {
-                    // Align finished row, wrap to next line.
                     for r in row_start..child_boxes.len() {
                         let cb = child_boxes[r].to_u64()
                         if (st.align_items == AlignItems.Center || st.align_items_center) {
@@ -842,7 +1179,7 @@ priv fn layout_node(
             }
             content_h = (cy - content_y) + row_max_h
         } else {
-            // Check whether children form an Inline Formatting Context (horizontal wrapping line boxes).
+            // Check Inline Formatting Context (horizontal wrapping line boxes).
             let has_inline = false
             let has_block = false
             for i in 0..kids.len() {
@@ -860,7 +1197,6 @@ priv fn layout_node(
             }
 
             if (has_inline && !has_block && kids.len() > 1 && st.display != DisplayMode.Flex) {
-                // Inline Formatting Context: lay inline/inline-block/svg/text horizontally with wrapping!
                 let cx = content_x
                 let cy = content_y
                 let line_h: i64 = 0
@@ -869,17 +1205,7 @@ priv fn layout_node(
                     let ck = kids[i]
                     let is_txt = doc.nodes[ck.to_u64()].kind == fireblood_gecko_html5.HtmlNodeKind.Text
                     let cst = if (is_txt) { make_text_style(st) } else { compute_style_with_external(doc, ck, st, ext) }
-                    let est_w: i64 = if (is_txt) {
-                        measure_styled_text(fonts, collapse_ascii_ws(doc.nodes[ck.to_u64()].text), cst.font_size, cst.font_bold)
-                    } else if (fireblood_gecko_html5.node_tag(doc, ck) == "svg") {
-                        if (cst.has_width && cst.width > 0) { cst.width } else { 16 }
-                    } else if (cst.has_width) {
-                        compute_box_width(cst, content_w)
-                    } else {
-                        let (_, cbr, _, cbl) = resolve_border_sides(cst)
-                        measure_styled_text(fonts, collapse_ascii_ws(fireblood_gecko_html5.text_content(doc, ck)), cst.font_size, cst.font_bold)
-                            + cst.padding.left + cst.padding.right + cbl + cbr
-                    }
+                    let est_w = estimate_intrinsic_width(doc, fonts, ext, ck, st, content_w)
                     let adv_w = est_w + cst.margin.left + cst.margin.right
                     if (cx > content_x && cx + adv_w > content_x + content_w && !st.white_space_nowrap) {
                         for r in line_start..child_boxes.len() {
@@ -904,21 +1230,63 @@ priv fn layout_node(
                 }
                 content_h = (cy - content_y) + line_h
             } else {
-                // Block flow OR Flex column flow.
+                // Block flow with CSS 2.1 `float: left | right` support OR Flex column flow.
                 let cy = content_y
+                let float_l_w: i64 = 0
+                let float_l_bot: i64 = 0
+                let float_r_w: i64 = 0
+                let float_r_bot: i64 = 0
+                let max_float_bot: i64 = content_y
+
                 for i in 0..kids.len() {
                     let ck = kids[i]
-                    if (layout_node(doc, fonts, ext, mut tree, ck, st, content_x, cy, content_w, depth + 1) is .Some(cbid)) {
-                        let cb = cbid.to_u64()
-                        let adv = tree.boxes[cb].h + tree.boxes[cb].style.margin.top + tree.boxes[cb].style.margin.bottom
-                        child_boxes.push(cbid)
-                        cy += adv
-                        if (i + 1 < kids.len()) {
-                            cy += st.gap
+                    if (cy >= float_l_bot) { float_l_w = 0 }
+                    if (cy >= float_r_bot) { float_r_w = 0 }
+
+                    let is_el = doc.nodes[ck.to_u64()].kind == fireblood_gecko_html5.HtmlNodeKind.Element
+                    let fm = if (is_el) {
+                        compute_style_with_external(doc, ck, st, ext).float_mode
+                    } else {
+                        FloatMode.None
+                    }
+
+                    if (fm == FloatMode.Left || fm == FloatMode.Right) {
+                        let fw = estimate_intrinsic_width(doc, fonts, ext, ck, st, content_w / 2)
+                        let fx = if (fm == FloatMode.Left) {
+                            content_x + float_l_w
+                        } else {
+                            content_x + content_w - float_r_w - fw
+                        }
+                        if (layout_node(doc, fonts, ext, mut tree, ck, st, fx, cy, fw, depth + 1) is .Some(cbid)) {
+                            let fb = tree.boxes[cbid.to_u64()]
+                            let fbot = cy + fb.h + fb.style.margin.top + fb.style.margin.bottom
+                            if (fm == FloatMode.Left) {
+                                float_l_w += fb.w + fb.style.margin.left + fb.style.margin.right + 8
+                                if (fbot > float_l_bot) { float_l_bot = fbot }
+                            } else {
+                                float_r_w += fb.w + fb.style.margin.left + fb.style.margin.right + 8
+                                if (fbot > float_r_bot) { float_r_bot = fbot }
+                            }
+                            if (fbot > max_float_bot) { max_float_bot = fbot }
+                            child_boxes.push(cbid)
+                        }
+                    } else {
+                        let eff_x = content_x + float_l_w
+                        let eff_w = content_w - float_l_w - float_r_w
+                        if (eff_w < 32) { eff_w = content_w }
+                        if (layout_node(doc, fonts, ext, mut tree, ck, st, eff_x, cy, eff_w, depth + 1) is .Some(cbid)) {
+                            let cb = cbid.to_u64()
+                            let adv = tree.boxes[cb].h + tree.boxes[cb].style.margin.top + tree.boxes[cb].style.margin.bottom
+                            child_boxes.push(cbid)
+                            cy += adv
+                            if (i + 1 < kids.len()) {
+                                cy += st.gap
+                            }
                         }
                     }
                 }
-                content_h = cy - content_y
+                let flow_end = if (max_float_bot > cy) { max_float_bot } else { cy }
+                content_h = flow_end - content_y
 
                 if (st.display == DisplayMode.Flex && st.flex_direction == FlexDirection.Column && st.has_height && child_boxes.len() > 0) {
                     let inner_h = st.height - st.padding.top - st.padding.bottom - bt - bb
@@ -952,6 +1320,10 @@ priv fn layout_node(
         bh = st.min_height
     }
 
+    if (!oof_kids.is_empty()) {
+        layout_out_of_flow(doc, fonts, ext, mut tree, oof_kids.view_of(), st, bx, by, bw, bh, depth)
+    }
+
     let is_li = tag == "li"
     let bid = alloc_box(mut tree, LayoutBox {
         node_id: node_id,
@@ -959,6 +1331,7 @@ priv fn layout_node(
         is_text: false,
         is_svg: false,
         is_list_item: is_li,
+        is_out_of_flow: false,
         text: "",
         lines: [],
         x: bx,
@@ -971,22 +1344,29 @@ priv fn layout_node(
     .Some(bid)
 }
 
-pub fn layout_document_full(
+pub fn layout_document_full_mode(
     doc: fireblood_gecko_html5.HtmlDocument,
     fonts: RenderFonts,
     ext: ExternalStyleMap,
     viewport_w: u32,
     viewport_h: u32,
+    dark: bool,
 ) -> LayoutTree {
-    let tree = LayoutTree { boxes: [], root: NO_BOX }
+    let vw = viewport_w.to_u64().to_i64()
+    let vh = viewport_h.to_u64().to_i64()
+    let tree = LayoutTree {
+        boxes: [],
+        root: NO_BOX,
+        overlay_boxes: [],
+        viewport_w: vw,
+        viewport_h: vh,
+    }
     let root_id = if (doc.body_node != fireblood_gecko_html5.NO_NODE) {
         doc.body_node
     } else {
         doc.root
     }
-    let root_st = default_root_style()
-    let vw = viewport_w.to_u64().to_i64()
-    let vh = viewport_h.to_u64().to_i64()
+    let root_st = default_root_style_mode(dark)
     if (layout_node(doc, fonts, ext, mut tree, root_id, root_st, 0, 0, vw, 0) is .Some(bid)) {
         tree.root = bid
         let ri = bid.to_u64()
@@ -997,6 +1377,16 @@ pub fn layout_document_full(
     tree
 }
 
+pub fn layout_document_full(
+    doc: fireblood_gecko_html5.HtmlDocument,
+    fonts: RenderFonts,
+    ext: ExternalStyleMap,
+    viewport_w: u32,
+    viewport_h: u32,
+) -> LayoutTree {
+    layout_document_full_mode(doc, fonts, ext, viewport_w, viewport_h, true)
+}
+
 pub fn layout_document(
     doc: fireblood_gecko_html5.HtmlDocument,
     viewport_w: u32,
@@ -1004,5 +1394,5 @@ pub fn layout_document(
 ) -> LayoutTree {
     let nf = no_fonts()
     let ext = empty_external_styles()
-    layout_document_full(doc, nf, ext, viewport_w, viewport_h)
+    layout_document_full_mode(doc, nf, ext, viewport_w, viewport_h, true)
 }
