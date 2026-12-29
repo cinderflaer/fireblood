@@ -778,3 +778,399 @@ pub fn woff2_to_ttf_font(bytes: [u8]) -> Option<TtfFont> {
     let .Some(sfnt) = decode_woff2_to_sfnt(bytes) else { return .None }
     ttf_parse(sfnt.view_of())
 }
+
+
+// Pure-Blood CSS `@font-face` `data:` URI extractor & loader (WOFF2/TTF/OTF).
+// Zero network I/O, zero C dependencies; skips remote `https://` URLs cleanly.
+
+pub struct EmbeddedFontFace {
+    pub family: str
+    pub weight: i64
+    pub weight_max: i64
+    pub italic: bool
+    pub data_uri: str
+    pub unicode_range: str
+}
+
+pub struct LoadedFontFace {
+    pub family: str
+    pub weight: i64
+    pub weight_max: i64
+    pub italic: bool
+    pub is_woff2: bool
+    pub unicode_range: str
+    pub font: TtfFont
+}
+
+priv fn ff_ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 65u8 && b <= 90u8) { b + 32u8 } else { b }
+}
+
+priv fn ff_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(ff_ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() catch { Malformed { .. } => s.clone() }
+}
+
+priv fn ff_strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if (t.len() >= 2) {
+        let first = t.byte(0)
+        let last = t.byte(t.len() - 1)
+        if ((first == 39u8 && last == 39u8) || (first == 34u8 && last == 34u8)) {
+            return t[1..(t.len() - 1)].trim()
+        }
+    }
+    t
+}
+
+priv fn ff_is_supported_font_data_uri(uri: str) -> (bool, bool) {
+    let low = ff_ascii_lower(uri.trim())
+    let is_w2 = low.starts_with("data:font/woff2;")
+        || low.starts_with("data:application/font-woff2;")
+        || low.starts_with("data:font/woff2,")
+        || low.starts_with("data:application/font-woff2,")
+    if (is_w2) { return (true, true) }
+    let is_sfnt = low.starts_with("data:font/ttf;")
+        || low.starts_with("data:font/ttf,")
+        || low.starts_with("data:font/truetype;")
+        || low.starts_with("data:font/opentype;")
+        || low.starts_with("data:font/otf;")
+        || low.starts_with("data:font/otf,")
+        || low.starts_with("data:application/x-font-ttf;")
+        || low.starts_with("data:application/x-font-truetype;")
+        || low.starts_with("data:application/x-font-opentype;")
+        || low.starts_with("data:application/font-sfnt;")
+    (is_sfnt, false)
+}
+
+priv fn ff_parse_weight_range(raw: str) -> (i64, i64) {
+    let t = raw.trim()
+    if (t.is_empty()) { return (400, 400) }
+    let parts = t.split(" ")
+    let vals: Vec<i64> = []
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if (p.is_empty()) { continue }
+        let low = ff_ascii_lower(p)
+        if (low == "normal") {
+            vals.push(400)
+        } else if (low == "bold") {
+            vals.push(700)
+        } else {
+            let n = std.num.parse_i64(p) catch {
+                Malformed { .. } => 0,
+                std.Overflow { .. } => 0,
+            }
+            if (n >= 1 && n <= 1000) { vals.push(n) }
+        }
+    }
+    if (vals.is_empty()) { return (400, 400) }
+    if (vals.len() == 1) { return (vals[0], vals[0]) }
+    let lo = vals[0]
+    let hi = vals[1]
+    if (lo <= hi) { (lo, hi) } else { (hi, lo) }
+}
+
+// Extracts the first supported `data:` URI inside a `@font-face` `src:` value.
+// Handles multiple comma-separated sources and zero space before `format(...)`.
+priv fn ff_extract_src_data_uri(src_val: str) -> str {
+    let n = src_val.len()
+    let i: u64 = 0
+    while (i + 4 <= n) {
+        let c0 = ff_ascii_lower_byte(src_val.byte(i))
+        let c1 = ff_ascii_lower_byte(src_val.byte(i + 1))
+        let c2 = ff_ascii_lower_byte(src_val.byte(i + 2))
+        let c3 = src_val.byte(i + 3)
+        if (c0 == 117u8 && c1 == 114u8 && c2 == 108u8 && c3 == 40u8) {
+            let j = i + 4
+            while (j < n && (src_val.byte(j) == 32u8 || src_val.byte(j) == 9u8 || src_val.byte(j) == 10u8 || src_val.byte(j) == 13u8)) {
+                j += 1
+            }
+            let quote: u8 = 0u8
+            if (j < n && (src_val.byte(j) == 39u8 || src_val.byte(j) == 34u8)) {
+                quote = src_val.byte(j)
+                j += 1
+            }
+            let start = j
+            while (j < n) {
+                let ch = src_val.byte(j)
+                if (quote != 0u8) {
+                    if (ch == quote) { break }
+                } else if (ch == 41u8) {
+                    break
+                }
+                j += 1
+            }
+            let candidate = src_val[start..j].trim()
+            let (ok, _) = ff_is_supported_font_data_uri(candidate)
+            if (ok) { return candidate }
+            // Advance past closing ')'
+            while (j < n && src_val.byte(j) != 41u8) { j += 1 }
+            i = j + 1
+            continue
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn ff_strip_css_comments(css: str) -> str {
+    let n = css.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while (i < n) {
+        if (i + 1 < n && css.byte(i) == 47u8 && css.byte(i + 1) == 42u8) {
+            i += 2
+            while (i + 1 < n && !(css.byte(i) == 42u8 && css.byte(i + 1) == 47u8)) {
+                i += 1
+            }
+            if (i + 1 < n) { i += 2 } else { i = n }
+            continue
+        }
+        out.push_byte(css.byte(i))
+        i += 1
+    }
+    out.to_str() catch { Malformed { .. } => css.clone() }
+}
+
+priv fn ff_parse_face_block(block: str) -> Option<EmbeddedFontFace> {
+    let family = ""
+    let weight: i64 = 400
+    let weight_max: i64 = 400
+    let italic = false
+    let data_uri = ""
+    let unicode_range = ""
+
+    let n = block.len()
+    let i: u64 = 0
+    while (i < n) {
+        // Find next ';' outside quotes/parens.
+        let start = i
+        let quote: u8 = 0u8
+        let paren: i64 = 0
+        while (i < n) {
+            let ch = block.byte(i)
+            if (quote != 0u8) {
+                if (ch == quote) { quote = 0u8 }
+            } else if (ch == 39u8 || ch == 34u8) {
+                quote = ch
+            } else if (ch == 40u8) {
+                paren += 1
+            } else if (ch == 41u8 && paren > 0) {
+                paren -= 1
+            } else if (ch == 59u8 && paren == 0) {
+                break
+            }
+            i += 1
+        }
+        let decl = block[start..i].trim()
+        if (i < n && block.byte(i) == 59u8) { i += 1 }
+        if (decl.is_empty()) { continue }
+
+        let colon = decl.find(":") catch { NotFound { .. } => continue }
+        let prop = ff_ascii_lower(decl[0..colon].trim())
+        let val = decl[(colon + 1)..decl.len()].trim()
+        if (prop == "font-family") {
+            family = ff_strip_quotes(val)
+        } else if (prop == "font-weight") {
+            let (lo, hi) = ff_parse_weight_range(val)
+            weight = lo
+            weight_max = hi
+        } else if (prop == "font-style") {
+            let lv = ff_ascii_lower(val)
+            italic = lv.starts_with("italic") || lv.starts_with("oblique")
+        } else if (prop == "src") {
+            let u = ff_extract_src_data_uri(val)
+            if (!u.is_empty()) { data_uri = move u }
+        } else if (prop == "unicode-range") {
+            unicode_range = val.clone()
+        }
+    }
+
+    if (family.is_empty() || data_uri.is_empty()) { return .None }
+    .Some(EmbeddedFontFace {
+        family: move family,
+        weight: weight,
+        weight_max: weight_max,
+        italic: italic,
+        data_uri: move data_uri,
+        unicode_range: move unicode_range,
+    })
+}
+
+/// Scans CSS text for `@font-face { ... }` rules referencing supported `data:` URIs.
+pub fn extract_embedded_font_faces(css_text: str) -> Vec<EmbeddedFontFace> {
+    let out: Vec<EmbeddedFontFace> = []
+    if (!css_text.contains("@font-face") && !css_text.contains("@FONT-FACE")) {
+        return out
+    }
+    let clean = ff_strip_css_comments(css_text)
+    let n = clean.len()
+    let i: u64 = 0
+    while (i + 10 < n) {
+        if (clean.byte(i) == 64u8
+            && ff_ascii_lower_byte(clean.byte(i + 1)) == 102u8
+            && ff_ascii_lower_byte(clean.byte(i + 2)) == 111u8
+            && ff_ascii_lower_byte(clean.byte(i + 3)) == 110u8
+            && ff_ascii_lower_byte(clean.byte(i + 4)) == 116u8
+            && clean.byte(i + 5) == 45u8
+            && ff_ascii_lower_byte(clean.byte(i + 6)) == 102u8
+            && ff_ascii_lower_byte(clean.byte(i + 7)) == 97u8
+            && ff_ascii_lower_byte(clean.byte(i + 8)) == 99u8
+            && ff_ascii_lower_byte(clean.byte(i + 9)) == 101u8) {
+                let j = i + 10
+                while (j < n && (clean.byte(j) == 32u8 || clean.byte(j) == 9u8 || clean.byte(j) == 10u8 || clean.byte(j) == 13u8)) {
+                    j += 1
+                }
+                if (j < n && clean.byte(j) == 123u8) {
+                    let bstart = j + 1
+                    let k = bstart
+                    let depth: i64 = 1
+                    let quote: u8 = 0u8
+                    while (k < n && depth > 0) {
+                        let ch = clean.byte(k)
+                        if (quote != 0u8) {
+                            if (ch == quote) { quote = 0u8 }
+                        } else if (ch == 39u8 || ch == 34u8) {
+                            quote = ch
+                        } else if (ch == 123u8) {
+                            depth += 1
+                        } else if (ch == 125u8) {
+                            depth -= 1
+                            if (depth == 0) { break }
+                        }
+                        k += 1
+                    }
+                    if (depth == 0) {
+                        if (ff_parse_face_block(clean[bstart..k]) is .Some(face)) {
+                            out.push(move face)
+                        }
+                        i = k + 1
+                        continue
+                    }
+                }
+            }
+        i += 1
+    }
+    out
+}
+
+/// Extracts all embedded `@font-face` rules from `<style>` elements in `doc`.
+pub fn extract_document_font_faces(doc: fireblood_gecko_html5.HtmlDocument) -> Vec<EmbeddedFontFace> {
+    let out: Vec<EmbeddedFontFace> = []
+    let nn = doc.nodes.len()
+    for ni in 0..nn {
+        let node = doc.nodes[ni]
+        if (node.kind != fireblood_gecko_html5.HtmlNodeKind.Element) { continue }
+        if (ff_ascii_lower(node.tag) != "style") { continue }
+        let css = std.bytes.Bytes.new()
+        let cur = node.first_child
+        while (cur.to_u64() < nn) {
+            let cn = doc.nodes[cur.to_u64()]
+            if (cn.kind == fireblood_gecko_html5.HtmlNodeKind.Text) {
+                css.push_str(cn.text)
+            }
+            cur = cn.next_sibling
+        }
+        if (css.is_empty()) { continue }
+        let css_str = css.to_str() catch { Malformed { .. } => continue }
+        let faces = extract_embedded_font_faces(css_str)
+        for fi in 0..faces.len() {
+            out.push(EmbeddedFontFace {
+                family: faces[fi].family.clone(),
+                weight: faces[fi].weight,
+                weight_max: faces[fi].weight_max,
+                italic: faces[fi].italic,
+                data_uri: faces[fi].data_uri.clone(),
+                unicode_range: faces[fi].unicode_range.clone(),
+            })
+        }
+    }
+    out
+}
+
+priv fn ff_decode_data_uri_bytes(uri: str) -> Option<(Vec<u8>, bool)> {
+    let (supported, is_w2) = ff_is_supported_font_data_uri(uri)
+    if (!supported) { return .None }
+    let comma = uri.find(",") catch { NotFound { .. } => return .None }
+    if (comma < 7) { return .None }
+    if (uri.byte(comma - 7) != 59u8
+        || ff_ascii_lower_byte(uri.byte(comma - 6)) != 98u8
+        || ff_ascii_lower_byte(uri.byte(comma - 5)) != 97u8
+        || ff_ascii_lower_byte(uri.byte(comma - 4)) != 115u8
+        || ff_ascii_lower_byte(uri.byte(comma - 3)) != 101u8
+        || uri.byte(comma - 2) != 54u8
+        || uri.byte(comma - 1) != 52u8) {
+        return .None
+    }
+    let b64_slice = uri[(comma + 1)..uri.len()]
+    // Guard against oversized data URIs (16 MiB decoded cap => ~22 MiB base64).
+    if (b64_slice.len() > 22369624) { return .None }
+    let raw_str_bytes = std.bytes.of_str(b64_slice)
+    let bytes = b64_decode_bytes(raw_str_bytes.view_of())
+    if (bytes.is_empty() || bytes.len() > 16777216) { return .None }
+    .Some((move bytes, is_w2))
+}
+
+/// Decodes a single `EmbeddedFontFace`'s `data:` URI into a parsed `TtfFont`.
+pub fn load_embedded_font_face(face: EmbeddedFontFace) -> Option<LoadedFontFace> {
+    let .Some((raw, is_w2)) = ff_decode_data_uri_bytes(face.data_uri) else { return .None }
+    let .Some(font) = (if (is_w2) {
+        woff2_to_ttf_font(raw.view_of())
+    } else {
+        ttf_parse(raw.view_of())
+    }) else {
+        return .None
+    }
+    .Some(LoadedFontFace {
+        family: face.family.clone(),
+        weight: face.weight,
+        weight_max: face.weight_max,
+        italic: face.italic,
+        is_woff2: is_w2,
+        unicode_range: face.unicode_range.clone(),
+        font: move font,
+    })
+}
+
+/// Parses and loads all valid embedded `@font-face` rules from a CSS buffer.
+pub fn load_embedded_font_faces_from_css(css_text: str) -> Vec<LoadedFontFace> {
+    let faces = extract_embedded_font_faces(css_text)
+    let loaded: Vec<LoadedFontFace> = []
+    for i in 0..faces.len() {
+        if (load_embedded_font_face(faces[i]) is .Some(lf)) {
+            loaded.push(move lf)
+        }
+    }
+    loaded
+}
+
+/// Parses and loads all valid embedded `@font-face` rules from `<style>` elements in `doc`.
+pub fn load_document_embedded_font_faces(doc: fireblood_gecko_html5.HtmlDocument) -> Vec<LoadedFontFace> {
+    let faces = extract_document_font_faces(doc)
+    let loaded: Vec<LoadedFontFace> = []
+    for i in 0..faces.len() {
+        if (load_embedded_font_face(faces[i]) is .Some(lf)) {
+            loaded.push(move lf)
+        }
+    }
+    loaded
+}
+
+/// Attaches a decoded `EmbeddedFontFace` (with optional host fallback TTF) into
+/// `fonts.alt_fonts`, returning its 1-based slot ID (or `0` on failure).
+pub fn attach_embedded_font_face_to_alt(
+    mut fonts: RenderFonts,
+    face: EmbeddedFontFace,
+    fallback_bytes: [u8],
+) -> u8 {
+    let .Some((raw, is_w2)) = ff_decode_data_uri_bytes(face.data_uri) else { return 0u8 }
+    if (is_w2) {
+        let .Some(sfnt) = decode_woff2_to_sfnt(raw.view_of()) else { return 0u8 }
+        return render_fonts_attach_alt(mut fonts, sfnt.view_of(), fallback_bytes)
+    }
+    render_fonts_attach_alt(mut fonts, raw.view_of(), fallback_bytes)
+}
