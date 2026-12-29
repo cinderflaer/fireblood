@@ -698,7 +698,7 @@ priv fn compute_object_fit_rect_f(
     (bx + ((bw - dw) * pos_x) / 100, by + ((bh - dh) * pos_y) / 100, dw, dh)
 }
 
-priv fn paint_box(
+priv fn paint_box_inner(
     mut c: Canvas,
     doc: fireblood_gecko_html5.HtmlDocument,
     ext: ExternalStyleMap,
@@ -1276,6 +1276,252 @@ priv fn paint_box(
             apply_filter_invert_hue(mut c, fx0, fy0, fx1 - fx0, fy1 - fy0, st.filter_invert_bp, st.filter_hue_deg)
         }
     }
+}
+
+priv fn point_in_poly_evenodd(px: f64, py: f64, vx: [f64], vy: [f64]) -> bool {
+    let n = vx.len()
+    let inside = false
+    let j = n - 1
+    for i in 0..n {
+        let yi = vy[i]
+        let yj = vy[j]
+        if ((yi > py) != (yj > py)) {
+            let x_int = (vx[j] - vx[i]) * (py - yi) / (yj - yi) + vx[i]
+            if (px < x_int) {
+                inside = !inside
+            }
+        }
+        j = i
+    }
+    inside
+}
+
+priv fn save_canvas_rect(c: Canvas, lx0: i64, ly0: i64, lw: i64, lh: i64) -> Vec<u8> {
+    let cw = c.width.to_u64()
+    let row_bytes = lw.to_u64() * 4u64
+    let buf: Vec<u8> = Vec.with_capacity(row_bytes * lh.to_u64())
+    for py in ly0..(ly0 + lh) {
+        let base = (py.to_u64() * cw + lx0.to_u64()) * 4u64
+        for i in 0..row_bytes {
+            buf.push(c.pixels[base + i])
+        }
+    }
+    buf
+}
+
+priv fn restore_canvas_rect(mut c: Canvas, saved: [u8], lx0: i64, ly0: i64, lw: i64, lh: i64) {
+    let cw = c.width.to_u64()
+    let row_bytes = lw.to_u64() * 4u64
+    for r in 0..lh.to_u64() {
+        let dst = ((ly0.to_u64() + r) * cw + lx0.to_u64()) * 4u64
+        let src = r * row_bytes
+        for i in 0..row_bytes {
+            c.pixels[dst + i] = saved[src + i]
+        }
+    }
+}
+
+priv fn zero_canvas_rect(mut c: Canvas, lx0: i64, ly0: i64, lw: i64, lh: i64) {
+    let cw = c.width.to_u64()
+    let row_bytes = lw.to_u64() * 4u64
+    for py in ly0..(ly0 + lh) {
+        let dst = (py.to_u64() * cw + lx0.to_u64()) * 4u64
+        for i in 0..row_bytes {
+            c.pixels[dst + i] = 0u8
+        }
+    }
+}
+
+priv fn apply_clip_polygon_mask(mut c: Canvas, saved: [u8], lx0: i64, ly0: i64, lw: i64, lh: i64, vx: [f64], vy: [f64]) {
+    let cw = c.width.to_u64()
+    let row_bytes = lw.to_u64() * 4u64
+    for ry in 0..lh {
+        let py = ly0 + ry
+        let dst_row = py.to_u64() * cw * 4u64
+        let src_row = ry.to_u64() * row_bytes
+        let py_f = py.to_f64()
+        for rx in 0..lw {
+            let px = lx0 + rx
+            let px_f = px.to_f64()
+            // 2x2 subpixel test fast path: all 4 corners inside -> keep, all 4 outside -> restore.
+            let c0 = point_in_poly_evenodd(px_f + 0.125, py_f + 0.125, vx, vy)
+            let c1 = point_in_poly_evenodd(px_f + 0.875, py_f + 0.125, vx, vy)
+            let c2 = point_in_poly_evenodd(px_f + 0.125, py_f + 0.875, vx, vy)
+            let c3 = point_in_poly_evenodd(px_f + 0.875, py_f + 0.875, vx, vy)
+            if (c0 && c1 && c2 && c3) {
+                continue
+            }
+            let d_idx = dst_row + px.to_u64() * 4u64
+            let s_idx = src_row + rx.to_u64() * 4u64
+            if (!c0 && !c1 && !c2 && !c3) {
+                c.pixels[d_idx] = saved[s_idx]
+                c.pixels[d_idx + 1] = saved[s_idx + 1]
+                c.pixels[d_idx + 2] = saved[s_idx + 2]
+                c.pixels[d_idx + 3] = saved[s_idx + 3]
+                continue
+            }
+            // Edge pixel: 4x4 subpixel AA coverage for crisp chamfered diagonals.
+            let hits: u64 = 0
+            for sy in 0..4 {
+                let fy = py_f + (sy.to_f64() + 0.5) * 0.25
+                for sx in 0..4 {
+                    let fx = px_f + (sx.to_f64() + 0.5) * 0.25
+                    if (point_in_poly_evenodd(fx, fy, vx, vy)) {
+                        hits += 1
+                    }
+                }
+            }
+            let inv = 16u64 - hits
+            for ch in 0u64..4u64 {
+                let nv = c.pixels[d_idx + ch].to_u64()
+                let sv = saved[s_idx + ch].to_u64()
+                c.pixels[d_idx + ch] = ((nv * hits + sv * inv + 8u64) / 16u64).to_u8()
+            }
+        }
+    }
+}
+
+priv fn shear_composite_skew_x(
+    mut c: Canvas,
+    layer: [u8],
+    lx0: i64,
+    ly0: i64,
+    lw: i64,
+    lh: i64,
+    cy_f: f64,
+    tan_a: f64,
+) {
+    let cw = c.width.to_u64()
+    let lw_u = lw.to_u64()
+    for ry in 0..lh {
+        let dy = ly0 + ry
+        let shift = (dy.to_f64() - cy_f) * tan_a
+        let row_src = ry.to_u64() * lw_u * 4u64
+        let row_dst = dy.to_u64() * cw * 4u64
+        for rx in 0..lw {
+            let sx_f = rx.to_f64() - shift
+            if (sx_f < -1.0 || sx_f >= lw.to_f64()) {
+                continue
+            }
+            let s0 = sx_f.floor().to_i64()
+            let t = sx_f - s0.to_f64()
+            let inv_t = 1.0 - t
+            let pr: f64 = 0.0
+            let pg: f64 = 0.0
+            let pb: f64 = 0.0
+            let pa: f64 = 0.0
+            if (s0 >= 0 && s0 < lw) {
+                let i0 = row_src + s0.to_u64() * 4u64
+                pr += layer[i0].to_f64() * inv_t
+                pg += layer[i0 + 1].to_f64() * inv_t
+                pb += layer[i0 + 2].to_f64() * inv_t
+                pa += layer[i0 + 3].to_f64() * inv_t
+            }
+            if (s0 + 1 >= 0 && s0 + 1 < lw) {
+                let i1 = row_src + (s0 + 1).to_u64() * 4u64
+                pr += layer[i1].to_f64() * t
+                pg += layer[i1 + 1].to_f64() * t
+                pb += layer[i1 + 2].to_f64() * t
+                pa += layer[i1 + 3].to_f64() * t
+            }
+            if (pa <= 0.5) {
+                continue
+            }
+            let sa = pa.clamp(0.0, 255.0)
+            let inv_a = 1.0 - sa / 255.0
+            let di = row_dst + (lx0 + rx).to_u64() * 4u64
+            let cr = (pr + c.pixels[di].to_f64() * inv_a + 0.5).to_i64()
+            let cg = (pg + c.pixels[di + 1].to_f64() * inv_a + 0.5).to_i64()
+            let cb = (pb + c.pixels[di + 2].to_f64() * inv_a + 0.5).to_i64()
+            let ca = (sa + c.pixels[di + 3].to_f64() * inv_a + 0.5).to_i64()
+            c.pixels[di] = clamp_shadow_i64(cr, 0, 255).to_u8()
+            c.pixels[di + 1] = clamp_shadow_i64(cg, 0, 255).to_u8()
+            c.pixels[di + 2] = clamp_shadow_i64(cb, 0, 255).to_u8()
+            c.pixels[di + 3] = clamp_shadow_i64(ca, 0, 255).to_u8()
+        }
+    }
+}
+
+priv fn paint_box(
+    mut c: Canvas,
+    doc: fireblood_gecko_html5.HtmlDocument,
+    ext: ExternalStyleMap,
+    mut fonts: RenderFonts,
+    tree: LayoutTree,
+    box_id: u32,
+    raw_clip: ClipRect,
+    suppressed: [bool],
+    underlays: Map<u32, Vec<u32>>,
+) {
+    let bi = box_id.to_u64()
+    if (bi >= tree.boxes.len()) {
+        return
+    }
+    let st = tree.boxes[bi].style
+    let has_poly = st.clip_poly_xs.len() >= 3 && st.clip_poly_xs.len() == st.clip_poly_ys.len()
+    let has_skew = st.transform_skew_x_deg > 0.05 || st.transform_skew_x_deg < -0.05
+    if (!has_poly && !has_skew) {
+        paint_box_inner(mut c, doc, ext, mut fonts, tree, box_id, raw_clip, suppressed, underlays)
+        return
+    }
+    let bx = tree.boxes[bi].x
+    let by = tree.boxes[bi].y
+    let bw = tree.boxes[bi].w
+    let bh = tree.boxes[bi].h
+    if (bw <= 0 || bh <= 0) {
+        paint_box_inner(mut c, doc, ext, mut fonts, tree, box_id, raw_clip, suppressed, underlays)
+        return
+    }
+    let cw = c.width.to_u64().to_i64()
+    let ch = c.height.to_u64().to_i64()
+    if (has_skew) {
+        let rad = st.transform_skew_x_deg * (3.141592653589793 / 180.0)
+        let cos_a = rad.cos()
+        if (cos_a > 0.05 || cos_a < -0.05) {
+            let tan_a = rad.sin() / cos_a
+            let abs_tan = if (tan_a < 0.0) { -tan_a } else { tan_a }
+            let pad_x = clamp_shadow_i64((bh.to_f64() * 0.5 * abs_tan + 2.0).to_i64(), 1, 128)
+            let lx0 = clamp_shadow_i64(if (bx - pad_x > raw_clip.x0) { bx - pad_x } else { raw_clip.x0 }, 0, cw)
+            let ly0 = clamp_shadow_i64(if (by > raw_clip.y0) { by } else { raw_clip.y0 }, 0, ch)
+            let lx1 = clamp_shadow_i64(if (bx + bw + pad_x < raw_clip.x1) { bx + bw + pad_x } else { raw_clip.x1 }, 0, cw)
+            let ly1 = clamp_shadow_i64(if (by + bh < raw_clip.y1) { by + bh } else { raw_clip.y1 }, 0, ch)
+            let lw = lx1 - lx0
+            let lh = ly1 - ly0
+            if (lw > 0 && lh > 0 && lw * lh <= 400000) {
+                let saved = save_canvas_rect(c, lx0, ly0, lw, lh)
+                zero_canvas_rect(mut c, lx0, ly0, lw, lh)
+                let wid_clip = ClipRect { x0: lx0, y0: ly0, x1: lx1, y1: ly1, rr: 0, rx0: 0, ry0: 0, rx1: 0, ry1: 0 }
+                paint_box_inner(mut c, doc, ext, mut fonts, tree, box_id, wid_clip, suppressed, underlays)
+                let layer = save_canvas_rect(c, lx0, ly0, lw, lh)
+                restore_canvas_rect(mut c, saved.view_of(), lx0, ly0, lw, lh)
+                shear_composite_skew_x(mut c, layer.view_of(), lx0, ly0, lw, lh, by.to_f64() + bh.to_f64() * 0.5, tan_a)
+                return
+            }
+        }
+    }
+    if (has_poly) {
+        let lx0 = clamp_shadow_i64(if (bx > raw_clip.x0) { bx } else { raw_clip.x0 }, 0, cw)
+        let ly0 = clamp_shadow_i64(if (by > raw_clip.y0) { by } else { raw_clip.y0 }, 0, ch)
+        let lx1 = clamp_shadow_i64(if (bx + bw < raw_clip.x1) { bx + bw } else { raw_clip.x1 }, 0, cw)
+        let ly1 = clamp_shadow_i64(if (by + bh < raw_clip.y1) { by + bh } else { raw_clip.y1 }, 0, ch)
+        let lw = lx1 - lx0
+        let lh = ly1 - ly0
+        if (lw > 0 && lh > 0 && lw * lh <= 400000) {
+            let vx: Vec<f64> = []
+            let vy: Vec<f64> = []
+            for k in 0..st.clip_poly_xs.len() {
+                let xc = st.clip_poly_xs[k]
+                let yc = st.clip_poly_ys[k]
+                vx.push(bx.to_f64() + (bw.to_f64() * xc.pct_bp.to_f64() / 10000.0) + xc.px.to_f64())
+                vy.push(by.to_f64() + (bh.to_f64() * yc.pct_bp.to_f64() / 10000.0) + yc.px.to_f64())
+            }
+            let saved = save_canvas_rect(c, lx0, ly0, lw, lh)
+            paint_box_inner(mut c, doc, ext, mut fonts, tree, box_id, raw_clip, suppressed, underlays)
+            apply_clip_polygon_mask(mut c, saved.view_of(), lx0, ly0, lw, lh, vx.view_of(), vy.view_of())
+            return
+        }
+    }
+    paint_box_inner(mut c, doc, ext, mut fonts, tree, box_id, raw_clip, suppressed, underlays)
 }
 
 pub fn paint_layout_with_doc_fonts_styles_and_mask(
