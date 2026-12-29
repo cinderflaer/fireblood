@@ -29,8 +29,10 @@ const PF_COLOR_SCHEME: u64  = 1u64 << 19
 const PF_FONT_SIZE: u64     = 1u64 << 20
 const PF_CONTENT: u64       = 1u64 << 21
 const PF_UNIQUE_PROPS: u64  = 1u64 << 22
+const PF_CUSTOM_PROP: u64   = 1u64 << 23
 const PF_UNCOMPUTED: u64    = 1u64 << 63
 const PF_SHORTHAND_MASK: u64 = ((1u64 << 18) - 1u64) ^ PF_COLOR ^ PF_BG_COLOR
+const PF_FAST_FLAT_FORBID: u64 = PF_HAS_VAR | PF_LOGICAL | PF_COLOR_SCHEME | PF_SHORTHAND_MASK | PF_FONT_SIZE | PF_CUSTOM_PROP
 
 priv fn prop_name_flag(k: str) -> u64 {
     let kn = k.len()
@@ -105,6 +107,7 @@ priv fn compute_decls_flags(decls: [Declaration]) -> u64 {
             }
         }
         if kn >= 1u64 && d.name.byte(0u64) == 45u8 && d.name.starts_with("--") {
+            flags = flags | PF_CUSTOM_PROP
             continue
         }
         flags = flags | prop_name_flag(d.name)
@@ -119,6 +122,16 @@ priv fn compute_decls_flags(decls: [Declaration]) -> u64 {
         flags = flags | PF_UNIQUE_PROPS
     }
     flags
+}
+
+pub struct FlatStyleDecl {
+    pub prop: str
+    pub value: str
+}
+
+pub struct FlatStyleEntry {
+    pub node_id: u32
+    pub decls: Vec<FlatStyleDecl>
 }
 
 @derive(Eq)
@@ -747,25 +760,14 @@ pub fn compute_cascade_with_ruleset_buf(
     compute_cascade_with_ruleset_impl(dom, elem_id, target_pseudo, bloom, ruleset, inline_decls, mut matches, mut empty_cache, false)
 }
 
-priv fn compute_cascade_with_ruleset_impl(
+priv fn collect_rule_buckets(
     dom: CssDom,
     elem_id: u32,
     target_pseudo: PseudoElement,
     bloom: AncestorBloom,
     ruleset: RuleSet,
-    inline_decls: [Declaration],
     mut matches: Vec<MatchedRuleRef>,
-    mut flags_cache: Vec<u64>,
-    require_content: bool,
-) -> ComputedDecls {
-    if elem_id.to_u64() >= dom.elems.len() {
-        return ComputedDecls {
-            props: Map.new<str, WinningDecl>(),
-            matched_rule_count: 0u32,
-            parent_idx: NO_ELEM,
-            rule_flags: 0u64,
-        }
-    }
+) {
     let elem = dom.elems[elem_id.to_u64()]
     matches.clear()
 
@@ -817,12 +819,82 @@ priv fn compute_cascade_with_ruleset_impl(
     if !ruleset.universal.is_empty() {
         eval_bucket_into(dom, elem_id, bloom, target_pseudo, ruleset.universal.view_of(), mut matches)
     }
+}
 
+priv fn rule_flags_cached(ruleset: RuleSet, r_u: u64, mut flags_cache: Vec<u64>) -> u64 {
+    if r_u < flags_cache.len() {
+        let cf = flags_cache[r_u]
+        if (cf & PF_UNCOMPUTED) != 0u64 {
+            let nf = compute_decls_flags(ruleset.rules[r_u].declarations.view_of())
+            flags_cache[r_u] = nf
+            nf
+        } else {
+            cf
+        }
+    } else {
+        let rf = ruleset.rules[r_u].prop_flags
+        if (rf & PF_UNCOMPUTED) != 0u64 {
+            compute_decls_flags(ruleset.rules[r_u].declarations.view_of())
+        } else {
+            rf
+        }
+    }
+}
+
+priv fn try_flat_single_rule(
+    dom: CssDom,
+    elem_id: u32,
+    bloom: AncestorBloom,
+    ruleset: RuleSet,
+    inline_decls: [Declaration],
+    mut matches: Vec<MatchedRuleRef>,
+    mut flags_cache: Vec<u64>,
+) -> Option<Vec<FlatStyleDecl>> {
+    if elem_id.to_u64() >= dom.elems.len() {
+        matches.clear()
+        return .Some([])
+    }
+    collect_rule_buckets(dom, elem_id, .None, bloom, ruleset, mut matches)
+    if !inline_decls.is_empty() {
+        return .None
+    }
+    if matches.is_empty() {
+        return .Some([])
+    }
+    if matches.len() != 1u64 {
+        return .None
+    }
+    let r_u = matches[0u64].rule_idx.to_u64()
+    let rflags = rule_flags_cached(ruleset, r_u, mut flags_cache)
+    if (rflags & PF_FAST_FLAT_FORBID) != 0u64 || (rflags & PF_UNIQUE_PROPS) == 0u64 {
+        return .None
+    }
+    let rdecls = ruleset.rules[r_u].declarations.view_of()
+    let out = Vec.with_capacity<FlatStyleDecl>(rdecls.len())
+    for di in 0..rdecls.len() {
+        let d = rdecls[di]
+        out.push(FlatStyleDecl {
+            prop: d.name.clone(),
+            value: d.value.clone(),
+        })
+    }
+    .Some(move out)
+}
+
+priv fn compute_cascade_from_matches(
+    parent_idx: u32,
+    target_pseudo: PseudoElement,
+    ruleset: RuleSet,
+    inline_decls: [Declaration],
+    mut matches: Vec<MatchedRuleRef>,
+    mut flags_cache: Vec<u64>,
+    require_content: bool,
+) -> ComputedDecls {
     if matches.is_empty() && (target_pseudo != .None || inline_decls.is_empty()) {
         return ComputedDecls {
             props: Map.new<str, WinningDecl>(),
             matched_rule_count: 0u32,
-            parent_idx: elem.parent,
+            parent_idx: parent_idx,
             rule_flags: 0u64,
         }
     }
@@ -838,23 +910,7 @@ priv fn compute_cascade_with_ruleset_impl(
         let mlen_p = matches.len()
         while pci < mlen_p {
             let pr_u = matches[pci].rule_idx.to_u64()
-            let prf: u64 = if pr_u < flags_cache.len() {
-                let cf = flags_cache[pr_u]
-                if (cf & PF_UNCOMPUTED) != 0u64 {
-                    let nf = compute_decls_flags(ruleset.rules[pr_u].declarations.view_of())
-                    flags_cache[pr_u] = nf
-                    nf
-                } else {
-                    cf
-                }
-            } else {
-                let rf = ruleset.rules[pr_u].prop_flags
-                if (rf & PF_UNCOMPUTED) != 0u64 {
-                    compute_decls_flags(ruleset.rules[pr_u].declarations.view_of())
-                } else {
-                    rf
-                }
-            }
+            let prf = rule_flags_cached(ruleset, pr_u, mut flags_cache)
             if (prf & PF_CONTENT) != 0u64 {
                 has_content = true
                 break
@@ -865,7 +921,7 @@ priv fn compute_cascade_with_ruleset_impl(
             return ComputedDecls {
                 props: Map.new<str, WinningDecl>(),
                 matched_rule_count: 0u32,
-                parent_idx: elem.parent,
+                parent_idx: parent_idx,
                 rule_flags: 0u64,
             }
         }
@@ -889,23 +945,7 @@ priv fn compute_cascade_with_ruleset_impl(
             mi += 1u64
         }
         let r_u = ridx.to_u64()
-        let rflags: u64 = if r_u < flags_cache.len() {
-            let cf = flags_cache[r_u]
-            if (cf & PF_UNCOMPUTED) != 0u64 {
-                let nf = compute_decls_flags(ruleset.rules[r_u].declarations.view_of())
-                flags_cache[r_u] = nf
-                nf
-            } else {
-                cf
-            }
-        } else {
-            let rf = ruleset.rules[r_u].prop_flags
-            if (rf & PF_UNCOMPUTED) != 0u64 {
-                compute_decls_flags(ruleset.rules[r_u].declarations.view_of())
-            } else {
-                rf
-            }
-        }
+        let rflags = rule_flags_cached(ruleset, r_u, mut flags_cache)
         rule_flags = rule_flags | rflags
         matched_rules += 1u32
         let rdecls = ruleset.rules[r_u].declarations.view_of()
@@ -954,9 +994,33 @@ priv fn compute_cascade_with_ruleset_impl(
     ComputedDecls {
         props: move props,
         matched_rule_count: matched_rules,
-        parent_idx: elem.parent,
+        parent_idx: parent_idx,
         rule_flags: rule_flags,
     }
+}
+
+priv fn compute_cascade_with_ruleset_impl(
+    dom: CssDom,
+    elem_id: u32,
+    target_pseudo: PseudoElement,
+    bloom: AncestorBloom,
+    ruleset: RuleSet,
+    inline_decls: [Declaration],
+    mut matches: Vec<MatchedRuleRef>,
+    mut flags_cache: Vec<u64>,
+    require_content: bool,
+) -> ComputedDecls {
+    if elem_id.to_u64() >= dom.elems.len() {
+        return ComputedDecls {
+            props: Map.new<str, WinningDecl>(),
+            matched_rule_count: 0u32,
+            parent_idx: NO_ELEM,
+            rule_flags: 0u64,
+        }
+    }
+    let parent_idx = dom.elems[elem_id.to_u64()].parent
+    collect_rule_buckets(dom, elem_id, target_pseudo, bloom, ruleset, mut matches)
+    compute_cascade_from_matches(parent_idx, target_pseudo, ruleset, inline_decls, mut matches, mut flags_cache, require_content)
 }
 
 priv fn normalize_lookup_key(prop: str) -> str {
