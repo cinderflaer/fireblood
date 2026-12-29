@@ -96,6 +96,12 @@ pub struct TtfFont {
     pub has_gpos_kern: bool
     priv cff_slot: Vec<CffFont>
     pub is_cff: bool
+    priv shaper_tables_slot: Vec<fireblood_gecko_shaper.FontTables>
+    priv shaper_plan_latn: Vec<fireblood_gecko_shaper.ShapePlan>
+    priv shaper_plan_arab: Vec<fireblood_gecko_shaper.ShapePlan>
+    priv shaper_scratch_slot: Vec<fireblood_gecko_shaper.ShapeScratch>
+    priv ascii_lig_first: Vec<bool>
+    pub has_shaper: bool
 }
 
 @derive(Copy, Eq)
@@ -1119,6 +1125,47 @@ pub fn ttf_parse_at(bytes: [u8], sfnt_off: u64) -> Option<TtfFont> {
         y_desc_s: 0.0,
     }
 
+    // Build reusable OpenType shaping plans (gecko/shaper) zero-copy over font bytes.
+    let shaper_tables_slot: Vec<fireblood_gecko_shaper.FontTables> = []
+    let shaper_plan_latn: Vec<fireblood_gecko_shaper.ShapePlan> = []
+    let shaper_plan_arab: Vec<fireblood_gecko_shaper.ShapePlan> = []
+    let shaper_scratch_slot: Vec<fireblood_gecko_shaper.ShapeScratch> = []
+    let ascii_lig_first: Vec<bool> = Vec.filled(128, false)
+    let has_shaper = false
+    if (fireblood_gecko_shaper.parse_font_tables_at(data_vec.view_of(), sfnt_off) is .Some(st)) {
+        if (st.gsub_off != 0 || st.gpos_off != 0 || st.kern_off != 0) {
+            let latn_plan = fireblood_gecko_shaper.build_shape_plan(
+                data_vec.view_of(),
+                st,
+                fireblood_gecko_shaper.ShapeOptions.latin(),
+            )
+            // Populate O(1) per-ASCII-byte trigger table from actual font GSUB ligatures.
+            for lp_i in 0..latn_plan.store.lig_pairs.len() {
+                let first_gid = (latn_plan.store.lig_pairs[lp_i] >> 16).to_u16()
+                for c in 0u64..128u64 {
+                    if (ascii_gid[c] == first_gid && first_gid != 0) {
+                        ascii_lig_first[c] = true
+                    }
+                }
+            }
+            shaper_tables_slot.push(st)
+            shaper_plan_latn.push(move latn_plan)
+            let (arab_gsub, _, _) = fireblood_gecko_shaper.find_langsys(
+                data_vec.view_of(), st.gsub_off, fireblood_gecko_shaper.TAG_ARAB, 0,
+            )
+            if (arab_gsub != 0) {
+                let arab_plan = fireblood_gecko_shaper.build_shape_plan(
+                    data_vec.view_of(),
+                    st,
+                    fireblood_gecko_shaper.ShapeOptions.arabic(),
+                )
+                shaper_plan_arab.push(move arab_plan)
+            }
+            shaper_scratch_slot.push(fireblood_gecko_shaper.ShapeScratch.new())
+            has_shaper = true
+        }
+    }
+
     .Some(TtfFont {
         data: move data_vec,
         units_per_em: upem,
@@ -1180,6 +1227,12 @@ pub fn ttf_parse_at(bytes: [u8], sfnt_off: u64) -> Option<TtfFont> {
         has_gpos_kern: has_gpos_kern,
         cff_slot: move cff_slot,
         is_cff: is_cff,
+        shaper_tables_slot: move shaper_tables_slot,
+        shaper_plan_latn: move shaper_plan_latn,
+        shaper_plan_arab: move shaper_plan_arab,
+        shaper_scratch_slot: move shaper_scratch_slot,
+        ascii_lig_first: move ascii_lig_first,
+        has_shaper: has_shaper,
     })
 }
 
@@ -2394,6 +2447,169 @@ priv fn next_utf8_cp_str(text: str, text_len: u64, pos: u64) -> (u32, u64) {
     (0xFFFD, pos + 1)
 }
 
+// Single-pass O(N) check: returns true if the run contains RTL, combining marks,
+// or an actual font-declared GSUB LigatureSubst pair (zero hardcoded characters).
+// Runs containing color emoji (non-BMP >= 0xF0 or VS16) stay on emoji.blood.
+priv fn font_should_shape_run(font: TtfFont, text: str) -> bool {
+    if (!font.has_shaper || font.shaper_tables_slot.len() == 0 || font.shaper_plan_latn.len() == 0) {
+        return false
+    }
+    let n = text.len()
+    if (n < 2) {
+        return false
+    }
+    let plan = font.shaper_plan_latn[0]
+    let has_lig = plan.store.lig_pairs.len() > 0
+    let need_shape = false
+    let i: u64 = 0
+    while (i < n) {
+        let b0 = text.byte(i).to_u64()
+        if (b0 < 128u64) {
+            if (!need_shape && has_lig && font.ascii_lig_first[b0] && i + 1 < n) {
+                let b1 = text.byte(i + 1).to_u64()
+                if (b1 < 128u64 && plan.store.has_lig_pair(font.ascii_gid[b0], font.ascii_gid[b1])) {
+                    need_shape = true
+                }
+            }
+            i += 1
+            continue
+        }
+        if (b0 >= 0xF0u64) {
+            return false
+        }
+        if (b0 == 0xEFu64 && i + 2 < n && text.byte(i + 1) == 0xB8u8 && text.byte(i + 2) == 0x8Fu8) {
+            return false
+        }
+        if (!need_shape && b0 >= 0xC0u64 && b0 < 0xE0u64 && i + 1 < n) {
+            let b1 = text.byte(i + 1).to_u64() & 63u64
+            let cp = ((b0 & 31u64) << 6) | b1
+            if ((cp >= 0x0300u64 && cp <= 0x036Fu64) || (cp >= 0x0590u64 && cp <= 0x077Fu64)) {
+                need_shape = true
+            }
+            i += 2
+        } else if (b0 >= 0xE0u64) {
+            i += 3
+        } else {
+            i += 1
+        }
+    }
+    need_shape
+}
+
+priv fn ttf_measure_ascii_lig_f64(font: TtfFont, sz: i64, text: str, letter_spacing_px: f64, sx: f64) -> f64 {
+    let sz_f = sz.to_f64()
+    let upem_f = font.units_per_em.to_f64()
+    let scale = (sz_f / upem_f) * sx
+    let plan = font.shaper_plan_latn[0]
+    let rules = plan.store.lig_rules.view_of()
+    let rlen = rules.len()
+    let tlen = text.len()
+    let has_ls = letter_spacing_px != 0.0
+    let has_ak = font.has_ascii_kern
+    let has_any_kern = font.has_gpos_kern || font.has_kern
+    let pen: f64 = 0.0
+    let prev_gid: u16 = 0
+    let prev_ascii: i64 = -1
+    let pos: u64 = 0
+    while (pos < tlen) {
+        let b0 = text.byte(pos).to_u64()
+        let g0 = font.ascii_gid[b0]
+        let adv_u: i32 = font.ascii_adv_u[b0]
+        let out_gid = g0
+        let consumed: u64 = 1
+        let is_lig = false
+        if (font.ascii_lig_first[b0] && pos + 1 < tlen) {
+            let b1 = text.byte(pos + 1).to_u64()
+            let g1 = font.ascii_gid[b1]
+            let has_g2 = pos + 2 < tlen
+            let g2: u16 = if (has_g2) { font.ascii_gid[text.byte(pos + 2).to_u64()] } else { 0 }
+            for ri in 0..rlen {
+                let r = rules[ri]
+                if (r.g0 == g0 && r.g1 == g1) {
+                    if (r.len == 3) {
+                        if (has_g2 && r.g2 == g2) {
+                            out_gid = r.lig_gid
+                            adv_u = r.lig_adv_u.to_i32()
+                            consumed = 3
+                            is_lig = true
+                            break
+                        }
+                    } else {
+                        out_gid = r.lig_gid
+                        adv_u = r.lig_adv_u.to_i32()
+                        consumed = 2
+                        is_lig = true
+                        break
+                    }
+                }
+            }
+        }
+        let cur_ascii: i64 = if (!is_lig && b0 >= 32u64) { (b0 - 32u64).to_i64() } else { -1 }
+        if (prev_gid != 0 && has_any_kern) {
+            if (has_ak && prev_ascii >= 0 && cur_ascii >= 0) {
+                let ku = font.ascii_kern_u[(prev_ascii * 96 + cur_ascii).to_u64()]
+                if (ku != 0) {
+                    pen += ku.to_f64() * scale
+                }
+            } else {
+                pen += ttf_kern_px(font, prev_gid, out_gid, sz) * sx
+            }
+        }
+        pen += if (adv_u >= 0) { adv_u.to_f64() * scale } else { (sz_f * 0.5) * sx }
+        if (has_ls) { pen += letter_spacing_px }
+        prev_gid = out_gid
+        prev_ascii = cur_ascii
+        pos += consumed
+    }
+    pen
+}
+
+priv fn text_is_pure_ascii(text: str) -> bool {
+    let n = text.len()
+    for i in 0..n {
+        if (text.byte(i) >= 0x80u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ttf_measure_shaped_f64(font: TtfFont, px_size: i64, text: str, letter_spacing_px: f64, sx: f64) -> f64 {
+    let sz = if (px_size < 6) { 6 } else if (px_size > 96) { 96 } else { px_size }
+    if (text_is_pure_ascii(text) && font.shaper_plan_latn[0].store.lig_rules.len() > 0) {
+        return ttf_measure_ascii_lig_f64(font, sz, text, letter_spacing_px, sx)
+    }
+    let sz_f = sz.to_f64()
+    let upem_f = font.units_per_em.to_f64()
+    let is_arab = fireblood_gecko_shaper.text_has_arabic(text) && font.shaper_plan_arab.len() > 0
+    let opts = if (is_arab) {
+        fireblood_gecko_shaper.ShapeOptions.arabic()
+    } else if (fireblood_gecko_shaper.text_has_rtl_script(text)) {
+        fireblood_gecko_shaper.ShapeOptions {
+            script_tag: fireblood_gecko_shaper.TAG_HEBR,
+            lang_tag: 0,
+            dir: fireblood_gecko_shaper.Direction.RightToLeft,
+            joined: false,
+            retain_ignorables: false,
+            disable_kern: false,
+        }
+    } else {
+        fireblood_gecko_shaper.ShapeOptions.latin()
+    }
+    let plan = if (is_arab) { font.shaper_plan_arab[0] } else { font.shaper_plan_latn[0] }
+    let gs = fireblood_gecko_shaper.shape_text_with_plan(
+        font.data.view_of(), font.shaper_tables_slot[0], plan, text, opts,
+    )
+    let pen: f64 = 0.0
+    let has_ls = letter_spacing_px != 0.0
+    for i in 0..gs.len() {
+        let sg = gs[i]
+        pen += (sg.x_advance.to_f64() * sz_f / upem_f) * sx
+        if (has_ls) { pen += letter_spacing_px }
+    }
+    pen
+}
+
 /// Measures UTF-8 text width in subpixel floating-point pixels with CSS `letter-spacing`
 /// and CSS Fonts L4 §2.3 `font-stretch` percentage (`50..=200`, default `100`).
 pub fn ttf_measure_text_stretched_f64(font: TtfFont, px_size: i64, text: str, letter_spacing_px: f64, stretch_pct: i64) -> f64 {
@@ -2402,6 +2618,9 @@ pub fn ttf_measure_text_stretched_f64(font: TtfFont, px_size: i64, text: str, le
         return ttf_measure_text_spaced_f64(font, px_size, text, letter_spacing_px)
     }
     let sx = sp.to_f64() / 100.0
+    if (font_should_shape_run(font, text)) {
+        return ttf_measure_shaped_f64(font, px_size, text, letter_spacing_px, sx)
+    }
     let sz = if (px_size < 6) { 6 } else if (px_size > 96) { 96 } else { px_size }
     let sz_f = sz.to_f64()
     let upem_f = font.units_per_em.to_f64()
@@ -2500,9 +2719,20 @@ pub fn ttf_measure_text_spaced_f64(font: TtfFont, px_size: i64, text: str, lette
     let has_any_kern = font.has_gpos_kern || font.has_kern
     let use_adv_lut = sz >= 8 && sz <= 32
     let adv_base: u64 = if (use_adv_lut) { (sz - 8).to_u64() * 128u64 } else { 0u64 }
+    let check_lig = font.has_shaper && font.shaper_plan_latn.len() > 0 && font.shaper_plan_latn[0].store.lig_pairs.len() > 0
     while (pos < tlen) {
         let b0 = text.byte(pos).to_u32()
         if (b0 < 0x80u32) {
+            let b0_u = b0.to_u64()
+            if (check_lig && font.ascii_lig_first[b0_u] && pos + 1 < tlen) {
+                let b1_u = text.byte(pos + 1).to_u64()
+                if (b1_u < 128u64 && font.shaper_plan_latn[0].store.has_lig_pair(font.ascii_gid[b0_u], font.ascii_gid[b1_u])) {
+                    if (font_should_shape_run(font, text)) {
+                        return ttf_measure_shaped_f64(font, sz, text, letter_spacing_px, 1.0)
+                    }
+                    check_lig = false
+                }
+            }
             pos += 1
             let b0_u = b0.to_u64()
             let gid = font.ascii_gid[b0_u]
@@ -2540,6 +2770,11 @@ pub fn ttf_measure_text_spaced_f64(font: TtfFont, px_size: i64, text: str, lette
         }
         let (cp, next_pos) = next_utf8_cp_str(text, tlen, pos)
         pos = next_pos
+        if (font.has_shaper && ((cp >= 0x0300u32 && cp <= 0x036Fu32) || (cp >= 0x0590u32 && cp <= 0x077Fu32))) {
+            if (font_should_shape_run(font, text)) {
+                return ttf_measure_shaped_f64(font, sz, text, letter_spacing_px, 1.0)
+            }
+        }
         if (cp == 0xFE0Fu32) {
             continue
         }
@@ -2622,6 +2857,76 @@ pub fn ttf_draw_text_aa_styled_spaced_stretched_clipped(
     let has_ls = letter_spacing_px != 0.0
     let has_ak = font.has_ascii_kern
     let has_any_kern = font.has_gpos_kern || font.has_kern
+
+    if (font_should_shape_run(font, text) && font.shaper_scratch_slot.len() > 0) {
+        let is_arab = fireblood_gecko_shaper.text_has_arabic(text) && font.shaper_plan_arab.len() > 0
+        let is_rtl = is_arab || fireblood_gecko_shaper.text_has_rtl_script(text)
+        let opts = if (is_arab) {
+            fireblood_gecko_shaper.ShapeOptions.arabic()
+        } else if (is_rtl) {
+            fireblood_gecko_shaper.ShapeOptions {
+                script_tag: fireblood_gecko_shaper.TAG_HEBR,
+                lang_tag: 0,
+                dir: fireblood_gecko_shaper.Direction.RightToLeft,
+                joined: false,
+                retain_ignorables: false,
+                disable_kern: false,
+            }
+        } else {
+            fireblood_gecko_shaper.ShapeOptions.latin()
+        }
+        let plan = if (is_arab) { font.shaper_plan_arab[0] } else { font.shaper_plan_latn[0] }
+        let scratch = font.shaper_scratch_slot.pop() catch {
+            NotFound { .. } => fireblood_gecko_shaper.ShapeScratch.new()
+        }
+        fireblood_gecko_shaper.shape_text_into(
+            font.data.view_of(), font.shaper_tables_slot[0], plan, text, opts, mut scratch,
+        )
+        let count = scratch.out.len()
+        // Copy out before mutating font cache to satisfy Blood borrow rules.
+        let shaped: Vec<fireblood_gecko_shaper.ShapedGlyph> = []
+        if (is_rtl) {
+            let ri = count
+            while (ri > 0) {
+                ri -= 1
+                shaped.push(scratch.out[ri])
+            }
+        } else {
+            for si in 0..count {
+                shaped.push(scratch.out[si])
+            }
+        }
+        font.shaper_scratch_slot.push(move scratch)
+        for si in 0..shaped.len() {
+            let sg = shaped[si]
+            let x_off_px = (sg.x_offset.to_f64() * sz_f / upem_f) * sx
+            let y_off_px = (sg.y_offset.to_f64() * sz_f / upem_f)
+            let (pen_x, phase) = quantize_subpixel_x(pen + x_off_px)
+            let idx = get_cached_glyph_stretched_phase(mut font, sg.glyph_id, sz, sp, phase)
+            let gx = pen_x + font.cache[idx].bearing_x
+            let gy = baseline + font.cache[idx].bearing_y - (y_off_px + 0.5).to_i64()
+            let gw = font.cache[idx].width
+            let gh = font.cache[idx].height
+            if (gw > 0 && gh > 0) {
+                if (italic) {
+                    draw_alpha_bitmap_clipped_italic(
+                        mut canvas, gx, gy, gw, gh,
+                        font.cache[idx].alpha.view_of(),
+                        color, baseline, clip_x0, clip_y0, clip_x1, clip_y1,
+                    )
+                } else {
+                    draw_alpha_bitmap_clipped(
+                        mut canvas, gx, gy, gw, gh,
+                        font.cache[idx].alpha.view_of(),
+                        color, clip_x0, clip_y0, clip_x1, clip_y1,
+                    )
+                }
+            }
+            pen += (sg.x_advance.to_f64() * sz_f / upem_f) * sx
+            if (has_ls) { pen += letter_spacing_px }
+        }
+        return
+    }
 
     while (pos < tlen) {
         let b0 = text.byte(pos).to_u32()

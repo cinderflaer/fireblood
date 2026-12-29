@@ -261,16 +261,263 @@ pub fn build_shape_plan(data: [u8], tables: FontTables, opts: ShapeOptions) -> S
     let gdef = Gdef.from_offset(data, tables.gdef_off)
     let (gsub_lang, _, _) = find_langsys(data, tables.gsub_off, opts.script_tag, opts.lang_tag)
     let (gpos_lang, _, _) = find_langsys(data, tables.gpos_off, opts.script_tag, opts.lang_tag)
-    let store = build_feature_store(
+    let store = build_feature_store_with_hmtx(
         data,
         gdef,
         tables.gsub_off,
         gsub_lang,
         tables.gpos_off,
         gpos_lang,
+        tables.hmtx_off,
+        tables.hmetric_count,
         opts.joined,
     )
     ShapePlan { gdef, gsub_lang, gpos_lang, store }
+}
+
+// Reusable scratch buffers for zero-allocation steady-state shaping.
+pub struct ShapeScratch {
+    pub raw_chars: Vec<(u32, u32)>
+    pub chars: Vec<(u32, u32)>
+    pub masks: Vec<u8>
+    pub buf: Buffer
+    pub out: Vec<ShapedGlyph>
+}
+
+pub fn ShapeScratch.new() -> ShapeScratch {
+    ShapeScratch {
+        raw_chars: [],
+        chars: [],
+        masks: [],
+        buf: Buffer.new(),
+        out: [],
+    }
+}
+
+pub fn decode_utf8_into(s: str, mut out: Vec<(u32, u32)>) {
+    out.clear()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b0 = s.byte(i).to_u32()
+        if b0 < 128 {
+            out.push((b0, i.to_u32()))
+            i += 1
+        } else if (b0 & 224) == 192 && i + 1 < n {
+            let b1 = s.byte(i + 1).to_u32() & 63
+            out.push((((b0 & 31) << 6) | b1, i.to_u32()))
+            i += 2
+        } else if (b0 & 240) == 224 && i + 2 < n {
+            let b1 = s.byte(i + 1).to_u32() & 63
+            let b2 = s.byte(i + 2).to_u32() & 63
+            out.push((((b0 & 15) << 12) | (b1 << 6) | b2, i.to_u32()))
+            i += 3
+        } else if (b0 & 248) == 240 && i + 3 < n {
+            let b1 = s.byte(i + 1).to_u32() & 63
+            let b2 = s.byte(i + 2).to_u32() & 63
+            let b3 = s.byte(i + 3).to_u32() & 63
+            out.push((((b0 & 7) << 18) | (b1 << 12) | (b2 << 6) | b3, i.to_u32()))
+            i += 4
+        } else {
+            out.push((65533u32, i.to_u32()))
+            i += 1
+        }
+    }
+}
+
+// Fast check: returns true if a UTF-8 string contains Arabic, Hebrew, or Syriac codepoints.
+pub fn text_has_rtl_script(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b0 = s.byte(i).to_u32()
+        if b0 < 128 {
+            i += 1
+        } else if (b0 & 224) == 192 && i + 1 < n {
+            let b1 = s.byte(i + 1).to_u32() & 63
+            let cp = ((b0 & 31) << 6) | b1
+            if cp >= 0x0590 && cp <= 0x077F {
+                return true
+            }
+            i += 2
+        } else if (b0 & 240) == 224 && i + 2 < n {
+            i += 3
+        } else if (b0 & 248) == 240 && i + 3 < n {
+            i += 4
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+// Fast check: returns true if a UTF-8 string contains Arabic script (needs joining masks).
+pub fn text_has_arabic(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b0 = s.byte(i).to_u32()
+        if b0 < 128 {
+            i += 1
+        } else if (b0 & 224) == 192 && i + 1 < n {
+            let b1 = s.byte(i + 1).to_u32() & 63
+            let cp = ((b0 & 31) << 6) | b1
+            if cp >= 0x0600 && cp <= 0x06FF {
+                return true
+            }
+            i += 2
+        } else if (b0 & 240) == 224 && i + 2 < n {
+            i += 3
+        } else if (b0 & 248) == 240 && i + 3 < n {
+            i += 4
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+// Shape into caller-owned scratch buffers (zero steady-state heap allocations).
+pub fn shape_text_into(
+    data: [u8],
+    tables: FontTables,
+    plan: ShapePlan,
+    text: str,
+    opts: ShapeOptions,
+    mut scratch: ShapeScratch,
+) {
+    scratch.out.clear()
+    decode_utf8_into(text, mut scratch.raw_chars)
+    if scratch.raw_chars.len() == 0 {
+        return
+    }
+    scratch.chars.clear()
+    let ri: u64 = 0
+    while ri < scratch.raw_chars.len() {
+        let (cp, off) = scratch.raw_chars[ri]
+        if ri + 1 < scratch.raw_chars.len() {
+            let (next_cp, _) = scratch.raw_chars[ri + 1]
+            let composed = if next_cp >= 0x0300 && next_cp <= 0x036F { compose_pair(cp, next_cp) } else { 0 }
+            if composed != 0 && cmap_map(data, tables.cmap_sub_off, tables.cmap_format, composed) != 0 {
+                scratch.chars.push((composed, off))
+                ri += 2
+                continue
+            }
+        }
+        scratch.chars.push((cp, off))
+        ri += 1
+    }
+
+    scratch.buf.clear()
+    let cn = scratch.chars.len()
+    for i in 0..cn {
+        let (cp, off) = scratch.chars[i]
+        let gid = cmap_map(data, tables.cmap_sub_off, tables.cmap_format, cp)
+        scratch.buf.push_glyph(gid, off, is_default_ignorable(cp))
+    }
+
+    if plan.gsub_lang != 0 {
+        set_buffer_classes(data, plan.gdef, mut scratch.buf)
+        if opts.joined {
+            let masks = compute_arabic_masks(scratch.chars.view_of())
+            scratch.buf.set_join_masks(masks.view_of())
+        }
+        let sub_mask = plan.store.basic_mask
+        if opts.dir == Direction.RightToLeft {
+            sub_mask = sub_mask.bitor(plan.store.rtl_mask)
+        }
+        let _ = apply_stage(0, data, tables.gsub_off, plan.gdef, plan.store, sub_mask, mut scratch.buf)
+    }
+
+    scratch.buf.setup_positions()
+    if plan.gpos_lang != 0 {
+        let pos_mask = plan.store.pos_mask
+        if opts.disable_kern {
+            if plan.store.pos_bit(TAG_KERN_F) is .Some(kb) {
+                pos_mask.clear(kb)
+            }
+        }
+        let _ = apply_stage(1, data, tables.gpos_off, plan.gdef, plan.store, pos_mask, mut scratch.buf)
+    } else if tables.kern_off != 0 && !opts.disable_kern {
+        apply_kern_table(data, tables.kern_off, mut scratch.buf)
+    }
+
+    let n = scratch.buf.glyphs.len()
+    for i in 0..n {
+        let g = scratch.buf.glyphs[i]
+        let p = scratch.buf.positions[i]
+        if (g.flags & MARK_ATTACH) == 0 {
+            p.advance += hmtx_advance(data, tables, g.id).to_f32()
+        }
+        g.flags = g.flags | p.flags
+        scratch.buf.glyphs[i] = g
+        scratch.buf.positions[i] = p
+    }
+
+    if scratch.buf.has_cursive {
+        if opts.dir == Direction.RightToLeft {
+            let i = n
+            while i > 0 {
+                i -= 1
+                if (scratch.buf.glyphs[i].flags & CURSIVE_ATTACH) != 0 {
+                    let bo = scratch.buf.positions[i].base.to_u64()
+                    if bo != 0 && i + bo < n {
+                        let bx = scratch.buf.positions[i + bo].x
+                        let by = scratch.buf.positions[i + bo].y
+                        let p = scratch.buf.positions[i]
+                        p.x += bx
+                        p.y += by
+                        scratch.buf.positions[i] = p
+                    }
+                }
+            }
+        } else {
+            for i in 0..n {
+                if (scratch.buf.glyphs[i].flags & CURSIVE_ATTACH) != 0 {
+                    let bo = scratch.buf.positions[i].base.to_u64()
+                    if bo != 0 && i + bo < n {
+                        let bx = scratch.buf.positions[i + bo].x
+                        let by = scratch.buf.positions[i + bo].y
+                        let p = scratch.buf.positions[i]
+                        p.x += bx
+                        p.y += by
+                        scratch.buf.positions[i] = p
+                    }
+                }
+            }
+        }
+    }
+
+    if scratch.buf.has_marks {
+        for i in 0..n {
+            if (scratch.buf.glyphs[i].flags & MARK_ATTACH) != 0 {
+                let bo = scratch.buf.positions[i].base.to_u64()
+                if bo != 0 && i >= bo {
+                    let base_p = scratch.buf.positions[i - bo]
+                    let p = scratch.buf.positions[i]
+                    p.x += base_p.x - base_p.advance
+                    p.y += base_p.y
+                    scratch.buf.positions[i] = p
+                }
+            }
+        }
+    }
+
+    for i in 0..n {
+        let g = scratch.buf.glyphs[i]
+        let p = scratch.buf.positions[i]
+        if opts.retain_ignorables || (g.flags & IGNORABLE) == 0 {
+            scratch.out.push(ShapedGlyph {
+                glyph_id: g.id,
+                cluster: g.cluster,
+                x_advance: p.advance.to_i32(),
+                y_advance: p.y_advance.to_i32(),
+                x_offset: p.x.to_i32(),
+                y_offset: p.y.to_i32(),
+                flags: g.flags,
+            })
+        }
+    }
 }
 
 // Shape a text run with OpenType GSUB/GPOS (or kern fallback), returning
