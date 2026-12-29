@@ -53,6 +53,7 @@ pub struct DownloadRequest {
     pub sponsorblock_remove: bool
     pub playlist_mode: str
     pub zip_playlist: bool
+    pub estimated_bytes: u64
     pub filename_template: str
     pub subfolder: str
     pub meta_hint: MetaHint
@@ -113,6 +114,7 @@ pub fn default_download_request() -> DownloadRequest {
         sponsorblock_remove: false,
         playlist_mode: "single",
         zip_playlist: false,
+        estimated_bytes: 0u64,
         filename_template: "title",
         subfolder: "",
         meta_hint: default_meta_hint(),
@@ -785,6 +787,8 @@ pub fn parse_nm_request(json_text: str) -> Result<DownloadRequest, str> {
     req.sponsorblock_remove = cursor_bool_or(c, "sponsorblock_remove", false)
     req.playlist_mode = cursor_str_or(c, "playlist_mode", "single")
     req.zip_playlist = cursor_bool_or(c, "zip_playlist", false)
+    let est_i = c.i64_or("estimated_bytes", 0) catch { std.json.Bad { .. } => 0 }
+    req.estimated_bytes = if (est_i > 0) { est_i.to_u64() } else { 0u64 }
     req.filename_template = cursor_str_or(c, "filename_template", "title")
     req.subfolder = cursor_str_or(c, "subfolder", "")
 
@@ -1332,16 +1336,18 @@ priv fn read_nm_message(mut rx: Vec<u8>) -> Result<Option<str>, str> needs { std
 }
 
 priv fn build_ytdlp_command(ytdlp_bin: Option<str>, yt_args: [str]) -> std.sys.Command {
+    let cmd = std.sys.command("env")
+    cmd.args.push("PYTHONUNBUFFERED=1")
     match ytdlp_bin {
         .Some(bin) => {
-            let cmd = std.sys.command(bin)
+            cmd.args.push(bin.clone())
             for i in 0..yt_args.len() {
                 cmd.args.push(yt_args[i].clone())
             }
             cmd
         }
         .None => {
-            let cmd = std.sys.command("nix")
+            cmd.args.push("nix")
             cmd.args.push("--extra-experimental-features")
             cmd.args.push("nix-command flakes")
             cmd.args.push("shell")
@@ -1673,6 +1679,44 @@ priv fn stream_file_raw(client: std.os.Fd, file_path: str) -> bool needs { std.o
     }
     dl_close_fd_quiet(move file_fd)
     ok
+}
+
+priv fn dl_try_accept_with_cl(
+    move listener_opt: Option<std.os.Fd>,
+    move client_opt: Option<std.os.Fd>,
+    expected_host: str,
+    token: str,
+    filename: str,
+    fixed_cl: u64,
+) -> (Option<std.os.Fd>, Option<std.os.Fd>) needs { std.os.Libc, std.sys.Clock } {
+    if (client_opt.is_some()) {
+        return (move listener_opt, move client_opt)
+    }
+    match listener_opt {
+        .Some(lfd) => {
+            let accepted = try_accept_valid_client(lfd, expected_host, token)
+            match accepted {
+                .Some(cfd) => {
+                    let hdr = if (fixed_cl > 0u64) {
+                        format_fixed_length_header(filename, fixed_cl)
+                    } else {
+                        format_chunked_header(filename)
+                    }
+                    let hb = std.bytes.of_str(hdr)
+                    let sent = dl_send_all_retry(cfd, hb.view_of())
+                    if (sent) {
+                        dl_close_opt_fd(move client_opt)
+                        (.Some(move lfd), .Some(move cfd))
+                    } else {
+                        dl_close_fd_quiet(move cfd)
+                        (.Some(move lfd), move client_opt)
+                    }
+                }
+                .None => (.Some(move lfd), move client_opt)
+            }
+        }
+        .None => (.None, move client_opt)
+    }
 }
 
 priv fn dl_try_accept_and_send_hdr(
@@ -2050,6 +2094,12 @@ priv fn handle_parallel_zip_playlist(
         return
     }
 
+    let is_cbr_audio = req.mode == "audio" && (req.container == "mp3" || req.container == "wav" || req.container == "m4a" || req.container == "opus")
+    let fixed_cl: u64 = if (is_cbr_audio && req.estimated_bytes > 0u64) {
+        (req.estimated_bytes * 115u64) / 100u64 + 2_097_152u64
+    } else {
+        0u64
+    }
     let client_opt: Option<std.os.Fd> = .None
     let need_strip = req.metadata_mode == "strip" || req.metadata_mode == "scramble"
     let need_fx = req.audio_fx.enabled
@@ -2061,12 +2111,13 @@ priv fn handle_parallel_zip_playlist(
 
     while ((c0.is_some() || c1.is_some() || c2.is_some() || c3.is_some() || c4.is_some() || c5.is_some()) && !zip_stream_err) {
         if (client_opt.is_none()) {
-            let (l_next, c_next) = dl_try_accept_and_send_hdr(
+            let (l_next, c_next) = dl_try_accept_with_cl(
                 move listener_opt,
                 move client_opt,
                 expected_host,
                 token,
                 initial_name,
+                fixed_cl,
             )
             listener_opt = move l_next
             client_opt = move c_next
@@ -2094,12 +2145,13 @@ priv fn handle_parallel_zip_playlist(
             if (client_opt.is_none()) {
                 let acc_i: u64 = 0u64
                 while (acc_i < 200u64 && client_opt.is_none()) {
-                    let (l_next, c_next) = dl_try_accept_and_send_hdr(
+                    let (l_next, c_next) = dl_try_accept_with_cl(
                         move listener_opt,
                         move client_opt,
                         expected_host,
                         token,
                         initial_name,
+                        fixed_cl,
                     )
                     listener_opt = move l_next
                     client_opt = move c_next
@@ -2111,7 +2163,7 @@ priv fn handle_parallel_zip_playlist(
             }
             match client_opt {
                 .Some(cfd) => {
-                    match stream_zip_track_to_client(cfd, zip_tbl.view_of(), track_path, mut zip_central, zip_offset, need_strip, need_fx, req.audio_fx) {
+                    match stream_zip_track_to_client(cfd, zip_tbl.view_of(), track_path, mut zip_central, zip_offset, need_strip, need_fx, req.audio_fx, fixed_cl) {
                         .Ok((next_off, _sz)) => {
                             zip_offset = next_off
                             let mb10 = (zip_offset * 10u64) / 1_048_576u64
@@ -2146,12 +2198,13 @@ priv fn handle_parallel_zip_playlist(
     if (client_opt.is_none() && !zip_stream_err) {
         let wi: u64 = 0u64
         while (wi < 400u64 && client_opt.is_none()) {
-            let (l_next, c_next) = dl_try_accept_and_send_hdr(
+            let (l_next, c_next) = dl_try_accept_with_cl(
                 move listener_opt,
                 move client_opt,
                 expected_host,
                 token,
                 initial_name,
+                fixed_cl,
             )
             listener_opt = move l_next
             client_opt = move c_next
@@ -2176,7 +2229,7 @@ priv fn handle_parallel_zip_playlist(
         let rp = std.path.join(tracks_dir, rn)
         match client_opt {
             .Some(cfd) => {
-                match stream_zip_track_to_client(cfd, zip_tbl.view_of(), rp, mut zip_central, zip_offset, need_strip, need_fx, req.audio_fx) {
+                match stream_zip_track_to_client(cfd, zip_tbl.view_of(), rp, mut zip_central, zip_offset, need_strip, need_fx, req.audio_fx, fixed_cl) {
                     .Ok((next_off, _sz)) => {
                         zip_offset = next_off
                     }
@@ -2195,7 +2248,7 @@ priv fn handle_parallel_zip_playlist(
     let finish_ok = if (!zip_stream_err && !zip_central.is_empty()) {
         match client_opt {
             .Some(cfd) => {
-                let s_ok = stream_zip_finish_to_client(cfd, zip_central.view_of(), zip_offset)
+                let s_ok = stream_zip_finish_to_client(cfd, zip_central.view_of(), zip_offset, fixed_cl)
                 dl_close_fd_quiet(move cfd)
                 s_ok
             }
@@ -2440,6 +2493,7 @@ priv fn stream_zip_track_to_client(
     need_strip: bool,
     need_fx: bool,
     fx: AudioFx,
+    fixed_cl: u64,
 ) -> Result<(u64, u64), str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock } {
     let eff_path = disk_path.clone()
     if (need_strip || need_fx) {
@@ -2502,20 +2556,42 @@ priv fn stream_zip_track_to_client(
     hdr.push_u16_le(0u16)
     hdr.push_bytes(name_bytes.view_of())
 
-    let hdr_chunk = encode_http_chunk(hdr.view_of())
-    if (!dl_send_all_retry(client, hdr_chunk.view_of())) {
-        return .Err("browser disconnected while streaming zip header")
+    let entry_total = hdr.len() + data_view.len()
+    if (fixed_cl > 0u64 && zip_offset + entry_total + 131_072u64 > fixed_cl) {
+        let _ = try { std.sys.Fs.remove(eff_path)?; true } catch { std.sys.IoError { .. } => false }
+        return .Ok((zip_offset, 0u64))
     }
-    let pos: u64 = 0u64
-    let total = data_view.len()
-    while (pos < total) {
-        let end = if (pos + 65536u64 < total) { pos + 65536u64 } else { total }
-        let d_chunk = encode_http_chunk(data_view[pos..end])
-        if (!dl_send_all_retry(client, d_chunk.view_of())) {
-            return .Err("browser disconnected while streaming zip entry")
+
+    if (fixed_cl > 0u64) {
+        if (!dl_send_all_retry(client, hdr.view_of())) {
+            return .Err("browser disconnected while streaming zip header")
         }
-        pos = end
+        let pos: u64 = 0u64
+        let total = data_view.len()
+        while (pos < total) {
+            let end = if (pos + 65536u64 < total) { pos + 65536u64 } else { total }
+            if (!dl_send_all_retry(client, data_view[pos..end])) {
+                return .Err("browser disconnected while streaming zip entry")
+            }
+            pos = end
+        }
+    } else {
+        let hdr_chunk = encode_http_chunk(hdr.view_of())
+        if (!dl_send_all_retry(client, hdr_chunk.view_of())) {
+            return .Err("browser disconnected while streaming zip header")
+        }
+        let pos: u64 = 0u64
+        let total = data_view.len()
+        while (pos < total) {
+            let end = if (pos + 65536u64 < total) { pos + 65536u64 } else { total }
+            let d_chunk = encode_http_chunk(data_view[pos..end])
+            if (!dl_send_all_retry(client, d_chunk.view_of())) {
+                return .Err("browser disconnected while streaming zip entry")
+            }
+            pos = end
+        }
     }
+    let total = data_view.len()
 
     central.push(DlZipCentral {
         name: arc_name,
@@ -2532,6 +2608,7 @@ priv fn stream_zip_finish_to_client(
     client: std.os.Fd,
     central: [DlZipCentral],
     cd_offset: u64,
+    fixed_cl: u64,
 ) -> bool needs { std.os.Libc, std.sys.Clock } {
     let dos_time: u16 = 0u16
     let dos_date: u16 = 0x5C21u16
@@ -2559,6 +2636,14 @@ priv fn stream_zip_finish_to_client(
         cd_buf.push_bytes(name_bytes.view_of())
     }
     let cd_size = cd_buf.len()
+    let tail_total = cd_size + 22u64
+    let pad_bytes: u64 = if (fixed_cl > 0u64 && cd_offset + tail_total < fixed_cl) {
+        fixed_cl - cd_offset - tail_total
+    } else {
+        0u64
+    }
+    let final_cd_offset = cd_offset + pad_bytes
+
     cd_buf.push_u32_le(0x06054B50u32)
     cd_buf.push_u16_le(0u16)
     cd_buf.push_u16_le(0u16)
@@ -2566,8 +2651,23 @@ priv fn stream_zip_finish_to_client(
     cd_buf.push_u16_le(count_u16)
     cd_buf.push_u16_le(count_u16)
     cd_buf.push_u32_le(cd_size.to_u32())
-    cd_buf.push_u32_le(cd_offset.to_u32())
+    cd_buf.push_u32_le(final_cd_offset.to_u32())
     cd_buf.push_u16_le(0u16)
+
+    if (fixed_cl > 0u64) {
+        if (pad_bytes > 0u64) {
+            let zeros: [u8; 65536] = [0; 65536]
+            let rem = pad_bytes
+            while (rem > 0u64) {
+                let take = if (rem > 65536u64) { 65536u64 } else { rem }
+                if (!dl_send_all_retry(client, zeros[0..take])) {
+                    return false
+                }
+                rem -= take
+            }
+        }
+        return dl_send_all_retry(client, cd_buf.view_of())
+    }
 
     let tail_chunk = encode_http_chunk(cd_buf.view_of())
     if (!dl_send_all_retry(client, tail_chunk.view_of())) {
@@ -3039,7 +3139,7 @@ priv fn handle_download(
                             }
                             match client_opt {
                                 .Some(cfd) => {
-                                    match stream_zip_track_to_client(cfd, zip_tbl.view_of(), output_path, mut zip_central, zip_offset, need_strip, need_fx, req.audio_fx) {
+                                    match stream_zip_track_to_client(cfd, zip_tbl.view_of(), output_path, mut zip_central, zip_offset, need_strip, need_fx, req.audio_fx, 0u64) {
                                         .Ok((next_off, _sz)) => {
                                             zip_offset = next_off
                                             let mb10 = (zip_offset * 10u64) / 1_048_576u64
@@ -3187,7 +3287,7 @@ priv fn handle_download(
             let rp = std.path.join(tracks_dir, rn)
             match client_opt {
                 .Some(cfd) => {
-                    match stream_zip_track_to_client(cfd, zip_tbl.view_of(), rp, mut zip_central, zip_offset, need_strip, need_fx, req.audio_fx) {
+                    match stream_zip_track_to_client(cfd, zip_tbl.view_of(), rp, mut zip_central, zip_offset, need_strip, need_fx, req.audio_fx, 0u64) {
                         .Ok((next_off, _sz)) => {
                             zip_offset = next_off
                         }
@@ -3205,7 +3305,7 @@ priv fn handle_download(
         let finish_ok = if (!zip_stream_err && !zip_central.is_empty()) {
             match client_opt {
                 .Some(cfd) => {
-                    let s_ok = stream_zip_finish_to_client(cfd, zip_central.view_of(), zip_offset)
+                    let s_ok = stream_zip_finish_to_client(cfd, zip_central.view_of(), zip_offset, 0u64)
                     dl_close_fd_quiet(move cfd)
                     s_ok
                 }
