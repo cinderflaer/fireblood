@@ -1,0 +1,1136 @@
+namespace fireblood_gecko_shaper
+
+// Ported from swash src/shape/at.rs & src/shape/aat.rs (kern f0) via rust2blood.
+// Implements GSUB LookupTypes 1, 2, 3, 4, 5, 6, 7 (Ext), 8 (RevChain)
+// and GPOS LookupTypes 1, 2, 3, 4, 5, 6, 7, 8, 9 (Ext) + kern format 0.
+
+pub struct ApplyCtx {
+    pub stage: u8
+    pub gsubgpos: u32
+    pub gdef: Gdef
+    pub top: u64
+    pub start: u64
+    pub end: u64
+    pub cur: u64
+    pub cur_end: u64
+    pub skip_state: SkipState
+    pub arg: u16
+    pub stack_cur: Vec<u64>
+    pub stack_end: Vec<u64>
+    pub stack_skip: Vec<SkipState>
+    pub seq_ids: Vec<u16>
+    pub seq_idx: Vec<u64>
+}
+
+pub fn ApplyCtx.new(stage: u8, gsubgpos: u32, gdef: Gdef, start: u64, end: u64) -> ApplyCtx {
+    ApplyCtx {
+        stage,
+        gsubgpos,
+        gdef,
+        top: 0,
+        start,
+        end,
+        cur: start,
+        cur_end: end,
+        skip_state: SkipState.default(),
+        arg: 0,
+        stack_cur: [0, 0, 0, 0],
+        stack_end: [0, 0, 0, 0],
+        stack_skip: [SkipState.default(), SkipState.default(), SkipState.default(), SkipState.default()],
+        seq_ids: [],
+        seq_idx: [],
+    }
+}
+
+fn glyph_is_skipped(data: [u8], gdef: Gdef, ss: SkipState, g: GlyphData) -> bool {
+    let shift = g.class.to_u16()
+    if shift < 8 && (ss.flags.to_u16() & (1u16 << shift)) != 0 {
+        return true
+    }
+    if ss.mask != 0 && (g.mask & ss.mask) != ss.mask {
+        return true
+    }
+    if ss.mark_check != 0 && g.class == 3 {
+        if ss.mark_set != 0 {
+            return !gdef.mark_set_covers(data, ss.mark_set, g.id)
+        } else {
+            return g.mark_type != ss.mark_class
+        }
+    }
+    false
+}
+
+fn update_glyphs_skip(data: [u8], gdef: Gdef, ss: SkipState, mut buf: Buffer, start: u64, end: u64) {
+    let limit = if end < buf.glyphs.len() { end } else { buf.glyphs.len() }
+    for i in start..limit {
+        let g = buf.glyphs[i]
+        g.skip = glyph_is_skipped(data, gdef, ss, g)
+        buf.glyphs[i] = g
+    }
+}
+
+fn apply_skip_state(mut ctx: ApplyCtx, data: [u8], mut buf: Buffer) {
+    if ctx.skip_state == buf.skip_state {
+        return
+    }
+    buf.skip_state = ctx.skip_state
+    update_glyphs_skip(data, ctx.gdef, ctx.skip_state, mut buf, 0, buf.glyphs.len())
+}
+
+fn update_single_glyph(ctx: ApplyCtx, data: [u8], mut buf: Buffer, index: u64) {
+    let g = buf.glyphs[index]
+    if ctx.gdef.ok() {
+        let cls = ctx.gdef.glyph_class(data, g.id).to_u8()
+        g.class = cls
+        g.mark_type = if cls == 3 && ctx.gdef.has_mark_classes() {
+            ctx.gdef.mark_class(data, g.id).to_u8()
+        } else {
+            0
+        }
+    }
+    g.skip = glyph_is_skipped(data, ctx.gdef, ctx.skip_state, g)
+    buf.glyphs[index] = g
+}
+
+fn update_glyph_range(ctx: ApplyCtx, data: [u8], mut buf: Buffer, start: u64, end: u64) {
+    let limit = if end < buf.glyphs.len() { end } else { buf.glyphs.len() }
+    for i in start..limit {
+        update_single_glyph(ctx, data, mut buf, i)
+    }
+}
+
+pub fn set_buffer_classes(data: [u8], gdef: Gdef, mut buf: Buffer) {
+    if !gdef.ok() {
+        return
+    }
+    let has_mc = gdef.has_mark_classes()
+    let n = buf.glyphs.len()
+    for i in 0..n {
+        let g = buf.glyphs[i]
+        let cls = gdef.glyph_class(data, g.id).to_u8()
+        g.class = cls
+        if has_mc && cls == 3 {
+            g.mark_type = gdef.mark_class(data, g.id).to_u8()
+        }
+        buf.glyphs[i] = g
+    }
+}
+
+fn next_unskipped(buf: Buffer, index: u64, end: u64) -> Option<u64> {
+    let i = index + 1
+    while i < end {
+        if !buf.glyphs[i].skip {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn prev_unskipped(buf: Buffer, start: u64, index: u64) -> Option<u64> {
+    if index <= start {
+        return .None
+    }
+    let i = index
+    while i > start {
+        i -= 1
+        if !buf.glyphs[i].skip {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn prev_base_unskipped(buf: Buffer, start: u64, index: u64) -> Option<u64> {
+    if index <= start {
+        return .None
+    }
+    let i = index
+    while i > start {
+        i -= 1
+        let g = buf.glyphs[i]
+        if !g.skip && g.class != 3 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn move_first(mut ctx: ApplyCtx, buf: Buffer) -> bool {
+    while ctx.cur < ctx.cur_end {
+        if !buf.glyphs[ctx.cur].skip {
+            return true
+        }
+        ctx.cur += 1
+    }
+    false
+}
+
+fn move_last(mut ctx: ApplyCtx, buf: Buffer) -> bool {
+    if ctx.cur_end == 0 {
+        return false
+    }
+    ctx.cur = ctx.cur_end - 1
+    loop {
+        if !buf.glyphs[ctx.cur].skip {
+            return true
+        }
+        if ctx.cur == 0 || ctx.cur <= ctx.start {
+            return false
+        }
+        ctx.cur -= 1
+    }
+}
+
+fn move_next(mut ctx: ApplyCtx, buf: Buffer) -> bool {
+    ctx.cur += 1
+    while ctx.cur < ctx.cur_end {
+        if !buf.glyphs[ctx.cur].skip {
+            return true
+        }
+        ctx.cur += 1
+    }
+    false
+}
+
+fn move_to(mut ctx: ApplyCtx, buf: Buffer, index: u64) -> bool {
+    if !move_first(mut ctx, buf) {
+        return false
+    }
+    for _ in 0..index {
+        if !move_next(mut ctx, buf) {
+            return false
+        }
+    }
+    true
+}
+
+fn collect_sequence(mut ctx: ApplyCtx, buf: Buffer, len: u64) -> bool {
+    ctx.seq_ids.clear()
+    ctx.seq_idx.clear()
+    if ctx.cur_end <= ctx.cur || (ctx.cur_end - ctx.cur) < (len + 1) {
+        return false
+    }
+    for i in (ctx.cur + 1)..ctx.cur_end {
+        let g = buf.glyphs[i]
+        if !g.skip {
+            ctx.seq_idx.push(i)
+            ctx.seq_ids.push(g.id)
+            if ctx.seq_ids.len() == len {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn extend_bounds(mut ctx: ApplyCtx, count: u64) {
+    ctx.end += count
+    ctx.cur_end += count
+    ctx.cur += count
+    for i in 0..ctx.top {
+        ctx.stack_end[i] += count
+        ctx.stack_cur[i] += count
+    }
+}
+
+fn read_value_record(data: [u8], offset: u64, format: u16) -> (f32, f32, f32, f32) {
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let x_adv: f32 = 0.0
+    let y_adv: f32 = 0.0
+    if format == 4 {
+        let v = read_i16_be(data, offset) ?? 0
+        return (0.0, 0.0, v.to_f32(), 0.0)
+    }
+    let off = offset
+    if (format & 1) != 0 {
+        x = (read_i16_be(data, off) ?? 0).to_f32()
+        off += 2
+    }
+    if (format & 2) != 0 {
+        y = (read_i16_be(data, off) ?? 0).to_f32()
+        off += 2
+    }
+    if (format & 4) != 0 {
+        x_adv = (read_i16_be(data, off) ?? 0).to_f32()
+        off += 2
+    }
+    if (format & 8) != 0 {
+        y_adv = (read_i16_be(data, off) ?? 0).to_f32()
+    }
+    (x, y, x_adv, y_adv)
+}
+
+fn read_anchor(data: [u8], offset: u64) -> Option<(f32, f32)> {
+    let _fmt = read_u16_be(data, offset)?
+    let x = read_i16_be(data, offset + 2)?.to_f32()
+    let y = read_i16_be(data, offset + 4)?.to_f32()
+    .Some((x, y))
+}
+
+fn read_mark_anchor(data: [u8], marks_off: u64, index: u16) -> Option<(u16, f32, f32)> {
+    let count = read_u16_be(data, marks_off)?
+    if index >= count {
+        return .None
+    }
+    let rec = marks_off + 2 + index.to_u64() * 4
+    let mclass = read_u16_be(data, rec)?
+    let rel = read_u16_be(data, rec + 2)?
+    if rel == 0 {
+        return .None
+    }
+    let .Some((ax, ay)) = read_anchor(data, marks_off + rel.to_u64()) else { return .None }
+    .Some((mclass, ax, ay))
+}
+
+fn match_bt_ids(data: [u8], buf: Buffer, start: u64, cur: u64, seq_off: u64, count: u64) -> bool {
+    let idx = cur
+    for i in 0..count {
+        let .Some(p) = prev_unskipped(buf, start, idx) else { return false }
+        let want = read_u16_or(data, seq_off + i * 2, 0)
+        if buf.glyphs[p].id != want {
+            return false
+        }
+        idx = p
+    }
+    true
+}
+
+fn match_seq_ids(data: [u8], buf: Buffer, cur: u64, end: u64, seq_off: u64, count: u64) -> Option<u64> {
+    let idx = cur
+    for i in 0..count {
+        let .Some(nx) = next_unskipped(buf, idx, end) else { return .None }
+        let want = read_u16_or(data, seq_off + i * 2, 0)
+        if buf.glyphs[nx].id != want {
+            return .None
+        }
+        idx = nx
+    }
+    .Some(idx)
+}
+
+fn match_bt_classes(data: [u8], buf: Buffer, start: u64, cur: u64, cls_off: u32, seq_off: u64, count: u64) -> bool {
+    let idx = cur
+    for i in 0..count {
+        let .Some(p) = prev_unskipped(buf, start, idx) else { return false }
+        let want = read_u16_or(data, seq_off + i * 2, 0)
+        if classdef_lookup(data, cls_off, buf.glyphs[p].id) != want {
+            return false
+        }
+        idx = p
+    }
+    true
+}
+
+fn match_seq_classes(data: [u8], buf: Buffer, cur: u64, end: u64, cls_off: u32, seq_off: u64, count: u64) -> Option<u64> {
+    let idx = cur
+    for i in 0..count {
+        let .Some(nx) = next_unskipped(buf, idx, end) else { return .None }
+        let want = read_u16_or(data, seq_off + i * 2, 0)
+        if classdef_lookup(data, cls_off, buf.glyphs[nx].id) != want {
+            return .None
+        }
+        idx = nx
+    }
+    .Some(idx)
+}
+
+fn match_bt_covs(data: [u8], buf: Buffer, start: u64, cur: u64, base: u32, seq_off: u64, count: u64) -> bool {
+    let idx = cur
+    for i in 0..count {
+        let .Some(p) = prev_unskipped(buf, start, idx) else { return false }
+        let rel = read_u16_or(data, seq_off + i * 2, 0)
+        if coverage_lookup(data, base + rel.to_u32(), buf.glyphs[p].id).is_none() {
+            return false
+        }
+        idx = p
+    }
+    true
+}
+
+fn match_seq_covs(data: [u8], buf: Buffer, cur: u64, end: u64, base: u32, seq_off: u64, count: u64) -> Option<u64> {
+    let idx = cur
+    for i in 0..count {
+        let .Some(nx) = next_unskipped(buf, idx, end) else { return .None }
+        let rel = read_u16_or(data, seq_off + i * 2, 0)
+        if coverage_lookup(data, base + rel.to_u32(), buf.glyphs[nx].id).is_none() {
+            return .None
+        }
+        idx = nx
+    }
+    .Some(idx)
+}
+
+fn apply_contextual_records(
+    mut ctx: ApplyCtx,
+    data: [u8],
+    mut buf: Buffer,
+    recs_off: u64,
+    count: u64,
+    input_end: u64,
+) -> bool {
+    let applied = false
+    let orig_cur = ctx.cur
+    for i in 0..count {
+        let first = read_u16_or(data, recs_off + i * 4, 0).to_u64()
+        let lookup_idx = read_u16_or(data, recs_off + i * 4 + 2, 0)
+        if apply_nested(mut ctx, data, mut buf, lookup_idx, orig_cur, input_end + 1, first) {
+            applied = true
+        }
+    }
+    if applied {
+        ctx.cur = input_end
+    }
+    applied
+}
+
+fn apply_nested(
+    mut ctx: ApplyCtx,
+    data: [u8],
+    mut buf: Buffer,
+    lookup_index: u16,
+    cur: u64,
+    end: u64,
+    first: u64,
+) -> bool {
+    if ctx.top >= MAX_NESTED_LOOKUPS {
+        return false
+    }
+    let .Some(ll_rel) = read_u16_be(data, ctx.gsubgpos.to_u64() + 8) else { return false }
+    let list_base = ctx.gsubgpos + ll_rel.to_u32()
+    let .Some(lookup) = lookup_data(data, ctx.stage, list_base, lookup_index, 0, ctx.gdef) else { return false }
+    ctx.stack_cur[ctx.top] = ctx.cur
+    ctx.stack_end[ctx.top] = ctx.cur_end
+    ctx.stack_skip[ctx.top] = ctx.skip_state
+    ctx.top += 1
+
+    let applied = false
+    ctx.cur = cur
+    ctx.cur_end = if end < buf.len() { end } else { buf.len() }
+    let ready = if lookup.kind == LK_REV_CHAIN_CONTEXT {
+        move_last(mut ctx, buf)
+    } else {
+        move_to(mut ctx, buf, first)
+    }
+    if ready {
+        let pos = ctx.cur
+        if pos < buf.glyphs.len() {
+            let gid = buf.glyphs[pos].id
+            let base = lookup.offset.to_u64()
+            let scount = lookup.count.to_u64()
+            for i in 0..scount {
+                let .Some(srel) = read_u16_be(data, base + 6 + i * 2) else { break }
+                let soff = lookup.offset + srel.to_u32()
+                if lookup.is_ext {
+                    let .Some(ext_rel) = read_u32_be(data, soff.to_u64() + 4) else { continue }
+                    soff = soff + ext_rel
+                }
+                let .Some(fmt) = read_u16_be(data, soff.to_u64()) else { continue }
+                if subtable_data(data, soff, lookup.kind, fmt) is .Some(sd) {
+                    if sd.coverage(data, gid) is .Some(cov_idx) {
+                        if apply_subtable(mut ctx, data, mut buf, sd, cov_idx, pos, gid) {
+                            applied = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ctx.top -= 1
+    ctx.cur = ctx.stack_cur[ctx.top]
+    ctx.cur_end = ctx.stack_end[ctx.top]
+    ctx.skip_state = ctx.stack_skip[ctx.top]
+    applied
+}
+
+fn apply_subtable(
+    mut ctx: ApplyCtx,
+    data: [u8],
+    mut buf: Buffer,
+    subtable: SubtableData,
+    index: u16,
+    cur: u64,
+    gid: u16,
+) -> bool {
+    let kind = subtable.kind
+    let base32 = subtable.offset
+    let base = base32.to_u64()
+    let idx = index.to_u64()
+
+    if kind == SK_SINGLE_SUB1 {
+        let .Some(delta) = read_i16_be(data, base + 4) else { return false }
+        let subst = ((gid.to_i32() + delta.to_i32()) & 65535).to_u16()
+        buf.substitute(cur, subst)
+        update_single_glyph(ctx, data, mut buf, cur)
+        return true
+    } else if kind == SK_SINGLE_SUB2 {
+        let .Some(subst) = read_u16_be(data, base + 6 + idx * 2) else { return false }
+        buf.substitute(cur, subst)
+        update_single_glyph(ctx, data, mut buf, cur)
+        return true
+    } else if kind == SK_MULTI_SUB1 {
+        let .Some(rel) = read_u16_be(data, base + 6 + idx * 2) else { return false }
+        let seqbase = base + rel.to_u64()
+        let .Some(seqlen_u16) = read_u16_be(data, seqbase) else { return false }
+        let seqlen = seqlen_u16.to_u64()
+        if seqlen == 0 || seqlen > MAX_SEQUENCE {
+            return false
+        }
+        let glyphs: Vec<u16> = []
+        for i in 0..seqlen {
+            let .Some(g) = read_u16_be(data, seqbase + 2 + i * 2) else { return false }
+            glyphs.push(g)
+        }
+        buf.substitute_multiple(cur, glyphs.view_of())
+        update_glyph_range(ctx, data, mut buf, cur, cur + seqlen)
+        extend_bounds(mut ctx, seqlen - 1)
+        return true
+    } else if kind == SK_ALT_SUB1 {
+        let .Some(rel) = read_u16_be(data, base + 6 + idx * 2) else { return false }
+        if rel == 0 {
+            return false
+        }
+        let setbase = base + rel.to_u64()
+        let .Some(count) = read_u16_be(data, setbase) else { return false }
+        let arg = ctx.arg
+        if arg >= count {
+            return false
+        }
+        let .Some(subst) = read_u16_be(data, setbase + 2 + arg.to_u64() * 2) else { return false }
+        buf.substitute(cur, subst)
+        update_single_glyph(ctx, data, mut buf, cur)
+        return true
+    } else if kind == SK_LIG_SUB1 {
+        let .Some(set_rel) = read_u16_be(data, base + 6 + idx * 2) else { return false }
+        let setbase = base + set_rel.to_u64()
+        let .Some(ligcount_u16) = read_u16_be(data, setbase) else { return false }
+        let ligcount = ligcount_u16.to_u64()
+        let collected_len: u64 = 0
+        for i in 0..ligcount {
+            let .Some(lrel) = read_u16_be(data, setbase + 2 + i * 2) else { break }
+            let ligbase = setbase + lrel.to_u64()
+            let .Some(cc_u16) = read_u16_be(data, ligbase + 2) else { continue }
+            if cc_u16 == 0 {
+                continue
+            }
+            let compcount = (cc_u16 - 1).to_u64()
+            if compcount >= MAX_SEQUENCE {
+                continue
+            }
+            if collected_len < compcount {
+                if !collect_sequence(mut ctx, buf, compcount) {
+                    continue
+                }
+                collected_len = compcount
+            }
+            let arr = ligbase + 4
+            if !check_range(data, arr, compcount * 2) {
+                continue
+            }
+            let matched = for k in 0..compcount {
+                let want = read_u16_or(data, arr + k * 2, 0)
+                if want != ctx.seq_ids[k] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if !matched {
+                continue
+            }
+            let .Some(lig_gid) = read_u16_be(data, ligbase) else { continue }
+            let old_len = buf.len()
+            let comp_slice: Vec<u64> = []
+            for k in 0..compcount {
+                comp_slice.push(ctx.seq_idx[k])
+            }
+            buf.substitute_ligature(cur, lig_gid, comp_slice.view_of())
+            let removed = old_len - buf.len()
+            if removed > 0 {
+                ctx.end -= removed
+                ctx.cur_end -= removed
+                for s in 0..ctx.top {
+                    if ctx.stack_end[s] >= removed {
+                        ctx.stack_end[s] -= removed
+                    }
+                }
+            }
+            update_single_glyph(ctx, data, mut buf, cur)
+            return true
+        }
+        return false
+    } else if kind == SK_SINGLE_ADJ1 {
+        let .Some(vf) = read_u16_be(data, base + 4) else { return false }
+        let (x, y, xa, ya) = read_value_record(data, base + 6, vf)
+        buf.position(cur, x, y, xa, ya)
+        return true
+    } else if kind == SK_SINGLE_ADJ2 {
+        let .Some(vf) = read_u16_be(data, base + 4) else { return false }
+        let step = count_ones_u16(vf) * 2
+        let (x, y, xa, ya) = read_value_record(data, base + 8 + idx * step, vf)
+        buf.position(cur, x, y, xa, ya)
+        return true
+    } else if kind == SK_PAIR_ADJ1 {
+        let .Some(nx) = next_unskipped(buf, cur, ctx.cur_end) else { return false }
+        let g2 = buf.glyphs[nx].id
+        let .Some(vf1) = read_u16_be(data, base + 4) else { return false }
+        let .Some(vf2) = read_u16_be(data, base + 6) else { return false }
+        let len1 = count_ones_u16(vf1) * 2
+        let step = len1 + count_ones_u16(vf2) * 2 + 2
+        let .Some(set_rel) = read_u16_be(data, base + 10 + idx * 2) else { return false }
+        let setbase = base + set_rel.to_u64()
+        let .Some(count_u16) = read_u16_be(data, setbase) else { return false }
+        let vbase = setbase + 2
+        let l: u64 = 0
+        let h = count_u16.to_u64()
+        while l < h {
+            let m = (l + h) / 2
+            let v = vbase + m * step
+            let .Some(gv) = read_u16_be(data, v) else { return false }
+            if g2 > gv {
+                l = m + 1
+            } else if g2 < gv {
+                h = m
+            } else {
+                if vf1 != 0 {
+                    let (x, y, xa, ya) = read_value_record(data, v + 2, vf1)
+                    buf.position(cur, x, y, xa, ya)
+                }
+                if vf2 != 0 {
+                    let (x, y, xa, ya) = read_value_record(data, v + 2 + len1, vf2)
+                    buf.position(nx, x, y, xa, ya)
+                }
+                return true
+            }
+        }
+        return false
+    } else if kind == SK_PAIR_ADJ2 {
+        let .Some(nx) = next_unskipped(buf, cur, ctx.cur_end) else { return false }
+        let g2 = buf.glyphs[nx].id
+        let .Some(vf1) = read_u16_be(data, base + 4) else { return false }
+        let .Some(vf2) = read_u16_be(data, base + 6) else { return false }
+        let len1 = count_ones_u16(vf1) * 2
+        let step = len1 + count_ones_u16(vf2) * 2
+        let .Some(cd1_rel) = read_u16_be(data, base + 8) else { return false }
+        let .Some(cd2_rel) = read_u16_be(data, base + 10) else { return false }
+        let .Some(c2_count_u16) = read_u16_be(data, base + 14) else { return false }
+        let c1 = classdef_lookup(data, base32 + cd1_rel.to_u32(), gid).to_u64()
+        let c2 = classdef_lookup(data, base32 + cd2_rel.to_u32(), g2).to_u64()
+        let c2_count = c2_count_u16.to_u64()
+        let v = base + 16 + (c1 * step * c2_count) + (c2 * step)
+        if !check_range(data, v, step) {
+            return false
+        }
+        if vf1 != 0 {
+            let (x, y, xa, ya) = read_value_record(data, v, vf1)
+            buf.position(cur, x, y, xa, ya)
+        }
+        if vf2 != 0 {
+            let (x, y, xa, ya) = read_value_record(data, v + len1, vf2)
+            buf.position(nx, x, y, xa, ya)
+        }
+        return true
+    } else if kind == SK_CURSIVE1 {
+        let .Some(nx) = next_unskipped(buf, cur, ctx.cur_end) else { return false }
+        if nx - cur > 255 {
+            return false
+        }
+        let g2 = buf.glyphs[nx].id
+        let .Some(idx2_u16) = subtable.coverage(data, g2) else { return false }
+        let recbase = base + 6
+        let exit_rel = read_u16_or(data, recbase + idx * 4 + 2, 0)
+        let entry_rel = read_u16_or(data, recbase + idx2_u16.to_u64() * 4, 0)
+        if exit_rel == 0 || entry_rel == 0 {
+            return false
+        }
+        let .Some((ex_x, ex_y)) = read_anchor(data, base + exit_rel.to_u64()) else { return false }
+        let .Some((en_x, en_y)) = read_anchor(data, base + entry_rel.to_u64()) else { return false }
+        buf.position_cursive(cur, nx, en_x - ex_x, en_y - ex_y)
+        return true
+    } else if kind == SK_MARK_TO_BASE1 || kind == SK_MARK_TO_MARK1 {
+        let prev_opt = if kind == SK_MARK_TO_BASE1 {
+            prev_base_unskipped(buf, ctx.start, cur)
+        } else {
+            prev_unskipped(buf, ctx.start, cur)
+        }
+        let .Some(prev) = prev_opt else { return false }
+        if cur - prev > 255 {
+            return false
+        }
+        let g2 = buf.glyphs[prev].id
+        let .Some(cov_rel) = read_u16_be(data, base + 4) else { return false }
+        let .Some(idx2_u16) = coverage_lookup(data, base32 + cov_rel.to_u32(), g2) else { return false }
+        let .Some(mark_rel) = read_u16_be(data, base + 8) else { return false }
+        let .Some((mclass, mx, my)) = read_mark_anchor(data, base + mark_rel.to_u64(), index) else { return false }
+        let .Some(class_count_u16) = read_u16_be(data, base + 6) else { return false }
+        let .Some(base_rel) = read_u16_be(data, base + 10) else { return false }
+        let class_count = class_count_u16.to_u64()
+        let basebase = base + base_rel.to_u64()
+        let .Some(base_count) = read_u16_be(data, basebase) else { return false }
+        let a_idx = class_count * idx2_u16.to_u64() + mclass.to_u64()
+        if a_idx >= base_count.to_u64() * class_count {
+            return false
+        }
+        let .Some(a_rel) = read_u16_be(data, basebase + 2 + a_idx * 2) else { return false }
+        if a_rel == 0 {
+            return false
+        }
+        let .Some((bx, by)) = read_anchor(data, basebase + a_rel.to_u64()) else { return false }
+        buf.position_mark(cur, prev, bx - mx, by - my)
+        return true
+    } else if kind == SK_MARK_TO_LIG1 {
+        let comp_idx = buf.glyphs[cur].component.to_u64()
+        if comp_idx == 255 {
+            return false
+        }
+        let .Some(prev) = prev_base_unskipped(buf, ctx.start, cur) else { return false }
+        if cur - prev > 255 {
+            return false
+        }
+        let g2 = buf.glyphs[prev].id
+        let .Some(cov_rel) = read_u16_be(data, base + 4) else { return false }
+        let .Some(base_idx) = coverage_lookup(data, base32 + cov_rel.to_u32(), g2) else { return false }
+        let .Some(class_count_u16) = read_u16_be(data, base + 6) else { return false }
+        let .Some(mark_rel) = read_u16_be(data, base + 8) else { return false }
+        let .Some((mclass, mx, my)) = read_mark_anchor(data, base + mark_rel.to_u64(), index) else { return false }
+        let .Some(lig_arr_rel) = read_u16_be(data, base + 10) else { return false }
+        if lig_arr_rel == 0 {
+            return false
+        }
+        let lig_array = base + lig_arr_rel.to_u64()
+        let .Some(lig_len) = read_u16_be(data, lig_array) else { return false }
+        if base_idx >= lig_len {
+            return false
+        }
+        let .Some(la_rel) = read_u16_be(data, lig_array + 2 + base_idx.to_u64() * 2) else { return false }
+        if la_rel == 0 {
+            return false
+        }
+        let lig_attach = lig_array + la_rel.to_u64()
+        let .Some(comp_count) = read_u16_be(data, lig_attach) else { return false }
+        if comp_count == 0 || comp_idx >= comp_count.to_u64() {
+            return false
+        }
+        let comp_rec = lig_attach + 2 + comp_idx * class_count_u16.to_u64() * 2 + mclass.to_u64() * 2
+        let .Some(a_rel) = read_u16_be(data, comp_rec) else { return false }
+        if a_rel == 0 {
+            return false
+        }
+        let .Some((bx, by)) = read_anchor(data, lig_attach + a_rel.to_u64()) else { return false }
+        buf.position_mark(cur, prev, bx - mx, by - my)
+        return true
+    } else if kind == SK_CONTEXT1 {
+        let .Some(set_count) = read_u16_be(data, base + 4) else { return false }
+        if index >= set_count {
+            return false
+        }
+        let .Some(srel) = read_u16_be(data, base + 6 + idx * 2) else { return false }
+        if srel == 0 {
+            return false
+        }
+        let set_off = base + srel.to_u64()
+        let .Some(rcount) = read_u16_be(data, set_off) else { return false }
+        for r in 0..rcount.to_u64() {
+            let .Some(rrel) = read_u16_be(data, set_off + 2 + r * 2) else { continue }
+            let roff = set_off + rrel.to_u64()
+            let .Some(ic_u16) = read_u16_be(data, roff) else { continue }
+            let .Some(sc_u16) = read_u16_be(data, roff + 2) else { continue }
+            let input_end = cur
+            let recs_off = roff + 4
+            if ic_u16 > 1 {
+                let ic = (ic_u16 - 1).to_u64()
+                let .Some(end_i) = match_seq_ids(data, buf, cur, ctx.cur_end, recs_off, ic) else { continue }
+                input_end = end_i
+                recs_off += ic * 2
+            }
+            let _ = apply_contextual_records(mut ctx, data, mut buf, recs_off, sc_u16.to_u64(), input_end)
+            return true
+        }
+        return false
+    } else if kind == SK_CONTEXT2 {
+        let .Some(cd_rel) = read_u16_be(data, base + 4) else { return false }
+        if cd_rel == 0 {
+            return false
+        }
+        let cd_off = base32 + cd_rel.to_u32()
+        let set_idx = classdef_lookup(data, cd_off, gid)
+        let .Some(set_count) = read_u16_be(data, base + 6) else { return false }
+        if set_idx >= set_count {
+            return false
+        }
+        let .Some(srel) = read_u16_be(data, base + 8 + set_idx.to_u64() * 2) else { return false }
+        if srel == 0 {
+            return false
+        }
+        let set_off = base + srel.to_u64()
+        let .Some(rcount) = read_u16_be(data, set_off) else { return false }
+        for r in 0..rcount.to_u64() {
+            let .Some(rrel) = read_u16_be(data, set_off + 2 + r * 2) else { continue }
+            let roff = set_off + rrel.to_u64()
+            let .Some(ic_u16) = read_u16_be(data, roff) else { continue }
+            let .Some(sc_u16) = read_u16_be(data, roff + 2) else { continue }
+            let input_end = cur
+            let recs_off = roff + 4
+            if ic_u16 > 1 {
+                let ic = (ic_u16 - 1).to_u64()
+                let .Some(end_i) = match_seq_classes(data, buf, cur, ctx.cur_end, cd_off, recs_off, ic) else { continue }
+                input_end = end_i
+                recs_off += ic * 2
+            }
+            let _ = apply_contextual_records(mut ctx, data, mut buf, recs_off, sc_u16.to_u64(), input_end)
+            return true
+        }
+        return false
+    } else if kind == SK_CONTEXT3 {
+        let .Some(ic_u16) = read_u16_be(data, base + 2) else { return false }
+        if ic_u16 == 0 {
+            return false
+        }
+        let .Some(sc_u16) = read_u16_be(data, base + 4) else { return false }
+        let ic = (ic_u16 - 1).to_u64()
+        let .Some(end_i) = match_seq_covs(data, buf, cur, ctx.cur_end, base32, base + 8, ic) else { return false }
+        let recs_off = base + 8 + ic * 2
+        let _ = apply_contextual_records(mut ctx, data, mut buf, recs_off, sc_u16.to_u64(), end_i)
+        return true
+    } else if kind == SK_CHAIN_CONTEXT1 {
+        let .Some(set_count) = read_u16_be(data, base + 4) else { return false }
+        if index >= set_count {
+            return false
+        }
+        let .Some(srel) = read_u16_be(data, base + 6 + idx * 2) else { return false }
+        if srel == 0 {
+            return false
+        }
+        let set_off = base + srel.to_u64()
+        let .Some(rcount) = read_u16_be(data, set_off) else { return false }
+        for r in 0..rcount.to_u64() {
+            let .Some(rrel) = read_u16_be(data, set_off + 2 + r * 2) else { continue }
+            let pos = set_off + rrel.to_u64()
+            let .Some(bt_u16) = read_u16_be(data, pos) else { continue }
+            pos += 2
+            if bt_u16 != 0 {
+                if !match_bt_ids(data, buf, ctx.start, cur, pos, bt_u16.to_u64()) {
+                    continue
+                }
+                pos += bt_u16.to_u64() * 2
+            }
+            let .Some(ic_u16) = read_u16_be(data, pos) else { continue }
+            pos += 2
+            let input_end = cur
+            if ic_u16 > 1 {
+                let ic = (ic_u16 - 1).to_u64()
+                let .Some(end_i) = match_seq_ids(data, buf, cur, ctx.cur_end, pos, ic) else { continue }
+                input_end = end_i
+                pos += ic * 2
+            }
+            let .Some(la_u16) = read_u16_be(data, pos) else { continue }
+            pos += 2
+            if la_u16 != 0 {
+                if match_seq_ids(data, buf, input_end, ctx.cur_end, pos, la_u16.to_u64()).is_none() {
+                    continue
+                }
+                pos += la_u16.to_u64() * 2
+            }
+            let .Some(sc_u16) = read_u16_be(data, pos) else { continue }
+            let _ = apply_contextual_records(mut ctx, data, mut buf, pos + 2, sc_u16.to_u64(), input_end)
+            return true
+        }
+        return false
+    } else if kind == SK_CHAIN_CONTEXT2 {
+        let .Some(bt_cd_rel) = read_u16_be(data, base + 4) else { return false }
+        let .Some(in_cd_rel) = read_u16_be(data, base + 6) else { return false }
+        let .Some(la_cd_rel) = read_u16_be(data, base + 8) else { return false }
+        if in_cd_rel == 0 {
+            return false
+        }
+        let bt_cd = base32 + bt_cd_rel.to_u32()
+        let in_cd = base32 + in_cd_rel.to_u32()
+        let la_cd = base32 + la_cd_rel.to_u32()
+        let set_idx = classdef_lookup(data, in_cd, gid)
+        let .Some(set_count) = read_u16_be(data, base + 10) else { return false }
+        if set_idx >= set_count {
+            return false
+        }
+        let .Some(srel) = read_u16_be(data, base + 12 + set_idx.to_u64() * 2) else { return false }
+        if srel == 0 {
+            return false
+        }
+        let set_off = base + srel.to_u64()
+        let .Some(rcount) = read_u16_be(data, set_off) else { return false }
+        for r in 0..rcount.to_u64() {
+            let .Some(rrel) = read_u16_be(data, set_off + 2 + r * 2) else { continue }
+            let pos = set_off + rrel.to_u64()
+            let .Some(bt_u16) = read_u16_be(data, pos) else { continue }
+            pos += 2
+            if bt_u16 != 0 {
+                if !match_bt_classes(data, buf, ctx.start, cur, bt_cd, pos, bt_u16.to_u64()) {
+                    continue
+                }
+                pos += bt_u16.to_u64() * 2
+            }
+            let .Some(ic_u16) = read_u16_be(data, pos) else { continue }
+            pos += 2
+            let input_end = cur
+            if ic_u16 > 1 {
+                let ic = (ic_u16 - 1).to_u64()
+                let .Some(end_i) = match_seq_classes(data, buf, cur, ctx.cur_end, in_cd, pos, ic) else { continue }
+                input_end = end_i
+                pos += ic * 2
+            }
+            let .Some(la_u16) = read_u16_be(data, pos) else { continue }
+            pos += 2
+            if la_u16 != 0 {
+                if match_seq_classes(data, buf, input_end, ctx.cur_end, la_cd, pos, la_u16.to_u64()).is_none() {
+                    continue
+                }
+                pos += la_u16.to_u64() * 2
+            }
+            let .Some(sc_u16) = read_u16_be(data, pos) else { continue }
+            let _ = apply_contextual_records(mut ctx, data, mut buf, pos + 2, sc_u16.to_u64(), input_end)
+            return true
+        }
+        return false
+    } else if kind == SK_CHAIN_CONTEXT3 {
+        let pos = base + 2
+        let .Some(bt_u16) = read_u16_be(data, pos) else { return false }
+        pos += 2
+        if bt_u16 != 0 {
+            let bt = bt_u16.to_u64()
+            if bt > cur - ctx.start {
+                return false
+            }
+            if !match_bt_covs(data, buf, ctx.start, cur, base32, pos, bt) {
+                return false
+            }
+            pos += bt * 2
+        }
+        let .Some(ic_u16) = read_u16_be(data, pos) else { return false }
+        if ic_u16 == 0 {
+            return false
+        }
+        pos += 4 // skip inputGlyphCount + first coverage offset
+        let input_end = cur
+        if ic_u16 > 1 {
+            let ic = (ic_u16 - 1).to_u64()
+            let .Some(end_i) = match_seq_covs(data, buf, cur, ctx.cur_end, base32, pos, ic) else { return false }
+            input_end = end_i
+            pos += ic * 2
+        }
+        let .Some(la_u16) = read_u16_be(data, pos) else { return false }
+        pos += 2
+        if la_u16 != 0 {
+            let la = la_u16.to_u64()
+            if la > ctx.cur_end - input_end {
+                return false
+            }
+            if match_seq_covs(data, buf, input_end, ctx.cur_end, base32, pos, la).is_none() {
+                return false
+            }
+            pos += la * 2
+        }
+        let .Some(sc_u16) = read_u16_be(data, pos) else { return false }
+        let _ = apply_contextual_records(mut ctx, data, mut buf, pos + 2, sc_u16.to_u64(), input_end)
+        return true
+    } else if kind == SK_REV_CHAIN_CONTEXT1 {
+        let pos = base + 4
+        let .Some(bt_u16) = read_u16_be(data, pos) else { return false }
+        pos += 2
+        if bt_u16 != 0 {
+            let bt = bt_u16.to_u64()
+            if bt > cur - ctx.start {
+                return false
+            }
+            if !match_bt_covs(data, buf, ctx.start, cur, base32, pos, bt) {
+                return false
+            }
+            pos += bt * 2
+        }
+        let .Some(la_u16) = read_u16_be(data, pos) else { return false }
+        pos += 2
+        if la_u16 != 0 {
+            let la = la_u16.to_u64()
+            if la + cur + 1 > ctx.cur_end {
+                return false
+            }
+            if match_seq_covs(data, buf, cur, ctx.cur_end, base32, pos, la).is_none() {
+                return false
+            }
+            pos += la * 2
+        }
+        let .Some(sc_u16) = read_u16_be(data, pos) else { return false }
+        if index >= sc_u16 {
+            return false
+        }
+        let .Some(subst) = read_u16_be(data, pos + 2 + idx * 2) else { return false }
+        buf.substitute(cur, subst)
+        return true
+    }
+    false
+}
+
+pub fn apply_stage(
+    stage: u8,
+    data: [u8],
+    table_base: u32,
+    gdef: Gdef,
+    store: FeatureStore,
+    mask: FeatureMask,
+    mut buf: Buffer,
+) -> bool {
+    if table_base == 0 || mask.is_empty() || buf.len() == 0 {
+        return false
+    }
+    let ctx = ApplyCtx.new(stage, table_base, gdef, 0, buf.len())
+    let l_start: u64 = if stage == 0 { 0 } else { store.pos_start }
+    let l_end: u64 = if stage == 0 { store.pos_start } else { store.lookups.len() }
+    let applied = false
+    for li in l_start..l_end {
+        let lookup = store.lookups[li]
+        if !mask.has(lookup.feature) {
+            continue
+        }
+        ctx.arg = if stage == 0 {
+            if lookup.feature.to_u64() < buf.sub_args.len() { buf.sub_args[lookup.feature.to_u64()] } else { 0 }
+        } else {
+            if lookup.feature.to_u64() < buf.pos_args.len() { buf.pos_args[lookup.feature.to_u64()] } else { 0 }
+        }
+        ctx.skip_state = SkipState {
+            flags: lookup.ignored,
+            mask: lookup.mask,
+            mark_check: lookup.mark_check,
+            mark_class: lookup.mark_class,
+            mark_set: lookup.mark_set,
+        }
+        ctx.cur = 0
+        ctx.cur_end = ctx.end
+        apply_skip_state(mut ctx, data, mut buf)
+        let st_start = lookup.subtable_start.to_u64()
+        let st_end = lookup.subtable_end.to_u64()
+        if lookup.kind == LK_REV_CHAIN_CONTEXT {
+            if !move_last(mut ctx, buf) {
+                continue
+            }
+            loop {
+                let i = ctx.cur
+                if i < buf.glyphs.len() {
+                    let g = buf.glyphs[i]
+                    if !g.skip {
+                        for si in st_start..st_end {
+                            let sd = store.subtables[si]
+                            if sd.coverage(data, g.id) is .Some(cov_idx) {
+                                if apply_subtable(mut ctx, data, mut buf, sd, cov_idx, i, g.id) {
+                                    applied = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                if ctx.cur == 0 {
+                    break
+                }
+                ctx.cur -= 1
+            }
+        } else {
+            if !move_first(mut ctx, buf) {
+                continue
+            }
+            while ctx.cur < ctx.cur_end {
+                let i = ctx.cur
+                if i < buf.glyphs.len() {
+                    let g = buf.glyphs[i]
+                    if !g.skip {
+                        for si in st_start..st_end {
+                            let sd = store.subtables[si]
+                            if sd.coverage(data, g.id) is .Some(cov_idx) {
+                                if apply_subtable(mut ctx, data, mut buf, sd, cov_idx, i, g.id) {
+                                    applied = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                ctx.cur += 1
+            }
+        }
+    }
+    applied
+}
+
+// Legacy OpenType/TrueType 'kern' table format 0 fallback (matching swash aat::apply_kern).
+pub fn apply_kern_table(data: [u8], kern_off: u32, mut buf: Buffer) {
+    if kern_off == 0 || buf.len() < 2 {
+        return
+    }
+    let kb = kern_off.to_u64()
+    let .Some(version) = read_u16_be(data, kb) else { return }
+    let header_len: u64 = 4
+    let n_tables: u64 = 0
+    let is_aat = false
+    if version == 0 {
+        n_tables = read_u16_or(data, kb + 2, 0).to_u64()
+    } else if version == 1 {
+        is_aat = true
+        header_len = 8
+        n_tables = read_u32_or(data, kb + 4, 0).to_u64()
+    } else {
+        return
+    }
+    let sub_off = kb + header_len
+    for _ in 0..n_tables {
+        let len: u64 = 0
+        let coverage: u16 = 0
+        let data_off: u64 = 0
+        if is_aat {
+            let .Some(l32) = read_u32_be(data, sub_off) else { return }
+            len = l32.to_u64()
+            coverage = read_u16_or(data, sub_off + 4, 0)
+            data_off = sub_off + 8
+            if (coverage & 0xFF) != 0 || (coverage & 0x8000) != 0 {
+                sub_off += len
+                continue
+            }
+        } else {
+            let .Some(l16) = read_u16_be(data, sub_off + 2) else { return }
+            len = l16.to_u64()
+            coverage = read_u16_or(data, sub_off + 4, 0)
+            data_off = sub_off + 6
+            if (coverage & 0xFF00) != 0 || (coverage & 1) == 0 {
+                sub_off += len
+                continue
+            }
+        }
+        let .Some(n_pairs_u16) = read_u16_be(data, data_off) else { return }
+        let n_pairs = n_pairs_u16.to_u64()
+        let arr = data_off + 8
+        if check_range(data, arr, n_pairs * 6) {
+            let ng = buf.glyphs.len()
+            for gi in 0..(ng - 1) {
+                let left = buf.glyphs[gi].id.to_u32()
+                let right = buf.glyphs[gi + 1].id.to_u32()
+                let key = (left << 16) | right
+                let l: u64 = 0
+                let h = n_pairs
+                while l < h {
+                    let m = (l + h) / 2
+                    let rec = arr + m * 6
+                    let cur_key = read_u32_or(data, rec, 0)
+                    if key > cur_key {
+                        l = m + 1
+                    } else if key < cur_key {
+                        h = m
+                    } else {
+                        let val = (read_i16_be(data, rec + 4) ?? 0).to_f32()
+                        buf.position(gi, 0.0, 0.0, val, 0.0)
+                        break
+                    }
+                }
+            }
+        }
+        sub_off += len
+    }
+}

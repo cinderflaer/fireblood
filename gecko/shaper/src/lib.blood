@@ -1,0 +1,414 @@
+namespace fireblood_gecko_shaper
+
+// Pure-Blood OpenType shaping engine ported from swash (0.2.11) via rust2blood.
+// Zero external dependencies, zero C/HarfBuzz runtime calls.
+
+@derive(Copy, Eq)
+pub enum Direction {
+    LeftToRight,
+    RightToLeft,
+}
+
+@derive(Copy)
+pub struct ShapeOptions {
+    pub script_tag: u32
+    pub lang_tag: u32
+    pub dir: Direction
+    pub joined: bool
+    pub retain_ignorables: bool
+    pub disable_kern: bool
+}
+
+pub fn ShapeOptions.latin() -> ShapeOptions {
+    ShapeOptions {
+        script_tag: TAG_LATN,
+        lang_tag: 0,
+        dir: Direction.LeftToRight,
+        joined: false,
+        retain_ignorables: false,
+        disable_kern: false,
+    }
+}
+
+pub fn ShapeOptions.arabic() -> ShapeOptions {
+    ShapeOptions {
+        script_tag: TAG_ARAB,
+        lang_tag: 0,
+        dir: Direction.RightToLeft,
+        joined: true,
+        retain_ignorables: false,
+        disable_kern: false,
+    }
+}
+
+// Decode a UTF-8 byte slice into (codepoint, byte_offset) pairs.
+pub fn decode_utf8_chars(s: str) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b0 = s.byte(i).to_u32()
+        if b0 < 128 {
+            out.push((b0, i.to_u32()))
+            i += 1
+        } else if (b0 & 224) == 192 && i + 1 < n {
+            let b1 = s.byte(i + 1).to_u32() & 63
+            let cp = ((b0 & 31) << 6) | b1
+            out.push((cp, i.to_u32()))
+            i += 2
+        } else if (b0 & 240) == 224 && i + 2 < n {
+            let b1 = s.byte(i + 1).to_u32() & 63
+            let b2 = s.byte(i + 2).to_u32() & 63
+            let cp = ((b0 & 15) << 12) | (b1 << 6) | b2
+            out.push((cp, i.to_u32()))
+            i += 3
+        } else if (b0 & 248) == 240 && i + 3 < n {
+            let b1 = s.byte(i + 1).to_u32() & 63
+            let b2 = s.byte(i + 2).to_u32() & 63
+            let b3 = s.byte(i + 3).to_u32() & 63
+            let cp = ((b0 & 7) << 18) | (b1 << 12) | (b2 << 6) | b3
+            out.push((cp, i.to_u32()))
+            i += 4
+        } else {
+            out.push((65533u32, i.to_u32()))
+            i += 1
+        }
+    }
+    out
+}
+
+// Basic Unicode Arabic joining class for Arabic script shaping.
+// Returns 0=non-joining, 1=dual-joining (D), 2=right-joining (R), 3=transparent (T).
+fn arabic_joining_class(cp: u32) -> u8 {
+    // Combining marks / tatweel
+    if (cp >= 0x064B && cp <= 0x065F) || cp == 0x0670 || (cp >= 0x06D6 && cp <= 0x06ED) {
+        return 3
+    }
+    if cp == 0x0640 {
+        return 1
+    }
+    // Right-joining Arabic letters (alef, dal, thal, ra, zain, waw, etc.)
+    if cp == 0x0622 || cp == 0x0623 || cp == 0x0624 || cp == 0x0625 || cp == 0x0627
+        || cp == 0x0629 || (cp >= 0x062F && cp <= 0x0632) || cp == 0x0648
+        || cp == 0x0649 || cp == 0x0671 {
+        return 2
+    }
+    // Dual-joining core Arabic letters
+    if (cp >= 0x0626 && cp <= 0x064A) || (cp >= 0x066E && cp <= 0x06D3) {
+        return 1
+    }
+    0
+}
+
+fn compute_arabic_masks(chars: [(u32, u32)]) -> Vec<u8> {
+    let n = chars.len()
+    let classes: Vec<u8> = []
+    for i in 0..n {
+        let (cp, _) = chars[i]
+        classes.push(arabic_joining_class(cp))
+    }
+    let masks: Vec<u8> = []
+    for i in 0..n {
+        let c = classes[i]
+        if c == 0 || c == 3 {
+            masks.push(0)
+            continue
+        }
+        // Check previous non-transparent char joins left (dual-joining = 1)
+        let prev_joins = false
+        let j = i
+        while j > 0 {
+            j -= 1
+            if classes[j] != 3 {
+                prev_joins = classes[j] == 1
+                break
+            }
+        }
+        // Check next non-transparent char joins right (dual or right = 1 or 2)
+        let next_joins = false
+        if c == 1 {
+            let k = i + 1
+            while k < n {
+                if classes[k] != 3 {
+                    next_joins = classes[k] == 1 || classes[k] == 2
+                    break
+                }
+                k += 1
+            }
+        }
+        if prev_joins && next_joins {
+            masks.push(MEDI_MASK)
+        } else if prev_joins {
+            masks.push(FINA_MASK)
+        } else if next_joins {
+            masks.push(INIT_MASK)
+        } else {
+            masks.push(ISOL_MASK)
+        }
+    }
+    masks
+}
+
+fn is_default_ignorable(cp: u32) -> bool {
+    cp == 0x200C || cp == 0x200D || cp == 0xFEFF || (cp >= 0x200B && cp <= 0x200F)
+        || (cp >= 0x2060 && cp <= 0x2064)
+}
+
+// Canonical NFC composition for common Latin/European base + combining mark pairs.
+// Matches swash CharCluster::map behavior (composes before cmap lookup when supported by font).
+fn compose_pair(base: u32, mark: u32) -> u32 {
+    if mark == 0x0300 { // combining grave
+        if base == 'A' { return 0x00C0 }
+        if base == 'E' { return 0x00C8 }
+        if base == 'I' { return 0x00CC }
+        if base == 'O' { return 0x00D2 }
+        if base == 'U' { return 0x00D9 }
+        if base == 'a' { return 0x00E0 }
+        if base == 'e' { return 0x00E8 }
+        if base == 'i' { return 0x00EC }
+        if base == 'o' { return 0x00F2 }
+        if base == 'u' { return 0x00F9 }
+    } else if mark == 0x0301 { // combining acute
+        if base == 'A' { return 0x00C1 }
+        if base == 'E' { return 0x00C9 }
+        if base == 'I' { return 0x00CD }
+        if base == 'O' { return 0x00D3 }
+        if base == 'U' { return 0x00DA }
+        if base == 'Y' { return 0x00DD }
+        if base == 'a' { return 0x00E1 }
+        if base == 'e' { return 0x00E9 }
+        if base == 'i' { return 0x00ED }
+        if base == 'o' { return 0x00F3 }
+        if base == 'u' { return 0x00FA }
+        if base == 'y' { return 0x00FD }
+        if base == 'C' { return 0x0106 }
+        if base == 'c' { return 0x0107 }
+        if base == 'N' { return 0x0143 }
+        if base == 'n' { return 0x0144 }
+        if base == 'S' { return 0x015A }
+        if base == 's' { return 0x015B }
+        if base == 'Z' { return 0x0179 }
+        if base == 'z' { return 0x017A }
+    } else if mark == 0x0302 { // combining circumflex
+        if base == 'A' { return 0x00C2 }
+        if base == 'E' { return 0x00CA }
+        if base == 'I' { return 0x00CE }
+        if base == 'O' { return 0x00D4 }
+        if base == 'U' { return 0x00DB }
+        if base == 'a' { return 0x00E2 }
+        if base == 'e' { return 0x00EA }
+        if base == 'i' { return 0x00EE }
+        if base == 'o' { return 0x00F4 }
+        if base == 'u' { return 0x00FB }
+    } else if mark == 0x0303 { // combining tilde
+        if base == 'A' { return 0x00C3 }
+        if base == 'N' { return 0x00D1 }
+        if base == 'O' { return 0x00D5 }
+        if base == 'a' { return 0x00E3 }
+        if base == 'n' { return 0x00F1 }
+        if base == 'o' { return 0x00F5 }
+    } else if mark == 0x0308 { // combining diaeresis
+        if base == 'A' { return 0x00C4 }
+        if base == 'E' { return 0x00CB }
+        if base == 'I' { return 0x00CF }
+        if base == 'O' { return 0x00D6 }
+        if base == 'U' { return 0x00DC }
+        if base == 'a' { return 0x00E4 }
+        if base == 'e' { return 0x00EB }
+        if base == 'i' { return 0x00EF }
+        if base == 'o' { return 0x00F6 }
+        if base == 'u' { return 0x00FC }
+        if base == 'y' { return 0x00FF }
+    } else if mark == 0x030A { // combining ring above
+        if base == 'A' { return 0x00C5 }
+        if base == 'a' { return 0x00E5 }
+    } else if mark == 0x0327 { // combining cedilla
+        if base == 'C' { return 0x00C7 }
+        if base == 'c' { return 0x00E7 }
+    }
+    0
+}
+
+fn compose_chars_for_font(data: [u8], tables: FontTables, raw: [(u32, u32)]) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let (cp, off) = raw[i]
+        if i + 1 < raw.len() {
+            let (next_cp, _) = raw[i + 1]
+            let composed = compose_pair(cp, next_cp)
+            if composed != 0 && cmap_map(data, tables.cmap_sub_off, tables.cmap_format, composed) != 0 {
+                out.push((composed, off))
+                i += 2
+                continue
+            }
+        }
+        out.push((cp, off))
+        i += 1
+    }
+    out
+}
+
+// Reusable cached shaping plan (analogous to swash ShapeContext::font_cache + feature_cache).
+pub struct ShapePlan {
+    pub gdef: Gdef
+    pub gsub_lang: u32
+    pub gpos_lang: u32
+    pub store: FeatureStore
+}
+
+pub fn build_shape_plan(data: [u8], tables: FontTables, opts: ShapeOptions) -> ShapePlan {
+    let gdef = Gdef.from_offset(data, tables.gdef_off)
+    let (gsub_lang, _, _) = find_langsys(data, tables.gsub_off, opts.script_tag, opts.lang_tag)
+    let (gpos_lang, _, _) = find_langsys(data, tables.gpos_off, opts.script_tag, opts.lang_tag)
+    let store = build_feature_store(
+        data,
+        gdef,
+        tables.gsub_off,
+        gsub_lang,
+        tables.gpos_off,
+        gpos_lang,
+        opts.joined,
+    )
+    ShapePlan { gdef, gsub_lang, gpos_lang, store }
+}
+
+// Shape a text run with OpenType GSUB/GPOS (or kern fallback), returning
+// positioned glyphs in font design units (matching swash shape_with with size=0).
+pub fn shape_text_with_plan(
+    data: [u8],
+    tables: FontTables,
+    plan: ShapePlan,
+    text: str,
+    opts: ShapeOptions,
+) -> Vec<ShapedGlyph> {
+    let raw_chars = decode_utf8_chars(text)
+    if raw_chars.len() == 0 {
+        return []
+    }
+    let chars = compose_chars_for_font(data, tables, raw_chars.view_of())
+    let buf = Buffer.new()
+    for i in 0..chars.len() {
+        let (cp, off) = chars[i]
+        let gid = cmap_map(data, tables.cmap_sub_off, tables.cmap_format, cp)
+        buf.push_glyph(gid, off, is_default_ignorable(cp))
+    }
+
+    if plan.gsub_lang != 0 {
+        set_buffer_classes(data, plan.gdef, mut buf)
+        if opts.joined {
+            let masks = compute_arabic_masks(chars.view_of())
+            buf.set_join_masks(masks.view_of())
+        }
+        let sub_mask = plan.store.basic_mask
+        if opts.dir == Direction.RightToLeft {
+            sub_mask = sub_mask.bitor(plan.store.rtl_mask)
+        }
+        let _ = apply_stage(0, data, tables.gsub_off, plan.gdef, plan.store, sub_mask, mut buf)
+    }
+
+    buf.setup_positions()
+    if plan.gpos_lang != 0 {
+        let pos_mask = plan.store.pos_mask
+        if opts.disable_kern {
+            if plan.store.pos_bit(TAG_KERN_F) is .Some(kb) {
+                pos_mask.clear(kb)
+            }
+        }
+        let _ = apply_stage(1, data, tables.gpos_off, plan.gdef, plan.store, pos_mask, mut buf)
+    } else if tables.kern_off != 0 && !opts.disable_kern {
+        apply_kern_table(data, tables.kern_off, mut buf)
+    }
+
+    // Add nominal hmtx advances to non-mark glyphs (matching swash finish()).
+    let n = buf.glyphs.len()
+    for i in 0..n {
+        let g = buf.glyphs[i]
+        let p = buf.positions[i]
+        if (g.flags & MARK_ATTACH) == 0 {
+            p.advance += hmtx_advance(data, tables, g.id).to_f32()
+        }
+        g.flags = g.flags | p.flags
+        buf.glyphs[i] = g
+        buf.positions[i] = p
+    }
+
+    // Resolve cursive attachment offsets.
+    if buf.has_cursive {
+        if opts.dir == Direction.RightToLeft {
+            let i = n
+            while i > 0 {
+                i -= 1
+                if (buf.glyphs[i].flags & CURSIVE_ATTACH) != 0 {
+                    let bo = buf.positions[i].base.to_u64()
+                    if bo != 0 && i + bo < n {
+                        let bx = buf.positions[i + bo].x
+                        let by = buf.positions[i + bo].y
+                        let p = buf.positions[i]
+                        p.x += bx
+                        p.y += by
+                        buf.positions[i] = p
+                    }
+                }
+            }
+        } else {
+            for i in 0..n {
+                if (buf.glyphs[i].flags & CURSIVE_ATTACH) != 0 {
+                    let bo = buf.positions[i].base.to_u64()
+                    if bo != 0 && i + bo < n {
+                        let bx = buf.positions[i + bo].x
+                        let by = buf.positions[i + bo].y
+                        let p = buf.positions[i]
+                        p.x += bx
+                        p.y += by
+                        buf.positions[i] = p
+                    }
+                }
+            }
+        }
+    }
+
+    // Resolve mark attachment offsets relative to base (matching swash finish()).
+    if buf.has_marks {
+        for i in 0..n {
+            if (buf.glyphs[i].flags & MARK_ATTACH) != 0 {
+                let bo = buf.positions[i].base.to_u64()
+                if bo != 0 && i >= bo {
+                    let base_p = buf.positions[i - bo]
+                    let p = buf.positions[i]
+                    p.x += base_p.x - base_p.advance
+                    p.y += base_p.y
+                    buf.positions[i] = p
+                }
+            }
+        }
+    }
+
+    let out: Vec<ShapedGlyph> = []
+    for i in 0..n {
+        let g = buf.glyphs[i]
+        let p = buf.positions[i]
+        if opts.retain_ignorables || (g.flags & IGNORABLE) == 0 {
+            out.push(ShapedGlyph {
+                glyph_id: g.id,
+                cluster: g.cluster,
+                x_advance: p.advance.to_i32(),
+                y_advance: p.y_advance.to_i32(),
+                x_offset: p.x.to_i32(),
+                y_offset: p.y.to_i32(),
+                flags: g.flags,
+            })
+        }
+    }
+    out
+}
+
+pub fn shape_text(data: [u8], tables: FontTables, text: str, opts: ShapeOptions) -> Vec<ShapedGlyph> {
+    let plan = build_shape_plan(data, tables, opts)
+    shape_text_with_plan(data, tables, plan, text, opts)
+}
+
+pub fn shape_text_simple(data: [u8], text: str) -> Vec<ShapedGlyph> {
+    let .Some(tables) = parse_font_tables(data) else { return [] }
+    shape_text(data, tables, text, ShapeOptions.latin())
+}
