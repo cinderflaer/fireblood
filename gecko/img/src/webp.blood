@@ -5,6 +5,13 @@ namespace fireblood_gecko_img
 // 120-entry 2D distance map, color cache, meta-Huffman groups, and all 4 inverse
 // transforms (Predictor 0..13, ColorTransform, SubtractGreen, ColorIndexing).
 
+priv fn wp_read_u24_le(data: [u8], pos: u64) -> u32 {
+    if (pos + 3 > data.len()) { return 0 }
+    data[pos].to_u32() |
+    (data[pos + 1].to_u32() << 8) |
+    (data[pos + 2].to_u32() << 16)
+}
+
 priv fn wp_read_u32_le(data: [u8], pos: u64) -> u32 {
     if (pos + 4 > data.len()) { return 0 }
     data[pos].to_u32() |
@@ -723,7 +730,42 @@ priv fn wp_read_image_data(
     .Ok(pixels)
 }
 
-/// Decodes a lossless WebP (`RIFF....WEBPVP8L` or `VP8X` + `VP8L`) into RGBA8.
+@derive(Copy, Eq)
+pub struct WebpVp8xHeader {
+    pub flags: u8
+    pub has_icc: bool
+    pub has_alpha: bool
+    pub has_exif: bool
+    pub has_xmp: bool
+    pub is_animated: bool
+    pub canvas_w: u32
+    pub canvas_h: u32
+}
+
+/// Parses a 10-byte RFC 9649 §2.7 WebP `VP8X` extended header payload.
+pub fn parse_webp_vp8x(payload: [u8]) -> Result<WebpVp8xHeader, str> {
+    if (payload.len() != 10) {
+        return .Err("invalid VP8X chunk size (expected 10 bytes)")
+    }
+    let flags = payload[0]
+    let canvas_w = wp_read_u24_le(payload, 4) + 1
+    let canvas_h = wp_read_u24_le(payload, 7) + 1
+    if (canvas_w == 0 || canvas_h == 0 || canvas_w > MAX_IMAGE_DIM || canvas_h > MAX_IMAGE_DIM || canvas_w.to_u64() * canvas_h.to_u64() > MAX_IMAGE_PIXELS) {
+        return .Err("VP8X canvas dimensions exceed limits")
+    }
+    .Ok(WebpVp8xHeader {
+        flags: flags,
+        has_icc: (flags & 0x20u8) != 0,
+        has_alpha: (flags & 0x10u8) != 0,
+        has_exif: (flags & 0x08u8) != 0,
+        has_xmp: (flags & 0x04u8) != 0,
+        is_animated: (flags & 0x02u8) != 0,
+        canvas_w: canvas_w,
+        canvas_h: canvas_h,
+    })
+}
+
+/// Decodes a lossless WebP (`RIFF....WEBPVP8L` or RFC 9649 §2.7 `VP8X` + `ICCP`/`EXIF`/`XMP `/`ALPH` + `VP8L`) into RGBA8.
 pub fn decode_webp_result(bytes: [u8]) -> Result<DecodedImage, str> {
     if (bytes.len() < 20 || !wp_fourcc_eq(bytes, 0, 'R', 'I', 'F', 'F') || !wp_fourcc_eq(bytes, 8, 'W', 'E', 'B', 'P')) {
         return .Err("invalid WebP RIFF header")
@@ -735,9 +777,12 @@ pub fn decode_webp_result(bytes: [u8]) -> Result<DecodedImage, str> {
     }
 
     let pos: u64 = 12
+    let chunk_idx: u64 = 0
+    let vp8x: Option<WebpVp8xHeader> = .None
     let vp8l_start: u64 = 0
     let vp8l_end: u64 = 0
     let found_vp8l = false
+    let saw_vp8 = false
 
     while (pos + 8 <= container_end) {
         let csize = wp_read_u32_le(bytes, pos + 4).to_u64()
@@ -745,17 +790,44 @@ pub fn decode_webp_result(bytes: [u8]) -> Result<DecodedImage, str> {
         if (csize > container_end - data_start) {
             return .Err("truncated WebP chunk")
         }
-        if (wp_fourcc_eq(bytes, pos, 'V', 'P', '8', 'L')) {
+        let data_end = data_start + csize
+
+        if (wp_fourcc_eq(bytes, pos, 'V', 'P', '8', 'X')) {
+            if (chunk_idx != 0) {
+                return .Err("VP8X chunk must be first per RFC 9649 §2.7")
+            }
+            let hdr = match parse_webp_vp8x(bytes[data_start..data_end]) {
+                .Ok(h) => h
+                .Err(e) => return .Err(e)
+            }
+            vp8x = .Some(hdr)
+        } else if (wp_fourcc_eq(bytes, pos, 'V', 'P', '8', 'L')) {
             vp8l_start = data_start
-            vp8l_end = data_start + csize
+            vp8l_end = data_end
             found_vp8l = true
             break
+        } else if (wp_fourcc_eq(bytes, pos, 'V', 'P', '8', ' ')) {
+            saw_vp8 = true
         }
-        pos = data_start + csize + (csize & 1)
+        // Metadata/auxiliary chunks (`ICCP`, `EXIF`, `XMP `, `ALPH`, etc.) are skipped with RFC 9649 odd-byte padding.
+        pos = data_end + (csize & 1)
+        chunk_idx += 1
     }
 
     if (!found_vp8l) {
-        return .Err("no VP8L lossless chunk found (lossy VP8 unsupported)")
+        if (saw_vp8) {
+            return if (vp8x.is_some()) {
+                .Err("WebP VP8X container embeds lossy VP8 bitstream (unsupported)")
+            } else {
+                .Err("lossy VP8 bitstream unsupported")
+            }
+        }
+        if (vp8x is .Some(hdr)) {
+            if (hdr.is_animated) {
+                return .Err("WebP VP8X animated container unsupported")
+            }
+        }
+        return .Err("no VP8L lossless chunk found")
     }
     if (vp8l_end - vp8l_start < 5 || bytes[vp8l_start] != 0x2Fu8) {
         return .Err("invalid VP8L signature")
@@ -771,6 +843,11 @@ pub fn decode_webp_result(bytes: [u8]) -> Result<DecodedImage, str> {
     }
     if (w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM || w.to_u64() * h.to_u64() > MAX_IMAGE_PIXELS) {
         return .Err("WebP dimensions exceed limits")
+    }
+    if (vp8x is .Some(hdr)) {
+        if (hdr.canvas_w != w || hdr.canvas_h != h) {
+            return .Err("VP8X canvas dimensions do not match VP8L bitstream")
+        }
     }
 
     let argb = match wp_read_image_data(mut br, bytes, w, h, true) {
