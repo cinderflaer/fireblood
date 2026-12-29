@@ -473,6 +473,8 @@ pub fn render_blood_content_runtime_js() -> str {
   const isShieldContent = typeof browser !== "undefined" && browser.runtime && browser.runtime.id === "fireblood-shield@fireblood.local";
   const isRendererContent = typeof browser !== "undefined" && browser.runtime && browser.runtime.id === "octopus-renderer@fireblood.local";
   let audioCtx = null;
+  let fxInputGain = null;
+  let directBypassGain = null;
   let bassNode = null;
   let lowpassNode = null;
   let dryGain = null;
@@ -481,9 +483,18 @@ pub fn render_blood_content_runtime_js() -> str {
   let pannerNode = null;
   let lfoNode = null;
   let lfoGain = null;
+  let tabHpfNode = null;
   let boostGainNode = null;
   let tabBassNode = null;
-  let limiterNode = null;
+  let softPreGain = null;
+  let softCeilingNode = null;
+  let reverbSumGain = null;
+  let lastGraphKey = "";
+  let fxActive = false;
+  let fxBassDb = 0;
+  let fxLowpassHz = 20000;
+  let fxReverbPct = 0;
+  let fxSpatial8d = false;
   let tabVolPct = 100;
   let tabBassDb = 0;
   let tabMono = false;
@@ -660,20 +671,138 @@ ${helpers}
     }
   }
 
+  const SOFT_CEILING_MAX_DRIVE = 6.0;
+
+  function softCeilingSample(x) {
+    const KNEE = 0.82;
+    const CEIL = 0.98;
+    const HEAD = CEIL - KNEE;
+    const ax = Math.abs(x);
+    if (ax <= KNEE) return x;
+    const shaped = KNEE + HEAD * Math.tanh((ax - KNEE) / HEAD);
+    return x < 0 ? -shaped : shaped;
+  }
+
+  function makeSoftCeilingCurve(samples) {
+    const n = samples || 8193;
+    const curve = new Float32Array(n);
+    const half = (n - 1) / 2;
+    for (let i = 0; i < n; i++) {
+      const u = (i - half) / half;
+      curve[i] = softCeilingSample(u * SOFT_CEILING_MAX_DRIVE);
+    }
+    return curve;
+  }
+
+  function makeWarmReverbIrData(rate, seconds) {
+    const sr = Math.max(8000, Number(rate) || 48000);
+    const dur = seconds || 2.0;
+    const len = Math.floor(sr * dur);
+    const preDelay = Math.floor(sr * 0.018);
+    const dampCutoff = 3800;
+    const alpha = 1.0 - Math.exp((-2.0 * Math.PI * dampCutoff) / sr);
+    const out = [new Float32Array(len), new Float32Array(len)];
+    for (let ch = 0; ch < 2; ch++) {
+      const data = out[ch];
+      let lp1 = 0.0;
+      let lp2 = 0.0;
+      for (let i = preDelay; i < len; i++) {
+        const t = (i - preDelay) / Math.max(1, len - preDelay);
+        const decay = Math.pow(1.0 - t, 2.6);
+        const n = (Math.random() * 2.0 - 1.0) * decay;
+        lp1 += alpha * (n - lp1);
+        lp2 += alpha * (lp1 - lp2);
+        data[i] = lp2 * 1.15;
+      }
+    }
+    return { len: len, channels: out };
+  }
+
+  function rebuildAudioGraph() {
+    if (!audioCtx || !fxInputGain || !directBypassGain) return;
+    const useFxBass = fxActive && fxBassDb !== 0;
+    const useLowpass = fxActive && fxLowpassHz < 19500;
+    const useReverb = fxActive && fxReverbPct > 0;
+    const use8d = fxActive && fxSpatial8d && !!pannerNode;
+    const useTabBass = tabBassDb > 0;
+    const useTrim = tabVolPct <= 100 && tabBassDb > 6;
+    const useBoost = tabVolPct !== 100 || tabMono || useTrim;
+    const useCeiling = tabVolPct > 100 || tabBassDb > 0 || (fxActive && fxBassDb > 0);
+    const isNeutral = !useFxBass && !useLowpass && !useReverb && !use8d && !useTabBass && !useBoost && !useCeiling;
+    const key = [isNeutral ? 1 : 0, useFxBass ? 1 : 0, useLowpass ? 1 : 0, useReverb ? 1 : 0, use8d ? 1 : 0, useTabBass ? 1 : 0, useBoost ? 1 : 0, useCeiling ? 1 : 0, tabMono ? 1 : 0].join("");
+    if (key === lastGraphKey) return;
+    lastGraphKey = key;
+
+    const nodes = [fxInputGain, directBypassGain, bassNode, lowpassNode, dryGain, convolverNode, wetGain, reverbSumGain, pannerNode, tabHpfNode, tabBassNode, boostGainNode, softPreGain, softCeilingNode];
+    for (let i = 0; i < nodes.length; i++) {
+      if (nodes[i]) {
+        try { nodes[i].disconnect(); } catch (_de) {}
+      }
+    }
+    if (isNeutral) {
+      fxInputGain.connect(directBypassGain);
+      directBypassGain.connect(audioCtx.destination);
+      return;
+    }
+    let tail = fxInputGain;
+    if (useFxBass && bassNode) {
+      tail.connect(bassNode);
+      tail = bassNode;
+    }
+    if (useLowpass && lowpassNode) {
+      tail.connect(lowpassNode);
+      tail = lowpassNode;
+    }
+    if (useReverb && dryGain && convolverNode && wetGain && reverbSumGain) {
+      tail.connect(dryGain);
+      tail.connect(convolverNode);
+      convolverNode.connect(wetGain);
+      dryGain.connect(reverbSumGain);
+      wetGain.connect(reverbSumGain);
+      tail = reverbSumGain;
+    }
+    if (use8d && pannerNode) {
+      tail.connect(pannerNode);
+      tail = pannerNode;
+    }
+    if (useTabBass && tabHpfNode && tabBassNode) {
+      tail.connect(tabHpfNode);
+      tabHpfNode.connect(tabBassNode);
+      tail = tabBassNode;
+    }
+    if (useBoost && boostGainNode) {
+      tail.connect(boostGainNode);
+      tail = boostGainNode;
+    }
+    if (useCeiling && softPreGain && softCeilingNode) {
+      tail.connect(softPreGain);
+      softPreGain.connect(softCeilingNode);
+      tail = softCeilingNode;
+    }
+    tail.connect(audioCtx.destination);
+  }
+
   function ensureAudioChain() {
     if (audioCtx) return true;
     const Ctx = window.AudioContext || window.webkitAudioContext;
     if (!Ctx) return false;
     try {
       audioCtx = new Ctx();
+      fxInputGain = audioCtx.createGain();
+      fxInputGain.gain.value = 1.0;
+
+      directBypassGain = audioCtx.createGain();
+      directBypassGain.gain.value = 1.0;
+
       bassNode = audioCtx.createBiquadFilter();
       bassNode.type = "lowshelf";
-      bassNode.frequency.value = 85;
+      bassNode.frequency.value = 75;
       bassNode.gain.value = 0;
 
       lowpassNode = audioCtx.createBiquadFilter();
       lowpassNode.type = "lowpass";
       lowpassNode.frequency.value = 20000;
+      lowpassNode.Q.value = 0.707;
 
       dryGain = audioCtx.createGain();
       dryGain.gain.value = 1.0;
@@ -681,17 +810,15 @@ ${helpers}
       wetGain = audioCtx.createGain();
       wetGain.gain.value = 0.0;
 
+      reverbSumGain = audioCtx.createGain();
+      reverbSumGain.gain.value = 1.0;
+
       convolverNode = audioCtx.createConvolver();
-      const rate = audioCtx.sampleRate || 44100;
-      const len = Math.floor(rate * 2.2);
-      const ir = audioCtx.createBuffer(2, len, rate);
-      for (let ch = 0; ch < 2; ch++) {
-        const data = ir.getChannelData(ch);
-        for (let i = 0; i < len; i++) {
-          const decay = Math.pow(1 - i / len, 2.4);
-          data[i] = (Math.random() * 2 - 1) * decay;
-        }
-      }
+      const rate = audioCtx.sampleRate || 48000;
+      const irData = makeWarmReverbIrData(rate, 2.0);
+      const ir = audioCtx.createBuffer(2, irData.len, rate);
+      ir.getChannelData(0).set(irData.channels[0]);
+      ir.getChannelData(1).set(irData.channels[1]);
       convolverNode.buffer = ir;
 
       pannerNode = audioCtx.createStereoPanner ? audioCtx.createStereoPanner() : null;
@@ -706,35 +833,29 @@ ${helpers}
         lfoNode.start();
       }
 
-      // Per-tab bass boost (110 Hz lowshelf), volume gain (0.0..6.0), and soft limiter.
+      // Studio-grade bass booster (28 Hz DC/sub-rumble highpass + punchy 75 Hz lowshelf).
+      tabHpfNode = audioCtx.createBiquadFilter();
+      tabHpfNode.type = "highpass";
+      tabHpfNode.frequency.value = 28;
+      tabHpfNode.Q.value = 0.707;
+
       tabBassNode = audioCtx.createBiquadFilter();
       tabBassNode.type = "lowshelf";
-      tabBassNode.frequency.value = 110;
-      tabBassNode.gain.value = Math.max(0, Math.min(18, tabBassDb));
+      tabBassNode.frequency.value = 75;
+      tabBassNode.gain.value = Math.max(0, Math.min(15, tabBassDb));
+
       boostGainNode = audioCtx.createGain();
       boostGainNode.gain.value = Math.max(0, Math.min(6, tabVolPct / 100.0));
-      limiterNode = audioCtx.createDynamicsCompressor();
-      limiterNode.threshold.value = -3;
-      limiterNode.knee.value = 12;
-      limiterNode.ratio.value = 12;
-      limiterNode.attack.value = 0.003;
-      limiterNode.release.value = 0.15;
 
-      bassNode.connect(lowpassNode);
-      lowpassNode.connect(dryGain);
-      lowpassNode.connect(convolverNode);
-      convolverNode.connect(wetGain);
-      if (pannerNode) {
-        dryGain.connect(pannerNode);
-        wetGain.connect(pannerNode);
-        pannerNode.connect(tabBassNode);
-      } else {
-        dryGain.connect(tabBassNode);
-        wetGain.connect(tabBassNode);
-      }
-      tabBassNode.connect(boostGainNode);
-      boostGainNode.connect(limiterNode);
-      limiterNode.connect(audioCtx.destination);
+      // Transparent 2x-oversampled soft-ceiling (100% linear |x|<=0.82, smooth tanh knee -> 0.98).
+      softPreGain = audioCtx.createGain();
+      softPreGain.gain.value = 1.0 / SOFT_CEILING_MAX_DRIVE;
+      softCeilingNode = audioCtx.createWaveShaper();
+      softCeilingNode.curve = makeSoftCeilingCurve(8193);
+      softCeilingNode.oversample = "2x";
+
+      lastGraphKey = "";
+      rebuildAudioGraph();
       return true;
     } catch (_err) {
       return false;
@@ -832,7 +953,7 @@ ${helpers}
     if (!ensureAudioChain()) return;
     try {
       const src = audioCtx.createMediaElementSource(m);
-      src.connect(bassNode);
+      src.connect(fxInputGain);
       if (ensureFpTap()) {
         try { src.connect(fpTapNode); src.__fbFpTapped = true; } catch (_tErr2) {}
       }
@@ -843,12 +964,13 @@ ${helpers}
 
   function applyTabAudio(volPct, bassDb, mono) {
     const clampedVol = Math.max(0, Math.min(600, Math.round(Number(volPct !== undefined ? volPct : tabVolPct) || 0)));
-    const clampedBass = Math.max(0, Math.min(18, Math.round(Number(bassDb !== undefined ? bassDb : tabBassDb) || 0)));
+    const clampedBass = Math.max(0, Math.min(15, Math.round(Number(bassDb !== undefined ? bassDb : tabBassDb) || 0)));
     const isMono = mono !== undefined ? !!mono : tabMono;
     tabVolPct = clampedVol;
     tabBassDb = clampedBass;
     tabMono = isMono;
-    const gainVal = clampedVol / 100.0;
+    const trimDb = (clampedVol <= 100 && clampedBass > 6) ? (-0.18 * (clampedBass - 6)) : 0;
+    const gainVal = (clampedVol / 100.0) * Math.pow(10, trimDb / 20.0);
     const isIdle = clampedVol === 100 && clampedBass === 0 && !isMono;
     // Zero overhead when idle (100% vol, 0 dB bass, stereo) and no AudioContext has been created.
     if (isIdle && !audioCtx) {
@@ -891,12 +1013,13 @@ ${helpers}
         boostGainNode.channelCountMode = isMono ? "explicit" : "max";
       } catch (_mErr) {}
     }
-    if (limiterNode) {
+    if (softCeilingNode) {
       try {
-        limiterNode.channelCount = isMono ? 1 : 2;
-        limiterNode.channelCountMode = isMono ? "explicit" : "max";
-      } catch (_lmErr) {}
+        softCeilingNode.channelCount = isMono ? 1 : 2;
+        softCeilingNode.channelCountMode = isMono ? "explicit" : "max";
+      } catch (_scErr) {}
     }
+    rebuildAudioGraph();
     if (document.documentElement) {
       if (isIdle) {
         delete document.documentElement.dataset.fbVolPct;
@@ -907,7 +1030,7 @@ ${helpers}
       } else {
         document.documentElement.dataset.fbVolPct = String(clampedVol);
         document.documentElement.dataset.fbVolGain = String(boostGainNode ? boostGainNode.gain.value : gainVal);
-        document.documentElement.dataset.fbVolLimiter = limiterNode ? ("threshold=" + limiterNode.threshold.value + ",ratio=" + limiterNode.ratio.value) : "";
+        document.documentElement.dataset.fbVolLimiter = (clampedVol > 100 || clampedBass > 0) ? "soft-ceiling-2x" : "";
         document.documentElement.dataset.fbBassDb = String(tabBassNode ? tabBassNode.gain.value : clampedBass);
         document.documentElement.dataset.fbMono = isMono ? "mono" : "stereo";
       }
@@ -1343,6 +1466,15 @@ ${helpers}
     const keep = (preservePitch >>> 0) !== 0;
     const isOn = (enabled >>> 0) !== 0;
     updateSlowedPillState(isOn, speedMilli);
+    const rev = isOn ? Math.max(0, Math.min(100, reverbPct >>> 0)) : 0;
+    const bass = isOn ? Math.max(-6, Math.min(15, bassDb | 0)) : 0;
+    const lp = isOn ? Math.max(300, Math.min(20000, (lowpassHz >>> 0) || 20000)) : 20000;
+    const is8d = isOn && (spatial8d >>> 0) !== 0;
+    fxActive = isOn;
+    fxBassDb = bass;
+    fxLowpassHz = lp;
+    fxReverbPct = rev;
+    fxSpatial8d = is8d;
     const els = document.querySelectorAll("audio, video");
     let count = 0;
     for (let i = 0; i < els.length; i++) {
@@ -1351,12 +1483,8 @@ ${helpers}
         m.playbackRate = isOn ? rate : 1.0;
         m.preservesPitch = isOn ? keep : true;
         m.mozPreservesPitch = isOn ? keep : true;
-        if (isOn && ensureAudioChain() && !wiredMedia.has(m)) {
-          try {
-            const src = audioCtx.createMediaElementSource(m);
-            src.connect(bassNode);
-            wiredMedia.add(m);
-          } catch (_srcErr) {}
+        if (isOn) {
+          wireMediaEl(m);
         }
         count++;
       } catch (_err) {}
@@ -1367,15 +1495,14 @@ ${helpers}
           audioCtx.resume().catch(function () {});
         }
         const now = audioCtx.currentTime;
-        const rev = isOn ? Math.max(0, Math.min(100, reverbPct >>> 0)) / 100.0 : 0.0;
-        const bass = isOn ? Math.max(-6, Math.min(18, bassDb | 0)) : 0;
-        const lp = isOn ? Math.max(300, Math.min(20000, (lowpassHz >>> 0) || 20000)) : 20000;
-        const panAmt = isOn && (spatial8d >>> 0) !== 0 ? 0.88 : 0.0;
+        const revNorm = rev / 100.0;
+        const panAmt = is8d ? 0.88 : 0.0;
         bassNode.gain.setTargetAtTime(bass, now, 0.05);
         lowpassNode.frequency.setTargetAtTime(lp, now, 0.05);
-        wetGain.gain.setTargetAtTime(rev * 0.72, now, 0.05);
-        dryGain.gain.setTargetAtTime(1.0 - rev * 0.35, now, 0.05);
+        wetGain.gain.setTargetAtTime(revNorm * 0.62, now, 0.05);
+        dryGain.gain.setTargetAtTime(1.0 - revNorm * 0.25, now, 0.05);
         lfoGain.gain.setTargetAtTime(panAmt, now, 0.08);
+        rebuildAudioGraph();
         if (pitchCents !== 0 && !isOn) {
           // Reserved for future pitch-shifter node when enabled.
         }
