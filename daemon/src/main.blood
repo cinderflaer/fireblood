@@ -404,8 +404,8 @@ priv fn apply_actions(
     }
     let target_eligible = if (cfg.match_pat.is_some()) {
         true
-    } else if (entry.role == "rdd" || entry.role == "utility" || entry.role == "socket") {
-        // Never interrupt real-time audio/video decoders or the network socket process.
+    } else if (entry.role == "rdd" || entry.role == "utility" || entry.role == "socket" || entry.role == "forkserver") {
+        // Never interrupt real-time audio/video decoders, the network socket process, or the forkserver zygote.
         false
     } else if (entry.role == "webext" && cfg.busy_ticks > 0) {
         // Keep extension host hot in desktop mode so tab switches and page loads never stall on swap-in.
@@ -466,9 +466,13 @@ priv fn apply_actions(
             st.armed_soft_dirty = false
         } else if (!p.skipped_reason.is_empty()) {
             append_action(mut actions, "$sig_label:skip(${p.skipped_reason})")
+            st.has_purged = true
+            st.last_purge_ms = now_ms
             st.armed_soft_dirty = false
         } else {
             append_action(mut actions, "$sig_label:err(${p.err_code})")
+            st.has_purged = true
+            st.last_purge_ms = now_ms
             st.armed_soft_dirty = false
         }
     } else if (eff_purge && !purge_ok) {
@@ -487,8 +491,12 @@ priv fn apply_actions(
             st.last_madvise_ms = now_ms
         } else if (!m.note.is_empty()) {
             append_action(mut actions, "$label:${m.note}")
+            st.has_madvised = true
+            st.last_madvise_ms = now_ms
         } else {
             append_action(mut actions, "$label:err(${m.err_code})")
+            st.has_madvised = true
+            st.last_madvise_ms = now_ms
         }
     } else if (eff_madvise && !madvise_ok) {
         append_action(mut actions, "madvise:cooldown")
@@ -657,12 +665,30 @@ pub fn run_daemon_loop(cfg: CliConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, 
         reclaimed_kb = rec
         emit_report(cfg, rows.view_of(), reclaimed_kb)
         let can_backoff = tick > 0 && tick_allows_idle_backoff(rows.view_of(), cfg.target_mb)
-        if (can_backoff) {
+        let quiet_over = tick > 0 && !can_backoff && tick_allows_quiet_backoff(rows.view_of())
+        let state_kind = if (can_backoff) {
+            BackoffState.IdleUnderTarget
+        } else if (quiet_over) {
+            BackoffState.QuietOverTarget
+        } else {
+            BackoffState.Active
+        }
+        let cooldown_secs_opt: Option<u64> = if (tick > 0 && !can_backoff) {
+            min_cooldown_wait_secs(tracker, rows.view_of(), now_ms, cfg.cooldown_secs * 1000)
+        } else {
+            .None
+        }
+        if (can_backoff || quiet_over) {
             idle_streak += 1
         } else {
             idle_streak = 0
         }
-        let sleep_secs = compute_next_sleep_secs(base_secs, idle_streak, can_backoff)
+        let sleep_secs = compute_adaptive_sleep_secs(
+            base_secs,
+            idle_streak,
+            state_kind,
+            cooldown_secs_opt,
+        )
         tick += 1
         if (cfg.max_ticks is .Some(max_t)) {
             if (tick >= max_t) {
@@ -694,6 +720,91 @@ pub fn tick_allows_idle_backoff(rows: [ReportRow], target_mb: u64) -> bool {
         return false
     }
     true
+}
+
+/// Returns `true` when no row is mid-soft-dirty (`armed`/`wait`) or just performed a reclaim action,
+/// allowing gentler backoff when over-target rows are active, young, ineligible, or in cooldown.
+pub fn tick_allows_quiet_backoff(rows: [ReportRow]) -> bool {
+    for r in rows {
+        if (r.actions != "-" && !r.actions.is_empty()) {
+            if (!r.actions.contains("cooldown") && !r.actions.contains(":skip(") && !r.actions.contains("eperm")) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Returns the shortest remaining cooldown (in whole seconds) when every actionable row is
+/// cooling down (none `armed`/`wait`/reclaiming and no non-cooldown `-` idle candidate exists).
+pub fn min_cooldown_wait_secs(
+    tracker: Map<u32, IdleState>,
+    rows: [ReportRow],
+    now_ms: u64,
+    cooldown_ms: u64,
+) -> Option<u64> {
+    if (rows.is_empty() || cooldown_ms == 0) {
+        return .None
+    }
+    let has_cooldown = false
+    let min_rem_ms: u64 = std.u64.MAX
+    for r in rows {
+        if (r.actions.contains("softdirty:") || r.actions.contains(":ok") || r.actions.contains("cold:") || r.actions.contains("pageout:")) {
+            return .None
+        }
+        if (r.actions.contains("cooldown")) {
+            has_cooldown = true
+            if (tracker.lookup(r.pid) is .Some(st)) {
+                let target_ms = st.last_purge_ms + cooldown_ms
+                let rem = if (st.has_purged && target_ms > now_ms) { target_ms - now_ms } else { 0 }
+                if (rem < min_rem_ms) {
+                    min_rem_ms = rem
+                }
+            }
+        }
+    }
+    if (!has_cooldown || min_rem_ms == std.u64.MAX) {
+        return .None
+    }
+    .Some(min_rem_ms / 1000)
+}
+
+/// Daemon backoff state for selecting adaptive poll sleep intervals.
+@derive(Copy, std.Eq, std.Show)
+pub enum BackoffState {
+    IdleUnderTarget
+    QuietOverTarget
+    Active
+}
+
+/// Computes next daemon sleep duration combining:
+/// - instant `base_secs` during active soft-dirty or reclaim ticks,
+/// - exact remaining cooldown sleep `[base_secs, 16]` when cooling down,
+/// - gentle `[base_secs, 8]` backoff for quiet over-target ticks (`active`/young/ineligible),
+/// - full `[base_secs, 16]` exponential backoff when idle and under `target_mb`.
+pub fn compute_adaptive_sleep_secs(
+    base_secs: u64,
+    idle_streak: u64,
+    state: BackoffState,
+    cooldown_wait_secs: Option<u64>,
+) -> u64 {
+    let base = if (base_secs == 0) { 1u64 } else { base_secs }
+    if (state == .IdleUnderTarget) {
+        return compute_next_sleep_secs(base, idle_streak, true)
+    }
+    if (cooldown_wait_secs is .Some(rem_s)) {
+        if (rem_s <= base) {
+            return base
+        }
+        return if (rem_s > 16u64) { 16u64 } else { rem_s }
+    }
+    if (state == .QuietOverTarget && idle_streak > 0) {
+        let cap = if (base > 16u64) { base } else { 16u64 }
+        let shift = if (idle_streak >= 3u64) { 3u64 } else { idle_streak }
+        let scaled = base << shift
+        return if (scaled > cap) { cap } else { scaled }
+    }
+    base
 }
 
 /// Exponentially backs off daemon polling (`1x -> 2x -> 4x -> 8x`, capped at `16s`) when idle
