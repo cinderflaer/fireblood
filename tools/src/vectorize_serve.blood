@@ -1,0 +1,342 @@
+namespace fireblood_tools
+
+// Pure-Blood loopback HTTP/1.1 millisecond vectorization daemon (`fireblood-tool vectorize-serve`).
+// Zero Python, zero subprocess spawning, in-memory SHA-256 cache, CORS enabled.
+
+pub const DEFAULT_VEC_PORT: u16 = 11439u16
+pub const MAX_VEC_REQ_BYTES: u64 = 16_777_216u64
+
+priv fn ascii_lower_hdr(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if (b >= 'A' && b <= 'Z') {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn push_vec_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    out.push_byte('"')
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if (b == '"') {
+            out.push_str("\\\"")
+        } else if (b == '\\') {
+            out.push_str("\\\\")
+        } else if (b == '\n') {
+            out.push_str("\\n")
+        } else if (b == '\r') {
+            out.push_str("\\r")
+        } else if (b == '\t') {
+            out.push_str("\\t")
+        } else if (b < 32u8) {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn find_bytes_seq(hay: [u8], needle: [u8]) -> Option<u64> {
+    if (needle.is_empty() || hay.len() < needle.len()) {
+        return .None
+    }
+    let limit = hay.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..needle.len() {
+            if (hay[i + j] != needle[j]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if (matched) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_content_length(hdr_str: str) -> u64 {
+    let lines = hdr_str.split("\r\n")
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        let low = ascii_lower_hdr(line)
+        if (low.starts_with("content-length:")) {
+            let val = line[15u64..line.len()].trim()
+            return std.num.parse_u64(val) catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => MAX_VEC_REQ_BYTES + 1u64
+            }
+        }
+    }
+    0u64
+}
+
+priv fn extract_json_str_field(json_str: str, key: str) -> Option<str> {
+    let needle = "\"$key\""
+    let start_pos = json_str.find(needle) catch { NotFound { .. } => return .None }
+    let i = start_pos + needle.len()
+    let raw = std.bytes.of_str(json_str)
+    let n = raw.len()
+    while (i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n')) {
+        i += 1u64
+    }
+    if (i >= n || raw[i] != ':') {
+        return .None
+    }
+    i += 1u64
+    while (i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n')) {
+        i += 1u64
+    }
+    if (i >= n || raw[i] != '"') {
+        return .None
+    }
+    i += 1u64
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    while (i < n) {
+        let b = raw[i]
+        if (b == '\\' && i + 1u64 < n) {
+            let esc = raw[i + 1u64]
+            if (esc == 'n') { out.push_byte('\n') }
+            else if (esc == 'r') { out.push_byte('\r') }
+            else if (esc == 't') { out.push_byte('\t') }
+            else { out.push_byte(esc) }
+            i += 2u64
+            continue
+        }
+        if (b == '"') {
+            return .Some(out.to_str() catch { std.Malformed { .. } => return .None })
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    .None
+}
+
+priv fn extract_image_bytes_from_body(body: [u8]) -> Option<Vec<u8>> {
+    if (body.is_empty()) {
+        return .None
+    }
+    // Fast path: raw image binary payload (PNG / WebP / JPEG / GIF / BMP / ICO).
+    if (body[0u64] != '{') {
+        let copy = std.bytes.Bytes.with_capacity(body.len())
+        copy.push_bytes(body)
+        return .Some(std.bytes.Bytes.into_vec(move copy))
+    }
+    // JSON payload: accept either {"data_url": "..."} or {"data_uri": "..."}.
+    let json_s = std.text.from_utf8_slice(body) catch { std.Malformed { .. } => return .None }
+    let uri_opt: Option<str> = match extract_json_str_field(json_s, "data_url") {
+        .Some(u) => .Some(move u)
+        .None => extract_json_str_field(json_s, "data_uri")
+    }
+    let .Some(uri) = uri_opt else { return .None }
+    let .Some(payload) = fireblood_gecko_img.decode_data_uri(uri) else { return .None }
+    extract_raster_bytes(move payload)
+}
+
+priv fn send_vec_http_response(fd: std.os.Fd, status: str, content_type: str, body: str) needs { std.sys.Net } {
+    let body_b = std.bytes.of_str(body)
+    let hdr = std.bytes.Bytes.with_capacity(body_b.len() + 256u64)
+    hdr.push_str("HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: ${body_b.len()}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n")
+    hdr.push_bytes(body_b.view_of())
+    let _ = try { std.sys.Net.send(fd, hdr.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn build_vectorize_json(
+    raw: [u8],
+    sha: str,
+    t0: u64,
+) -> (bool, bool, str) needs { std.sys.Clock } {
+    let .Some(decoded) = fireblood_gecko_img.decode_image_bytes(raw) else {
+        return (false, false, "{\"ok\":false,\"error\":\"unsupported_or_invalid_image\"}")
+    }
+    let w = decoded.width.to_u64()
+    let h = decoded.height.to_u64()
+    let gs = fireblood_gecko_img.classify_graphic_vs_photo(decoded.rgba.view_of(), w, h)
+
+    if (gs.class != fireblood_gecko_img.ImageClass.Graphic) {
+        let t1 = std.sys.Clock.now()
+        let dt = fmt_ms_1dp(if (t1 >= t0) { t1 - t0 } else { 0u64 })
+        let b = std.bytes.Bytes.with_capacity(256u64)
+        b.push_str("{\"ok\":true,\"status\":\"skipped_photo\",\"class\":\"Photo\",\"score\":${gs.score},\"uniq4096\":${gs.uniq4096},\"flat_pct\":${gs.flat_pct},\"alpha_pct\":${gs.alpha_pct},\"w\":$w,\"h\":$h,\"ms\":$dt,\"sha256\":\"$sha\"}")
+        return (true, false, bytes_to_str_safe(b))
+    }
+
+    let .Some(svg_str) = fireblood_gecko_img.vectorize_rgba_to_svg(decoded.rgba.view_of(), w, h) else {
+        return (false, false, "{\"ok\":false,\"error\":\"vectorize_empty\"}")
+    }
+    let svg_bytes = std.bytes.of_str(svg_str)
+    let b64 = encode_base64_str(svg_bytes.view_of())
+    let t1 = std.sys.Clock.now()
+    let dt = fmt_ms_1dp(if (t1 >= t0) { t1 - t0 } else { 0u64 })
+
+    let b = std.bytes.Bytes.with_capacity(svg_bytes.len() + b64.len() + 384u64)
+    b.push_str("{\"ok\":true,\"status\":\"vectorized_live\",\"class\":\"Graphic\",\"score\":${gs.score},\"uniq4096\":${gs.uniq4096},\"flat_pct\":${gs.flat_pct},\"alpha_pct\":${gs.alpha_pct},\"w\":$w,\"h\":$h,\"ms\":$dt,\"svg_bytes\":${svg_bytes.len()},\"sha256\":\"$sha\",\"data_uri\":\"data:image/svg+xml;base64,$b64\",\"svg\":")
+    push_vec_json_escaped(mut b, svg_str)
+    b.push_byte('}')
+    (true, true, bytes_to_str_safe(b))
+}
+
+priv fn read_full_http_request(conn: std.os.Fd) -> Option<(str, Vec<u8>)> needs { std.sys.Net } {
+    let sep = std.bytes.of_str("\r\n\r\n")
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let hdr_end_opt: Option<u64> = .None
+    while (buf.len() < 65536u64) {
+        let prev = buf.len()
+        let got = std.sys.Net.recv_upto(conn, mut buf, 4096u64) catch { std.sys.IoError { .. } => 0u64 }
+        if (got == 0u64 || buf.len() == prev) {
+            break
+        }
+        hdr_end_opt = find_bytes_seq(buf.view_of(), sep.view_of())
+        if (hdr_end_opt.is_some()) {
+            break
+        }
+    }
+    let .Some(hdr_end) = hdr_end_opt else { return .None }
+    let hdr_str = std.text.from_utf8_slice(buf.view_of()[0u64..hdr_end]) catch { std.Malformed { .. } => return .None }
+    let content_len = parse_content_length(hdr_str)
+    if (content_len > MAX_VEC_REQ_BYTES) {
+        return .None
+    }
+    let body_start = hdr_end + 4u64
+    let need_total = body_start + content_len
+    while (buf.len() < need_total) {
+        let rem = need_total - buf.len()
+        let chunk = if (rem > 65536u64) { 65536u64 } else { rem }
+        let prev = buf.len()
+        let got = std.sys.Net.recv_upto(conn, mut buf, chunk) catch { std.sys.IoError { .. } => 0u64 }
+        if (got == 0u64 || buf.len() == prev) {
+            break
+        }
+    }
+    let end_pos = if (buf.len() < need_total) { buf.len() } else { need_total }
+    let body = std.bytes.Bytes.with_capacity(if (end_pos > body_start) { end_pos - body_start } else { 0u64 })
+    if (end_pos > body_start) {
+        body.push_bytes(buf.view_of()[body_start..end_pos])
+    }
+    .Some((move hdr_str, std.bytes.Bytes.into_vec(move body)))
+}
+
+/// CLI subcommand: `fireblood-tool vectorize-serve [--port 11439] [--host 127.0.0.1] [--port-file FILE]`
+pub fn run_vectorize_serve_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let port = DEFAULT_VEC_PORT
+    let port_file = ""
+    let i: u64 = 0u64
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "-h" || a == "--help") {
+            writeln_stdout("Usage: fireblood-tool vectorize-serve [--port 11439] [--host 127.0.0.1] [--port-file FILE]")?
+            return 0u8
+        }
+        if (a == "--port" && i + 1u64 < args.len()) {
+            let p = std.num.parse_u64(args[i + 1u64]) catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+            if (p == 0u64 || p > 65535u64) {
+                std.sys.Stdio.eprintln("error: --port must be 1..=65535")
+                return 2u8
+            }
+            port = p.to_u16()
+            i += 2u64
+        } else if (a == "--host" && i + 1u64 < args.len()) {
+            let h = args[i + 1u64]
+            if (h != "127.0.0.1" && h != "localhost") {
+                std.sys.Stdio.eprintln("error: vectorize-serve binds strictly to loopback (127.0.0.1 / localhost)")
+                return 2u8
+            }
+            i += 2u64
+        } else if (a == "--port-file" && i + 1u64 < args.len()) {
+            port_file = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64i32, v6_only: .None }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), opts)?
+    defer { std.sys.Net.close_quiet(move listener) }
+    let bound_port = std.sys.Net.local_port(listener)?
+    if (!port_file.is_empty()) {
+        let pb = std.bytes.of_str("$bound_port")
+        std.sys.Fs.write_atomic(port_file, pb.view_of())?
+    }
+    writeln_stdout("vectorize-serve listening on http://127.0.0.1:$bound_port (pure-blood, zero-C)")?
+
+    let mem_cache: Map<str, str> = Map.new()
+    let total_vec: u64 = 0u64
+    let total_skip: u64 = 0u64
+    let total_hits: u64 = 0u64
+
+    while true {
+        let conn = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+        defer { std.sys.Net.close_quiet(move conn) }
+        let .Some((hdr_str, body)) = read_full_http_request(conn) else {
+            send_vec_http_response(conn, "400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"bad_request\"}")
+            continue
+        }
+        let first_end = hdr_str.find("\r\n") catch { NotFound { .. } => hdr_str.len() }
+        let req_line = hdr_str[0u64..first_end].clone()
+        let toks = req_line.split(" ")
+        let method = if (toks.len() >= 1u64) { toks[0u64] } else { "GET" }
+        let target = if (toks.len() >= 2u64) { toks[1u64] } else { "/" }
+
+        if (method == "OPTIONS") {
+            send_vec_http_response(conn, "204 No Content", "text/plain", "")
+            continue
+        }
+        if (target == "/__shutdown") {
+            send_vec_http_response(conn, "200 OK", "application/json", "{\"ok\":true,\"status\":\"bye\"}")
+            break
+        }
+        if (method == "GET" && target == "/health") {
+            let body_json = "{\"ok\":true,\"engine\":\"pure-blood\",\"cached\":${mem_cache.len()},\"vectorized\":$total_vec,\"skipped_photo\":$total_skip,\"cache_hits\":$total_hits}"
+            send_vec_http_response(conn, "200 OK", "application/json", body_json)
+            continue
+        }
+        if (method == "POST" && target == "/vectorize") {
+            let t0 = std.sys.Clock.now()
+            let .Some(img_bytes) = extract_image_bytes_from_body(body.view_of()) else {
+                send_vec_http_response(conn, "400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"invalid_image_payload\"}")
+                continue
+            }
+            let sha = sha256_bytes_hex(img_bytes.view_of())
+            if (mem_cache.lookup(sha) is .Some(cached_json)) {
+                total_hits += 1u64
+                send_vec_http_response(conn, "200 OK", "application/json", cached_json)
+                continue
+            }
+            let (ok, is_vec, resp_json) = build_vectorize_json(img_bytes.view_of(), sha, t0)
+            if (ok) {
+                if (is_vec) { total_vec += 1u64 } else { total_skip += 1u64 }
+                mem_cache.insert(move sha, resp_json.clone())
+            }
+            let status_line = if (ok) { "200 OK" } else { "422 Unprocessable Entity" }
+            send_vec_http_response(conn, status_line, "application/json", resp_json)
+            continue
+        }
+        send_vec_http_response(conn, "404 Not Found", "application/json", "{\"ok\":false,\"error\":\"not_found\"}")
+    }
+    0u8
+}
+
+test "vectorize_serve parses json data_url and raw content-length headers" {
+    let hdr = "POST /vectorize HTTP/1.1\r\nHost: 127.0.0.1:11439\r\nContent-Length: 42\r\n\r\n"
+    assert(parse_content_length(hdr) == 42u64)
+    let j = "{\"id\":\"lua\",\"data_url\":\"data:image/png;base64,AAAA\"}"
+    let .Some(u) = extract_json_str_field(j, "data_url") else {
+        assert(false)
+        return
+    }
+    assert(u == "data:image/png;base64,AAAA")
+    assert(extract_json_str_field(j, "missing").is_none())
+}
