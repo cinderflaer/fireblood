@@ -111,21 +111,109 @@ pub fn parse_render_cli_args(args: [str]) -> Result<RenderCliOpts, str> {
     })
 }
 
-priv fn discover_ttf_via_fc_match(pattern: str) -> str needs { std.sys.Fs, std.sys.Process } {
+priv fn ascii_lower_cmd(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if (b >= 65 && b <= 90) {
+            out.push(b + 32)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8(out) catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn fc_match_family_and_file(pattern: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } {
     let cmd = std.sys.command("fc-match")
     cmd.args.push("-f")
-    cmd.args.push("%{file}\n")
+    cmd.args.push("%{family}|%{file}\n")
     cmd.args.push(pattern.clone())
     let out = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { .. } => return ""
-        std.sys.Nonzero { .. } => return ""
+        std.sys.IoError { .. } => return ("", "")
+        std.sys.Nonzero { .. } => return ("", "")
     }
-    let p = out.stdout.trim()
+    let line = out.stdout.trim()
+    let bar = line.find("|") catch { NotFound { .. } => return ("", "") }
+    let fam_part = line[0..bar].trim()
+    // Some fonts list comma-separated localized family names; take the first.
+    let fam = try {
+        let c = fam_part.find(",")?
+        fam_part[0..c].trim()
+    } catch {
+        NotFound { .. } => fam_part.clone()
+    }
+    let p = line[bar + 1..line.len()].trim()
     if (p.is_empty() || !p.ends_with(".ttf")) {
-        return ""
+        return ("", "")
     }
     let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
-    if (exists) { p } else { "" }
+    if (exists) { (move fam, move p) } else { ("", "") }
+}
+
+priv fn is_non_ttf_alias(low: str) -> bool {
+    low == "-apple-system"
+        || low == "blinkmacsystemfont"
+        || low == "system-ui"
+        || low == "ui-sans-serif"
+        || low == "ui-serif"
+        || low == "ui-monospace"
+        || low == "apple color emoji"
+        || low == "segoe ui emoji"
+        || low == "segoe ui symbol"
+        || low == "noto color emoji"
+        || low == "noto color symbol"
+        || low == "emoji"
+}
+
+// Per W3C CSS Fonts L4 §5.2, walks a CSS `font-family` stack in priority order
+// and skips uninstalled families that Fontconfig merely maps to the generic default.
+priv fn resolve_font_stack_via_fc_match(
+    stack: str,
+    generic_kw: str,
+    generic_default_fam: str,
+    generic_default_file: str,
+) -> (str, str) needs { std.sys.Fs, std.sys.Process } {
+    if (!stack.is_empty()) {
+        let fams = fireblood_gecko_render.parse_font_family_list(stack)
+        let probes: u64 = 0
+        for i in 0u64..fams.len() {
+            if (probes >= 6u64) {
+                break
+            }
+            let fam = fams[i]
+            let low = ascii_lower_cmd(fam)
+            if (low == generic_kw) {
+                return (generic_default_fam.clone(), generic_default_file.clone())
+            }
+            if (is_non_ttf_alias(low) || low.contains("emoji") || low.starts_with("var(")) {
+                continue
+            }
+            // Also skip the two most common uninstalled desktop fonts on Linux when
+            // Fontconfig has no metric-compatible TrueType alias for them.
+            if (low == "segoe ui" || low == "roboto" || low == "inter" || low == "open sans" || low == "oxygen" || low == "noto sans") {
+                continue
+            }
+            probes += 1u64
+            let (mfam, mpath) = fc_match_family_and_file("$fam:fontformat=TrueType")
+            if (mpath.is_empty()) {
+                continue
+            }
+            let mlow = ascii_lower_cmd(mfam)
+            let dlow = ascii_lower_cmd(generic_default_fam)
+            if (mlow == dlow && !low.contains("dejavu")) {
+                continue
+            }
+            return (move mfam, move mpath)
+        }
+    }
+    (generic_default_fam.clone(), generic_default_file.clone())
+}
+
+priv fn discover_ttf_via_fc_match(pattern: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let (_, p) = fc_match_family_and_file(pattern)
+    p
 }
 
 priv fn read_font_bytes_quiet(path: str) -> Vec<u8> needs { std.sys.Fs } {
@@ -164,29 +252,65 @@ pub fn run_render_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, st
         }
     }
 
-    let reg_path = if (!opts.font_path.is_empty()) {
-        opts.font_path.clone()
+    let t0 = std.sys.Clock.now()
+    let doc = fireblood_gecko_html5.parse_html(html)
+    if (!opts.no_js) {
+        let js_cfg = fireblood_gecko_js.JsEnvConfig.default_screen(opts.width, opts.height, opts.dark_mode)
+        let js_stats = fireblood_gecko_js.execute_document_scripts(mut doc, js_cfg)
+        if (opts.verbose) {
+            std.sys.Stdio.eprintln("js: found=${js_stats.scripts_found} ok=${js_stats.scripts_executed} skip=${js_stats.scripts_skipped} fail=${js_stats.scripts_failed} fuel_oom=${js_stats.fuel_exhausted} ops=${js_stats.ops_executed} mut=${js_stats.dom_mutations}")
+        }
+    }
+    let ext = fireblood_gecko_render.build_external_styles_from_css(doc, opts.width, opts.height, opts.dark_mode)
+    let (sans_stack, serif_stack, mono_stack) = fireblood_gecko_render.extract_document_font_families(doc, ext)
+
+    let t_fc0 = std.sys.Clock.now()
+    let (def_sans_fam, def_sans_file) = if (opts.font_path.is_empty()) {
+        fc_match_family_and_file("sans-serif:weight=regular:fontformat=TrueType")
     } else {
-        discover_ttf_via_fc_match("sans-serif:weight=regular")
+        ("", "")
+    }
+    let (sans_fam, reg_path) = if (!opts.font_path.is_empty()) {
+        ("", opts.font_path.clone())
+    } else {
+        resolve_font_stack_via_fc_match(sans_stack, "sans-serif", def_sans_fam, def_sans_file)
     }
     let bold_path = if (!opts.bold_font_path.is_empty()) {
         opts.bold_font_path.clone()
+    } else if (!sans_fam.is_empty() && sans_fam != def_sans_fam) {
+        discover_ttf_via_fc_match("$sans_fam:weight=bold:fontformat=TrueType")
     } else {
-        discover_ttf_via_fc_match("sans-serif:weight=bold")
+        discover_ttf_via_fc_match("sans-serif:weight=bold:fontformat=TrueType")
     }
-    let mono_path = if (!opts.mono_font_path.is_empty()) {
-        opts.mono_font_path.clone()
+    let italic_path = if (!sans_fam.is_empty() && sans_fam != def_sans_fam) {
+        discover_ttf_via_fc_match("$sans_fam:slant=italic:fontformat=TrueType")
     } else {
-        discover_ttf_via_fc_match("monospace")
+        discover_ttf_via_fc_match("sans-serif:slant=italic:fontformat=TrueType")
+    }
+    let (def_serif_fam, def_serif_file) = fc_match_family_and_file("serif:weight=regular:fontformat=TrueType")
+    let (serif_fam, serif_path) = resolve_font_stack_via_fc_match(serif_stack, "serif", def_serif_fam, def_serif_file)
+    let serif_bold_path = if (!serif_fam.is_empty() && serif_fam != def_serif_fam) {
+        discover_ttf_via_fc_match("$serif_fam:weight=bold:fontformat=TrueType")
+    } else {
+        discover_ttf_via_fc_match("serif:weight=bold:fontformat=TrueType")
+    }
+    let (def_mono_fam, def_mono_file) = if (opts.mono_font_path.is_empty()) {
+        fc_match_family_and_file("monospace:fontformat=TrueType")
+    } else {
+        ("", "")
+    }
+    let (_, mono_path) = if (!opts.mono_font_path.is_empty()) {
+        ("", opts.mono_font_path.clone())
+    } else {
+        resolve_font_stack_via_fc_match(mono_stack, "monospace", def_mono_fam, def_mono_file)
     }
     let fallback_path = if (!opts.fallback_font_path.is_empty()) {
         opts.fallback_font_path.clone()
     } else {
         discover_ttf_via_fc_match(":charset=26a1")
     }
-    let serif_path = discover_ttf_via_fc_match("serif:weight=regular")
-    let serif_bold_path = discover_ttf_via_fc_match("serif:weight=bold")
-    let italic_path = discover_ttf_via_fc_match("sans-serif:slant=italic")
+    let t_fc1 = std.sys.Clock.now()
+    let fc_ns = if (t_fc1 >= t_fc0) { t_fc1 - t_fc0 } else { 0u64 }
 
     let reg_bytes = read_font_bytes_quiet(reg_path)
     let bold_bytes = read_font_bytes_quiet(bold_path)
@@ -216,15 +340,6 @@ pub fn run_render_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, st
     }
     let font_label = if (!reg_bytes.is_empty()) { reg_path.clone() } else { "bitmap" }
 
-    let t0 = std.sys.Clock.now()
-    let doc = fireblood_gecko_html5.parse_html(html)
-    if (!opts.no_js) {
-        let js_cfg = fireblood_gecko_js.JsEnvConfig.default_screen(opts.width, opts.height, opts.dark_mode)
-        let js_stats = fireblood_gecko_js.execute_document_scripts(mut doc, js_cfg)
-        if (opts.verbose) {
-            std.sys.Stdio.eprintln("js: found=${js_stats.scripts_found} ok=${js_stats.scripts_executed} skip=${js_stats.scripts_skipped} fail=${js_stats.scripts_failed} fuel_oom=${js_stats.fuel_exhausted} ops=${js_stats.ops_executed} mut=${js_stats.dom_mutations}")
-        }
-    }
     let fonts = if (!reg_bytes.is_empty()) {
         fireblood_gecko_render.make_render_fonts_with_mono(reg_bytes.view_of(), bold_bytes.view_of(), mono_bytes.view_of())
     } else {
@@ -242,7 +357,6 @@ pub fn run_render_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, st
             fallback_bytes.view_of(),
         )
     }
-    let ext = fireblood_gecko_render.build_external_styles_from_css(doc, opts.width, opts.height, opts.dark_mode)
     let canvas = fireblood_gecko_render.render_document_full_mode_to_canvas(
         doc,
         mut fonts,
@@ -253,7 +367,9 @@ pub fn run_render_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, st
     )
     let png = fireblood_gecko_render.encode_canvas_png(canvas)
     let t1 = std.sys.Clock.now()
-    let elapsed_us = if (t1 >= t0) { (t1 - t0) / 1000u64 } else { 0u64 }
+    let total_ns = if (t1 >= t0) { t1 - t0 } else { 0u64 }
+    let net_ns = if (total_ns >= fc_ns) { total_ns - fc_ns } else { 0u64 }
+    let elapsed_us = net_ns / 1000u64
     let elapsed_ms_whole = elapsed_us / 1000u64
     let elapsed_ms_frac = (elapsed_us % 1000u64) / 10u64
     let frac_pad = if (elapsed_ms_frac < 10u64) { "0$elapsed_ms_frac" } else { "$elapsed_ms_frac" }
