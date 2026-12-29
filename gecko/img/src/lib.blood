@@ -143,6 +143,197 @@ priv fn clamp_u16_round(v: f64) -> u16 {
     }
 }
 
+// Separable filter kernels for evolutionary resampling comparison (`gecko/img`).
+// `filter_mode`: 0=area-box (default), 1=bilinear, 2=mitchell, 3=catmull-rom, 4=lanczos2.
+priv fn eval_cubic_bc(x: f64, b: f64, c: f64) -> f64 {
+    let ax = if (x < 0.0) { -x } else { x }
+    if (ax < 1.0) {
+        ((12.0 - 9.0 * b - 6.0 * c) * ax * ax * ax + (-18.0 + 12.0 * b + 6.0 * c) * ax * ax + (6.0 - 2.0 * b)) / 6.0
+    } else if (ax < 2.0) {
+        ((-b - 6.0 * c) * ax * ax * ax + (6.0 * b + 30.0 * c) * ax * ax + (-12.0 * b - 48.0 * c) * ax + (8.0 * b + 24.0 * c)) / 6.0
+    } else {
+        0.0
+    }
+}
+
+priv fn eval_sinc_approx(x: f64) -> f64 {
+    let ax = if (x < 0.0) { -x } else { x }
+    if (ax < 1.0e-6) { return 1.0 }
+    let px = ax * 3.141592653589793
+    // Range-reduce px mod 2*pi for Lanczos2 (`|x| < 2` -> `px < 2*pi`).
+    let s: f64 = 0.0
+    let p = px
+    let sign: f64 = 1.0
+    if (p > 3.141592653589793) {
+        p -= 3.141592653589793
+        sign = -1.0
+    }
+    if (p > 1.5707963267948966) {
+        p = 3.141592653589793 - p
+    }
+    let p2 = p * p
+    s = sign * p * (1.0 - p2 / 6.0 + p2 * p2 / 120.0 - p2 * p2 * p2 / 5040.0 + p2 * p2 * p2 * p2 / 362880.0)
+    s / px
+}
+
+priv fn eval_kernel(x: f64, mode: u8) -> f64 {
+    let ax = if (x < 0.0) { -x } else { x }
+    if (mode == 1u8) {
+        if (ax < 1.0) { 1.0 - ax } else { 0.0 }
+    } else if (mode == 2u8) {
+        eval_cubic_bc(ax, 0.3333333333333333, 0.3333333333333333)
+    } else if (mode == 3u8) {
+        eval_cubic_bc(ax, 0.0, 0.5)
+    } else if (mode == 4u8) {
+        if (ax < 2.0) { eval_sinc_approx(ax) * eval_sinc_approx(ax * 0.5) } else { 0.0 }
+    } else {
+        if (ax < 0.5) { 1.0 } else { 0.0 }
+    }
+}
+
+priv fn clamp_u8_f64(v: f64) -> u8 {
+    let iv = (v + 0.5).to_i64()
+    if (iv <= 0) { 0u8 } else if (iv >= 255) { 255u8 } else { iv.to_u8() }
+}
+
+/// Premultiplied-alpha separable RGBA resize selecting filter kernel & sample offset.
+/// `filter_mode == 0 && sample_offset == 0.5` delegates bit-for-bit to `resize_rgba`.
+pub fn resize_rgba_with_filter(img: DecodedImage, dst_w: u32, dst_h: u32, filter_mode: u8, sample_offset: f64) -> DecodedImage {
+    if (filter_mode == 0u8 && sample_offset == 0.5) {
+        return resize_rgba(img, dst_w, dst_h)
+    }
+    let sw = img.width
+    let sh = img.height
+    if (sw == 0 || sh == 0 || dst_w == 0 || dst_h == 0 || dst_w > MAX_IMAGE_DIM || dst_h > MAX_IMAGE_DIM) {
+        return DecodedImage { width: 0, height: 0, rgba: [] }
+    }
+    if (img.rgba.len() < sw.to_u64() * sh.to_u64() * 4) {
+        return DecodedImage { width: 0, height: 0, rgba: [] }
+    }
+    if (sw == dst_w && sh == dst_h) {
+        return DecodedImage { width: dst_w, height: dst_h, rgba: img.rgba.clone() }
+    }
+    let support = if (filter_mode == 1u8 || filter_mode == 0u8) { 1.0 } else { 2.0 }
+    let x_scale = sw.to_f64() / dst_w.to_f64()
+    let y_scale = sh.to_f64() / dst_h.to_f64()
+    let x_filt = if (x_scale > 1.0) { x_scale } else { 1.0 }
+    let y_filt = if (y_scale > 1.0) { y_scale } else { 1.0 }
+    let x_rad = support * x_filt
+    let y_rad = support * y_filt
+
+    let sw_u = sw.to_u64()
+    let dw_u = dst_w.to_u64()
+    let sw_i = sw.to_u64().to_i64()
+    let sh_i = sh.to_u64().to_i64()
+    let tmp: Vec<u16> = Vec.filled(sh.to_u64() * dw_u * 4, 0u16)
+    let src = img.rgba.view_of()
+
+    for dx in 0..dst_w {
+        let center = (dx.to_f64() + sample_offset) * x_scale - sample_offset
+        let s0 = (center - x_rad).to_i64()
+        let s1 = (center + x_rad + 1.0).to_i64()
+        if (s0 < 0) { s0 = 0 }
+        if (s1 >= sw_i) { s1 = sw_i - 1 }
+        let ws: Vec<f64> = []
+        let wsum: f64 = 0.0
+        let sx = s0
+        while (sx <= s1) {
+            let w = eval_kernel((sx.to_f64() - center) / x_filt, if (filter_mode == 0u8) { 1u8 } else { filter_mode })
+            ws.push(w)
+            wsum += w
+            sx += 1
+        }
+        let inv = if (wsum != 0.0) { 1.0 / wsum } else { 0.0 }
+        for sy in 0..sh {
+            let srow = sy.to_u64() * sw_u * 4
+            let pr: f64 = 0.0
+            let pg: f64 = 0.0
+            let pb: f64 = 0.0
+            let pa: f64 = 0.0
+            let k: u64 = 0
+            let sx2 = s0
+            while (sx2 <= s1) {
+                let w = ws[k] * inv
+                if (w != 0.0) {
+                    let off = srow + sx2.to_u64() * 4
+                    let af = src[off + 3].to_f64()
+                    if (af > 0.0) {
+                        let wa = w * af
+                        pr += src[off].to_f64() * wa
+                        pg += src[off + 1].to_f64() * wa
+                        pb += src[off + 2].to_f64() * wa
+                        pa += wa * 255.0
+                    }
+                }
+                k += 1
+                sx2 += 1
+            }
+            let toff = sy.to_u64() * dw_u * 4 + dx.to_u64() * 4
+            tmp[toff] = clamp_u16_round(pr)
+            tmp[toff + 1] = clamp_u16_round(pg)
+            tmp[toff + 2] = clamp_u16_round(pb)
+            tmp[toff + 3] = clamp_u16_round(pa)
+        }
+    }
+
+    let out: Vec<u8> = Vec.filled(dst_w.to_u64() * dst_h.to_u64() * 4, 0u8)
+    let tmp_v = tmp.view_of()
+    for dy in 0..dst_h {
+        let center = (dy.to_f64() + sample_offset) * y_scale - sample_offset
+        let s0 = (center - y_rad).to_i64()
+        let s1 = (center + y_rad + 1.0).to_i64()
+        if (s0 < 0) { s0 = 0 }
+        if (s1 >= sh_i) { s1 = sh_i - 1 }
+        let ws: Vec<f64> = []
+        let wsum: f64 = 0.0
+        let sy = s0
+        while (sy <= s1) {
+            let w = eval_kernel((sy.to_f64() - center) / y_filt, if (filter_mode == 0u8) { 1u8 } else { filter_mode })
+            ws.push(w)
+            wsum += w
+            sy += 1
+        }
+        let inv = if (wsum != 0.0) { 1.0 / wsum } else { 0.0 }
+        let drow = dy.to_u64() * dw_u * 4
+        for dx in 0..dst_w {
+            let pr: f64 = 0.0
+            let pg: f64 = 0.0
+            let pb: f64 = 0.0
+            let pa: f64 = 0.0
+            let col_off = dx.to_u64() * 4
+            let k: u64 = 0
+            let sy2 = s0
+            while (sy2 <= s1) {
+                let w = ws[k] * inv
+                if (w != 0.0) {
+                    let toff = sy2.to_u64() * dw_u * 4 + col_off
+                    pr += tmp_v[toff].to_f64() * w
+                    pg += tmp_v[toff + 1].to_f64() * w
+                    pb += tmp_v[toff + 2].to_f64() * w
+                    pa += tmp_v[toff + 3].to_f64() * w
+                }
+                k += 1
+                sy2 += 1
+            }
+            let doff = drow + col_off
+            if (pa <= 0.5) {
+                out[doff] = 0u8
+                out[doff + 1] = 0u8
+                out[doff + 2] = 0u8
+                out[doff + 3] = 0u8
+            } else {
+                let a8 = clamp_u8_f64(pa / 255.0)
+                let scale = 65025.0 / pa
+                out[doff] = clamp_u8_f64(pr * scale)
+                out[doff + 1] = clamp_u8_f64(pg * scale)
+                out[doff + 2] = clamp_u8_f64(pb * scale)
+                out[doff + 3] = a8
+            }
+        }
+    }
+    DecodedImage { width: dst_w, height: dst_h, rgba: out }
+}
+
 /// Center-aligned premultiplied-alpha separable RGBA resize:
 /// uses exact area-box integration when downscaling and bilinear filtering when upscaling.
 pub fn resize_rgba(img: DecodedImage, dst_w: u32, dst_h: u32) -> DecodedImage {

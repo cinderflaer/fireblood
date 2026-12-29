@@ -1,0 +1,296 @@
+namespace fireblood_gecko_render
+
+// Physical renderer genome for the Pure-Blood `(μ + λ)` self-evolving renderer experiment.
+// `RenderGenome.default()` reproduces `origin/main` bit-for-bit across all 36 sites.
+
+@derive(Copy, Eq)
+pub struct RenderGenome {
+    // Font metrics & rasterizer (`ttf.blood`)
+    pub metrics_source: u8          // 0=hhea, 1=OS/2 sTypo, 2=OS/2 usWin, 3=max(hhea,win)
+    pub advance_round_mode: u8      // 0=float, 1=round, 2=floor, 3=ceil, 4=26.6
+    pub img_filter: u8              // 0=area-box, 1=bilinear, 2=mitchell, 3=catmull-rom, 4=lanczos2
+    pub box_x_snap: u8              // 0=floor/none, 1=round, 2=ceil
+    pub box_y_snap: u8              // 0=floor/none, 1=round, 2=ceil
+    pub box_w_snap: u8              // 0=floor/none, 1=round, 2=ceil
+    pub box_h_snap: u8              // 0=floor/none, 1=round, 2=ceil
+    pub inline_gap_snap: u8         // 0=float, 1=round
+    pub glyph_alpha_bias: i16       // -16..+16 coverage byte bias
+    pub blend_round_bias: u16       // 0..255 (default 127)
+    pub baseline_bias: f32          // -0.5..+0.5 px half-leading rounding bias
+    pub line_height_normal: f32     // 0.0=font metric, else 1.12..1.30 * font_size
+    pub glyph_gamma: f32            // 0.70..1.80 AA coverage gamma exponent
+    pub glyph_darken_dol: f32       // -0.25..+0.35 dark-on-light coverage gain
+    pub glyph_darken_lod: f32       // -0.25..+0.35 light-on-dark coverage gain
+    pub kerning_scale: f32          // 0.0..1.25
+    pub img_sample_offset: f32      // 0.0 or 0.5
+    pub border_radius_aa_width: f32 // 0.5..1.5 px
+}
+
+pub fn default_genome() -> RenderGenome {
+    RenderGenome {
+        metrics_source: 0u8,
+        advance_round_mode: 0u8,
+        img_filter: 0u8,
+        box_x_snap: 0u8,
+        box_y_snap: 0u8,
+        box_w_snap: 0u8,
+        box_h_snap: 0u8,
+        inline_gap_snap: 0u8,
+        glyph_alpha_bias: 0i16,
+        blend_round_bias: 127u16,
+        baseline_bias: 0.0f32,
+        line_height_normal: 0.0f32,
+        glyph_gamma: 1.0f32,
+        glyph_darken_dol: 0.0f32,
+        glyph_darken_lod: 0.0f32,
+        kerning_scale: 1.0f32,
+        img_sample_offset: 0.5f32,
+        border_radius_aa_width: 1.0f32,
+    }
+}
+
+pub fn genome_is_default_lut(g: RenderGenome) -> bool {
+    g.glyph_gamma == 1.0f32 && g.glyph_darken_dol == 0.0f32 && g.glyph_darken_lod == 0.0f32 && g.glyph_alpha_bias == 0i16
+}
+
+priv fn g_clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if (v < lo) { lo } else if (v > hi) { hi } else { v }
+}
+
+priv fn g_ln(x: f64) -> f64 {
+    if (x <= 0.0) { return -80.0 }
+    let v = x
+    let k: i64 = 0
+    while (v > 1.5) {
+        v *= 0.5
+        k += 1
+    }
+    while (v < 0.75) {
+        v *= 2.0
+        k -= 1
+    }
+    let y = (v - 1.0) / (v + 1.0)
+    let y2 = y * y
+    let term = y
+    let sum = y
+    for n in 1..14 {
+        term *= y2
+        sum += term / (2 * n + 1).to_f64()
+    }
+    2.0 * sum + k.to_f64() * 0.6931471805599453
+}
+
+priv fn g_exp(x: f64) -> f64 {
+    if (x > 80.0) { return 1.0e35 }
+    if (x < -80.0) { return 0.0 }
+    let k = (x * 1.4426950408889634 + if (x >= 0.0) { 0.5 } else { -0.5 }).to_i64()
+    let r = x - k.to_f64() * 0.6931471805599453
+    let term = 1.0
+    let sum = 1.0
+    for n in 1..14 {
+        term *= r / n.to_f64()
+        sum += term
+    }
+    let scale: f64 = 1.0
+    let i: i64 = 0
+    if (k >= 0) {
+        while (i < k) { scale *= 2.0; i += 1 }
+    } else {
+        let mk = -k
+        while (i < mk) { scale *= 0.5; i += 1 }
+    }
+    sum * scale
+}
+
+pub fn genome_pow(base: f64, exp: f64) -> f64 {
+    if (base <= 0.0) { return 0.0 }
+    if (base >= 1.0) { return 1.0 }
+    if (exp == 1.0) { return base }
+    g_exp(exp * g_ln(base))
+}
+
+/// Precomputes a 256-entry glyph coverage LUT (`0..255 -> 0..255`) for fast text blending.
+pub fn build_glyph_alpha_lut(gamma: f64, darken: f64, bias: i64) -> Vec<u8> {
+    let lut: Vec<u8> = Vec.with_capacity(256u64)
+    let gm = g_clamp_f64(gamma, 0.5, 2.5)
+    let dk = g_clamp_f64(darken, -0.5, 0.6)
+    for i in 0..256 {
+        if (i == 0) {
+            lut.push(0u8)
+            continue
+        }
+        let a = i.to_f64() / 255.0
+        let g_a = genome_pow(a, gm)
+        let d_a = if (dk >= 0.0) {
+            g_a + dk * g_a * (1.0 - g_a) * 2.0
+        } else {
+            g_a * (1.0 + dk)
+        }
+        let v = (d_a * 255.0 + 0.5).to_i64() + bias
+        let cv = if (v < 0) { 0 } else if (v > 255) { 255 } else { v }
+        lut.push(cv.to_u8())
+    }
+    lut
+}
+
+pub fn genome_clamp(mut g: RenderGenome) {
+    if (g.metrics_source > 3u8) { g.metrics_source = 0u8 }
+    g.baseline_bias = g_clamp_f64(g.baseline_bias.to_f64(), -0.5, 0.5).to_f32()
+    if (g.line_height_normal != 0.0f32) {
+        g.line_height_normal = g_clamp_f64(g.line_height_normal.to_f64(), 1.12, 1.30).to_f32()
+    }
+    g.glyph_gamma = g_clamp_f64(g.glyph_gamma.to_f64(), 0.70, 1.80).to_f32()
+    g.glyph_darken_dol = g_clamp_f64(g.glyph_darken_dol.to_f64(), -0.25, 0.35).to_f32()
+    g.glyph_darken_lod = g_clamp_f64(g.glyph_darken_lod.to_f64(), -0.25, 0.35).to_f32()
+    if (g.glyph_alpha_bias < -16i16) { g.glyph_alpha_bias = -16i16 }
+    if (g.glyph_alpha_bias > 16i16) { g.glyph_alpha_bias = 16i16 }
+    if (g.advance_round_mode > 4u8) { g.advance_round_mode = 0u8 }
+    g.kerning_scale = g_clamp_f64(g.kerning_scale.to_f64(), 0.0, 1.25).to_f32()
+    if (g.img_filter > 4u8) { g.img_filter = 0u8 }
+    g.img_sample_offset = if (g.img_sample_offset < 0.25f32) { 0.0f32 } else { 0.5f32 }
+    if (g.blend_round_bias > 255u16) { g.blend_round_bias = 255u16 }
+    g.border_radius_aa_width = g_clamp_f64(g.border_radius_aa_width.to_f64(), 0.5, 1.5).to_f32()
+    if (g.box_x_snap > 2u8) { g.box_x_snap = 0u8 }
+    if (g.box_y_snap > 2u8) { g.box_y_snap = 0u8 }
+    if (g.box_w_snap > 2u8) { g.box_w_snap = 0u8 }
+    if (g.box_h_snap > 2u8) { g.box_h_snap = 0u8 }
+    if (g.inline_gap_snap > 1u8) { g.inline_gap_snap = 0u8 }
+}
+
+pub fn genome_apply_advance(adv: f64, mode: u8) -> f64 {
+    if (mode == 1u8) {
+        if (adv >= 0.0) { (adv + 0.5).to_i64().to_f64() } else { (adv - 0.5).to_i64().to_f64() }
+    } else if (mode == 2u8) {
+        adv.to_i64().to_f64()
+    } else if (mode == 3u8) {
+        let fl = adv.to_i64().to_f64()
+        if (adv > fl) { fl + 1.0 } else { fl }
+    } else if (mode == 4u8) {
+        let q = if (adv >= 0.0) { (adv * 64.0 + 0.5).to_i64() } else { (adv * 64.0 - 0.5).to_i64() }
+        q.to_f64() / 64.0
+    } else {
+        adv
+    }
+}
+
+priv fn fmt_f64_3(v: f64) -> str {
+    let neg = v < 0.0
+    let a = if (neg) { -v } else { v }
+    let scaled = (a * 1000.0 + 0.5).to_i64()
+    let whole = scaled / 1000
+    let frac = scaled % 1000
+    let fpad = if (frac < 10) {
+        "00$frac"
+    } else if (frac < 100) {
+        "0$frac"
+    } else {
+        "$frac"
+    }
+    if (neg && scaled != 0) { "-$whole.$fpad" } else { "$whole.$fpad" }
+}
+
+pub fn genome_to_text(g: RenderGenome) -> str {
+    let out = ""
+    out.push("metrics_source=${g.metrics_source}\n")
+    out.push("baseline_bias=${fmt_f64_3(g.baseline_bias.to_f64())}\n")
+    out.push("line_height_normal=${fmt_f64_3(g.line_height_normal.to_f64())}\n")
+    out.push("glyph_gamma=${fmt_f64_3(g.glyph_gamma.to_f64())}\n")
+    out.push("glyph_darken_dol=${fmt_f64_3(g.glyph_darken_dol.to_f64())}\n")
+    out.push("glyph_darken_lod=${fmt_f64_3(g.glyph_darken_lod.to_f64())}\n")
+    out.push("glyph_alpha_bias=${g.glyph_alpha_bias}\n")
+    out.push("advance_round_mode=${g.advance_round_mode}\n")
+    out.push("kerning_scale=${fmt_f64_3(g.kerning_scale.to_f64())}\n")
+    out.push("img_filter=${g.img_filter}\n")
+    out.push("img_sample_offset=${fmt_f64_3(g.img_sample_offset.to_f64())}\n")
+    out.push("blend_round_bias=${g.blend_round_bias}\n")
+    out.push("border_radius_aa_width=${fmt_f64_3(g.border_radius_aa_width.to_f64())}\n")
+    out.push("box_x_snap=${g.box_x_snap}\n")
+    out.push("box_y_snap=${g.box_y_snap}\n")
+    out.push("box_w_snap=${g.box_w_snap}\n")
+    out.push("box_h_snap=${g.box_h_snap}\n")
+    out.push("inline_gap_snap=${g.inline_gap_snap}\n")
+    out
+}
+
+pub fn parse_genome_text(raw: str) -> RenderGenome {
+    let g = default_genome()
+    let lines = raw.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if (line.is_empty() || line.starts_with("#")) { continue }
+        let eq = line.find("=") catch { NotFound { .. } => continue }
+        let k = line[0..eq].trim()
+        let v = line[eq + 1..line.len()].trim()
+        match k {
+            "metrics_source" => { g.metrics_source = (std.num.parse_u64(v) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }).to_u8() }
+            "baseline_bias" => { g.baseline_bias = (std.num.parse_f64(v) catch { std.Malformed { .. } => 0.0 }).to_f32() }
+            "line_height_normal" => { g.line_height_normal = (std.num.parse_f64(v) catch { std.Malformed { .. } => 0.0 }).to_f32() }
+            "glyph_gamma" => { g.glyph_gamma = (std.num.parse_f64(v) catch { std.Malformed { .. } => 1.0 }).to_f32() }
+            "glyph_darken_dol" => { g.glyph_darken_dol = (std.num.parse_f64(v) catch { std.Malformed { .. } => 0.0 }).to_f32() }
+            "glyph_darken_lod" => { g.glyph_darken_lod = (std.num.parse_f64(v) catch { std.Malformed { .. } => 0.0 }).to_f32() }
+            "glyph_alpha_bias" => { g.glyph_alpha_bias = (std.num.parse_i64(v) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }).to_i16() }
+            "advance_round_mode" => { g.advance_round_mode = (std.num.parse_u64(v) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }).to_u8() }
+            "kerning_scale" => { g.kerning_scale = (std.num.parse_f64(v) catch { std.Malformed { .. } => 1.0 }).to_f32() }
+            "img_filter" => { g.img_filter = (std.num.parse_u64(v) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }).to_u8() }
+            "img_sample_offset" => { g.img_sample_offset = (std.num.parse_f64(v) catch { std.Malformed { .. } => 0.5 }).to_f32() }
+            "blend_round_bias" => { g.blend_round_bias = (std.num.parse_u64(v) catch { std.Malformed { .. } => 127u64, std.Overflow { .. } => 127u64 }).to_u16() }
+            "border_radius_aa_width" => { g.border_radius_aa_width = (std.num.parse_f64(v) catch { std.Malformed { .. } => 1.0 }).to_f32() }
+            "box_x_snap" => { g.box_x_snap = (std.num.parse_u64(v) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }).to_u8() }
+            "box_y_snap" => { g.box_y_snap = (std.num.parse_u64(v) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }).to_u8() }
+            "box_w_snap" => { g.box_w_snap = (std.num.parse_u64(v) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }).to_u8() }
+            "box_h_snap" => { g.box_h_snap = (std.num.parse_u64(v) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }).to_u8() }
+            "inline_gap_snap" => { g.inline_gap_snap = (std.num.parse_u64(v) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }).to_u8() }
+            _ => {}
+        }
+    }
+    genome_clamp(mut g)
+    g
+}
+
+pub fn genome_diff_text(g: RenderGenome, base: RenderGenome) -> str {
+    let out = ""
+    if (g.metrics_source != base.metrics_source) { out.push("metrics_source: ${base.metrics_source} -> ${g.metrics_source}\n") }
+    if (g.baseline_bias != base.baseline_bias) { out.push("baseline_bias: ${fmt_f64_3(base.baseline_bias.to_f64())} -> ${fmt_f64_3(g.baseline_bias.to_f64())}\n") }
+    if (g.line_height_normal != base.line_height_normal) { out.push("line_height_normal: ${fmt_f64_3(base.line_height_normal.to_f64())} -> ${fmt_f64_3(g.line_height_normal.to_f64())}\n") }
+    if (g.glyph_gamma != base.glyph_gamma) { out.push("glyph_gamma: ${fmt_f64_3(base.glyph_gamma.to_f64())} -> ${fmt_f64_3(g.glyph_gamma.to_f64())}\n") }
+    if (g.glyph_darken_dol != base.glyph_darken_dol) { out.push("glyph_darken_dol: ${fmt_f64_3(base.glyph_darken_dol.to_f64())} -> ${fmt_f64_3(g.glyph_darken_dol.to_f64())}\n") }
+    if (g.glyph_darken_lod != base.glyph_darken_lod) { out.push("glyph_darken_lod: ${fmt_f64_3(base.glyph_darken_lod.to_f64())} -> ${fmt_f64_3(g.glyph_darken_lod.to_f64())}\n") }
+    if (g.glyph_alpha_bias != base.glyph_alpha_bias) { out.push("glyph_alpha_bias: ${base.glyph_alpha_bias} -> ${g.glyph_alpha_bias}\n") }
+    if (g.advance_round_mode != base.advance_round_mode) { out.push("advance_round_mode: ${base.advance_round_mode} -> ${g.advance_round_mode}\n") }
+    if (g.kerning_scale != base.kerning_scale) { out.push("kerning_scale: ${fmt_f64_3(base.kerning_scale.to_f64())} -> ${fmt_f64_3(g.kerning_scale.to_f64())}\n") }
+    if (g.img_filter != base.img_filter) { out.push("img_filter: ${base.img_filter} -> ${g.img_filter}\n") }
+    if (g.img_sample_offset != base.img_sample_offset) { out.push("img_sample_offset: ${fmt_f64_3(base.img_sample_offset.to_f64())} -> ${fmt_f64_3(g.img_sample_offset.to_f64())}\n") }
+    if (g.blend_round_bias != base.blend_round_bias) { out.push("blend_round_bias: ${base.blend_round_bias} -> ${g.blend_round_bias}\n") }
+    if (g.border_radius_aa_width != base.border_radius_aa_width) { out.push("border_radius_aa_width: ${fmt_f64_3(base.border_radius_aa_width.to_f64())} -> ${fmt_f64_3(g.border_radius_aa_width.to_f64())}\n") }
+    if (g.box_x_snap != base.box_x_snap) { out.push("box_x_snap: ${base.box_x_snap} -> ${g.box_x_snap}\n") }
+    if (g.box_y_snap != base.box_y_snap) { out.push("box_y_snap: ${base.box_y_snap} -> ${g.box_y_snap}\n") }
+    if (g.box_w_snap != base.box_w_snap) { out.push("box_w_snap: ${base.box_w_snap} -> ${g.box_w_snap}\n") }
+    if (g.box_h_snap != base.box_h_snap) { out.push("box_h_snap: ${base.box_h_snap} -> ${g.box_h_snap}\n") }
+    if (g.inline_gap_snap != base.inline_gap_snap) { out.push("inline_gap_snap: ${base.inline_gap_snap} -> ${g.inline_gap_snap}\n") }
+    out
+}
+
+test "RenderGenome round-trips text and keeps default LUT flag" {
+    let g = default_genome()
+    assert(genome_is_default_lut(g))
+    let txt = genome_to_text(g)
+    let g2 = parse_genome_text(txt)
+    assert(g == g2)
+    assert(genome_diff_text(g, g2).is_empty())
+    let lut = build_glyph_alpha_lut(1.2, 0.15, 2)
+    assert(lut.len() == 256u64 && lut[0] == 0u8 && lut[255] == 255u8)
+}
+
+test "RenderGenome.default() produces bit-for-bit identical canvas" {
+    let html = "<!doctype html><html><head><style>body{background:#18181b;color:#f4f4f5;margin:12px}h1{font-size:24px}</style></head><body><h1>Hello Evo</h1><p>Baseline parity check</p></body></html>"
+    let doc = fireblood_gecko_html5.parse_html(html)
+    let ext = build_external_styles_from_css(doc, 240u32, 120u32, true)
+    let nf1 = no_fonts()
+    let nf2 = no_fonts()
+    let c1 = render_document_full_mode_to_canvas(doc, mut nf1, ext, 240u32, 120u32, true)
+    let c2 = render_document_full_mode_to_canvas_with_genome(doc, mut nf2, ext, 240u32, 120u32, true, default_genome())
+    assert(c1.pixels.len() == c2.pixels.len())
+    for i in 0u64..c1.pixels.len() {
+        assert(c1.pixels[i] == c2.pixels[i])
+    }
+}
