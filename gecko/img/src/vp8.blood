@@ -10,25 +10,38 @@ priv struct BoolDec {
     pos: u64
     end: u64
     range: u32
-    value: u32
-    count: u32
+    value: u64
+    count: i32
 }
 
-priv fn bd_new(data: [u8], start: u64, end: u64) -> BoolDec {
-    let b0: u32 = if start < end { data[start].to_u32() } else { 0u32 }
-    let b1: u32 = if start + 1u64 < end { data[start + 1u64].to_u32() } else { 0u32 }
-    BoolDec {
-        pos: start + 2u64,
-        end: end,
-        range: 255u32,
-        value: (b0 << 8) | b1,
-        count: 8u32,
+@overflow(wrap)
+priv fn bd_refill(mut bd: BoolDec, data: [u8]) {
+    while bd.count <= 40i32 && bd.pos < bd.end {
+        bd.count += 8i32
+        bd.value = bd.value | (data[bd.pos].to_u64() << (48i32 - bd.count).to_u64())
+        bd.pos += 1u64
     }
 }
 
+priv fn bd_new(data: [u8], start: u64, end: u64) -> BoolDec {
+    let bd = BoolDec {
+        pos: start,
+        end: end,
+        range: 255u32,
+        value: 0u64,
+        count: -8i32,
+    }
+    bd_refill(mut bd, data)
+    bd
+}
+
+@overflow(wrap)
 priv fn bd_bit(mut bd: BoolDec, data: [u8], prob: u8) -> u32 {
+    if bd.count < 0i32 && bd.pos < bd.end {
+        bd_refill(mut bd, data)
+    }
     let split = 1u32 + (((bd.range - 1u32) * prob.to_u32()) >> 8)
-    let bigsplit = split << 8
+    let bigsplit = split.to_u64() << 48
     let bit: u32 = if bd.value >= bigsplit {
         bd.range -= split
         bd.value -= bigsplit
@@ -37,17 +50,11 @@ priv fn bd_bit(mut bd: BoolDec, data: [u8], prob: u8) -> u32 {
         bd.range = split
         0u32
     }
-    while bd.range < 128u32 {
-        bd.range = bd.range << 1
-        bd.value = bd.value << 1
-        bd.count -= 1u32
-        if bd.count == 0u32 {
-            bd.count = 8u32
-            if bd.pos < bd.end {
-                bd.value = bd.value | data[bd.pos].to_u32()
-                bd.pos += 1u64
-            }
-        }
+    if bd.range < 128u32 {
+        let shift = VP8_NORM[bd.range.to_u64()].to_u32()
+        bd.range = bd.range << shift
+        bd.value = bd.value << shift.to_u64()
+        bd.count -= shift.to_i32()
     }
     bit
 }
@@ -150,6 +157,37 @@ priv fn vp8_read_cat(mut bd: BoolDec, data: [u8], probs: [u8]) -> i32 {
     v
 }
 
+// Fast local-register bit read inside vp8_decode_block_coeffs.
+@overflow(wrap)
+priv fn bd_get_bit_fast(mut range: u32, mut value: u64, mut count: i32, mut pos: u64, end: u64, data: [u8], prob: u8) -> u32 {
+    if count < 0i32 && pos < end {
+        while count <= 40i32 && pos < end {
+            count += 8i32
+            value = value | (data[pos].to_u64() << (48i32 - count).to_u64())
+            pos += 1u64
+        }
+    }
+    let split = 1u32 + (((range - 1u32) * prob.to_u32()) >> 8)
+    let bigsplit = split.to_u64() << 48
+    let bit: u32 = if value >= bigsplit {
+        range -= split
+        value -= bigsplit
+        1u32
+    } else {
+        range = split
+        0u32
+    }
+    if range < 128u32 {
+        let shift = VP8_NORM[range.to_u64()].to_u32()
+        range = range << shift
+        value = value << shift.to_u64()
+        count -= shift.to_i32()
+    }
+    bit
+}
+
+// Returns 0 = all zero, 1 = DC-only (out[0] set), 2 = AC non-zero (all 16 entries valid).
+@overflow(wrap)
 priv fn vp8_decode_block_coeffs(
     mut bd: BoolDec,
     data: [u8],
@@ -160,25 +198,28 @@ priv fn vp8_decode_block_coeffs(
     dc_q: i32,
     ac_q: i32,
     mut out: [i32; 16],
-) -> bool {
-    for k in 0..16u64 {
-        out[k] = 0i32
-    }
+) -> u32 {
     let ctx = if ctx_init > 2u64 { 2u64 } else { ctx_init }
     let i = first
     let skip_eob = false
-    let has_nz = false
+    let res: u32 = 0u32
+    let dc_val: i32 = 0i32
     let p_base = plane * 264u64
+    let range = bd.range
+    let value = bd.value
+    let count = bd.count
+    let pos = bd.pos
+    let end = bd.end
 
     while i < 16u64 {
         let band = VP8_COEFF_BANDS[i]
         let pb = p_base + band * 33u64 + ctx * 11u64
         if !skip_eob {
-            if bd_bit(mut bd, data, probs[pb]) == 0u32 {
+            if bd_get_bit_fast(mut range, mut value, mut count, mut pos, end, data, probs[pb]) == 0u32 {
                 break
             }
         }
-        if bd_bit(mut bd, data, probs[pb + 1u64]) == 0u32 {
+        if bd_get_bit_fast(mut range, mut value, mut count, mut pos, end, data, probs[pb + 1u64]) == 0u32 {
             // ZERO token: next coeff skips EOB check.
             skip_eob = true
             ctx = 0u64
@@ -186,44 +227,79 @@ priv fn vp8_decode_block_coeffs(
             continue
         }
         skip_eob = false
-        let val: i32 = if bd_bit(mut bd, data, probs[pb + 2u64]) == 0u32 {
+        let val: i32 = if bd_get_bit_fast(mut range, mut value, mut count, mut pos, end, data, probs[pb + 2u64]) == 0u32 {
             1i32
-        } else if bd_bit(mut bd, data, probs[pb + 3u64]) == 0u32 {
-            if bd_bit(mut bd, data, probs[pb + 4u64]) == 0u32 {
+        } else if bd_get_bit_fast(mut range, mut value, mut count, mut pos, end, data, probs[pb + 3u64]) == 0u32 {
+            if bd_get_bit_fast(mut range, mut value, mut count, mut pos, end, data, probs[pb + 4u64]) == 0u32 {
                 2i32
-            } else if bd_bit(mut bd, data, probs[pb + 5u64]) == 0u32 {
+            } else if bd_get_bit_fast(mut range, mut value, mut count, mut pos, end, data, probs[pb + 5u64]) == 0u32 {
                 3i32
             } else {
                 4i32
             }
-        } else if bd_bit(mut bd, data, probs[pb + 6u64]) == 0u32 {
-            if bd_bit(mut bd, data, probs[pb + 7u64]) == 0u32 {
-                5i32 + vp8_read_cat(mut bd, data, VP8_PCAT1)
+        } else if bd_get_bit_fast(mut range, mut value, mut count, mut pos, end, data, probs[pb + 6u64]) == 0u32 {
+            if bd_get_bit_fast(mut range, mut value, mut count, mut pos, end, data, probs[pb + 7u64]) == 0u32 {
+                5i32 + bd_get_bit_fast(mut range, mut value, mut count, mut pos, end, data, VP8_PCAT1[0u64]).to_i32()
             } else {
-                7i32 + vp8_read_cat(mut bd, data, VP8_PCAT2)
+                let c0 = bd_get_bit_fast(mut range, mut value, mut count, mut pos, end, data, VP8_PCAT2[0u64]).to_i32()
+                let c1 = bd_get_bit_fast(mut range, mut value, mut count, mut pos, end, data, VP8_PCAT2[1u64]).to_i32()
+                7i32 + (c0 << 1) + c1
             }
-        } else if bd_bit(mut bd, data, probs[pb + 8u64]) == 0u32 {
-            if bd_bit(mut bd, data, probs[pb + 9u64]) == 0u32 {
-                11i32 + vp8_read_cat(mut bd, data, VP8_PCAT3)
+        } else if bd_get_bit_fast(mut range, mut value, mut count, mut pos, end, data, probs[pb + 8u64]) == 0u32 {
+            if bd_get_bit_fast(mut range, mut value, mut count, mut pos, end, data, probs[pb + 9u64]) == 0u32 {
+                let cv: i32 = 0i32
+                for ci in 0..3u64 {
+                    cv = (cv << 1) | bd_get_bit_fast(mut range, mut value, mut count, mut pos, end, data, VP8_PCAT3[ci]).to_i32()
+                }
+                11i32 + cv
             } else {
-                19i32 + vp8_read_cat(mut bd, data, VP8_PCAT4)
+                let cv: i32 = 0i32
+                for ci in 0..4u64 {
+                    cv = (cv << 1) | bd_get_bit_fast(mut range, mut value, mut count, mut pos, end, data, VP8_PCAT4[ci]).to_i32()
+                }
+                19i32 + cv
             }
-        } else if bd_bit(mut bd, data, probs[pb + 10u64]) == 0u32 {
-            35i32 + vp8_read_cat(mut bd, data, VP8_PCAT5)
+        } else if bd_get_bit_fast(mut range, mut value, mut count, mut pos, end, data, probs[pb + 10u64]) == 0u32 {
+            let cv: i32 = 0i32
+            for ci in 0..5u64 {
+                cv = (cv << 1) | bd_get_bit_fast(mut range, mut value, mut count, mut pos, end, data, VP8_PCAT5[ci]).to_i32()
+            }
+            35i32 + cv
         } else {
-            67i32 + vp8_read_cat(mut bd, data, VP8_PCAT6)
+            let cv: i32 = 0i32
+            for ci in 0..11u64 {
+                cv = (cv << 1) | bd_get_bit_fast(mut range, mut value, mut count, mut pos, end, data, VP8_PCAT6[ci]).to_i32()
+            }
+            67i32 + cv
         }
-        let dq = if i == 0u64 { dc_q } else { ac_q }
-        let signed_val = if bd_flag(mut bd, data) { -val } else { val }
-        out[VP8_ZIGZAG[i]] = signed_val * dq
-        has_nz = true
+        let sign = bd_get_bit_fast(mut range, mut value, mut count, mut pos, end, data, 128u8)
+        let signed_val = if sign != 0u32 { -val } else { val }
+        if i == 0u64 {
+            dc_val = signed_val * dc_q
+            out[0u64] = dc_val
+            res = 1u32
+        } else {
+            if res < 2u32 {
+                for k in 1..16u64 {
+                    out[k] = 0i32
+                }
+                out[0u64] = dc_val
+                res = 2u32
+            }
+            out[VP8_ZIGZAG[i]] = signed_val * ac_q
+        }
         ctx = if val == 1i32 { 1u64 } else { 2u64 }
         i += 1u64
     }
-    has_nz
+    bd.range = range
+    bd.value = value
+    bd.count = count
+    bd.pos = pos
+    res
 }
 
 // RFC 6386 §14.3 exact 4x4 inverse Walsh-Hadamard transform (Y2 DC block).
+@overflow(wrap)
 priv fn vp8_iwht4x4(inp: [i32; 16], mut out: [i32; 16]) {
     let tmp: [i32; 16] = [0i32; 16]
     for c in 0..4u64 {
@@ -249,7 +325,24 @@ priv fn vp8_iwht4x4(inp: [i32; 16], mut out: [i32; 16]) {
     }
 }
 
+// Exact DC-only 4x4 IDCT add (bit-identical to vp8_idct4x4_add with coeffs[1..15] == 0).
+@overflow(wrap)
+priv fn vp8_idct4x4_dc_add(dc: i32, mut dst: Vec<u8>, stride: u64, x0: u64, y0: u64) {
+    let add = (dc + 4i32) >> 3
+    if add == 0i32 {
+        return
+    }
+    for r in 0..4u64 {
+        let drow = (y0 + r) * stride + x0
+        dst[drow] = vp8_clamp_u8(dst[drow].to_i32() + add)
+        dst[drow + 1u64] = vp8_clamp_u8(dst[drow + 1u64].to_i32() + add)
+        dst[drow + 2u64] = vp8_clamp_u8(dst[drow + 2u64].to_i32() + add)
+        dst[drow + 3u64] = vp8_clamp_u8(dst[drow + 3u64].to_i32() + add)
+    }
+}
+
 // RFC 6386 §14.4 exact 4x4 inverse DCT added onto dst[y*stride + x].
+@overflow(wrap)
 priv fn vp8_idct4x4_add(coeffs: [i32; 16], mut dst: Vec<u8>, stride: u64, x0: u64, y0: u64) {
     let tmp: [i32; 16] = [0i32; 16]
     for c in 0..4u64 {
@@ -257,6 +350,9 @@ priv fn vp8_idct4x4_add(coeffs: [i32; 16], mut dst: Vec<u8>, stride: u64, x0: u6
         let i1 = coeffs[4u64 + c]
         let i2 = coeffs[8u64 + c]
         let i3 = coeffs[12u64 + c]
+        if (i0 | i1 | i2 | i3) == 0i32 {
+            continue
+        }
         let a1 = i0 + i2
         let b1 = i0 - i2
         let t1 = (i1 * 35468i32) >> 16
@@ -276,6 +372,9 @@ priv fn vp8_idct4x4_add(coeffs: [i32; 16], mut dst: Vec<u8>, stride: u64, x0: u6
         let i1 = tmp[rb + 1u64]
         let i2 = tmp[rb + 2u64]
         let i3 = tmp[rb + 3u64]
+        if (i0 | i1 | i2 | i3) == 0i32 {
+            continue
+        }
         let a1 = i0 + i2
         let b1 = i0 - i2
         let t1 = (i1 * 35468i32) >> 16
@@ -301,6 +400,7 @@ priv fn vp8_avg3(a: i32, b: i32, c: i32) -> u8 {
 }
 
 // 16x16 (size=16) or 8x8 (size=8) intra prediction per RFC 6386 §12.2.
+@overflow(wrap)
 priv fn vp8_pred_mb(mut plane: Vec<u8>, stride: u64, x0: u64, y0: u64, size: u64, mode: u8) {
     let has_top = y0 > 0u64
     let has_left = x0 > 0u64
@@ -340,10 +440,17 @@ priv fn vp8_pred_mb(mut plane: Vec<u8>, stride: u64, x0: u64, y0: u64, size: u64
         }
     } else if mode == 1u8 {
         // V_PRED
+        let top_row: [u8; 16] = [127u8; 16]
+        if has_top {
+            let trow = (y0 - 1u64) * stride + x0
+            for c in 0..size {
+                top_row[c] = plane[trow + c]
+            }
+        }
         for r in 0..size {
             let row = (y0 + r) * stride + x0
             for c in 0..size {
-                plane[row + c] = if has_top { plane[(y0 - 1u64) * stride + x0 + c] } else { 127u8 }
+                plane[row + c] = top_row[c]
             }
         }
     } else if mode == 2u8 {
@@ -364,12 +471,19 @@ priv fn vp8_pred_mb(mut plane: Vec<u8>, stride: u64, x0: u64, y0: u64, size: u64
         } else {
             127i32
         }
+        let top_i: [i32; 16] = [127i32; 16]
+        if has_top {
+            let trow = (y0 - 1u64) * stride + x0
+            for c in 0..size {
+                top_i[c] = plane[trow + c].to_i32()
+            }
+        }
         for r in 0..size {
             let lv: i32 = if has_left { plane[(y0 + r) * stride + x0 - 1u64].to_i32() } else { 129i32 }
+            let base_l = lv - tl
             let row = (y0 + r) * stride + x0
             for c in 0..size {
-                let tv: i32 = if has_top { plane[(y0 - 1u64) * stride + x0 + c].to_i32() } else { 127i32 }
-                plane[row + c] = vp8_clamp_u8(lv + tv - tl)
+                plane[row + c] = vp8_clamp_u8(base_l + top_i[c])
             }
         }
     }
@@ -378,6 +492,7 @@ priv fn vp8_pred_mb(mut plane: Vec<u8>, stride: u64, x0: u64, y0: u64, size: u64
 // 4x4 B_PRED intra prediction (all 10 modes, RFC 6386 §12.3).
 // For `bc == 3 && br > 0`, the 4 extra top-right predictors A[4..7] come from the macroblock's
 // top-right row (`mb_y0 - 1, mb_x0 + 16..20`), or 127 when `mb_y0 == 0` (NOT A[3]!).
+@overflow(wrap)
 priv fn vp8_pred_4x4(mut y: Vec<u8>, stride: u64, x0: u64, y0: u64, mb_x0: u64, mb_y0: u64, mb_w: u64, bc: u64, br: u64, mode: u8) {
     let has_top = y0 > 0u64
     let has_left = x0 > 0u64
@@ -590,77 +705,158 @@ priv fn vp8_clamp_s8(v: i32) -> i32 {
     vp8_clamp_i32(v, -128i32, 127i32)
 }
 
-// RFC 6386 §15.2 common filter adjustment (2-tap/4-tap core).
-priv fn vp8_filter_adjust(mut buf: Vec<u8>, idx: u64, step: u64, use_outer: bool) {
-    let p1 = buf[idx - step * 2u64].to_i32()
-    let p0 = buf[idx - step].to_i32()
-    let q0 = buf[idx].to_i32()
-    let q1 = buf[idx + step].to_i32()
-    let a0 = vp8_clamp_s8(3i32 * (q0 - p0) + (if use_outer { vp8_clamp_s8(p1 - q1) } else { 0i32 }))
-    let a1 = vp8_clamp_s8(a0 + 4i32) >> 3
-    let a2 = vp8_clamp_s8(a0 + 3i32) >> 3
-    buf[idx - step] = vp8_clamp_u8(p0 + a2)
-    buf[idx] = vp8_clamp_u8(q0 - a1)
-}
-
-// RFC 6386 §15.2-15.3 normal/simple filter on a single edge pixel.
-priv fn vp8_filter_edge(
+// Specialized vertical edge filter (step = 1, zero stride multiplies).
+@overflow(wrap)
+priv fn vp8_filter_v_edge(
     mut buf: Vec<u8>,
-    idx: u64,
-    step: u64,
+    base: u64,
+    stride: u64,
+    len: u64,
     is_mb: bool,
     simple: bool,
     limit: i32,
     blimit: i32,
     hev_thr: i32,
 ) {
-    let p1 = buf[idx - step * 2u64].to_i32()
-    let p0 = buf[idx - step].to_i32()
-    let q0 = buf[idx].to_i32()
-    let q1 = buf[idx + step].to_i32()
+    let idx = base
     if simple {
-        if vp8_abs_i32(p0 - q0) * 2i32 + (vp8_abs_i32(p1 - q1) >> 1) <= blimit {
-            vp8_filter_adjust(mut buf, idx, step, true)
+        for _ in 0..len {
+            let p1 = buf[idx - 2u64].to_i32()
+            let p0 = buf[idx - 1u64].to_i32()
+            let q0 = buf[idx].to_i32()
+            let q1 = buf[idx + 1u64].to_i32()
+            if vp8_abs_i32(p0 - q0) * 2i32 + (vp8_abs_i32(p1 - q1) >> 1) <= blimit {
+                let a0 = vp8_clamp_s8(3i32 * (q0 - p0) + vp8_clamp_s8(p1 - q1))
+                buf[idx - 1u64] = vp8_clamp_u8(p0 + (vp8_clamp_s8(a0 + 3i32) >> 3))
+                buf[idx] = vp8_clamp_u8(q0 - (vp8_clamp_s8(a0 + 4i32) >> 3))
+            }
+            idx += stride
         }
         return
     }
-    let p2 = buf[idx - step * 3u64].to_i32()
-    let q2 = buf[idx + step * 2u64].to_i32()
-    let p3 = buf[idx - step * 4u64].to_i32()
-    let q3 = buf[idx + step * 3u64].to_i32()
-    let mask = vp8_abs_i32(p3 - p2) <= limit
-        && vp8_abs_i32(p2 - p1) <= limit
-        && vp8_abs_i32(p1 - p0) <= limit
-        && vp8_abs_i32(q3 - q2) <= limit
-        && vp8_abs_i32(q2 - q1) <= limit
-        && vp8_abs_i32(q1 - q0) <= limit
-        && vp8_abs_i32(p0 - q0) * 2i32 + (vp8_abs_i32(p1 - q1) >> 1) <= blimit
-    if !mask {
+    for _ in 0..len {
+        let p0 = buf[idx - 1u64].to_i32()
+        let q0 = buf[idx].to_i32()
+        let p1 = buf[idx - 2u64].to_i32()
+        let q1 = buf[idx + 1u64].to_i32()
+        if vp8_abs_i32(p0 - q0) * 2i32 + (vp8_abs_i32(p1 - q1) >> 1) <= blimit
+            && vp8_abs_i32(p1 - p0) <= limit
+            && vp8_abs_i32(q1 - q0) <= limit
+        {
+            let p2 = buf[idx - 3u64].to_i32()
+            let q2 = buf[idx + 2u64].to_i32()
+            if vp8_abs_i32(p2 - p1) <= limit && vp8_abs_i32(q2 - q1) <= limit {
+                let p3 = buf[idx - 4u64].to_i32()
+                let q3 = buf[idx + 3u64].to_i32()
+                if vp8_abs_i32(p3 - p2) <= limit && vp8_abs_i32(q3 - q2) <= limit {
+                    if vp8_abs_i32(p1 - p0) > hev_thr || vp8_abs_i32(q1 - q0) > hev_thr {
+                        let a0 = vp8_clamp_s8(3i32 * (q0 - p0) + vp8_clamp_s8(p1 - q1))
+                        buf[idx - 1u64] = vp8_clamp_u8(p0 + (vp8_clamp_s8(a0 + 3i32) >> 3))
+                        buf[idx] = vp8_clamp_u8(q0 - (vp8_clamp_s8(a0 + 4i32) >> 3))
+                    } else if is_mb {
+                        let a = vp8_clamp_s8(vp8_clamp_s8(p1 - q1) + 3i32 * (q0 - p0))
+                        let a1 = (27i32 * a + 63i32) >> 7
+                        let a2 = (18i32 * a + 63i32) >> 7
+                        let a3 = (9i32 * a + 63i32) >> 7
+                        buf[idx - 3u64] = vp8_clamp_u8(p2 + a3)
+                        buf[idx - 2u64] = vp8_clamp_u8(p1 + a2)
+                        buf[idx - 1u64] = vp8_clamp_u8(p0 + a1)
+                        buf[idx] = vp8_clamp_u8(q0 - a1)
+                        buf[idx + 1u64] = vp8_clamp_u8(q1 - a2)
+                        buf[idx + 2u64] = vp8_clamp_u8(q2 - a3)
+                    } else {
+                        let a0 = vp8_clamp_s8(3i32 * (q0 - p0))
+                        let a1 = vp8_clamp_s8(a0 + 4i32) >> 3
+                        let a2 = vp8_clamp_s8(a0 + 3i32) >> 3
+                        let b = (a1 + 1i32) >> 1
+                        buf[idx - 2u64] = vp8_clamp_u8(p1 + b)
+                        buf[idx - 1u64] = vp8_clamp_u8(p0 + a2)
+                        buf[idx] = vp8_clamp_u8(q0 - a1)
+                        buf[idx + 1u64] = vp8_clamp_u8(q1 - b)
+                    }
+                }
+            }
+        }
+        idx += stride
+    }
+}
+
+// Specialized horizontal edge filter (hoisted stride multiples).
+@overflow(wrap)
+priv fn vp8_filter_h_edge(
+    mut buf: Vec<u8>,
+    base: u64,
+    stride: u64,
+    len: u64,
+    is_mb: bool,
+    simple: bool,
+    limit: i32,
+    blimit: i32,
+    hev_thr: i32,
+) {
+    let s2 = stride + stride
+    let s3 = s2 + stride
+    let s4 = s2 + s2
+    let idx = base
+    if simple {
+        for _ in 0..len {
+            let p1 = buf[idx - s2].to_i32()
+            let p0 = buf[idx - stride].to_i32()
+            let q0 = buf[idx].to_i32()
+            let q1 = buf[idx + stride].to_i32()
+            if vp8_abs_i32(p0 - q0) * 2i32 + (vp8_abs_i32(p1 - q1) >> 1) <= blimit {
+                let a0 = vp8_clamp_s8(3i32 * (q0 - p0) + vp8_clamp_s8(p1 - q1))
+                buf[idx - stride] = vp8_clamp_u8(p0 + (vp8_clamp_s8(a0 + 3i32) >> 3))
+                buf[idx] = vp8_clamp_u8(q0 - (vp8_clamp_s8(a0 + 4i32) >> 3))
+            }
+            idx += 1u64
+        }
         return
     }
-    let hev = vp8_abs_i32(p1 - p0) > hev_thr || vp8_abs_i32(q1 - q0) > hev_thr
-    if hev {
-        vp8_filter_adjust(mut buf, idx, step, true)
-    } else if is_mb {
-        let a = vp8_clamp_s8(vp8_clamp_s8(p1 - q1) + 3i32 * (q0 - p0))
-        let a1 = (27i32 * a + 63i32) >> 7
-        let a2 = (18i32 * a + 63i32) >> 7
-        let a3 = (9i32 * a + 63i32) >> 7
-        buf[idx - step * 3u64] = vp8_clamp_u8(p2 + a3)
-        buf[idx - step * 2u64] = vp8_clamp_u8(p1 + a2)
-        buf[idx - step] = vp8_clamp_u8(p0 + a1)
-        buf[idx] = vp8_clamp_u8(q0 - a1)
-        buf[idx + step] = vp8_clamp_u8(q1 - a2)
-        buf[idx + step * 2u64] = vp8_clamp_u8(q2 - a3)
-    } else {
-        let a0 = vp8_clamp_s8(3i32 * (q0 - p0))
-        let a1 = vp8_clamp_s8(a0 + 4i32) >> 3
-        let a2 = vp8_clamp_s8(a0 + 3i32) >> 3
-        let b = (a1 + 1i32) >> 1
-        buf[idx - step * 2u64] = vp8_clamp_u8(p1 + b)
-        buf[idx - step] = vp8_clamp_u8(p0 + a2)
-        buf[idx] = vp8_clamp_u8(q0 - a1)
-        buf[idx + step] = vp8_clamp_u8(q1 - b)
+    for _ in 0..len {
+        let p0 = buf[idx - stride].to_i32()
+        let q0 = buf[idx].to_i32()
+        let p1 = buf[idx - s2].to_i32()
+        let q1 = buf[idx + stride].to_i32()
+        if vp8_abs_i32(p0 - q0) * 2i32 + (vp8_abs_i32(p1 - q1) >> 1) <= blimit
+            && vp8_abs_i32(p1 - p0) <= limit
+            && vp8_abs_i32(q1 - q0) <= limit
+        {
+            let p2 = buf[idx - s3].to_i32()
+            let q2 = buf[idx + s2].to_i32()
+            if vp8_abs_i32(p2 - p1) <= limit && vp8_abs_i32(q2 - q1) <= limit {
+                let p3 = buf[idx - s4].to_i32()
+                let q3 = buf[idx + s3].to_i32()
+                if vp8_abs_i32(p3 - p2) <= limit && vp8_abs_i32(q3 - q2) <= limit {
+                    if vp8_abs_i32(p1 - p0) > hev_thr || vp8_abs_i32(q1 - q0) > hev_thr {
+                        let a0 = vp8_clamp_s8(3i32 * (q0 - p0) + vp8_clamp_s8(p1 - q1))
+                        buf[idx - stride] = vp8_clamp_u8(p0 + (vp8_clamp_s8(a0 + 3i32) >> 3))
+                        buf[idx] = vp8_clamp_u8(q0 - (vp8_clamp_s8(a0 + 4i32) >> 3))
+                    } else if is_mb {
+                        let a = vp8_clamp_s8(vp8_clamp_s8(p1 - q1) + 3i32 * (q0 - p0))
+                        let a1 = (27i32 * a + 63i32) >> 7
+                        let a2 = (18i32 * a + 63i32) >> 7
+                        let a3 = (9i32 * a + 63i32) >> 7
+                        buf[idx - s3] = vp8_clamp_u8(p2 + a3)
+                        buf[idx - s2] = vp8_clamp_u8(p1 + a2)
+                        buf[idx - stride] = vp8_clamp_u8(p0 + a1)
+                        buf[idx] = vp8_clamp_u8(q0 - a1)
+                        buf[idx + stride] = vp8_clamp_u8(q1 - a2)
+                        buf[idx + s2] = vp8_clamp_u8(q2 - a3)
+                    } else {
+                        let a0 = vp8_clamp_s8(3i32 * (q0 - p0))
+                        let a1 = vp8_clamp_s8(a0 + 4i32) >> 3
+                        let a2 = vp8_clamp_s8(a0 + 3i32) >> 3
+                        let b = (a1 + 1i32) >> 1
+                        buf[idx - s2] = vp8_clamp_u8(p1 + b)
+                        buf[idx - stride] = vp8_clamp_u8(p0 + a2)
+                        buf[idx] = vp8_clamp_u8(q0 - a1)
+                        buf[idx + stride] = vp8_clamp_u8(q1 - b)
+                    }
+                }
+            }
+        }
+        idx += 1u64
     }
 }
 
@@ -698,62 +894,133 @@ priv fn vp8_loop_filter_mb(
     let yy = mb_row * 16u64
     let cx = mb_col * 8u64
     let cy = mb_row * 8u64
+    let ybase = yy * ys + yx
+    let cbase = cy * cs + cx
 
     // Vertical edges first, then horizontal edges (RFC 6386 §15.1).
     if mb_col > 0u64 {
-        for r in 0..16u64 {
-            vp8_filter_edge(mut y, (yy + r) * ys + yx, 1u64, true, simple, limit, blimit_mb, hev_thr)
-        }
+        vp8_filter_v_edge(mut y, ybase, ys, 16u64, true, simple, limit, blimit_mb, hev_thr)
         if !simple {
-            for r in 0..8u64 {
-                let ci = (cy + r) * cs + cx
-                vp8_filter_edge(mut u, ci, 1u64, true, false, limit, blimit_mb, hev_thr)
-                vp8_filter_edge(mut v, ci, 1u64, true, false, limit, blimit_mb, hev_thr)
-            }
+            vp8_filter_v_edge(mut u, cbase, cs, 8u64, true, false, limit, blimit_mb, hev_thr)
+            vp8_filter_v_edge(mut v, cbase, cs, 8u64, true, false, limit, blimit_mb, hev_thr)
         }
     }
     if filter_sub {
-        for e in 1..4u64 {
-            let ex = yx + e * 4u64
-            for r in 0..16u64 {
-                vp8_filter_edge(mut y, (yy + r) * ys + ex, 1u64, false, simple, limit, blimit_sub, hev_thr)
-            }
-        }
+        vp8_filter_v_edge(mut y, ybase + 4u64, ys, 16u64, false, simple, limit, blimit_sub, hev_thr)
+        vp8_filter_v_edge(mut y, ybase + 8u64, ys, 16u64, false, simple, limit, blimit_sub, hev_thr)
+        vp8_filter_v_edge(mut y, ybase + 12u64, ys, 16u64, false, simple, limit, blimit_sub, hev_thr)
         if !simple {
-            for r in 0..8u64 {
-                let ci = (cy + r) * cs + cx + 4u64
-                vp8_filter_edge(mut u, ci, 1u64, false, false, limit, blimit_sub, hev_thr)
-                vp8_filter_edge(mut v, ci, 1u64, false, false, limit, blimit_sub, hev_thr)
-            }
+            vp8_filter_v_edge(mut u, cbase + 4u64, cs, 8u64, false, false, limit, blimit_sub, hev_thr)
+            vp8_filter_v_edge(mut v, cbase + 4u64, cs, 8u64, false, false, limit, blimit_sub, hev_thr)
         }
     }
     if mb_row > 0u64 {
-        for c in 0..16u64 {
-            vp8_filter_edge(mut y, yy * ys + yx + c, ys, true, simple, limit, blimit_mb, hev_thr)
-        }
+        vp8_filter_h_edge(mut y, ybase, ys, 16u64, true, simple, limit, blimit_mb, hev_thr)
         if !simple {
-            for c in 0..8u64 {
-                let ci = cy * cs + cx + c
-                vp8_filter_edge(mut u, ci, cs, true, false, limit, blimit_mb, hev_thr)
-                vp8_filter_edge(mut v, ci, cs, true, false, limit, blimit_mb, hev_thr)
-            }
+            vp8_filter_h_edge(mut u, cbase, cs, 8u64, true, false, limit, blimit_mb, hev_thr)
+            vp8_filter_h_edge(mut v, cbase, cs, 8u64, true, false, limit, blimit_mb, hev_thr)
         }
     }
     if filter_sub {
-        for e in 1..4u64 {
-            let ey = yy + e * 4u64
-            for c in 0..16u64 {
-                vp8_filter_edge(mut y, ey * ys + yx + c, ys, false, simple, limit, blimit_sub, hev_thr)
-            }
-        }
+        vp8_filter_h_edge(mut y, ybase + 4u64 * ys, ys, 16u64, false, simple, limit, blimit_sub, hev_thr)
+        vp8_filter_h_edge(mut y, ybase + 8u64 * ys, ys, 16u64, false, simple, limit, blimit_sub, hev_thr)
+        vp8_filter_h_edge(mut y, ybase + 12u64 * ys, ys, 16u64, false, simple, limit, blimit_sub, hev_thr)
         if !simple {
-            for c in 0..8u64 {
-                let ci = (cy + 4u64) * cs + cx + c
-                vp8_filter_edge(mut u, ci, cs, false, false, limit, blimit_sub, hev_thr)
-                vp8_filter_edge(mut v, ci, cs, false, false, limit, blimit_sub, hev_thr)
-            }
+            vp8_filter_h_edge(mut u, cbase + 4u64 * cs, cs, 8u64, false, false, limit, blimit_sub, hev_thr)
+            vp8_filter_h_edge(mut v, cbase + 4u64 * cs, cs, 8u64, false, false, limit, blimit_sub, hev_thr)
         }
     }
+}
+
+@overflow(wrap)
+priv fn vp8_yuv420_to_rgba(
+    y_plane: [u8],
+    u_plane: [u8],
+    v_plane: [u8],
+    w64: u64,
+    h64: u64,
+    ys: u64,
+    cs: u64,
+) -> Vec<u8> {
+    let cw = (w64 + 1u64) >> 1
+    let ch = (h64 + 1u64) >> 1
+    let rgba = std.bytes.Bytes.with_capacity(w64 * h64 * 4u64)
+    for py in 0..h64 {
+        let yrow = py * ys
+        let cy0 = py >> 1
+        let cy1: u64 = if (py & 1u64) == 0u64 {
+            if cy0 > 0u64 { cy0 - 1u64 } else { 0u64 }
+        } else {
+            if cy0 + 1u64 < ch { cy0 + 1u64 } else { cy0 }
+        }
+        let cr0 = cy0 * cs
+        let cr1 = cy1 * cs
+
+        // px = 0 (left edge: cx0 = 0, cx1 = 0)
+        let u_a = 3i32 * u_plane[cr0].to_i32() + u_plane[cr1].to_i32()
+        let v_a = 3i32 * v_plane[cr0].to_i32() + v_plane[cr1].to_i32()
+        let u0 = (u_a * 4i32 + 8i32) >> 4
+        let v0 = (v_a * 4i32 + 8i32) >> 4
+        let y0 = (y_plane[yrow].to_i32() * 19077i32) >> 8
+        let r0 = vp8_clamp_u8((y0 + ((v0 * 26149i32) >> 8) - 14234i32) >> 6).to_u32()
+        let g0 = vp8_clamp_u8((y0 - ((u0 * 6419i32) >> 8) - ((v0 * 13320i32) >> 8) + 8708i32) >> 6).to_u32()
+        let b0 = vp8_clamp_u8((y0 + ((u0 * 33050i32) >> 8) - 17685i32) >> 6).to_u32()
+        rgba.push_u32_le(r0 | (g0 << 8) | (b0 << 16) | 0xFF00_0000u32)
+
+        // Branchless interior pairs (px = 2*k - 1, 2*k) sharing u_a/u_b and v_a/v_b.
+        let px: u64 = 1u64
+        let k: u64 = 1u64
+        while k < cw && px + 1u64 < w64 {
+            let u_b = 3i32 * u_plane[cr0 + k].to_i32() + u_plane[cr1 + k].to_i32()
+            let v_b = 3i32 * v_plane[cr0 + k].to_i32() + v_plane[cr1 + k].to_i32()
+
+            let u_odd = (3i32 * u_a + u_b + 8i32) >> 4
+            let v_odd = (3i32 * v_a + v_b + 8i32) >> 4
+            let ym1 = (y_plane[yrow + px].to_i32() * 19077i32) >> 8
+            let r1 = vp8_clamp_u8((ym1 + ((v_odd * 26149i32) >> 8) - 14234i32) >> 6).to_u32()
+            let g1 = vp8_clamp_u8((ym1 - ((u_odd * 6419i32) >> 8) - ((v_odd * 13320i32) >> 8) + 8708i32) >> 6).to_u32()
+            let b1 = vp8_clamp_u8((ym1 + ((u_odd * 33050i32) >> 8) - 17685i32) >> 6).to_u32()
+            let p1 = (r1 | (g1 << 8) | (b1 << 16) | 0xFF00_0000u32).to_u64()
+
+            let u_ev = (u_a + 3i32 * u_b + 8i32) >> 4
+            let v_ev = (v_a + 3i32 * v_b + 8i32) >> 4
+            let ym2 = (y_plane[yrow + px + 1u64].to_i32() * 19077i32) >> 8
+            let r2 = vp8_clamp_u8((ym2 + ((v_ev * 26149i32) >> 8) - 14234i32) >> 6).to_u32()
+            let g2 = vp8_clamp_u8((ym2 - ((u_ev * 6419i32) >> 8) - ((v_ev * 13320i32) >> 8) + 8708i32) >> 6).to_u32()
+            let b2 = vp8_clamp_u8((ym2 + ((u_ev * 33050i32) >> 8) - 17685i32) >> 6).to_u32()
+            let p2 = (r2 | (g2 << 8) | (b2 << 16) | 0xFF00_0000u32).to_u64()
+            rgba.push_u64_le(p1 | (p2 << 32))
+
+            u_a = u_b
+            v_a = v_b
+            px += 2u64
+            k += 1u64
+        }
+
+        // Right edge tail (if w is even, px = w - 1 is odd with cx0 = cw - 1, cx1 = cw - 1).
+        if px < w64 {
+            let cx0 = px >> 1
+            let cx1: u64 = if (px & 1u64) == 0u64 {
+                if cx0 > 0u64 { cx0 - 1u64 } else { 0u64 }
+            } else {
+                if cx0 + 1u64 < cw { cx0 + 1u64 } else { cx0 }
+            }
+            let u_val = (9i32 * u_plane[cr0 + cx0].to_i32()
+                + 3i32 * u_plane[cr0 + cx1].to_i32()
+                + 3i32 * u_plane[cr1 + cx0].to_i32()
+                + u_plane[cr1 + cx1].to_i32() + 8i32) >> 4
+            let v_val = (9i32 * v_plane[cr0 + cx0].to_i32()
+                + 3i32 * v_plane[cr0 + cx1].to_i32()
+                + 3i32 * v_plane[cr1 + cx0].to_i32()
+                + v_plane[cr1 + cx1].to_i32() + 8i32) >> 4
+            let ym = (y_plane[yrow + px].to_i32() * 19077i32) >> 8
+            let rt = vp8_clamp_u8((ym + ((v_val * 26149i32) >> 8) - 14234i32) >> 6).to_u32()
+            let gt = vp8_clamp_u8((ym - ((u_val * 6419i32) >> 8) - ((v_val * 13320i32) >> 8) + 8708i32) >> 6).to_u32()
+            let bt = vp8_clamp_u8((ym + ((u_val * 33050i32) >> 8) - 17685i32) >> 6).to_u32()
+            rgba.push_u32_le(rt | (gt << 8) | (bt << 16) | 0xFF00_0000u32)
+        }
+    }
+    std.bytes.Bytes.into_vec(move rgba)
 }
 
 priv fn vp8_deq_lookup(tbl: [i32; 128], qi: i32, delta: i32) -> i32 {
@@ -929,9 +1196,11 @@ pub fn decode_vp8_keyframe(bytes: [u8], start: u64, end: u64) -> Result<DecodedI
     let coeffs: [i32; 16] = [0i32; 16]
     let y2_in: [i32; 16] = [0i32; 16]
     let y2_out: [i32; 16] = [0i32; 16]
+    let cp_view = coeff_probs.view_of()
 
     for mb_r in 0..mb_rows {
         let p_idx = mb_r % num_parts
+        let cur_bd = tok_bds[p_idx]
         let nz_left_y: [u8; 4] = [0u8; 4]
         let nz_left_u: [u8; 2] = [0u8; 2]
         let nz_left_v: [u8; 2] = [0u8; 2]
@@ -988,10 +1257,10 @@ pub fn decode_vp8_keyframe(bytes: [u8], start: u64, end: u64) -> Result<DecodedI
                         vp8_pred_4x4(mut y_plane, ys, bx, by, yx, yy, ys, bc, br, bmodes[br * 4u64 + bc])
                         if !mb_skip {
                             let c_init = (nz_above_y[mb_c * 4u64 + bc] + nz_left_y[br]).to_u64()
-                            let nz = vp8_decode_block_coeffs(
-                                mut tok_bds[p_idx],
+                            let nzr = vp8_decode_block_coeffs(
+                                mut cur_bd,
                                 bytes,
-                                coeff_probs.view_of(),
+                                cp_view,
                                 3u64,
                                 0u64,
                                 c_init,
@@ -999,10 +1268,13 @@ pub fn decode_vp8_keyframe(bytes: [u8], start: u64, end: u64) -> Result<DecodedI
                                 seg_y_ac[seg_id],
                                 mut coeffs,
                             )
-                            let nzv: u8 = if nz { 1u8 } else { 0u8 }
+                            let nzv: u8 = if nzr != 0u32 { 1u8 } else { 0u8 }
                             nz_above_y[mb_c * 4u64 + bc] = nzv
                             nz_left_y[br] = nzv
-                            if nz {
+                            if nzr == 1u32 {
+                                has_any_nz = true
+                                vp8_idct4x4_dc_add(coeffs[0u64], mut y_plane, ys, bx, by)
+                            } else if nzr == 2u32 {
                                 has_any_nz = true
                                 vp8_idct4x4_add(coeffs, mut y_plane, ys, bx, by)
                             }
@@ -1017,10 +1289,10 @@ pub fn decode_vp8_keyframe(bytes: [u8], start: u64, end: u64) -> Result<DecodedI
                 vp8_pred_mb(mut y_plane, ys, yx, yy, 16u64, ymode)
                 if !mb_skip {
                     let y2_ctx = (nz_above_y2[mb_c] + nz_left_y2).to_u64()
-                    let y2_nz = vp8_decode_block_coeffs(
-                        mut tok_bds[p_idx],
+                    let y2_r = vp8_decode_block_coeffs(
+                        mut cur_bd,
                         bytes,
-                        coeff_probs.view_of(),
+                        cp_view,
                         1u64,
                         0u64,
                         y2_ctx,
@@ -1028,10 +1300,14 @@ pub fn decode_vp8_keyframe(bytes: [u8], start: u64, end: u64) -> Result<DecodedI
                         seg_y2_ac[seg_id],
                         mut y2_in,
                     )
-                    let y2_flag: u8 = if y2_nz { 1u8 } else { 0u8 }
+                    let y2_flag: u8 = if y2_r != 0u32 { 1u8 } else { 0u8 }
                     nz_above_y2[mb_c] = y2_flag
                     nz_left_y2 = y2_flag
-                    if y2_nz {
+                    if y2_r == 1u32 {
+                        has_any_nz = true
+                        let dcw = (y2_in[0u64] + 3i32) >> 3
+                        for k in 0..16u64 { y2_out[k] = dcw }
+                    } else if y2_r == 2u32 {
                         has_any_nz = true
                         vp8_iwht4x4(y2_in, mut y2_out)
                     } else {
@@ -1040,10 +1316,10 @@ pub fn decode_vp8_keyframe(bytes: [u8], start: u64, end: u64) -> Result<DecodedI
                     for br in 0..4u64 {
                         for bc in 0..4u64 {
                             let c_init = (nz_above_y[mb_c * 4u64 + bc] + nz_left_y[br]).to_u64()
-                            let nz = vp8_decode_block_coeffs(
-                                mut tok_bds[p_idx],
+                            let nzr = vp8_decode_block_coeffs(
+                                mut cur_bd,
                                 bytes,
-                                coeff_probs.view_of(),
+                                cp_view,
                                 0u64,
                                 1u64,
                                 c_init,
@@ -1051,14 +1327,17 @@ pub fn decode_vp8_keyframe(bytes: [u8], start: u64, end: u64) -> Result<DecodedI
                                 seg_y_ac[seg_id],
                                 mut coeffs,
                             )
-                            let nzv: u8 = if nz { 1u8 } else { 0u8 }
+                            let nzv: u8 = if nzr != 0u32 { 1u8 } else { 0u8 }
                             nz_above_y[mb_c * 4u64 + bc] = nzv
                             nz_left_y[br] = nzv
                             let dc_val = y2_out[br * 4u64 + bc]
-                            coeffs[0u64] = dc_val
-                            if nz || dc_val != 0i32 {
+                            if nzr == 2u32 {
                                 has_any_nz = true
+                                coeffs[0u64] = dc_val
                                 vp8_idct4x4_add(coeffs, mut y_plane, ys, yx + bc * 4u64, yy + br * 4u64)
+                            } else if dc_val != 0i32 {
+                                has_any_nz = true
+                                vp8_idct4x4_dc_add(dc_val, mut y_plane, ys, yx + bc * 4u64, yy + br * 4u64)
                             }
                         }
                     }
@@ -1077,10 +1356,10 @@ pub fn decode_vp8_keyframe(bytes: [u8], start: u64, end: u64) -> Result<DecodedI
                 for br in 0..2u64 {
                     for bc in 0..2u64 {
                         let c_init = (nz_above_u[mb_c * 2u64 + bc] + nz_left_u[br]).to_u64()
-                        let nz = vp8_decode_block_coeffs(
-                            mut tok_bds[p_idx],
+                        let nzr = vp8_decode_block_coeffs(
+                            mut cur_bd,
                             bytes,
-                            coeff_probs.view_of(),
+                            cp_view,
                             2u64,
                             0u64,
                             c_init,
@@ -1088,10 +1367,13 @@ pub fn decode_vp8_keyframe(bytes: [u8], start: u64, end: u64) -> Result<DecodedI
                             seg_uv_ac[seg_id],
                             mut coeffs,
                         )
-                        let nzv: u8 = if nz { 1u8 } else { 0u8 }
+                        let nzv: u8 = if nzr != 0u32 { 1u8 } else { 0u8 }
                         nz_above_u[mb_c * 2u64 + bc] = nzv
                         nz_left_u[br] = nzv
-                        if nz {
+                        if nzr == 1u32 {
+                            has_any_nz = true
+                            vp8_idct4x4_dc_add(coeffs[0u64], mut u_plane, cs, cx + bc * 4u64, cy + br * 4u64)
+                        } else if nzr == 2u32 {
                             has_any_nz = true
                             vp8_idct4x4_add(coeffs, mut u_plane, cs, cx + bc * 4u64, cy + br * 4u64)
                         }
@@ -1100,10 +1382,10 @@ pub fn decode_vp8_keyframe(bytes: [u8], start: u64, end: u64) -> Result<DecodedI
                 for br in 0..2u64 {
                     for bc in 0..2u64 {
                         let c_init = (nz_above_v[mb_c * 2u64 + bc] + nz_left_v[br]).to_u64()
-                        let nz = vp8_decode_block_coeffs(
-                            mut tok_bds[p_idx],
+                        let nzr = vp8_decode_block_coeffs(
+                            mut cur_bd,
                             bytes,
-                            coeff_probs.view_of(),
+                            cp_view,
                             2u64,
                             0u64,
                             c_init,
@@ -1111,10 +1393,13 @@ pub fn decode_vp8_keyframe(bytes: [u8], start: u64, end: u64) -> Result<DecodedI
                             seg_uv_ac[seg_id],
                             mut coeffs,
                         )
-                        let nzv: u8 = if nz { 1u8 } else { 0u8 }
+                        let nzv: u8 = if nzr != 0u32 { 1u8 } else { 0u8 }
                         nz_above_v[mb_c * 2u64 + bc] = nzv
                         nz_left_v[br] = nzv
-                        if nz {
+                        if nzr == 1u32 {
+                            has_any_nz = true
+                            vp8_idct4x4_dc_add(coeffs[0u64], mut v_plane, cs, cx + bc * 4u64, cy + br * 4u64)
+                        } else if nzr == 2u32 {
                             has_any_nz = true
                             vp8_idct4x4_add(coeffs, mut v_plane, cs, cx + bc * 4u64, cy + br * 4u64)
                         }
@@ -1143,6 +1428,7 @@ pub fn decode_vp8_keyframe(bytes: [u8], start: u64, end: u64) -> Result<DecodedI
             lf_levels[mb_idx] = vp8_clamp_i32(m_lvl, 0i32, 63i32)
             lf_subs[mb_idx] = has_any_nz || ymode == 4u8
         }
+        tok_bds[p_idx] = cur_bd
     }
 
     // Run in-loop deblocking filter over all macroblocks (raster order).
@@ -1167,53 +1453,19 @@ pub fn decode_vp8_keyframe(bytes: [u8], start: u64, end: u64) -> Result<DecodedI
     }
 
     // BT.601 YUV420 -> RGBA8 with libwebp 9/3/3/1 fancy bilinear chroma upsampling.
-    let w64 = w.to_u64()
-    let h64 = h.to_u64()
-    let cw = (w64 + 1u64) >> 1
-    let ch = (h64 + 1u64) >> 1
-    let rgba = std.bytes.Bytes.with_capacity(w64 * h64 * 4u64)
-    for py in 0..h64 {
-        let yrow = py * ys
-        let cy0 = py >> 1
-        let cy1: u64 = if (py & 1u64) == 0u64 {
-            if cy0 > 0u64 { cy0 - 1u64 } else { 0u64 }
-        } else {
-            if cy0 + 1u64 < ch { cy0 + 1u64 } else { cy0 }
-        }
-        let cr0 = cy0 * cs
-        let cr1 = cy1 * cs
-        for px in 0..w64 {
-            let cx0 = px >> 1
-            let cx1: u64 = if (px & 1u64) == 0u64 {
-                if cx0 > 0u64 { cx0 - 1u64 } else { 0u64 }
-            } else {
-                if cx0 + 1u64 < cw { cx0 + 1u64 } else { cx0 }
-            }
-            let u_val = (9i32 * u_plane[cr0 + cx0].to_i32()
-                + 3i32 * u_plane[cr0 + cx1].to_i32()
-                + 3i32 * u_plane[cr1 + cx0].to_i32()
-                + u_plane[cr1 + cx1].to_i32() + 8i32) >> 4
-            let v_val = (9i32 * v_plane[cr0 + cx0].to_i32()
-                + 3i32 * v_plane[cr0 + cx1].to_i32()
-                + 3i32 * v_plane[cr1 + cx0].to_i32()
-                + v_plane[cr1 + cx1].to_i32() + 8i32) >> 4
-            let y_val = y_plane[yrow + px].to_i32()
-            let ym = (y_val * 19077i32) >> 8
-            let um = (u_val * 6419i32) >> 8
-            let vm = (v_val * 13320i32) >> 8
-            let r = vp8_clamp_u8((ym + ((v_val * 26149i32) >> 8) - 14234i32) >> 6)
-            let g = vp8_clamp_u8((ym - um - vm + 8708i32) >> 6)
-            let b = vp8_clamp_u8((ym + ((u_val * 33050i32) >> 8) - 17685i32) >> 6)
-            rgba.push_byte(r)
-            rgba.push_byte(g)
-            rgba.push_byte(b)
-            rgba.push_byte(255u8)
-        }
-    }
+    let rgba_vec = vp8_yuv420_to_rgba(
+        y_plane.view_of(),
+        u_plane.view_of(),
+        v_plane.view_of(),
+        w.to_u64(),
+        h.to_u64(),
+        ys,
+        cs,
+    )
     .Ok(DecodedImage {
         width: w,
         height: h,
-        rgba: std.bytes.Bytes.into_vec(move rgba),
+        rgba: move rgba_vec,
     })
 }
 
