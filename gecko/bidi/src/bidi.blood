@@ -1,0 +1,493 @@
+namespace fireblood_gecko_bidi
+
+// UAX #9 Unicode Bidirectional Algorithm ported from servo/unicode-bidi 0.3.18
+// via rust2blood 0.1.10 (fixed smallvec cfg duplication #42).
+// Handles P2-P3, X1-X8, W1-W7, N0-N2, I1-I2, L1-L2, and visual run splitting.
+
+pub const MAX_EXPLICIT_DEPTH: u8 = 125
+
+@derive(Copy, Default, Eq)
+pub struct LevelRun {
+    pub start: u64
+    pub end: u64
+    pub level: u8
+    pub is_rtl: bool
+}
+
+@derive(Copy, Default)
+priv struct ExplicitStatus {
+    level: u8
+    override_mode: u8 // 0=neutral, 1=LTR, 2=RTL
+    is_isolate: bool
+}
+
+pub struct BidiInfo {
+    pub para_level: u8
+    pub char_starts: Vec<u64>
+    pub char_ends: Vec<u64>
+    pub codepoints: Vec<u32>
+    pub original_classes: Vec<u8>
+    pub levels: Vec<u8>
+}
+
+pub fn decode_utf8_spans(text: str) -> (Vec<u32>, Vec<u64>, Vec<u64>) {
+    let cps: Vec<u32> = []
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b0 = text.byte(i).to_u32()
+        starts.push(i)
+        if b0 < 128 {
+            cps.push(b0)
+            i += 1
+        } else if (b0 & 224) == 192 && i + 1 < n {
+            let b1 = text.byte(i + 1).to_u32() & 63
+            cps.push(((b0 & 31) << 6) | b1)
+            i += 2
+        } else if (b0 & 240) == 224 && i + 2 < n {
+            let b1 = text.byte(i + 1).to_u32() & 63
+            let b2 = text.byte(i + 2).to_u32() & 63
+            cps.push(((b0 & 15) << 12) | (b1 << 6) | b2)
+            i += 3
+        } else if (b0 & 248) == 240 && i + 3 < n {
+            let b1 = text.byte(i + 1).to_u32() & 63
+            let b2 = text.byte(i + 2).to_u32() & 63
+            let b3 = text.byte(i + 3).to_u32() & 63
+            cps.push(((b0 & 7) << 18) | (b1 << 12) | (b2 << 6) | b3)
+            i += 4
+        } else {
+            cps.push(65533u32)
+            i += 1
+        }
+        ends.push(i)
+    }
+    (cps, starts, ends)
+}
+
+pub fn text_needs_bidi(text: str) -> bool {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b0 = text.byte(i).to_u32()
+        if b0 < 128 {
+            i += 1
+            continue
+        }
+        if (b0 & 224) == 192 && i + 1 < n {
+            let b1 = text.byte(i + 1).to_u32() & 63
+            let cp = ((b0 & 31) << 6) | b1
+            if cp >= 0x0590 && cp <= 0x08FF {
+                return true
+            }
+            i += 2
+        } else if (b0 & 240) == 224 && i + 2 < n {
+            let b1 = text.byte(i + 1).to_u32() & 63
+            let b2 = text.byte(i + 2).to_u32() & 63
+            let cp = ((b0 & 15) << 12) | (b1 << 6) | b2
+            if cp == 0x200F || (cp >= 0x202A && cp <= 0x202E)
+                || (cp >= 0x2066 && cp <= 0x2069)
+                || (cp >= 0xFB1D && cp <= 0xFEFF) {
+                return true
+            }
+            i += 3
+        } else if (b0 & 248) == 240 && i + 3 < n {
+            i += 4
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn next_explicit_ltr(level: u8) -> Option<u8> {
+    let next = (level + 2) & 0xFEu8
+    if next <= MAX_EXPLICIT_DEPTH { .Some(next) } else { .None }
+}
+
+priv fn next_explicit_rtl(level: u8) -> Option<u8> {
+    let next = (level + 1) | 1u8
+    if next <= MAX_EXPLICIT_DEPTH { .Some(next) } else { .None }
+}
+
+priv fn level_type(level: u8) -> u8 {
+    if (level & 1) == 1 { BC_R } else { BC_L }
+}
+
+priv fn resolve_para_level(classes: [u8], start: u64, end: u64) -> u8 {
+    let i = start
+    let iso_depth: u32 = 0
+    while i < end {
+        let c = classes[i]
+        if is_isolate_initiator(c) {
+            iso_depth += 1
+        } else if c == BC_PDI {
+            if iso_depth > 0 { iso_depth -= 1 }
+        } else if iso_depth == 0 {
+            if c == BC_L { return 0 }
+            if c == BC_R || c == BC_AL { return 1 }
+        }
+        i += 1
+    }
+    0
+}
+
+// Compute UAX #9 embedding levels for a single paragraph.
+// `default_level`: .None = P2-P3 auto, .Some(0) = LTR, .Some(1) = RTL.
+pub fn resolve_bidi(text: str, default_level: Option<u8>) -> BidiInfo {
+    let (cps, starts, ends) = decode_utf8_spans(text)
+    let n = cps.len()
+    if n == 0 {
+        return BidiInfo {
+            para_level: default_level ?? 0,
+            char_starts: starts,
+            char_ends: ends,
+            codepoints: cps,
+            original_classes: [],
+            levels: [],
+        }
+    }
+    let orig: Vec<u8> = []
+    for i in 0..n {
+        orig.push(bidi_class_of(cps[i]))
+    }
+    let proc_c: Vec<u8> = []
+    for i in 0..n {
+        proc_c.push(orig[i])
+    }
+    let para_level: u8 = match default_level {
+        .Some(lv) => lv & 1u8
+        .None => resolve_para_level(orig.view_of(), 0, n)
+    }
+    let levels: Vec<u8> = Vec.filled(n, para_level)
+
+    // X1-X8: Explicit embedding levels and isolates.
+    let stack: Vec<ExplicitStatus> = [ExplicitStatus { level: para_level, override_mode: 0, is_isolate: false }]
+    let overflow_iso: u32 = 0
+    let overflow_emb: u32 = 0
+    let valid_iso: u32 = 0
+    for i in 0..n {
+        let top = stack[stack.len() - 1]
+        let c = orig[i]
+        if c == BC_RLE || c == BC_LRE || c == BC_RLO || c == BC_LRO
+            || c == BC_RLI || c == BC_LRI || c == BC_FSI {
+            levels[i] = top.level
+            let is_iso = is_isolate_initiator(c)
+            if is_iso {
+                if top.override_mode == 2 { proc_c[i] = BC_R }
+                else if top.override_mode == 1 { proc_c[i] = BC_L }
+            }
+            let rtl_dir = if c == BC_FSI {
+                resolve_para_level(orig.view_of(), i + 1, n) == 1
+            } else {
+                c == BC_RLE || c == BC_RLO || c == BC_RLI
+            }
+            let next_opt = if rtl_dir { next_explicit_rtl(top.level) } else { next_explicit_ltr(top.level) }
+            if next_opt is .Some(nlv) && overflow_iso == 0 && overflow_emb == 0 {
+                let om: u8 = if c == BC_RLO { 2 } else if c == BC_LRO { 1 } else { 0 }
+                stack.push(ExplicitStatus { level: nlv, override_mode: om, is_isolate: is_iso })
+                if is_iso {
+                    valid_iso += 1
+                }
+            } else if is_iso {
+                overflow_iso += 1
+            } else if overflow_iso == 0 {
+                overflow_emb += 1
+            }
+            if !is_iso {
+                proc_c[i] = BC_BN
+            }
+        } else if c == BC_PDI {
+            if overflow_iso > 0 {
+                overflow_iso -= 1
+            } else if valid_iso > 0 {
+                overflow_emb = 0
+                while stack.len() > 1 {
+                    let popped = stack.pop() catch {
+                        NotFound { .. } => break
+                    }
+                    if popped.is_isolate {
+                        break
+                    }
+                }
+                valid_iso -= 1
+            }
+            let cur_top = stack[stack.len() - 1]
+            levels[i] = cur_top.level
+            if cur_top.override_mode == 2 { proc_c[i] = BC_R }
+            else if cur_top.override_mode == 1 { proc_c[i] = BC_L }
+        } else if c == BC_PDF {
+            if overflow_iso > 0 {
+                // ignore
+            } else if overflow_emb > 0 {
+                overflow_emb -= 1
+            } else if !top.is_isolate && stack.len() >= 2 {
+                let _ = stack.pop() catch { NotFound { .. } => ExplicitStatus.default() }
+            }
+            levels[i] = top.level
+            proc_c[i] = BC_BN
+        } else if c == BC_B {
+            levels[i] = para_level
+        } else {
+            levels[i] = top.level
+            if c != BC_BN {
+                if top.override_mode == 2 { proc_c[i] = BC_R }
+                else if top.override_mode == 1 { proc_c[i] = BC_L }
+            }
+        }
+    }
+
+    // Collect non-X9 indices per contiguous level run (simple BD7).
+    let run_start: u64 = 0
+    while run_start < n {
+        if is_removed_by_x9(orig[run_start]) {
+            run_start += 1
+            continue
+        }
+        let rlevel = levels[run_start]
+        let seq: Vec<u64> = []
+        let j = run_start
+        while j < n {
+            if !is_removed_by_x9(orig[j]) {
+                if levels[j] != rlevel {
+                    break
+                }
+                seq.push(j)
+            }
+            j += 1
+        }
+        run_start = j
+        let sn = seq.len()
+        if sn == 0 {
+            continue
+        }
+        // Determine sos/eos based on surrounding max level.
+        let prev_lv = para_level
+        let p = seq[0]
+        while p > 0 {
+            p -= 1
+            if !is_removed_by_x9(orig[p]) {
+                prev_lv = levels[p]
+                break
+            }
+        }
+        let next_lv = para_level
+        let nx = seq[sn - 1] + 1
+        while nx < n {
+            if !is_removed_by_x9(orig[nx]) {
+                next_lv = levels[nx]
+                break
+            }
+            nx += 1
+        }
+        let sos = level_type(if prev_lv > rlevel { prev_lv } else { rlevel })
+        let eos = level_type(if next_lv > rlevel { next_lv } else { rlevel })
+
+        // W1: NSM takes previous class (or sos).
+        let prev_c = sos
+        for k in 0..sn {
+            let idx = seq[k]
+            let c = proc_c[idx]
+            if c == BC_NSM {
+                proc_c[idx] = if is_isolate_initiator(prev_c) || prev_c == BC_PDI { BC_ON } else { prev_c }
+            } else {
+                prev_c = c
+            }
+        }
+        // W2: EN -> AN when last strong is AL.
+        let last_strong = sos
+        for k in 0..sn {
+            let idx = seq[k]
+            let c = proc_c[idx]
+            if c == BC_EN && last_strong == BC_AL {
+                proc_c[idx] = BC_AN
+            } else if c == BC_L || c == BC_R || c == BC_AL {
+                last_strong = c
+            }
+        }
+        // W3: AL -> R.
+        for k in 0..sn {
+            let idx = seq[k]
+            if proc_c[idx] == BC_AL {
+                proc_c[idx] = BC_R
+            }
+        }
+        // W4: single ES between EN/EN -> EN; single CS between EN/EN -> EN or AN/AN -> AN.
+        for k in 1..(sn - 1) {
+            let idx = seq[k]
+            let c = proc_c[idx]
+            let pc = proc_c[seq[k - 1]]
+            let nc = proc_c[seq[k + 1]]
+            if c == BC_ES && pc == BC_EN && nc == BC_EN {
+                proc_c[idx] = BC_EN
+            } else if c == BC_CS {
+                if pc == BC_EN && nc == BC_EN {
+                    proc_c[idx] = BC_EN
+                } else if pc == BC_AN && nc == BC_AN {
+                    proc_c[idx] = BC_AN
+                }
+            }
+        }
+        // W5: ET adjacent to EN -> EN.
+        for k in 0..sn {
+            if proc_c[seq[k]] == BC_ET {
+                let adj = (k > 0 && proc_c[seq[k - 1]] == BC_EN)
+                if !adj {
+                    let m = k + 1
+                    while m < sn && proc_c[seq[m]] == BC_ET {
+                        m += 1
+                    }
+                    if m < sn && proc_c[seq[m]] == BC_EN {
+                        adj = true
+                    }
+                }
+                if adj {
+                    proc_c[seq[k]] = BC_EN
+                }
+            }
+        }
+        // W6: remaining separators/terminators -> ON.
+        for k in 0..sn {
+            let idx = seq[k]
+            let c = proc_c[idx]
+            if c == BC_ES || c == BC_ET || c == BC_CS {
+                proc_c[idx] = BC_ON
+            }
+        }
+        // W7: EN -> L when last strong is L.
+        last_strong = sos
+        for k in 0..sn {
+            let idx = seq[k]
+            let c = proc_c[idx]
+            if c == BC_EN && last_strong == BC_L {
+                proc_c[idx] = BC_L
+            } else if c == BC_L || c == BC_R {
+                last_strong = c
+            }
+        }
+        // N1-N2: Resolve neutral/isolate runs to L/R or embedding direction.
+        let embed_dir = level_type(rlevel)
+        let ni_i: u64 = 0
+        while ni_i < sn {
+            if !is_neutral_or_isolate(proc_c[seq[ni_i]]) {
+                ni_i += 1
+                continue
+            }
+            let ni_end = ni_i
+            while ni_end < sn && is_neutral_or_isolate(proc_c[seq[ni_end]]) {
+                ni_end += 1
+            }
+            let lc = if ni_i == 0 { sos } else {
+                let t = proc_c[seq[ni_i - 1]]
+                if t == BC_AN || t == BC_EN { BC_R } else { t }
+            }
+            let rc = if ni_end == sn { eos } else {
+                let t = proc_c[seq[ni_end]]
+                if t == BC_AN || t == BC_EN { BC_R } else { t }
+            }
+            let resolved = if lc == rc && (lc == BC_L || lc == BC_R) { lc } else { embed_dir }
+            for m in ni_i..ni_end {
+                proc_c[seq[m]] = resolved
+            }
+            ni_i = ni_end
+        }
+        // I1-I2: Implicit embedding levels.
+        for k in 0..sn {
+            let idx = seq[k]
+            let c = proc_c[idx]
+            if (rlevel & 1) == 0 {
+                if c == BC_R { levels[idx] = rlevel + 1 }
+                else if c == BC_AN || c == BC_EN { levels[idx] = rlevel + 2 }
+            } else {
+                if c == BC_L || c == BC_EN || c == BC_AN { levels[idx] = rlevel + 1 }
+            }
+        }
+    }
+
+    // L1: Reset segment/paragraph separators and trailing WS/isolates to para_level.
+    let reset_from: u64 = n
+    let li = n
+    while li > 0 {
+        li -= 1
+        let c = orig[li]
+        if c == BC_B || c == BC_S {
+            levels[li] = para_level
+            reset_from = li
+        } else if c == BC_WS || is_isolate_initiator(c) || c == BC_PDI || is_removed_by_x9(c) {
+            if reset_from == li + 1 {
+                levels[li] = para_level
+                reset_from = li
+            }
+        }
+    }
+
+    BidiInfo {
+        para_level,
+        char_starts: starts,
+        char_ends: ends,
+        codepoints: cps,
+        original_classes: orig,
+        levels,
+    }
+}
+
+// Compute visual-order LevelRuns (UAX #9 L2 reversal) for a single line.
+pub fn visual_runs(info: BidiInfo) -> Vec<LevelRun> {
+    let n = info.levels.len()
+    if n == 0 {
+        return []
+    }
+    // Build logical level runs first.
+    let runs: Vec<LevelRun> = []
+    let max_lv: u8 = 0
+    let min_odd: u8 = 255
+    let i: u64 = 0
+    while i < n {
+        let lv = info.levels[i]
+        if lv > max_lv { max_lv = lv }
+        if (lv & 1) == 1 && lv < min_odd { min_odd = lv }
+        let start = info.char_starts[i]
+        let j = i + 1
+        while j < n && info.levels[j] == lv {
+            j += 1
+        }
+        let end = info.char_ends[j - 1]
+        runs.push(LevelRun { start, end, level: lv, is_rtl: (lv & 1) == 1 })
+        i = j
+    }
+    if min_odd == 255 || runs.len() <= 1 {
+        return runs
+    }
+    // L2: Reverse contiguous sequences of runs with level >= cur, from max_lv down to min_odd.
+    let cur_lv = max_lv
+    loop {
+        let r: u64 = 0
+        while r < runs.len() {
+            if runs[r].level < cur_lv {
+                r += 1
+                continue
+            }
+            let r_end = r
+            while r_end < runs.len() && runs[r_end].level >= cur_lv {
+                r_end += 1
+            }
+            // Reverse runs[r..r_end] in place.
+            let lo = r
+            let hi = r_end - 1
+            while lo < hi {
+                let tmp = runs[lo]
+                runs[lo] = runs[hi]
+                runs[hi] = tmp
+                lo += 1
+                hi -= 1
+            }
+            r = r_end
+        }
+        if cur_lv == min_odd {
+            break
+        }
+        cur_lv -= 1
+    }
+    runs
+}
