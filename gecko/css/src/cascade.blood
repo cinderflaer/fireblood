@@ -1,0 +1,417 @@
+namespace fireblood_gecko_css
+
+// CSS Cascade resolver: `!important` + origin (`UserAgent < Author < Inline`) + specificity + source order,
+// powered by O(1) 64-bit AncestorBloom fast-reject + CSS custom property `var()` resolution.
+
+@derive(Eq)
+pub struct WinningDecl {
+    pub name: str
+    pub value: str
+    pub important: bool
+    pub origin: StyleOrigin
+    pub specificity: Specificity
+    pub order: u32
+}
+
+pub struct ComputedDecls {
+    pub props: Map<str, WinningDecl>
+    pub matched_rule_count: u32
+}
+
+@derive(Copy)
+pub struct CascadeKey {
+    pub important: bool
+    pub origin: StyleOrigin
+    pub specificity: Specificity
+    pub order: u32
+}
+
+pub fn cascade_beats_or_ties(cand: CascadeKey, prev: WinningDecl) -> bool {
+    if cand.important != prev.important {
+        return cand.important
+    }
+    let cr = cand.origin.rank()
+    let pr = prev.origin.rank()
+    if cr != pr {
+        return cr > pr
+    }
+    let sc = cand.specificity.cmp(prev.specificity)
+    if sc != .Equal {
+        return sc == .Greater
+    }
+    cand.order >= prev.order
+}
+
+priv fn apply_declarations(
+    mut out: Map<str, WinningDecl>,
+    decls: [Declaration],
+    origin: StyleOrigin,
+    specificity: Specificity,
+    start_order: u32,
+) -> u32 {
+    let ord = start_order
+    for i in 0..decls.len() {
+        let d = decls[i]
+        let key = CascadeKey {
+            important: d.important,
+            origin: origin,
+            specificity: specificity,
+            order: ord,
+        }
+        let win = if out.get_view(d.name) is .Some(existing) {
+            cascade_beats_or_ties(key, existing)
+        } else {
+            true
+        }
+        if win {
+            out.insert(
+                d.name.clone(),
+                WinningDecl {
+                    name: d.name.clone(),
+                    value: d.value.clone(),
+                    important: d.important,
+                    origin: origin,
+                    specificity: specificity,
+                    order: ord,
+                },
+            )
+        }
+        ord += 1u32
+    }
+    ord
+}
+
+@derive(Copy)
+priv struct CascadeProgress {
+    priv order: u32
+    priv matched_rules: u32
+}
+
+priv fn cascade_rules_recursive(
+    dom: CssDom,
+    elem_id: u32,
+    target_pseudo: PseudoElement,
+    use_bloom: bool,
+    bloom: AncestorBloom,
+    rules: [CssRule],
+    origin: StyleOrigin,
+    media_ctx: MediaContext,
+    mut props: Map<str, WinningDecl>,
+    prog: CascadeProgress,
+    depth: u32,
+) -> CascadeProgress {
+    if depth >= MAX_PARSE_DEPTH {
+        return prog
+    }
+    let cur = prog
+    for i in 0..rules.len() {
+        match rules[i] {
+            .Style(sr) => {
+                let any_match = false
+                let best_spec = Specificity.zero()
+                for s in 0..sr.selectors.selectors.len() {
+                    let sel = sr.selectors.selectors[s]
+                    let ok = if use_bloom {
+                        match_selector_pseudo_with_bloom(dom, elem_id, bloom, sel, target_pseudo)
+                    } else {
+                        match_selector_pseudo_naive(dom, elem_id, sel, target_pseudo)
+                    }
+                    if ok {
+                        if !any_match || sel.specificity.gt(best_spec) {
+                            best_spec = sel.specificity
+                        }
+                        any_match = true
+                    }
+                }
+                if any_match {
+                    cur.matched_rules += 1u32
+                    cur.order = apply_declarations(
+                        mut props,
+                        sr.declarations.view_of(),
+                        origin,
+                        best_spec,
+                        cur.order,
+                    )
+                }
+            }
+            .Media { queries, rules: nested } => {
+                if eval_media_queries(queries.view_of(), media_ctx) {
+                    cur = cascade_rules_recursive(
+                        dom,
+                        elem_id,
+                        target_pseudo,
+                        use_bloom,
+                        bloom,
+                        nested.view_of(),
+                        origin,
+                        media_ctx,
+                        mut props,
+                        cur,
+                        depth + 1u32,
+                    )
+                }
+            }
+            .Supports { supported, rules: nested } => {
+                if supported {
+                    cur = cascade_rules_recursive(
+                        dom,
+                        elem_id,
+                        target_pseudo,
+                        use_bloom,
+                        bloom,
+                        nested.view_of(),
+                        origin,
+                        media_ctx,
+                        mut props,
+                        cur,
+                        depth + 1u32,
+                    )
+                }
+            }
+        }
+    }
+    cur
+}
+
+pub fn compute_cascade_with_bloom(
+    dom: CssDom,
+    elem_id: u32,
+    target_pseudo: PseudoElement,
+    use_bloom: bool,
+    bloom: AncestorBloom,
+    stylesheets: [Stylesheet],
+    inline_decls: [Declaration],
+    media_ctx: MediaContext,
+) -> ComputedDecls {
+    let props = Map.new<str, WinningDecl>()
+    if elem_id.to_u64() >= dom.elems.len() {
+        return ComputedDecls {
+            props: move props,
+            matched_rule_count: 0u32,
+        }
+    }
+    let prog = CascadeProgress {
+        order: 0u32,
+        matched_rules: 0u32,
+    }
+    for i in 0..stylesheets.len() {
+        prog = cascade_rules_recursive(
+            dom,
+            elem_id,
+            target_pseudo,
+            use_bloom,
+            bloom,
+            stylesheets[i].rules.view_of(),
+            stylesheets[i].origin,
+            media_ctx,
+            mut props,
+            prog,
+            0u32,
+        )
+    }
+    if target_pseudo == .None && !inline_decls.is_empty() {
+        prog.order = apply_declarations(
+            mut props,
+            inline_decls,
+            .Inline,
+            Specificity.zero(),
+            prog.order,
+        )
+    }
+    ComputedDecls {
+        props: move props,
+        matched_rule_count: prog.matched_rules,
+    }
+}
+
+priv fn compute_cascade_internal(
+    dom: CssDom,
+    elem_id: u32,
+    target_pseudo: PseudoElement,
+    use_bloom: bool,
+    stylesheets: [Stylesheet],
+    inline_decls: [Declaration],
+    media_ctx: MediaContext,
+) -> ComputedDecls {
+    let bloom = if use_bloom {
+        AncestorBloom.for_elem(dom, elem_id)
+    } else {
+        AncestorBloom.empty()
+    }
+    compute_cascade_with_bloom(dom, elem_id, target_pseudo, use_bloom, bloom, stylesheets, inline_decls, media_ctx)
+}
+
+pub fn compute_cascade(
+    dom: CssDom,
+    elem_id: u32,
+    stylesheets: [Stylesheet],
+    inline_decls: [Declaration],
+    media_ctx: MediaContext,
+) -> ComputedDecls {
+    compute_cascade_internal(dom, elem_id, .None, true, stylesheets, inline_decls, media_ctx)
+}
+
+pub fn compute_cascade_naive(
+    dom: CssDom,
+    elem_id: u32,
+    stylesheets: [Stylesheet],
+    inline_decls: [Declaration],
+    media_ctx: MediaContext,
+) -> ComputedDecls {
+    compute_cascade_internal(dom, elem_id, .None, false, stylesheets, inline_decls, media_ctx)
+}
+
+pub fn compute_cascade_for_pseudo(
+    dom: CssDom,
+    elem_id: u32,
+    target_pseudo: PseudoElement,
+    stylesheets: [Stylesheet],
+    inline_decls: [Declaration],
+    media_ctx: MediaContext,
+) -> ComputedDecls {
+    compute_cascade_internal(dom, elem_id, target_pseudo, true, stylesheets, inline_decls, media_ctx)
+}
+
+priv fn normalize_lookup_key(prop: str) -> str {
+    if prop.starts_with("--") {
+        return prop.clone()
+    }
+    ascii_lower_str(prop)
+}
+
+pub fn ComputedDecls.len(cd: ComputedDecls) -> u64 {
+    cd.props.len()
+}
+
+pub fn ComputedDecls.has_prop(cd: ComputedDecls, prop: str) -> bool {
+    let key = normalize_lookup_key(prop)
+    cd.props.contains(key)
+}
+
+pub fn ComputedDecls.get_value(cd: ComputedDecls, prop: str) -> Option<str> {
+    let key = normalize_lookup_key(prop)
+    if cd.props.get_view(key) is .Some(w) {
+        return .Some(w.value.clone())
+    }
+    .None
+}
+
+pub fn ComputedDecls.get_decl(cd: ComputedDecls, prop: str) -> Option<WinningDecl> {
+    let key = normalize_lookup_key(prop)
+    if cd.props.get_view(key) is .Some(w) {
+        return .Some(w.to_owned())
+    }
+    .None
+}
+
+// Resolves `var(--custom-prop)` and `var(--custom-prop, fallback)` references against `cd.props`
+// with bounded depth 16 (preventing cyclic custom property loops).
+pub fn expand_vars_depth(cd: ComputedDecls, raw_val: str, depth: u32) -> Option<str> {
+    if depth >= 16u32 {
+        return .None
+    }
+    if !raw_val.contains("var(") && !raw_val.contains("VAR(") && !raw_val.contains("Var(") {
+        return .Some(raw_val.clone())
+    }
+    let toks = tokenize_css(raw_val)
+    let out: Vec<CssToken> = []
+    let p: u64 = 0u64
+    let n = toks.len()
+
+    while p < n && toks[p].kind != .Eof {
+        let is_var_fn = if toks[p].kind is .Function(fn_name) {
+            eq_ascii_ci_str(fn_name, "var")
+        } else {
+            false
+        }
+        if !is_var_fn {
+            out.push(toks[p].clone())
+            p += 1u64
+            continue
+        }
+        // Find matching `)` of `var(...)`
+        let inner_start = p + 1u64
+        let q = inner_start
+        let d: u32 = 1u32
+        let found_close = false
+        while q < n && toks[q].kind != .Eof {
+            if toks[q].kind == .OpenParen || (toks[q].kind is .Function(_)) {
+                d += 1u32
+            } else if toks[q].kind == .CloseParen {
+                d -= 1u32
+                if d == 0u32 {
+                    found_close = true
+                    break
+                }
+            }
+            q += 1u64
+        }
+        if !found_close {
+            return .None
+        }
+        let inner = toks[inner_start..q]
+        p = q + 1u64
+
+        // Parse `--name` and optional `, fallback`
+        let k: u64 = 0u64
+        while k < inner.len() && inner[k].kind == .Whitespace {
+            k += 1u64
+        }
+        if k >= inner.len() {
+            return .None
+        }
+        let .Ident(var_name) = inner[k].kind else {
+            return .None
+        }
+        if !var_name.starts_with("--") {
+            return .None
+        }
+        k += 1u64
+        while k < inner.len() && inner[k].kind == .Whitespace {
+            k += 1u64
+        }
+        let has_fallback = false
+        let fb_start: u64 = k
+        if k < inner.len() {
+            if inner[k].kind != .Comma {
+                return .None
+            }
+            has_fallback = true
+            fb_start = k + 1u64
+        }
+
+        let resolved_piece: Option<str> = if cd.props.get_view(var_name) is .Some(w) {
+            expand_vars_depth(cd, w.value, depth + 1u32)
+        } else {
+            .None
+        }
+
+        let final_piece = if resolved_piece is .Some(rp) {
+            rp
+        } else if has_fallback {
+            let fb_raw = serialize_value_tokens(inner[fb_start..inner.len()])
+            let .Some(fb_res) = expand_vars_depth(cd, fb_raw, depth + 1u32) else {
+                return .None
+            }
+            fb_res
+        } else {
+            return .None
+        }
+
+        let sub_toks = tokenize_css(final_piece)
+        for st in 0..sub_toks.len() {
+            if sub_toks[st].kind != .Eof {
+                out.push(sub_toks[st].clone())
+            }
+        }
+    }
+
+    .Some(serialize_value_tokens(out.view_of()))
+}
+
+pub fn ComputedDecls.resolve_value(cd: ComputedDecls, prop: str) -> Option<str> {
+    let .Some(raw) = cd.get_value(prop) else {
+        return .None
+    }
+    expand_vars_depth(cd, raw, 0u32)
+}

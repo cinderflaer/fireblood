@@ -1,0 +1,808 @@
+namespace fireblood_gecko_html5
+
+// Arena-indexed DOM tree builder, query helpers, and HTML serializer.
+
+pub const NO_NODE: u32 = 0xFFFF_FFFF
+pub const MAX_DOM_DEPTH: u64 = 512
+
+@derive(Copy, Eq)
+pub enum HtmlNodeKind {
+    Document
+    Doctype
+    Element
+    Text
+    Comment
+}
+
+pub struct HtmlNode {
+    pub kind: HtmlNodeKind
+    pub tag: str
+    pub text: str
+    pub attrs: Vec<HtmlAttr>
+    pub parent: u32
+    pub first_child: u32
+    pub last_child: u32
+    pub prev_sibling: u32
+    pub next_sibling: u32
+}
+
+pub struct HtmlDocument {
+    pub nodes: Vec<HtmlNode>
+    pub root: u32
+    pub doctype_node: u32
+    pub html_node: u32
+    pub head_node: u32
+    pub body_node: u32
+    pub quirks_mode: bool
+}
+
+pub fn is_void_element(tag: str) -> bool {
+    match tag {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input"
+        | "link" | "meta" | "param" | "source" | "track" | "wbr" => true,
+        _ => false,
+    }
+}
+
+priv fn is_rawtext_element(tag: str) -> bool {
+    match tag {
+        "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext" => true,
+        _ => false,
+    }
+}
+
+priv fn is_head_element(tag: str) -> bool {
+    match tag {
+        "base" | "basefont" | "bgsound" | "link" | "meta" | "title"
+        | "noscript" | "noframes" | "style" | "script" | "template" => true,
+        _ => false,
+    }
+}
+
+priv fn closes_paragraph(tag: str) -> bool {
+    match tag {
+        "address" | "article" | "aside" | "blockquote" | "details" | "dialog"
+        | "dd" | "div" | "dl" | "dt" | "fieldset" | "figcaption" | "figure"
+        | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+        | "header" | "hgroup" | "hr" | "li" | "main" | "menu" | "nav"
+        | "ol" | "p" | "pre" | "section" | "table" | "ul" => true,
+        _ => false,
+    }
+}
+
+priv fn is_heading_tag(tag: str) -> bool {
+    match tag {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => true,
+        _ => false,
+    }
+}
+
+priv fn is_table_section_tag(tag: str) -> bool {
+    tag == "thead" || tag == "tbody" || tag == "tfoot"
+}
+
+priv fn is_all_ascii_ws(s: str) -> bool {
+    let raw = std.bytes.of_str(s)
+    for i in 0..raw.len() {
+        if (!is_ascii_whitespace(raw[i])) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn make_node(kind: HtmlNodeKind, move tag: str, move text: str, move attrs: Vec<HtmlAttr>) -> HtmlNode {
+    HtmlNode {
+        kind: kind,
+        tag: move tag,
+        text: move text,
+        attrs: move attrs,
+        parent: NO_NODE,
+        first_child: NO_NODE,
+        last_child: NO_NODE,
+        prev_sibling: NO_NODE,
+        next_sibling: NO_NODE,
+    }
+}
+
+priv fn alloc_node(mut doc: HtmlDocument, move node: HtmlNode) -> u32 {
+    let id = doc.nodes.len().to_u32()
+    doc.nodes.push(move node)
+    id
+}
+
+priv fn append_child(mut doc: HtmlDocument, parent_id: u32, child_id: u32) {
+    let pi = parent_id.to_u64()
+    let ci = child_id.to_u64()
+    if (pi >= doc.nodes.len() || ci >= doc.nodes.len()) {
+        return
+    }
+    let prev = doc.nodes[pi].last_child
+    doc.nodes[ci].parent = parent_id
+    doc.nodes[ci].prev_sibling = prev
+    doc.nodes[ci].next_sibling = NO_NODE
+    if (prev == NO_NODE) {
+        doc.nodes[pi].first_child = child_id
+    } else {
+        doc.nodes[prev.to_u64()].next_sibling = child_id
+    }
+    doc.nodes[pi].last_child = child_id
+}
+
+priv fn append_text(mut doc: HtmlDocument, parent_id: u32, move text: str) {
+    if (text.is_empty()) {
+        return
+    }
+    let pi = parent_id.to_u64()
+    if (pi >= doc.nodes.len()) {
+        return
+    }
+    let last = doc.nodes[pi].last_child
+    if (last != NO_NODE && doc.nodes[last.to_u64()].kind == HtmlNodeKind.Text) {
+        doc.nodes[last.to_u64()].text.push(text)
+        return
+    }
+    let id = alloc_node(mut doc, make_node(HtmlNodeKind.Text, "", move text, []))
+    append_child(mut doc, parent_id, id)
+}
+
+priv fn merge_attrs(mut doc: HtmlDocument, node_id: u32, move attrs: Vec<HtmlAttr>) {
+    let ni = node_id.to_u64()
+    if (ni >= doc.nodes.len()) {
+        return
+    }
+    for i in 0..attrs.len() {
+        let name = attrs[i].name.clone()
+        let exists = for j in 0..doc.nodes[ni].attrs.len() {
+            if (doc.nodes[ni].attrs[j].name == name) {
+                break true
+            }
+        } else {
+            false
+        }
+        if (!exists) {
+            doc.nodes[ni].attrs.push(HtmlAttr {
+                name: move name,
+                value: attrs[i].value.clone(),
+            })
+        }
+    }
+}
+
+priv struct TreeBuilder {
+    doc: HtmlDocument
+    open: Vec<u32>
+    fragment_mode: bool
+    in_head: bool
+    in_body: bool
+}
+
+priv fn current_parent(tb: TreeBuilder) -> u32 {
+    if (tb.open.is_empty()) {
+        return tb.doc.root
+    }
+    tb.open[tb.open.len() - 1]
+}
+
+priv fn stack_tag_at(tb: TreeBuilder, idx: u64) -> str {
+    let nid = tb.open[idx]
+    tb.doc.nodes[nid.to_u64()].tag.clone()
+}
+
+priv fn pop_to_len(mut tb: TreeBuilder, new_len: u64) {
+    while (tb.open.len() > new_len) {
+        let _ = tb.open.pop() catch { NotFound { .. } => break }
+    }
+}
+
+priv fn ensure_html(mut tb: TreeBuilder) {
+    if (tb.doc.html_node != NO_NODE) {
+        return
+    }
+    let html_id = alloc_node(mut tb.doc, make_node(HtmlNodeKind.Element, "html", "", []))
+    append_child(mut tb.doc, tb.doc.root, html_id)
+    tb.doc.html_node = html_id
+    tb.open.push(html_id)
+}
+
+priv fn ensure_head(mut tb: TreeBuilder) {
+    ensure_html(mut tb)
+    if (tb.doc.head_node != NO_NODE) {
+        return
+    }
+    let head_id = alloc_node(mut tb.doc, make_node(HtmlNodeKind.Element, "head", "", []))
+    append_child(mut tb.doc, tb.doc.html_node, head_id)
+    tb.doc.head_node = head_id
+    tb.open.push(head_id)
+    tb.in_head = true
+}
+
+priv fn close_head_if_open(mut tb: TreeBuilder) {
+    if (!tb.in_head) {
+        return
+    }
+    tb.in_head = false
+    let i = tb.open.len()
+    while (i > 0) {
+        i -= 1
+        if (tb.open[i] == tb.doc.head_node) {
+            pop_to_len(mut tb, i)
+            return
+        }
+    }
+}
+
+priv fn ensure_body(mut tb: TreeBuilder) {
+    ensure_head(mut tb)
+    close_head_if_open(mut tb)
+    if (tb.doc.body_node != NO_NODE) {
+        return
+    }
+    let body_id = alloc_node(mut tb.doc, make_node(HtmlNodeKind.Element, "body", "", []))
+    append_child(mut tb.doc, tb.doc.html_node, body_id)
+    tb.doc.body_node = body_id
+    tb.open.push(body_id)
+    tb.in_body = true
+}
+
+// Finds nearest open `<p>` before hitting a paragraph-scope boundary.
+priv fn find_p_in_scope(tb: TreeBuilder) -> Option<u64> {
+    let i = tb.open.len()
+    while (i > 0) {
+        i -= 1
+        let tag = stack_tag_at(tb, i)
+        if (tag == "p") {
+            return .Some(i)
+        }
+        if (tag == "table" || tag == "template" || tag == "button" || tag == "html" || tag == "body") {
+            return .None
+        }
+    }
+    .None
+}
+
+// Finds nearest open `<li>` before hitting a list-item-scope boundary.
+priv fn find_li_in_scope(tb: TreeBuilder) -> Option<u64> {
+    let i = tb.open.len()
+    while (i > 0) {
+        i -= 1
+        let tag = stack_tag_at(tb, i)
+        if (tag == "li") {
+            return .Some(i)
+        }
+        if (tag == "ul" || tag == "ol" || tag == "menu" || tag == "html" || tag == "body" || tag == "table") {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn auto_close_before_start(mut tb: TreeBuilder, tag: str) {
+    // 1. Auto-close <p> when a block-level element opens.
+    if (closes_paragraph(tag)) {
+        if (find_p_in_scope(tb) is .Some(idx)) {
+            pop_to_len(mut tb, idx)
+        }
+    }
+
+    // 2. Auto-close <li> when another <li> opens within the same list.
+    if (tag == "li") {
+        if (find_li_in_scope(tb) is .Some(idx)) {
+            pop_to_len(mut tb, idx)
+        }
+    }
+
+    // 3. Auto-close <dt> / <dd> when <dt> or <dd> opens within the same <dl>.
+    if (tag == "dt" || tag == "dd") {
+        let i = tb.open.len()
+        while (i > 0) {
+            i -= 1
+            let st = stack_tag_at(tb, i)
+            if (st == "dt" || st == "dd") {
+                pop_to_len(mut tb, i)
+                break
+            }
+            if (st == "dl" || st == "html" || st == "body") {
+                break
+            }
+        }
+    }
+
+    // 4. Auto-close <option> / <optgroup>.
+    if (tag == "option") {
+        if (tb.open.len() > 0 && stack_tag_at(tb, tb.open.len() - 1) == "option") {
+            pop_to_len(mut tb, tb.open.len() - 1)
+        }
+    } else if (tag == "optgroup") {
+        if (tb.open.len() > 0 && stack_tag_at(tb, tb.open.len() - 1) == "option") {
+            pop_to_len(mut tb, tb.open.len() - 1)
+        }
+        if (tb.open.len() > 0 && stack_tag_at(tb, tb.open.len() - 1) == "optgroup") {
+            pop_to_len(mut tb, tb.open.len() - 1)
+        }
+    }
+
+    // 5. Auto-close headings <h1>..<h6> if directly nested.
+    if (is_heading_tag(tag)) {
+        if (tb.open.len() > 0 && is_heading_tag(stack_tag_at(tb, tb.open.len() - 1))) {
+            pop_to_len(mut tb, tb.open.len() - 1)
+        }
+    }
+
+    // 6. Auto-close table cells & rows.
+    if (tag == "td" || tag == "th") {
+        let i = tb.open.len()
+        while (i > 0) {
+            i -= 1
+            let st = stack_tag_at(tb, i)
+            if (st == "td" || st == "th") {
+                pop_to_len(mut tb, i)
+                break
+            }
+            if (st == "tr" || st == "table" || st == "tbody" || st == "thead" || st == "tfoot") {
+                break
+            }
+        }
+    } else if (tag == "tr") {
+        let i = tb.open.len()
+        while (i > 0) {
+            i -= 1
+            let st = stack_tag_at(tb, i)
+            if (st == "tr") {
+                pop_to_len(mut tb, i)
+                break
+            }
+            if (st == "table" || st == "tbody" || st == "thead" || st == "tfoot") {
+                break
+            }
+        }
+    } else if (is_table_section_tag(tag)) {
+        let i = tb.open.len()
+        while (i > 0) {
+            i -= 1
+            let st = stack_tag_at(tb, i)
+            if (is_table_section_tag(st)) {
+                pop_to_len(mut tb, i)
+                break
+            }
+            if (st == "table") {
+                break
+            }
+        }
+    }
+
+    // 7. Auto-close <colgroup> on non-<col>.
+    if (tag != "col") {
+        if (tb.open.len() > 0 && stack_tag_at(tb, tb.open.len() - 1) == "colgroup") {
+            pop_to_len(mut tb, tb.open.len() - 1)
+        }
+    }
+}
+
+priv fn handle_start_tag(mut tb: TreeBuilder, move name: str, move attrs: Vec<HtmlAttr>, self_closing: bool) {
+    if (!tb.fragment_mode) {
+        if (name == "html") {
+            if (tb.doc.html_node == NO_NODE) {
+                let id = alloc_node(mut tb.doc, make_node(HtmlNodeKind.Element, "html", "", move attrs))
+                append_child(mut tb.doc, tb.doc.root, id)
+                tb.doc.html_node = id
+                tb.open.push(id)
+            } else {
+                merge_attrs(mut tb.doc, tb.doc.html_node, move attrs)
+            }
+            return
+        }
+        if (name == "head") {
+            ensure_html(mut tb)
+            if (tb.doc.head_node == NO_NODE) {
+                let id = alloc_node(mut tb.doc, make_node(HtmlNodeKind.Element, "head", "", move attrs))
+                append_child(mut tb.doc, tb.doc.html_node, id)
+                tb.doc.head_node = id
+                tb.open.push(id)
+                tb.in_head = true
+            } else {
+                merge_attrs(mut tb.doc, tb.doc.head_node, move attrs)
+            }
+            return
+        }
+        if (name == "body") {
+            ensure_head(mut tb)
+            close_head_if_open(mut tb)
+            if (tb.doc.body_node == NO_NODE) {
+                let id = alloc_node(mut tb.doc, make_node(HtmlNodeKind.Element, "body", "", move attrs))
+                append_child(mut tb.doc, tb.doc.html_node, id)
+                tb.doc.body_node = id
+                tb.open.push(id)
+                tb.in_body = true
+            } else {
+                merge_attrs(mut tb.doc, tb.doc.body_node, move attrs)
+            }
+            return
+        }
+
+        // Implicit <head> / <body> placement.
+        if (!tb.in_body) {
+            if (is_head_element(name)) {
+                ensure_head(mut tb)
+            } else {
+                ensure_body(mut tb)
+            }
+        }
+    }
+
+    auto_close_before_start(mut tb, name)
+
+    let void_el = is_void_element(name)
+    let parent_id = current_parent(tb)
+    let id = alloc_node(mut tb.doc, make_node(HtmlNodeKind.Element, move name, "", move attrs))
+    append_child(mut tb.doc, parent_id, id)
+
+    if (!void_el) {
+        if (tb.open.len() < MAX_DOM_DEPTH) {
+            tb.open.push(id)
+        }
+    }
+}
+
+priv fn handle_end_tag(mut tb: TreeBuilder, name: str) {
+    if (is_void_element(name)) {
+        return
+    }
+    if (!tb.fragment_mode) {
+        if (name == "head") {
+            close_head_if_open(mut tb)
+            return
+        }
+        if (name == "body" || name == "html") {
+            return
+        }
+    }
+    let min_keep: u64 = if (tb.fragment_mode) {
+        0
+    } else if (tb.in_body) {
+        // Never pop html or body via mismatched inner end tags.
+        2
+    } else {
+        1
+    }
+    let i = tb.open.len()
+    while (i > min_keep) {
+        i -= 1
+        if (stack_tag_at(tb, i) == name) {
+            pop_to_len(mut tb, i)
+            return
+        }
+    }
+}
+
+priv fn parse_internal(input: str, fragment_mode: bool) -> HtmlDocument {
+    let root_node = make_node(HtmlNodeKind.Document, "", "", [])
+    let nodes: Vec<HtmlNode> = []
+    nodes.push(move root_node)
+    let doc = HtmlDocument {
+        nodes: move nodes,
+        root: 0,
+        doctype_node: NO_NODE,
+        html_node: NO_NODE,
+        head_node: NO_NODE,
+        body_node: NO_NODE,
+        quirks_mode: false,
+    }
+    let tb = TreeBuilder {
+        doc: move doc,
+        open: [],
+        fragment_mode: fragment_mode,
+        in_head: false,
+        in_body: false,
+    }
+    let tok = tokenizer_new(input)
+
+    loop {
+        let t = tokenizer_next(mut tok)
+        match t {
+            .Eof => {
+                break
+            },
+            .Doctype { name, force_quirks } => {
+                if (!tb.fragment_mode && tb.doc.doctype_node == NO_NODE) {
+                    if (force_quirks || name != "html") {
+                        tb.doc.quirks_mode = true
+                    }
+                    let id = alloc_node(mut tb.doc, make_node(HtmlNodeKind.Doctype, move name, "", []))
+                    append_child(mut tb.doc, tb.doc.root, id)
+                    tb.doc.doctype_node = id
+                }
+            },
+            .StartTag { name, attrs, self_closing } => {
+                handle_start_tag(mut tb, move name, move attrs, self_closing)
+            },
+            .EndTag { name } => {
+                handle_end_tag(mut tb, name)
+            },
+            .Comment(text) => {
+                let parent_id = current_parent(tb)
+                let id = alloc_node(mut tb.doc, make_node(HtmlNodeKind.Comment, "", move text, []))
+                append_child(mut tb.doc, parent_id, id)
+            },
+            .Text(text) => {
+                if (!tb.fragment_mode && !tb.in_body) {
+                    // Text inside <title>/<style>/<script> in <head> stays in that open element.
+                    let in_head_child = tb.in_head && tb.open.len() > 2
+                    if (in_head_child) {
+                        append_text(mut tb.doc, current_parent(tb), move text)
+                    } else if (!is_all_ascii_ws(text)) {
+                        ensure_body(mut tb)
+                        append_text(mut tb.doc, current_parent(tb), move text)
+                    }
+                } else {
+                    append_text(mut tb.doc, current_parent(tb), move text)
+                }
+            },
+        }
+    }
+
+    if (!tb.fragment_mode) {
+        ensure_body(mut tb)
+    }
+    tb.doc
+}
+
+pub fn parse_html(input: str) -> HtmlDocument {
+    parse_internal(input, false)
+}
+
+pub fn parse_html_fragment(input: str) -> HtmlDocument {
+    parse_internal(input, true)
+}
+
+// ---- DOM Query Helpers ----
+
+pub fn node_count(doc: HtmlDocument) -> u64 {
+    doc.nodes.len()
+}
+
+pub fn element_count(doc: HtmlDocument) -> u64 {
+    let count: u64 = 0
+    for i in 0..doc.nodes.len() {
+        if (doc.nodes[i].kind == HtmlNodeKind.Element) {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn node_tag(doc: HtmlDocument, id: u32) -> str {
+    let idx = id.to_u64()
+    if (idx >= doc.nodes.len()) {
+        return ""
+    }
+    doc.nodes[idx].tag.clone()
+}
+
+pub fn node_attr(doc: HtmlDocument, id: u32, name: str) -> Option<str> {
+    let idx = id.to_u64()
+    if (idx >= doc.nodes.len()) {
+        return .None
+    }
+    let needle = ascii_lower_str(name)
+    let n = doc.nodes[idx].attrs.len()
+    for i in 0..n {
+        if (doc.nodes[idx].attrs[i].name == needle) {
+            return .Some(doc.nodes[idx].attrs[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn node_id(doc: HtmlDocument, id: u32) -> Option<str> {
+    node_attr(doc, id, "id")
+}
+
+pub fn node_has_class(doc: HtmlDocument, id: u32, class_name: str) -> bool {
+    if (class_name.is_empty()) {
+        return false
+    }
+    let .Some(val) = node_attr(doc, id, "class") else {
+        return false
+    }
+    let raw = std.bytes.of_str(val)
+    let n = raw.len()
+    let i: u64 = 0
+    while (i < n) {
+        while (i < n && is_ascii_whitespace(raw[i])) {
+            i += 1
+        }
+        let start = i
+        while (i < n && !is_ascii_whitespace(raw[i])) {
+            i += 1
+        }
+        let len = i - start
+        if (len == class_name.len()) {
+            let matched = for k in 0..len {
+                if (raw[start + k] != class_name.byte(k)) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if (matched) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn node_children(doc: HtmlDocument, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let idx = id.to_u64()
+    if (idx >= doc.nodes.len()) {
+        return out
+    }
+    let cur = doc.nodes[idx].first_child
+    while (cur != NO_NODE) {
+        out.push(cur)
+        cur = doc.nodes[cur.to_u64()].next_sibling
+    }
+    out
+}
+
+pub fn query_by_tag(doc: HtmlDocument, tag: str) -> Vec<u32> {
+    let needle = ascii_lower_str(tag)
+    let out: Vec<u32> = []
+    for i in 0..doc.nodes.len() {
+        if (doc.nodes[i].kind == HtmlNodeKind.Element && doc.nodes[i].tag == needle) {
+            out.push(i.to_u32())
+        }
+    }
+    out
+}
+
+pub fn query_by_id(doc: HtmlDocument, id_val: str) -> Option<u32> {
+    for i in 0..doc.nodes.len() {
+        if (doc.nodes[i].kind == HtmlNodeKind.Element) {
+            if (node_id(doc, i.to_u32()) is .Some(v)) {
+                if (v == id_val) {
+                    return .Some(i.to_u32())
+                }
+            }
+        }
+    }
+    .None
+}
+
+// Iterative textContent extraction (safe for arbitrarily deep trees).
+pub fn text_content(doc: HtmlDocument, id: u32) -> str {
+    let idx = id.to_u64()
+    if (idx >= doc.nodes.len()) {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    let stack: Vec<u32> = []
+    stack.push(id)
+    loop {
+        let cur = stack.pop() catch { NotFound { .. } => break }
+        let ci = cur.to_u64()
+        let kind = doc.nodes[ci].kind
+        if (kind == HtmlNodeKind.Text) {
+            out.push_str(doc.nodes[ci].text)
+        } else if (kind == HtmlNodeKind.Element || kind == HtmlNodeKind.Document) {
+            // Push children in reverse so first_child is popped first.
+            let ch = doc.nodes[ci].last_child
+            while (ch != NO_NODE) {
+                stack.push(ch)
+                ch = doc.nodes[ch.to_u64()].prev_sibling
+            }
+        }
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn push_escaped_text(mut out: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if (b == 38) {
+            out.push_str("&amp;")
+        } else if (b == 60) {
+            out.push_str("&lt;")
+        } else if (b == 62) {
+            out.push_str("&gt;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_escaped_attr(mut out: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if (b == 38) {
+            out.push_str("&amp;")
+        } else if (b == 34) {
+            out.push_str("&quot;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct SerFrame {
+    id: u32
+    closing: bool
+    raw_parent: bool
+}
+
+// Iterative HTML5 serializer (WHATWG 13.3).
+pub fn serialize_html(doc: HtmlDocument, id: u32) -> str {
+    let idx = id.to_u64()
+    if (idx >= doc.nodes.len()) {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    let stack: Vec<SerFrame> = []
+    stack.push(SerFrame { id: id, closing: false, raw_parent: false })
+
+    loop {
+        let frame = stack.pop() catch { NotFound { .. } => break }
+        let ci = frame.id.to_u64()
+        if (frame.closing) {
+            out.push_str("</")
+            out.push_str(doc.nodes[ci].tag)
+            out.push_byte(62)
+            continue
+        }
+
+        match doc.nodes[ci].kind {
+            .Document => {
+                let ch = doc.nodes[ci].last_child
+                while (ch != NO_NODE) {
+                    stack.push(SerFrame { id: ch, closing: false, raw_parent: false })
+                    ch = doc.nodes[ch.to_u64()].prev_sibling
+                }
+            },
+            .Doctype => {
+                out.push_str("<!DOCTYPE ")
+                out.push_str(doc.nodes[ci].tag)
+                out.push_byte(62)
+            },
+            .Comment => {
+                out.push_str("<!--")
+                out.push_str(doc.nodes[ci].text)
+                out.push_str("-->")
+            },
+            .Text => {
+                if (frame.raw_parent) {
+                    out.push_str(doc.nodes[ci].text)
+                } else {
+                    push_escaped_text(mut out, doc.nodes[ci].text)
+                }
+            },
+            .Element => {
+                out.push_byte(60)
+                out.push_str(doc.nodes[ci].tag)
+                for a in 0..doc.nodes[ci].attrs.len() {
+                    out.push_byte(32)
+                    out.push_str(doc.nodes[ci].attrs[a].name)
+                    out.push_str("=\"")
+                    push_escaped_attr(mut out, doc.nodes[ci].attrs[a].value)
+                    out.push_byte(34)
+                }
+                out.push_byte(62)
+
+                if (!is_void_element(doc.nodes[ci].tag)) {
+                    let is_raw = is_rawtext_element(doc.nodes[ci].tag)
+                    stack.push(SerFrame { id: frame.id, closing: true, raw_parent: false })
+                    let ch = doc.nodes[ci].last_child
+                    while (ch != NO_NODE) {
+                        stack.push(SerFrame { id: ch, closing: false, raw_parent: is_raw })
+                        ch = doc.nodes[ch.to_u64()].prev_sibling
+                    }
+                }
+            },
+        }
+    }
+    bytes_to_str_lossy(out)
+}
