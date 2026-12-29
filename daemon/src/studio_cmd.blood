@@ -590,10 +590,87 @@ priv fn load_studio_html_page(html_path: str, profile_name: str) -> str needs { 
     fallback_studio_html(profile_name)
 }
 
+priv fn find_crlfcrlf_bytes(bytes: [u8]) -> Option<u64> {
+    if (bytes.len() < 4u64) {
+        return .None
+    }
+    let limit = bytes.len() - 3u64
+    for i in 0u64..limit {
+        if (bytes[i] == 13u8 && bytes[i + 1u64] == 10u8 && bytes[i + 2u64] == 13u8 && bytes[i + 3u64] == 10u8) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn decode_raw_slice_lossless(bytes: [u8], lo: u64, hi: u64) -> str {
+    if (hi <= lo || hi > bytes.len()) {
+        return ""
+    }
+    let s = bytes[lo..hi]
+    std.text.from_utf8_slice(s) catch {
+        std.Malformed { .. } => {
+            let b = std.bytes.Bytes.with_capacity(hi - lo)
+            for i in lo..hi {
+                let ch = bytes[i]
+                if (ch < 128u8) {
+                    b.push_byte(ch)
+                } else {
+                    b.push_byte(63u8)
+                }
+            }
+            bytes_to_str_lossless(b)
+        }
+    }
+}
+
+/// Parses raw HTTP/1.1 request bytes using exact raw-byte `\r\n\r\n` and `Content-Length`
+/// framing so non-UTF-8 body bytes never skew header/body offsets.
+pub fn parse_http_request_bytes(raw: [u8]) -> Option<(str, str, str, str)> {
+    let .Some(he) = find_crlfcrlf_bytes(raw) else {
+        return .None
+    }
+    let hdr_part = decode_raw_slice_lossless(raw, 0u64, he)
+    let cl_raw = extract_header_value(hdr_part, "Content-Length")
+    let need_body = if (cl_raw.is_empty()) {
+        0u64
+    } else {
+        std.num.parse_u64(cl_raw) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+    }
+    if (need_body > MAX_STUDIO_BODY_BYTES) {
+        return .None
+    }
+    let body_start = he + 4u64
+    if (raw.len() < body_start + need_body) {
+        return .None
+    }
+    let first_end = hdr_part.find("\r\n") catch { NotFound { .. } => hdr_part.len() }
+    let req_line = hdr_part[0u64..first_end].clone()
+    let toks = req_line.split(" ")
+    if (toks.len() < 2u64) {
+        return .None
+    }
+    let method = toks[0u64].clone()
+    let target = toks[1u64].clone()
+    let headers = if (first_end + 2u64 <= hdr_part.len()) {
+        hdr_part[(first_end + 2u64)..hdr_part.len()].clone()
+    } else {
+        ""
+    }
+    let body = if (need_body > 0u64) {
+        decode_raw_slice_lossless(raw, body_start, body_start + need_body)
+    } else {
+        ""
+    }
+    .Some((method, target, headers, body))
+}
+
 priv fn read_http_request(conn: std.os.Fd) -> Option<(str, str, str, str)> needs { std.sys.Net } {
     let rx = std.bytes.Bytes.with_capacity(4096u64)
     let total: u64 = 0u64
-    let hdr_end_opt: Option<u64> = .None
     let tmp = std.bytes.Bytes.with_capacity(4096u64)
 
     while (total < MAX_STUDIO_BODY_BYTES + 16384u64) {
@@ -606,13 +683,9 @@ priv fn read_http_request(conn: std.os.Fd) -> Option<(str, str, str, str)> needs
         }
         rx.push_bytes(tmp.view_of())
         total += n
-        let cur = bytes_to_str_lossless(rx)
-        if (hdr_end_opt.is_none()) {
-            let pos = cur.find("\r\n\r\n") catch { NotFound { .. } => continue }
-            hdr_end_opt = .Some(pos)
-        }
-        if (hdr_end_opt is .Some(he)) {
-            let hdr_part = cur[0u64..he].clone()
+        let raw_view = rx.view_of()
+        if (find_crlfcrlf_bytes(raw_view) is .Some(he)) {
+            let hdr_part = decode_raw_slice_lossless(raw_view, 0u64, he)
             let cl_raw = extract_header_value(hdr_part, "Content-Length")
             let need_body = if (cl_raw.is_empty()) {
                 0u64
@@ -625,27 +698,8 @@ priv fn read_http_request(conn: std.os.Fd) -> Option<(str, str, str, str)> needs
             if (need_body > MAX_STUDIO_BODY_BYTES) {
                 return .None
             }
-            let body_start = he + 4u64
-            if (rx.len() >= body_start + need_body) {
-                let first_end = hdr_part.find("\r\n") catch { NotFound { .. } => hdr_part.len() }
-                let req_line = hdr_part[0u64..first_end].clone()
-                let toks = req_line.split(" ")
-                if (toks.len() < 2u64) {
-                    return .None
-                }
-                let method = toks[0u64].clone()
-                let target = toks[1u64].clone()
-                let headers = if (first_end + 2u64 <= hdr_part.len()) {
-                    hdr_part[(first_end + 2u64)..hdr_part.len()].clone()
-                } else {
-                    ""
-                }
-                let body = if (need_body > 0u64) {
-                    cur[body_start..(body_start + need_body)].clone()
-                } else {
-                    ""
-                }
-                return .Some((method, target, headers, body))
+            if (raw_view.len() >= he + 4u64 + need_body) {
+                return parse_http_request_bytes(raw_view)
             }
         }
     }
@@ -776,6 +830,31 @@ test "studio_cmd host and origin validation reject non-local requests" {
     assert(is_allowed_local_origin("http://localhost:41234", 41234u16))
     assert(!is_allowed_local_origin("https://evil.com", 41234u16))
     assert(!is_allowed_local_origin("http://127.0.0.1:9999", 41234u16))
+}
+
+test "studio_cmd raw-byte HTTP framing handles non-UTF-8 body safely" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("POST /api/apply HTTP/1.1\r\nHost: 127.0.0.1:45678\r\nContent-Length: 6\r\n\r\n")
+    // Invalid UTF-8 bytes followed by ASCII marker; exact raw byte offset must hold.
+    raw.push_byte(0xFFu8)
+    raw.push_byte(0xFEu8)
+    raw.push_byte(0x80u8)
+    raw.push_str("ok!")
+    assert(find_crlfcrlf_bytes(raw.view_of()) is .Some(_))
+    let .Some((method, target, headers, body)) = parse_http_request_bytes(raw.view_of()) else {
+        assert(false)
+        return
+    }
+    assert(method == "POST")
+    assert(target == "/api/apply")
+    assert(headers.contains("Host: 127.0.0.1:45678"))
+    assert(body.len() == 6u64)
+    assert(body.ends_with("ok!"))
+
+    // Truncated body must return .None instead of partial read.
+    let short = std.bytes.Bytes.new()
+    short.push_str("POST /api/apply HTTP/1.1\r\nHost: 127.0.0.1:45678\r\nContent-Length: 10\r\n\r\nabc")
+    assert(parse_http_request_bytes(short.view_of()).is_none())
 }
 
 test "studio_cmd enforces 403 auth and performs live apply and profile CRUD" {
