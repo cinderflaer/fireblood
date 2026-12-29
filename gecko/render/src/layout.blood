@@ -3394,16 +3394,79 @@ priv fn collect_pre_runs(
     }
 }
 
-// Collects visible table-cell text while inserting spaces at `<wbr>` / `<br>` soft/hard break opportunities
-// so unbreakable URLs or hidden `<style>` tags never corrupt table column `min-content` / `max-content` widths.
-priv fn collect_cell_text_breaks(
+// Measures a table cell's visible inline text using each descendant's own computed style
+// (`font-weight`, `font-size`, `font-family`, `text-transform`), inserting breaks at `<br>`,
+// `<wbr>` (when `split_wbr`), and block boundaries for CSS Tables L3 §4.1 min/max sizing.
+@derive(Copy)
+struct CellMeasureAcc {
+    cur_line_w: i64
+    max_line_w: i64
+    cur_word_w: i64
+    max_word_w: i64
+    prev_ws: bool
+    has_text: bool
+    saw_space: bool
+}
+
+priv fn cell_measure_push_text(
+    fonts: RenderFonts,
+    raw: str,
+    st: ComputedStyle,
+    mut acc: CellMeasureAcc,
+) {
+    let bytes = std.bytes.of_str(raw)
+    let n = bytes.len()
+    let i: u64 = 0
+    while (i < n) {
+        let b = bytes[i]
+        let is_ws = b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+        if (is_ws) {
+            if (acc.has_text) {
+                acc.prev_ws = true
+                acc.saw_space = true
+            }
+            if (acc.cur_word_w > acc.max_word_w) { acc.max_word_w = acc.cur_word_w }
+            acc.cur_word_w = 0
+            i += 1
+            continue
+        }
+        let start = i
+        while (i < n) {
+            let c = bytes[i]
+            if (c == 32 || c == 9 || c == 10 || c == 13 || c == 12) {
+                break
+            }
+            i += 1
+        }
+        if (acc.prev_ws && acc.has_text) {
+            let sp_w = measure_styled_text_st(fonts, " ", st)
+            acc.cur_line_w += sp_w
+            acc.prev_ws = false
+        }
+        let tok_raw = raw[start..i].clone()
+        let tok = if (st.text_uppercase || st.text_lowercase || st.text_capitalize) {
+            apply_text_transform_flags(tok_raw, st.text_uppercase, st.text_lowercase, st.text_capitalize)
+        } else {
+            move tok_raw
+        }
+        let tw = measure_styled_text_st(fonts, tok, st)
+        acc.cur_line_w += tw
+        if (acc.cur_line_w > acc.max_line_w) { acc.max_line_w = acc.cur_line_w }
+        acc.cur_word_w += tw
+        if (acc.cur_word_w > acc.max_word_w) { acc.max_word_w = acc.cur_word_w }
+        acc.has_text = true
+    }
+}
+
+priv fn cell_measure_walk(
     doc: fireblood_gecko_html5.HtmlDocument,
+    fonts: RenderFonts,
     node_id: u32,
     parent_st: ComputedStyle,
     ext: ExternalStyleMap,
     mut cache: LayoutStyleCache,
-    mut buf: std.bytes.Bytes,
     split_wbr: bool,
+    mut acc: CellMeasureAcc,
 ) {
     let ni = node_id.to_u64()
     if (ni >= doc.nodes.len()) {
@@ -3411,13 +3474,22 @@ priv fn collect_cell_text_breaks(
     }
     let kind = doc.nodes[ni].kind
     if (kind == fireblood_gecko_html5.HtmlNodeKind.Text) {
-        buf.push_str(doc.nodes[ni].text)
+        cell_measure_push_text(fonts, doc.nodes[ni].text, parent_st, mut acc)
         return
     }
     if (kind == fireblood_gecko_html5.HtmlNodeKind.Element) {
         let tag = fireblood_gecko_html5.node_tag(doc, node_id)
         if (tag == "br" || (split_wbr && tag == "wbr")) {
-            buf.push_byte(32)
+            if (acc.cur_word_w > acc.max_word_w) { acc.max_word_w = acc.cur_word_w }
+            acc.cur_word_w = 0
+            if (tag == "br") {
+                if (acc.cur_line_w > acc.max_line_w) { acc.max_line_w = acc.cur_line_w }
+                acc.cur_line_w = 0
+                acc.prev_ws = false
+                acc.has_text = false
+            } else if (acc.has_text) {
+                acc.saw_space = true
+            }
             return
         }
         let cst = compute_style_cached(doc, node_id, parent_st, ext, mut cache)
@@ -3426,16 +3498,24 @@ priv fn collect_cell_text_breaks(
         }
         let kids = render_flat_children(doc, node_id, cst, ext, mut cache)
         for i in 0..kids.len() {
-            collect_cell_text_breaks(doc, kids[i], cst, ext, mut cache, mut buf, split_wbr)
+            cell_measure_walk(doc, fonts, kids[i], cst, ext, mut cache, split_wbr, mut acc)
         }
         if (!is_inline_display(cst.display) && cst.display != DisplayMode.Contents) {
-            buf.push_byte(32)
+            if (acc.cur_word_w > acc.max_word_w) { acc.max_word_w = acc.cur_word_w }
+            acc.cur_word_w = 0
+            if (acc.cur_line_w > acc.max_line_w) { acc.max_line_w = acc.cur_line_w }
+            acc.cur_line_w = 0
+            if (acc.has_text) {
+                acc.saw_space = true
+            }
+            acc.prev_ws = false
+            acc.has_text = false
         }
         return
     }
     let kids = render_flat_children(doc, node_id, parent_st, ext, mut cache)
     for i in 0..kids.len() {
-        collect_cell_text_breaks(doc, kids[i], parent_st, ext, mut cache, mut buf, split_wbr)
+        cell_measure_walk(doc, fonts, kids[i], parent_st, ext, mut cache, split_wbr, mut acc)
     }
 }
 
@@ -3451,10 +3531,17 @@ priv fn measure_cell_min_max_w(
     let cst = compute_style_cached(doc, cell_id, row_st, ext, mut cache)
     let (_, br, _, bl) = resolve_border_sides(cst)
     let pad = cst.padding.left + cst.padding.right + bl + br
-    let max_buf = std.bytes.Bytes.new()
-    collect_cell_text_breaks(doc, cell_id, row_st, ext, mut cache, mut max_buf, false)
-    let txt = collapse_ascii_ws(fireblood_gecko_html5.bytes_to_str_lossy(max_buf))
-    let full_tw = measure_styled_text_st(fonts, txt, cst)
+    let acc = CellMeasureAcc {
+        cur_line_w: 0,
+        max_line_w: 0,
+        cur_word_w: 0,
+        max_word_w: 0,
+        prev_ws: false,
+        has_text: false,
+        saw_space: false,
+    }
+    cell_measure_walk(doc, fonts, cell_id, row_st, ext, mut cache, true, mut acc)
+    let full_tw = acc.max_line_w
     let max_w = full_tw + pad + 1
     // Also honor intrinsic child sizing (e.g. larger child heading font-size / nowrap / SVG icons).
     let iw_cell = estimate_intrinsic_width(doc, fonts, ext, mut cache, cell_id, row_st, 2048)
@@ -3467,19 +3554,8 @@ priv fn measure_cell_min_max_w(
     let min_w = if (cst.white_space_nowrap) {
         max_w
     } else {
-        let min_buf = std.bytes.Bytes.new()
-        collect_cell_text_breaks(doc, cell_id, row_st, ext, mut cache, mut min_buf, true)
-        let min_txt = collapse_ascii_ws(fireblood_gecko_html5.bytes_to_str_lossy(min_buf))
-        let longest: i64 = 0
-        let words = min_txt.split(" ")
-        for wi in 0..words.len() {
-            let ww = measure_styled_text_st(fonts, words[wi], cst)
-            if (ww > longest) {
-                longest = ww
-            }
-        }
-        let mw = longest + pad + 1
-        if (!min_txt.contains(" ") && iw_cell > mw) {
+        let mw = acc.max_word_w + pad + 1
+        if (!acc.saw_space && iw_cell > mw) {
             mw = iw_cell
         }
         if (mw > max_w) { max_w } else { mw }
@@ -3760,14 +3836,18 @@ priv fn layout_table(
         let rem_w = inner_w - locked_w
         let used: i64 = 0
         for c in 0..num_cols {
-            let share = if (c + 1 == num_cols) {
+            let share = if (col_min[c] > 0) {
+                // CSS 2.1 §17.5.2.2: table used width grows to MIN when wider than containing block
+                // rather than crushing columns below their min-content width.
+                col_min[c]
+            } else if (c + 1 == num_cols) {
                 inner_w - used
             } else if (is_locked[c]) {
                 col_min[c]
             } else if (flex_min > 0 && rem_w > 0) {
-                (rem_w * col_min[c]) / flex_min
+                (rem_w * col_min[c] + flex_min / 2) / flex_min
             } else {
-                (inner_w * col_min[c]) / total_min
+                (inner_w * col_min[c] + total_min / 2) / total_min
             }
             final_widths.push(share)
             used += share
