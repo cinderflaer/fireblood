@@ -101,7 +101,7 @@ priv fn svg_emit_cubic(
     x1: f64,
     y1: f64,
 ) {
-    let steps: u64 = 8
+    let steps: u64 = 16
     let px = x0
     let py = y0
     for s in 1..=steps {
@@ -1132,11 +1132,118 @@ priv fn svg_mul_alpha(col: Color, mult: f64) -> Color {
     rgba(col.r, col.g, col.b, clamp_i64((col.a.to_f64() * mult + 0.5).to_i64(), 0, 255).to_u8())
 }
 
+// 4x4 sub-scanline anti-aliased rasterizer supporting both `nonzero` and `evenodd`
+// SVG fill rules across arbitrary `(x_off, y_off, bw, bh)` windows (used for `overflow: visible`
+// and `fill-rule="evenodd"` without touching `ttf.blood`'s glyph rasterizer).
+priv fn svg_rasterize_segs_banded(
+    segs: [Seg2D],
+    x_off: i64,
+    y_off: i64,
+    bw: i64,
+    bh: i64,
+    even_odd: bool,
+) -> Vec<u8> {
+    if (bw <= 0 || bh <= 0 || bw > 2048 || bh > 2048 || segs.is_empty()) {
+        return []
+    }
+    let total = (bw * bh).to_u64()
+    if (total > 2_097_152) {
+        return []
+    }
+    let out: Vec<u8> = Vec.filled(total, 0u8)
+    let hits: Vec<EdgeHit> = []
+    let sub_offs = [0.125f64, 0.375, 0.625, 0.875]
+    let bw_u = bw.to_u64()
+
+    for py in 0..bh {
+        let row_cov: Vec<u8> = Vec.filled(bw_u, 0u8)
+        let row_dirty = false
+        let base_y = (y_off + py).to_f64()
+        for sy_idx in 0..4 {
+            let scan_y = base_y + sub_offs[sy_idx]
+            hits.clear()
+            for si in 0..segs.len() {
+                let s = segs[si]
+                let y0 = s.y0
+                let y1 = s.y1
+                if ((y0 <= scan_y && y1 > scan_y) || (y1 <= scan_y && y0 > scan_y)) {
+                    let t = (scan_y - y0) / (y1 - y0)
+                    let hx = s.x0 + t * (s.x1 - s.x0)
+                    let dir: i64 = if (y1 > y0) { 1 } else { -1 }
+                    hits.push(EdgeHit { x: hx, dir: dir })
+                }
+            }
+            if (hits.len() < 2) {
+                continue
+            }
+            // Insertion sort hits by ascending x.
+            for i in 1..hits.len() {
+                let key = hits[i]
+                let j = i
+                while (j > 0 && hits[j - 1].x > key.x) {
+                    hits[j] = hits[j - 1]
+                    j -= 1
+                }
+                hits[j] = key
+            }
+            let winding: i64 = 0
+            let parity: u64 = 0
+            let xf_base = x_off.to_f64()
+            for i in 0..(hits.len() - 1) {
+                winding += hits[i].dir
+                parity += 1
+                let inside = if (even_odd) { (parity & 1u64) != 0u64 } else { winding != 0 }
+                if (!inside) {
+                    continue
+                }
+                let xa = hits[i].x - xf_base
+                let xb = hits[i + 1].x - xf_base
+                if (xb <= 0.0 || xa >= bw.to_f64()) {
+                    continue
+                }
+                let px0 = if (xa < 0.0) { 0i64 } else { xa.floor().to_i64() }
+                let px1 = if (xb >= bw.to_f64()) { bw - 1 } else { xb.floor().to_i64() }
+                if (px0 <= px1) {
+                    row_dirty = true
+                    for px in px0..=px1 {
+                        let cov: u8 = if (px == px0 && px == px1) {
+                            clamp_i64(((xb - xa) * 4.0 + 0.5).to_i64(), 0, 4).to_u8()
+                        } else if (px == px0) {
+                            let f = (px + 1).to_f64() - xa
+                            clamp_i64((f * 4.0 + 0.5).to_i64(), 0, 4).to_u8()
+                        } else if (px == px1) {
+                            let f = xb - px.to_f64()
+                            clamp_i64((f * 4.0 + 0.5).to_i64(), 0, 4).to_u8()
+                        } else {
+                            4u8
+                        }
+                        let idx = px.to_u64()
+                        let next = row_cov[idx].to_u64() + cov.to_u64()
+                        row_cov[idx] = if (next > 16u64) { 16u8 } else { next.to_u8() }
+                    }
+                }
+            }
+        }
+        if (row_dirty) {
+            let out_row = py.to_u64() * bw_u
+            for px in 0..bw_u {
+                let c16 = row_cov[px]
+                if (c16 > 0u8) {
+                    out[out_row + px] = if (c16 >= 16u8) { 255u8 } else { ((c16.to_u64() * 255u64 + 8u64) / 16u64).to_u8() }
+                }
+            }
+        }
+    }
+    out
+}
+
 priv fn svg_paint_shape_segs_grad(
     mut c: Canvas,
     segs: [Seg2D],
     fill_col: Color,
     fill_grad: Option<SvgGrad>,
+    even_odd: bool,
+    overflow_visible: bool,
     node_mat: SvgMat,
     stroke_col: Color,
     stroke_px: f64,
@@ -1152,23 +1259,75 @@ priv fn svg_paint_shape_segs_grad(
     if (segs.is_empty()) {
         return
     }
+    let rx0: i64 = 0
+    let ry0: i64 = 0
+    let rw: i64 = dst_w
+    let rh: i64 = dst_h
+    if (overflow_visible) {
+        let min_x = segs[0].x0
+        let max_x = segs[0].x0
+        let min_y = segs[0].y0
+        let max_y = segs[0].y0
+        for i in 0..segs.len() {
+            let s = segs[i]
+            if (s.x0 < min_x) { min_x = s.x0 }
+            if (s.x1 < min_x) { min_x = s.x1 }
+            if (s.x0 > max_x) { max_x = s.x0 }
+            if (s.x1 > max_x) { max_x = s.x1 }
+            if (s.y0 < min_y) { min_y = s.y0 }
+            if (s.y1 < min_y) { min_y = s.y1 }
+            if (s.y0 > max_y) { max_y = s.y0 }
+            if (s.y1 > max_y) { max_y = s.y1 }
+        }
+        let sp = if (stroke_col.a > 0 && stroke_px > 0.0) { stroke_px.ceil().to_i64() + 1 } else { 1 }
+        let bx0 = min_x.floor().to_i64() - sp
+        let by0 = min_y.floor().to_i64() - sp
+        let bx1 = max_x.ceil().to_i64() + sp
+        let by1 = max_y.ceil().to_i64() + sp
+        let cx0 = clip_x0 - dst_x
+        let cy0 = clip_y0 - dst_y
+        let cx1 = clip_x1 - dst_x
+        let cy1 = clip_y1 - dst_y
+        rx0 = if (bx0 > cx0) { bx0 } else { cx0 }
+        ry0 = if (by0 > cy0) { by0 } else { cy0 }
+        let rx1 = if (bx1 < cx1) { bx1 } else { cx1 }
+        let ry1 = if (by1 < cy1) { by1 } else { cy1 }
+        rw = rx1 - rx0
+        rh = ry1 - ry0
+        if (rw <= 0 || rh <= 0) {
+            return
+        }
+    }
+    let use_custom = even_odd || overflow_visible || dst_w > 1024 || dst_h > 1024
     if (fill_grad is .Some(grad)) {
-        let alpha = rasterize_segs_aa(segs, 0, 0, dst_w, dst_h)
+        let alpha = if (use_custom) {
+            svg_rasterize_segs_banded(segs, rx0, ry0, rw, rh, even_odd)
+        } else {
+            rasterize_segs_aa(segs, rx0, ry0, rw, rh)
+        }
         if (!alpha.is_empty()) {
-            svg_paint_grad_bitmap_clipped(mut c, dst_x, dst_y, dst_w, dst_h, alpha.view_of(), segs, grad, node_mat, clip_x0, clip_y0, clip_x1, clip_y1)
+            svg_paint_grad_bitmap_clipped(mut c, dst_x + rx0, dst_y + ry0, rw, rh, alpha.view_of(), segs, grad, node_mat, clip_x0, clip_y0, clip_x1, clip_y1)
         }
     } else if (fill_col.a > 0) {
-        let alpha = rasterize_segs_aa(segs, 0, 0, dst_w, dst_h)
+        let alpha = if (use_custom) {
+            svg_rasterize_segs_banded(segs, rx0, ry0, rw, rh, even_odd)
+        } else {
+            rasterize_segs_aa(segs, rx0, ry0, rw, rh)
+        }
         if (!alpha.is_empty()) {
-            draw_alpha_bitmap_clipped(mut c, dst_x, dst_y, dst_w, dst_h, alpha.view_of(), fill_col, clip_x0, clip_y0, clip_x1, clip_y1)
+            draw_alpha_bitmap_clipped(mut c, dst_x + rx0, dst_y + ry0, rw, rh, alpha.view_of(), fill_col, clip_x0, clip_y0, clip_x1, clip_y1)
         }
     }
     if (stroke_col.a > 0 && stroke_px > 0.0) {
         let s_segs = svg_stroke_segs(segs, stroke_px)
         if (!s_segs.is_empty()) {
-            let s_alpha = rasterize_segs_aa(s_segs.view_of(), 0, 0, dst_w, dst_h)
+            let s_alpha = if (use_custom) {
+                svg_rasterize_segs_banded(s_segs.view_of(), rx0, ry0, rw, rh, false)
+            } else {
+                rasterize_segs_aa(s_segs.view_of(), rx0, ry0, rw, rh)
+            }
             if (!s_alpha.is_empty()) {
-                draw_alpha_bitmap_clipped(mut c, dst_x, dst_y, dst_w, dst_h, s_alpha.view_of(), stroke_col, clip_x0, clip_y0, clip_x1, clip_y1)
+                draw_alpha_bitmap_clipped(mut c, dst_x + rx0, dst_y + ry0, rw, rh, s_alpha.view_of(), stroke_col, clip_x0, clip_y0, clip_x1, clip_y1)
             }
         }
     }
@@ -1289,6 +1448,8 @@ priv fn svg_paint_node_rec(
     inherited_stroke_w: f64,
     inherited_fill_op: f64,
     inherited_stroke_op: f64,
+    inherited_even_odd: bool,
+    overflow_visible: bool,
     group_op: f64,
     current_color: Color,
     cur_mat: SvgMat,
@@ -1324,6 +1485,13 @@ priv fn svg_paint_node_rec(
     let stroke_w = svg_resolve_stroke_width(doc, ext, nid, inherited_stroke_w)
     let fill_op = svg_resolve_opacity(doc, ext, nid, "fill-opacity", inherited_fill_op)
     let stroke_op = svg_resolve_opacity(doc, ext, nid, "stroke-opacity", inherited_stroke_op)
+    let even_odd = match svg_prop_value(doc, ext, nid, "fill-rule") {
+        .Some(fr) => {
+            let lfr = ascii_lower_str(fr.trim())
+            if (lfr == "evenodd") { true } else if (lfr == "nonzero") { false } else { inherited_even_odd }
+        }
+        .None => inherited_even_odd
+    }
     let eff_op = group_op * svg_resolve_opacity(doc, ext, nid, "opacity", 1.0)
     if (eff_op <= 0.0001) {
         return
@@ -1343,7 +1511,7 @@ priv fn svg_paint_node_rec(
         if (fireblood_gecko_html5.node_attr(doc, nid, "d") is .Some(d_str)) {
             svg_parse_path(d_str, 1.0, 1.0, 0.0, 0.0, mut segs)
             svg_apply_mat(mut segs, node_mat)
-            svg_paint_shape_segs_grad(mut c, segs.view_of(), paint_fill, fill_grad, node_mat, paint_stroke, stroke_px, dst_x, dst_y, dst_w, dst_h, clip_x0, clip_y0, clip_x1, clip_y1)
+            svg_paint_shape_segs_grad(mut c, segs.view_of(), paint_fill, fill_grad, even_odd, overflow_visible, node_mat, paint_stroke, stroke_px, dst_x, dst_y, dst_w, dst_h, clip_x0, clip_y0, clip_x1, clip_y1)
         }
     } else if (tag == "circle") {
         let cx = parse_attr_f64(doc, nid, "cx", 0.0)
@@ -1351,7 +1519,7 @@ priv fn svg_paint_node_rec(
         let r = parse_attr_f64(doc, nid, "r", 0.0)
         svg_add_circle(mut segs, cx, cy, r, 1.0, 1.0, 0.0, 0.0)
         svg_apply_mat(mut segs, node_mat)
-        svg_paint_shape_segs_grad(mut c, segs.view_of(), paint_fill, fill_grad, node_mat, paint_stroke, stroke_px, dst_x, dst_y, dst_w, dst_h, clip_x0, clip_y0, clip_x1, clip_y1)
+        svg_paint_shape_segs_grad(mut c, segs.view_of(), paint_fill, fill_grad, even_odd, overflow_visible, node_mat, paint_stroke, stroke_px, dst_x, dst_y, dst_w, dst_h, clip_x0, clip_y0, clip_x1, clip_y1)
     } else if (tag == "ellipse") {
         let cx = parse_attr_f64(doc, nid, "cx", 0.0)
         let cy = parse_attr_f64(doc, nid, "cy", 0.0)
@@ -1359,7 +1527,7 @@ priv fn svg_paint_node_rec(
         let ry = parse_attr_f64(doc, nid, "ry", 0.0)
         svg_add_ellipse(mut segs, cx, cy, rx, ry, 1.0, 1.0, 0.0, 0.0)
         svg_apply_mat(mut segs, node_mat)
-        svg_paint_shape_segs_grad(mut c, segs.view_of(), paint_fill, fill_grad, node_mat, paint_stroke, stroke_px, dst_x, dst_y, dst_w, dst_h, clip_x0, clip_y0, clip_x1, clip_y1)
+        svg_paint_shape_segs_grad(mut c, segs.view_of(), paint_fill, fill_grad, even_odd, overflow_visible, node_mat, paint_stroke, stroke_px, dst_x, dst_y, dst_w, dst_h, clip_x0, clip_y0, clip_x1, clip_y1)
     } else if (tag == "rect") {
         let rx = parse_attr_f64(doc, nid, "x", 0.0)
         let ry = parse_attr_f64(doc, nid, "y", 0.0)
@@ -1367,18 +1535,18 @@ priv fn svg_paint_node_rec(
         let rh = parse_attr_f64(doc, nid, "height", 0.0)
         svg_add_rect(mut segs, rx, ry, rw, rh, 1.0, 1.0, 0.0, 0.0)
         svg_apply_mat(mut segs, node_mat)
-        svg_paint_shape_segs_grad(mut c, segs.view_of(), paint_fill, fill_grad, node_mat, paint_stroke, stroke_px, dst_x, dst_y, dst_w, dst_h, clip_x0, clip_y0, clip_x1, clip_y1)
+        svg_paint_shape_segs_grad(mut c, segs.view_of(), paint_fill, fill_grad, even_odd, overflow_visible, node_mat, paint_stroke, stroke_px, dst_x, dst_y, dst_w, dst_h, clip_x0, clip_y0, clip_x1, clip_y1)
     } else if (tag == "polygon") {
         if (fireblood_gecko_html5.node_attr(doc, nid, "points") is .Some(pts)) {
             svg_parse_points(pts, true, 1.0, 1.0, 0.0, 0.0, mut segs)
             svg_apply_mat(mut segs, node_mat)
-            svg_paint_shape_segs_grad(mut c, segs.view_of(), paint_fill, fill_grad, node_mat, paint_stroke, stroke_px, dst_x, dst_y, dst_w, dst_h, clip_x0, clip_y0, clip_x1, clip_y1)
+            svg_paint_shape_segs_grad(mut c, segs.view_of(), paint_fill, fill_grad, even_odd, overflow_visible, node_mat, paint_stroke, stroke_px, dst_x, dst_y, dst_w, dst_h, clip_x0, clip_y0, clip_x1, clip_y1)
         }
     } else if (tag == "polyline") {
         if (fireblood_gecko_html5.node_attr(doc, nid, "points") is .Some(pts)) {
             svg_parse_points(pts, false, 1.0, 1.0, 0.0, 0.0, mut segs)
             svg_apply_mat(mut segs, node_mat)
-            svg_paint_shape_segs_grad(mut c, segs.view_of(), paint_fill, fill_grad, node_mat, paint_stroke, stroke_px, dst_x, dst_y, dst_w, dst_h, clip_x0, clip_y0, clip_x1, clip_y1)
+            svg_paint_shape_segs_grad(mut c, segs.view_of(), paint_fill, fill_grad, even_odd, overflow_visible, node_mat, paint_stroke, stroke_px, dst_x, dst_y, dst_w, dst_h, clip_x0, clip_y0, clip_x1, clip_y1)
         }
     } else if (tag == "line") {
         let x1 = parse_attr_f64(doc, nid, "x1", 0.0)
@@ -1387,7 +1555,7 @@ priv fn svg_paint_node_rec(
         let y2 = parse_attr_f64(doc, nid, "y2", 0.0)
         segs.push(Seg2D { x0: x1, y0: y1, x1: x2, y1: y2 })
         svg_apply_mat(mut segs, node_mat)
-        svg_paint_shape_segs_grad(mut c, segs.view_of(), transparent(), .None, node_mat, paint_stroke, stroke_px, dst_x, dst_y, dst_w, dst_h, clip_x0, clip_y0, clip_x1, clip_y1)
+        svg_paint_shape_segs_grad(mut c, segs.view_of(), transparent(), .None, false, overflow_visible, node_mat, paint_stroke, stroke_px, dst_x, dst_y, dst_w, dst_h, clip_x0, clip_y0, clip_x1, clip_y1)
     } else if (tag == "image") {
         if (svg_href_attr(doc, nid) is .Some(href)) {
             if (svg_decode_raster_uri(href) is .Some(img)) {
@@ -1427,7 +1595,7 @@ priv fn svg_paint_node_rec(
                     } else {
                         svg_paint_node_rec(
                             mut c, doc, ext, tid, ids,
-                            fill_col, stroke_col, stroke_w, fill_op, stroke_op, eff_op, node_cc,
+                            fill_col, stroke_col, stroke_w, fill_op, stroke_op, even_odd, overflow_visible, eff_op, node_cc,
                             use_mat,
                             dst_x, dst_y, dst_w, dst_h,
                             clip_x0, clip_y0, clip_x1, clip_y1,
@@ -1442,7 +1610,7 @@ priv fn svg_paint_node_rec(
         for k in 0..kids.len() {
             svg_paint_node_rec(
                 mut c, doc, ext, kids[k], ids,
-                fill_col, stroke_col, stroke_w, fill_op, stroke_op, eff_op, node_cc,
+                fill_col, stroke_col, stroke_w, fill_op, stroke_op, even_odd, overflow_visible, eff_op, node_cc,
                 node_mat,
                 dst_x, dst_y, dst_w, dst_h,
                 clip_x0, clip_y0, clip_x1, clip_y1,
@@ -1453,7 +1621,8 @@ priv fn svg_paint_node_rec(
 }
 
 // Rasterizes an inline <svg> DOM element into canvas at (dst_x, dst_y, dst_w, dst_h),
-// consulting `ExternalStyleMap` per SVG 2 §6.7 for CSS-styled fill/stroke/opacity/color.
+// consulting `ExternalStyleMap` per SVG 2 §6.7 for CSS-styled fill/stroke/opacity/color,
+// `fill-rule: evenodd`, and `overflow: visible`.
 pub fn paint_svg_element_with_styles_clipped(
     mut c: Canvas,
     doc: fireblood_gecko_html5.HtmlDocument,
@@ -1510,12 +1679,20 @@ pub fn paint_svg_element_with_styles_clipped(
     let root_fill_op = svg_resolve_opacity(doc, ext, svg_id, "fill-opacity", 1.0)
     let root_stroke_op = svg_resolve_opacity(doc, ext, svg_id, "stroke-opacity", 1.0)
     let root_op = svg_resolve_opacity(doc, ext, svg_id, "opacity", 1.0)
+    let root_even_odd = match svg_prop_value(doc, ext, svg_id, "fill-rule") {
+        .Some(fr) => ascii_lower_str(fr.trim()) == "evenodd"
+        .None => false
+    }
+    let overflow_visible = match svg_prop_value(doc, ext, svg_id, "overflow") {
+        .Some(ov) => ascii_lower_str(ov.trim()) == "visible"
+        .None => false
+    }
     let kids = fireblood_gecko_html5.node_children(doc, svg_id)
     let budget: u64 = 1024
     for k in 0..kids.len() {
         svg_paint_node_rec(
             mut c, doc, ext, kids[k], ids,
-            root_fill, root_stroke, root_stroke_w, root_fill_op, root_stroke_op, root_op, root_cc,
+            root_fill, root_stroke, root_stroke_w, root_fill_op, root_stroke_op, root_even_odd, overflow_visible, root_op, root_cc,
             root_mat,
             dst_x, dst_y, dst_w, dst_h,
             clip_x0, clip_y0, clip_x1, clip_y1,
