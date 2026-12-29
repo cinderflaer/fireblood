@@ -572,6 +572,33 @@ priv fn calc_parse_primary(toks: [CssToken], mut cur: CalcCursor, media: MediaCo
                 cur.pos += 1u64
                 return .Some(v)
             }
+            if eq_ascii_ci_str(fn_name, "min") || eq_ascii_ci_str(fn_name, "max") || eq_ascii_ci_str(fn_name, "clamp") {
+                cur.pos += 1u64
+                let arg_start = cur.pos
+                let depth_p: u32 = 1u32
+                let found = false
+                let close_p = arg_start
+                while close_p < toks.len() && toks[close_p].kind != .Eof {
+                    if toks[close_p].kind == .OpenParen || (toks[close_p].kind is .Function(_)) {
+                        depth_p += 1u32
+                    } else if toks[close_p].kind == .CloseParen {
+                        depth_p -= 1u32
+                        if depth_p == 0u32 {
+                            found = true
+                            break
+                        }
+                    }
+                    close_p += 1u64
+                }
+                if !found {
+                    return .None
+                }
+                let .Some(res) = eval_math_fn_args(fn_name, toks[arg_start..close_p], media, depth + 1u32) else {
+                    return .None
+                }
+                cur.pos = close_p + 1u64
+                return .Some(res)
+            }
             .None
         }
         _ => .None,
@@ -696,10 +723,84 @@ priv fn fold_mixed_calc_tail(inner: [CssToken], media: MediaContext) -> Option<s
     .Some("calc($pct_raw% + ${format_calc_f64(px_sum)}px)")
 }
 
+priv fn eval_math_fn_args(fn_name: str, inner: [CssToken], media: MediaContext, depth: u32) -> Option<CalcVal> {
+    if depth >= 16u32 {
+        return .None
+    }
+    let vals: Vec<CalcVal> = []
+    let seg_start: u64 = 0u64
+    let d: u32 = 0u32
+    let n = inner.len()
+    for i in 0..=n {
+        let at_split = if i == n {
+            true
+        } else {
+            if inner[i].kind == .OpenParen || (inner[i].kind is .Function(_)) {
+                d += 1u32
+            } else if inner[i].kind == .CloseParen {
+                if d > 0u32 {
+                    d -= 1u32
+                }
+            }
+            d == 0u32 && inner[i].kind == .Comma
+        }
+        if at_split {
+            let seg = inner[seg_start..i]
+            let cur = CalcCursor { pos: 0u64 }
+            let .Some(v) = calc_parse_sum(seg, mut cur, media, depth + 1u32) else {
+                return .None
+            }
+            calc_skip_ws(seg, mut cur)
+            if cur.pos != seg.len() {
+                return .None
+            }
+            vals.push(move v)
+            seg_start = i + 1u64
+        }
+    }
+    if vals.is_empty() {
+        return .None
+    }
+    let unit = vals[0u64].unit
+    for i in 1..vals.len() {
+        if vals[i].unit != unit {
+            return .None
+        }
+    }
+    if eq_ascii_ci_str(fn_name, "min") {
+        let best = vals[0u64].num
+        for i in 1..vals.len() {
+            if vals[i].num < best {
+                best = vals[i].num
+            }
+        }
+        return .Some(CalcVal { num: best, unit: unit })
+    }
+    if eq_ascii_ci_str(fn_name, "max") {
+        let best = vals[0u64].num
+        for i in 1..vals.len() {
+            if vals[i].num > best {
+                best = vals[i].num
+            }
+        }
+        return .Some(CalcVal { num: best, unit: unit })
+    }
+    if eq_ascii_ci_str(fn_name, "clamp") && vals.len() == 3u64 {
+        let lo = vals[0u64].num
+        let mid = vals[1u64].num
+        let hi = vals[2u64].num
+        let clamped = if mid > hi { hi } else { mid }
+        let res = if clamped < lo { lo } else { clamped }
+        return .Some(CalcVal { num: res, unit: unit })
+    }
+    .None
+}
+
 priv fn eval_calc_value(val: str, media: MediaContext) -> str {
-    // Only fold `calc(...)` if it's pure arithmetic; also recursively fold nested `calc(...)` inside `minmax(...)`!
+    // Fold `calc(...)`, `min(...)`, `max(...)`, and `clamp(...)` when pure or same-unit;
+    // preserve mixed-unit expressions while folding any inner `calc(...)` sub-values.
     let low = ascii_lower_str(val)
-    if !low.contains("calc(") {
+    if !low.contains("calc(") && !low.contains("min(") && !low.contains("max(") && !low.contains("clamp(") {
         return val.clone()
     }
     let toks = tokenize_css(val)
@@ -709,12 +810,16 @@ priv fn eval_calc_value(val: str, media: MediaContext) -> str {
     let changed = false
 
     while p < n && toks[p].kind != .Eof {
-        let is_calc = if toks[p].kind is .Function(fn_name) {
-            eq_ascii_ci_str(fn_name, "calc")
+        let math_fn: Option<str> = if toks[p].kind is .Function(fn_name) {
+            if eq_ascii_ci_str(fn_name, "calc") || eq_ascii_ci_str(fn_name, "min") || eq_ascii_ci_str(fn_name, "max") || eq_ascii_ci_str(fn_name, "clamp") {
+                .Some(fn_name.clone())
+            } else {
+                .None
+            }
         } else {
-            false
+            .None
         }
-        if !is_calc {
+        let .Some(fn_name) = math_fn else {
             out.push(toks[p].clone())
             p += 1u64
             continue
@@ -741,35 +846,60 @@ priv fn eval_calc_value(val: str, media: MediaContext) -> str {
             continue
         }
         let inner = toks[inner_start..q]
-        let cur = CalcCursor { pos: 0u64 }
-        if calc_parse_sum(inner, mut cur, media, 0u32) is .Some(res) {
-            calc_skip_ws(inner, mut cur)
-            if cur.pos == inner.len() {
-                let txt = format_calc_f64(res.num)
-                let res_tok = match res.unit {
-                    .Px => CssToken { kind: .Dimension { raw: txt.clone(), is_int: false, unit: "px" }, num_value: res.num, start: 0u32, end: 0u32 },
-                    .Percent => CssToken { kind: .Percentage { raw: txt.clone(), is_int: false }, num_value: res.num, start: 0u32, end: 0u32 },
-                    .Number => CssToken { kind: .Number { raw: txt.clone(), is_int: false }, num_value: res.num, start: 0u32, end: 0u32 },
+        let is_calc = eq_ascii_ci_str(fn_name, "calc")
+        let folded_val: Option<CalcVal> = if is_calc {
+            let cur = CalcCursor { pos: 0u64 }
+            if calc_parse_sum(inner, mut cur, media, 0u32) is .Some(res) {
+                calc_skip_ws(inner, mut cur)
+                if cur.pos == inner.len() { .Some(res) } else { .None }
+            } else {
+                .None
+            }
+        } else {
+            eval_math_fn_args(fn_name, inner, media, 0u32)
+        }
+        if folded_val is .Some(res) {
+            let txt = format_calc_f64(res.num)
+            let res_tok = match res.unit {
+                .Px => CssToken { kind: .Dimension { raw: txt.clone(), is_int: false, unit: "px" }, num_value: res.num, start: 0u32, end: 0u32 },
+                .Percent => CssToken { kind: .Percentage { raw: txt.clone(), is_int: false }, num_value: res.num, start: 0u32, end: 0u32 },
+                .Number => CssToken { kind: .Number { raw: txt.clone(), is_int: false }, num_value: res.num, start: 0u32, end: 0u32 },
+            }
+            out.push(move res_tok)
+            changed = true
+            p = q + 1u64
+            continue
+        }
+        if is_calc {
+            if fold_mixed_calc_tail(inner, media) is .Some(folded) {
+                let ftoks = tokenize_css(folded)
+                for k in 0..ftoks.len() {
+                    if ftoks[k].kind != .Eof {
+                        out.push(ftoks[k].clone())
+                    }
                 }
-                out.push(move res_tok)
+                changed = true
+                p = q + 1u64
+                continue
+            }
+        } else {
+            // Keep mixed-unit `min`/`max`/`clamp` intact while recursively folding nested `calc(...)` args.
+            let inner_str = serialize_value_tokens(inner)
+            let inner_folded = eval_calc_value(inner_str, media)
+            if inner_folded != inner_str {
+                out.push(toks[p].clone())
+                let ftoks = tokenize_css(inner_folded)
+                for k in 0..ftoks.len() {
+                    if ftoks[k].kind != .Eof {
+                        out.push(ftoks[k].clone())
+                    }
+                }
+                out.push(toks[q].clone())
                 changed = true
                 p = q + 1u64
                 continue
             }
         }
-        if fold_mixed_calc_tail(inner, media) is .Some(folded) {
-            let ftoks = tokenize_css(folded)
-            for k in 0..ftoks.len() {
-                if ftoks[k].kind != .Eof {
-                    out.push(ftoks[k].clone())
-                }
-            }
-            changed = true
-            p = q + 1u64
-            continue
-        }
-        // Keep unresolvable mixed-unit `calc(...)` intact verbatim,
-        // while preserving any `var()`-expanded sub-values inside `inner`.
         for k in p..=q {
             out.push(toks[k].clone())
         }
@@ -930,10 +1060,11 @@ priv fn apply_decl_shorthands_in_place(mut cd: ComputedDecls, all_styles: [Compu
             }
             let v1 = eval_light_dark_value(v_var, media)
             let v2 = eval_calc_value(v1, media)
-            if v2 != ew.value {
+            let v3 = eval_color4_value(v2)
+            if v3 != ew.value {
                 eval_updates.push(WinningDecl {
                     name: ew.name.clone(),
-                    value: move v2,
+                    value: move v3,
                     important: ew.important,
                     origin: ew.origin,
                     specificity: ew.specificity,
