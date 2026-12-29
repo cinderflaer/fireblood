@@ -66,41 +66,88 @@ pub fn decode_image_data_uri(uri: str) -> Option<DecodedImage> {
     }
 }
 
+priv const RESAMPLE_PI: f64 = 3.14159265358979323846
+priv const RESAMPLE_TWO_PI: f64 = 6.28318530717958647692
+
+priv fn resample_sin(raw: f64) -> f64 {
+    let x = raw
+    while (x > RESAMPLE_PI) { x -= RESAMPLE_TWO_PI }
+    while (x < -RESAMPLE_PI) { x += RESAMPLE_TWO_PI }
+    let x2 = x * x
+    let term = x
+    let sum = x
+    for k in 1..=10u64 {
+        let d = ((2u64 * k) * (2u64 * k + 1u64)).to_f64()
+        term = -term * x2 / d
+        sum += term
+    }
+    sum
+}
+
+priv fn lanczos3_weight(x: f64) -> f64 {
+    let ax = if (x < 0.0) { -x } else { x }
+    if (ax == 0.0) {
+        return 1.0
+    }
+    if (ax >= 3.0) {
+        return 0.0
+    }
+    let px = RESAMPLE_PI * ax
+    let px3 = px / 3.0
+    (resample_sin(px) / px) * (resample_sin(px3) / px3)
+}
+
 @derive(Copy)
 priv struct ResampleSpan {
     start: u32
     end: u32
+    w_off: u64
+    w_len: u64
     f0: f64
     f1: f64
-    inv_span: f64
-    is_box: bool
+    is_lanczos: bool
 }
 
-priv fn build_resample_spans(src_len: u32, dst_len: u32) -> Vec<ResampleSpan> {
+priv fn build_resample_spans(src_len: u32, dst_len: u32, mut weights: Vec<f64>) -> Vec<ResampleSpan> {
     let spans: Vec<ResampleSpan> = Vec.with_capacity(dst_len.to_u64())
     let s_f = src_len.to_f64()
     let d_f = dst_len.to_f64()
+    let scale = s_f / d_f
     if (src_len > dst_len) {
-        let scale = s_f / d_f
-        let inv_scale = 1.0 / scale
+        let fscale = if (scale > 1.0) { scale } else { 1.0 }
+        let support = 3.0 * fscale
         for i in 0..dst_len {
-            let f0 = i.to_f64() * scale
-            let f1 = (i + 1).to_f64() * scale
-            let s0 = f0.floor().to_i64()
-            let s1 = (f1 - 0.000000001).floor().to_i64()
-            let cs0 = if (s0 < 0) { 0u32 } else if (s0 >= src_len.to_i64()) { src_len - 1 } else { s0.to_u32() }
-            let cs1 = if (s1 < cs0.to_i64()) { cs0 } else if (s1 >= src_len.to_i64()) { src_len - 1 } else { s1.to_u32() }
+            let center = (i.to_f64() + 0.5) * scale
+            let s0 = (center - support + 0.5).to_i64()
+            let s1 = (center + support + 0.5).to_i64()
+            let lo = if (s0 < 0) { 0u32 } else if (s0 >= src_len.to_i64()) { src_len - 1 } else { s0.to_u32() }
+            let hi = if (s1 <= lo.to_i64()) { lo + 1 } else if (s1 > src_len.to_i64()) { src_len } else { s1.to_u32() }
+            let w_off = weights.len()
+            let w_sum = 0.0
+            let s = lo
+            while (s < hi) {
+                let w = lanczos3_weight((s.to_f64() - center + 0.5) / fscale)
+                weights.push(w)
+                w_sum += w
+                s += 1
+            }
+            let w_len = weights.len() - w_off
+            if (w_sum != 0.0) {
+                for k in 0..w_len {
+                    weights[w_off + k] /= w_sum
+                }
+            }
             spans.push(ResampleSpan {
-                start: cs0,
-                end: cs1,
-                f0: f0,
-                f1: f1,
-                inv_span: inv_scale,
-                is_box: true,
+                start: lo,
+                end: hi,
+                w_off: w_off,
+                w_len: w_len,
+                f0: 0.0,
+                f1: 0.0,
+                is_lanczos: true,
             })
         }
     } else {
-        let scale = s_f / d_f
         let max_s = (src_len - 1).to_f64()
         for i in 0..dst_len {
             let fc = (i.to_f64() + 0.5) * scale - 0.5
@@ -111,10 +158,11 @@ priv fn build_resample_spans(src_len: u32, dst_len: u32) -> Vec<ResampleSpan> {
             spans.push(ResampleSpan {
                 start: x0,
                 end: x1,
+                w_off: 0u64,
+                w_len: 0u64,
                 f0: 1.0 - frac,
                 f1: frac,
-                inv_span: 1.0,
-                is_box: false,
+                is_lanczos: false,
             })
         }
     }
@@ -144,7 +192,8 @@ priv fn clamp_u16_round(v: f64) -> u16 {
 }
 
 /// Center-aligned premultiplied-alpha separable RGBA resize:
-/// uses exact area-box integration when downscaling and bilinear filtering when upscaling.
+/// uses Lanczos3 filtering when downscaling (matching Gecko/WebRender/Skia)
+/// and bilinear filtering when upscaling.
 pub fn resize_rgba(img: DecodedImage, dst_w: u32, dst_h: u32) -> DecodedImage {
     let sw = img.width
     let sh = img.height
@@ -162,8 +211,12 @@ pub fn resize_rgba(img: DecodedImage, dst_w: u32, dst_h: u32) -> DecodedImage {
         }
     }
 
-    let x_spans = build_resample_spans(sw, dst_w)
-    let y_spans = build_resample_spans(sh, dst_h)
+    let x_weights: Vec<f64> = []
+    let y_weights: Vec<f64> = []
+    let x_spans = build_resample_spans(sw, dst_w, mut x_weights)
+    let y_spans = build_resample_spans(sh, dst_h, mut y_weights)
+    let xw_v = x_weights.view_of()
+    let yw_v = y_weights.view_of()
 
     // Pass 1 (horizontal): source RGBA8 -> premultiplied u16 buffer (r*a, g*a, b*a, a*255)
     // stored row-major at `sh * dst_w * 4`.
@@ -181,31 +234,19 @@ pub fn resize_rgba(img: DecodedImage, dst_w: u32, dst_h: u32) -> DecodedImage {
             let pg: f64 = 0.0
             let pb: f64 = 0.0
             let pa: f64 = 0.0
-            if (sp.is_box) {
-                let s = sp.start
-                while (s <= sp.end) {
-                    let sf0 = s.to_f64()
-                    let lo = if (sf0 > sp.f0) { sf0 } else { sp.f0 }
-                    let sf1 = (s + 1).to_f64()
-                    let hi = if (sf1 < sp.f1) { sf1 } else { sp.f1 }
-                    let w = hi - lo
-                    if (w > 0.0) {
-                        let off = srow + s.to_u64() * 4
-                        let a_f = src[off + 3].to_f64()
-                        if (a_f > 0.0) {
-                            let wa = w * a_f
-                            pr += src[off].to_f64() * wa
-                            pg += src[off + 1].to_f64() * wa
-                            pb += src[off + 2].to_f64() * wa
-                            pa += wa * 255.0
-                        }
+            if (sp.is_lanczos) {
+                for k in 0..sp.w_len {
+                    let w = xw_v[sp.w_off + k]
+                    let off = srow + (sp.start.to_u64() + k) * 4
+                    let a_f = src[off + 3].to_f64()
+                    if (a_f > 0.0) {
+                        let wa = w * a_f
+                        pr += src[off].to_f64() * wa
+                        pg += src[off + 1].to_f64() * wa
+                        pb += src[off + 2].to_f64() * wa
+                        pa += wa * 255.0
                     }
-                    s += 1
                 }
-                pr *= sp.inv_span
-                pg *= sp.inv_span
-                pb *= sp.inv_span
-                pa *= sp.inv_span
             } else {
                 let o0 = srow + sp.start.to_u64() * 4
                 let a0 = src[o0 + 3].to_f64()
@@ -244,27 +285,15 @@ pub fn resize_rgba(img: DecodedImage, dst_w: u32, dst_h: u32) -> DecodedImage {
             let pb: f64 = 0.0
             let pa: f64 = 0.0
             let col_off = dx.to_u64() * 4
-            if (sp.is_box) {
-                let s = sp.start
-                while (s <= sp.end) {
-                    let sf0 = s.to_f64()
-                    let lo = if (sf0 > sp.f0) { sf0 } else { sp.f0 }
-                    let sf1 = (s + 1).to_f64()
-                    let hi = if (sf1 < sp.f1) { sf1 } else { sp.f1 }
-                    let w = hi - lo
-                    if (w > 0.0) {
-                        let toff = s.to_u64() * dw_u * 4 + col_off
-                        pr += tmp_v[toff].to_f64() * w
-                        pg += tmp_v[toff + 1].to_f64() * w
-                        pb += tmp_v[toff + 2].to_f64() * w
-                        pa += tmp_v[toff + 3].to_f64() * w
-                    }
-                    s += 1
+            if (sp.is_lanczos) {
+                for k in 0..sp.w_len {
+                    let w = yw_v[sp.w_off + k]
+                    let toff = (sp.start.to_u64() + k) * dw_u * 4 + col_off
+                    pr += tmp_v[toff].to_f64() * w
+                    pg += tmp_v[toff + 1].to_f64() * w
+                    pb += tmp_v[toff + 2].to_f64() * w
+                    pa += tmp_v[toff + 3].to_f64() * w
                 }
-                pr *= sp.inv_span
-                pg *= sp.inv_span
-                pb *= sp.inv_span
-                pa *= sp.inv_span
             } else {
                 let o0 = sp.start.to_u64() * dw_u * 4 + col_off
                 pr = tmp_v[o0].to_f64() * sp.f0
