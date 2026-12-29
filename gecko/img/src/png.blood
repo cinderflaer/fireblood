@@ -1,0 +1,342 @@
+namespace fireblood_gecko_img
+
+// Pure-Blood PNG decoder supporting color types 0/2/3/4/6, bit depths
+// 1/2/4/8/16 (where valid per spec), PLTE/tRNS transparency, multi-chunk IDAT,
+// and all 5 PNG scanline unfilters (None/Sub/Up/Average/Paeth).
+
+priv fn read_u16_be_img(data: [u8], pos: u64) -> u16 {
+    if (pos + 2 > data.len()) { return 0 }
+    (data[pos].to_u16() << 8) | data[pos + 1].to_u16()
+}
+
+priv fn read_u32_be_img(data: [u8], pos: u64) -> u32 {
+    if (pos + 4 > data.len()) { return 0 }
+    (data[pos].to_u32() << 24) |
+    (data[pos + 1].to_u32() << 16) |
+    (data[pos + 2].to_u32() << 8) |
+    data[pos + 3].to_u32()
+}
+
+priv fn has_png_sig(bytes: [u8]) -> bool {
+    if (bytes.len() < 8) {
+        return false
+    }
+    bytes[0] == 137 && bytes[1] == 80 && bytes[2] == 78 && bytes[3] == 71 &&
+    bytes[4] == 13 && bytes[5] == 10 && bytes[6] == 26 && bytes[7] == 10
+}
+
+priv fn chunk_eq(bytes: [u8], pos: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    bytes[pos] == a && bytes[pos + 1] == b && bytes[pos + 2] == c && bytes[pos + 3] == d
+}
+
+priv fn abs_i32(x: i32) -> i32 {
+    if (x < 0) { -x } else { x }
+}
+
+priv fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = abs_i32(p - ai)
+    let pb = abs_i32(p - bi)
+    let pc = abs_i32(p - ci)
+    if (pa <= pb && pa <= pc) {
+        a
+    } else if (pb <= pc) {
+        b
+    } else {
+        c
+    }
+}
+
+priv fn valid_color_and_depth(color_type: u8, bit_depth: u8) -> bool {
+    match color_type {
+        0 => bit_depth == 1 || bit_depth == 2 || bit_depth == 4 || bit_depth == 8 || bit_depth == 16
+        2 => bit_depth == 8 || bit_depth == 16
+        3 => bit_depth == 1 || bit_depth == 2 || bit_depth == 4 || bit_depth == 8
+        4 => bit_depth == 8 || bit_depth == 16
+        6 => bit_depth == 8 || bit_depth == 16
+        _ => false
+    }
+}
+
+priv fn bits_per_pixel(color_type: u8, bit_depth: u8) -> u64 {
+    let channels: u64 = match color_type {
+        0 => 1
+        2 => 3
+        3 => 1
+        4 => 2
+        6 => 4
+        _ => 0
+    }
+    channels * bit_depth.to_u64()
+}
+
+priv fn sample_packed(row: [u8], x: u64, bit_depth: u8) -> u8 {
+    let bd = bit_depth.to_u64()
+    if (bd == 8) {
+        return row[x]
+    }
+    let ppb = 8 / bd
+    let byte_idx = x / ppb
+    let sub = x % ppb
+    let shift = (ppb - 1 - sub) * bd
+    let mask = ((1u64 << bd) - 1).to_u8()
+    (row[byte_idx] >> shift.to_u8()) & mask
+}
+
+priv fn scale_gray_to_u8(val: u8, bit_depth: u8) -> u8 {
+    match bit_depth {
+        1 => if (val == 0) { 0 } else { 255 }
+        2 => val * 85
+        4 => val * 17
+        _ => val
+    }
+}
+
+/// Decodes a PNG byte slice with full error reporting.
+pub fn decode_png_result(bytes: [u8]) -> Result<DecodedImage, str> {
+    if (!has_png_sig(bytes)) {
+        return .Err("invalid PNG signature")
+    }
+
+    let pos: u64 = 8
+    let saw_ihdr = false
+    let saw_iend = false
+    let width: u32 = 0
+    let height: u32 = 0
+    let bit_depth: u8 = 0
+    let color_type: u8 = 0
+
+    let plte: Vec<u8> = []
+    let trns: Vec<u8> = []
+    let idat = std.bytes.Bytes.new()
+    let max_idat = MAX_IMAGE_PIXELS * 8 + 1_048_576
+
+    while (pos + 12 <= bytes.len()) {
+        let len = read_u32_be_img(bytes, pos).to_u64()
+        let type_pos = pos + 4
+        let data_pos = pos + 8
+        if (data_pos + len + 4 > bytes.len()) {
+            return .Err("truncated PNG chunk")
+        }
+
+        if (chunk_eq(bytes, type_pos, 'I', 'H', 'D', 'R')) {
+            if (saw_ihdr || len != 13) {
+                return .Err("invalid PNG IHDR chunk")
+            }
+            width = read_u32_be_img(bytes, data_pos)
+            height = read_u32_be_img(bytes, data_pos + 4)
+            bit_depth = bytes[data_pos + 8]
+            color_type = bytes[data_pos + 9]
+            let comp = bytes[data_pos + 10]
+            let filt = bytes[data_pos + 11]
+            let interlace = bytes[data_pos + 12]
+
+            if (width == 0 || height == 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM) {
+                return .Err("PNG dimensions out of allowed range")
+            }
+            if (width.to_u64() * height.to_u64() > MAX_IMAGE_PIXELS) {
+                return .Err("PNG pixel count exceeds limit")
+            }
+            if (!valid_color_and_depth(color_type, bit_depth)) {
+                return .Err("unsupported PNG color type or bit depth")
+            }
+            if (comp != 0 || filt != 0) {
+                return .Err("unsupported PNG compression or filter method")
+            }
+            if (interlace != 0) {
+                return .Err("interlaced PNG not yet supported")
+            }
+            saw_ihdr = true
+        } else if (chunk_eq(bytes, type_pos, 'P', 'L', 'T', 'E')) {
+            if (!saw_ihdr || len == 0 || len > 768 || (len % 3) != 0) {
+                return .Err("invalid PNG PLTE chunk")
+            }
+            plte.clear()
+            for i in 0..len {
+                plte.push(bytes[data_pos + i])
+            }
+        } else if (chunk_eq(bytes, type_pos, 't', 'R', 'N', 'S')) {
+            if (!saw_ihdr || len > 256) {
+                return .Err("invalid PNG tRNS chunk")
+            }
+            trns.clear()
+            for i in 0..len {
+                trns.push(bytes[data_pos + i])
+            }
+        } else if (chunk_eq(bytes, type_pos, 'I', 'D', 'A', 'T')) {
+            if (!saw_ihdr) {
+                return .Err("PNG IDAT before IHDR")
+            }
+            if (idat.len() + len > max_idat) {
+                return .Err("PNG IDAT size exceeds safety cap")
+            }
+            idat.push_bytes(bytes[data_pos..data_pos + len])
+        } else if (chunk_eq(bytes, type_pos, 'I', 'E', 'N', 'D')) {
+            saw_iend = true
+            break
+        } else if (!saw_ihdr) {
+            return .Err("PNG chunk before IHDR")
+        }
+
+        pos = data_pos + len + 4
+    }
+
+    if (!saw_ihdr || !saw_iend || idat.is_empty()) {
+        return .Err("incomplete PNG stream")
+    }
+    if (color_type == 3 && plte.is_empty()) {
+        return .Err("indexed PNG missing PLTE chunk")
+    }
+
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let bpp_bits = bits_per_pixel(color_type, bit_depth)
+    let filter_bpp = if (bpp_bits >= 8) { bpp_bits / 8 } else { 1 }
+    let row_bytes = (w * bpp_bits + 7) / 8
+    let stride = 1 + row_bytes
+    let expected_raw = h * stride
+    if (expected_raw > MAX_DECOMPRESSED_BYTES) {
+        return .Err("PNG raw scanline buffer exceeds cap")
+    }
+
+    let raw = inflate_zlib(idat.view_of(), expected_raw)?
+    if (raw.len() != expected_raw) {
+        return .Err("PNG decompressed byte count mismatch")
+    }
+
+    let prev_row: Vec<u8> = Vec.filled(row_bytes, 0u8)
+    let cur_row: Vec<u8> = Vec.filled(row_bytes, 0u8)
+    let rgba = std.bytes.Bytes.with_capacity(w * h * 4)
+
+    let has_gray_key = color_type == 0 && trns.len() >= 2
+    let gray_key = if (has_gray_key) { read_u16_be_img(trns.view_of(), 0) } else { 0 }
+    let has_rgb_key = color_type == 2 && trns.len() >= 6
+    let key_r = if (has_rgb_key) { read_u16_be_img(trns.view_of(), 0) } else { 0 }
+    let key_g = if (has_rgb_key) { read_u16_be_img(trns.view_of(), 2) } else { 0 }
+    let key_b = if (has_rgb_key) { read_u16_be_img(trns.view_of(), 4) } else { 0 }
+
+    for y in 0..h {
+        let base = y * stride
+        let ftype = raw[base]
+        for x in 0..row_bytes {
+            let filt_b = raw[base + 1 + x]
+            let left = if (x >= filter_bpp) { cur_row[x - filter_bpp] } else { 0 }
+            let up = prev_row[x]
+            let up_left = if (x >= filter_bpp) { prev_row[x - filter_bpp] } else { 0 }
+            let recon: u8 = match ftype {
+                0 => filt_b
+                1 => ((filt_b.to_u16() + left.to_u16()) & 0xFF).to_u8()
+                2 => ((filt_b.to_u16() + up.to_u16()) & 0xFF).to_u8()
+                3 => ((filt_b.to_u16() + ((left.to_u16() + up.to_u16()) / 2)) & 0xFF).to_u8()
+                4 => ((filt_b.to_u16() + paeth_predictor(left, up, up_left).to_u16()) & 0xFF).to_u8()
+                _ => return .Err("invalid PNG scanline filter type")
+            }
+            cur_row[x] = recon
+        }
+
+        // Convert unfiltered scanline to RGBA8.
+        let rview = cur_row.view_of()
+        match color_type {
+            0 => {
+                for x in 0..w {
+                    if (bit_depth == 16) {
+                        let raw16 = read_u16_be_img(rview, x * 2)
+                        let g = rview[x * 2]
+                        let a: u8 = if (has_gray_key && raw16 == gray_key) { 0 } else { 255 }
+                        rgba.push_byte(g)
+                        rgba.push_byte(g)
+                        rgba.push_byte(g)
+                        rgba.push_byte(a)
+                    } else {
+                        let sample = sample_packed(rview, x, bit_depth)
+                        let g = scale_gray_to_u8(sample, bit_depth)
+                        let a: u8 = if (has_gray_key && sample.to_u16() == gray_key) { 0 } else { 255 }
+                        rgba.push_byte(g)
+                        rgba.push_byte(g)
+                        rgba.push_byte(g)
+                        rgba.push_byte(a)
+                    }
+                }
+            }
+            2 => {
+                let step: u64 = if (bit_depth == 16) { 6 } else { 3 }
+                for x in 0..w {
+                    let off = x * step
+                    let r = rview[off]
+                    let g = if (bit_depth == 16) { rview[off + 2] } else { rview[off + 1] }
+                    let b = if (bit_depth == 16) { rview[off + 4] } else { rview[off + 2] }
+                    let a: u8 = if (has_rgb_key) {
+                        let r16 = if (bit_depth == 16) { read_u16_be_img(rview, off) } else { r.to_u16() }
+                        let g16 = if (bit_depth == 16) { read_u16_be_img(rview, off + 2) } else { g.to_u16() }
+                        let b16 = if (bit_depth == 16) { read_u16_be_img(rview, off + 4) } else { b.to_u16() }
+                        if (r16 == key_r && g16 == key_g && b16 == key_b) { 0 } else { 255 }
+                    } else {
+                        255
+                    }
+                    rgba.push_byte(r)
+                    rgba.push_byte(g)
+                    rgba.push_byte(b)
+                    rgba.push_byte(a)
+                }
+            }
+            3 => {
+                let num_entries = plte.len() / 3
+                for x in 0..w {
+                    let idx = sample_packed(rview, x, bit_depth).to_u64()
+                    if (idx >= num_entries) {
+                        return .Err("PNG palette index out of range")
+                    }
+                    rgba.push_byte(plte[idx * 3])
+                    rgba.push_byte(plte[idx * 3 + 1])
+                    rgba.push_byte(plte[idx * 3 + 2])
+                    let a: u8 = if (idx < trns.len()) { trns[idx] } else { 255 }
+                    rgba.push_byte(a)
+                }
+            }
+            4 => {
+                let step: u64 = if (bit_depth == 16) { 4 } else { 2 }
+                for x in 0..w {
+                    let off = x * step
+                    let g = rview[off]
+                    let a = if (bit_depth == 16) { rview[off + 2] } else { rview[off + 1] }
+                    rgba.push_byte(g)
+                    rgba.push_byte(g)
+                    rgba.push_byte(g)
+                    rgba.push_byte(a)
+                }
+            }
+            6 => {
+                let step: u64 = if (bit_depth == 16) { 8 } else { 4 }
+                for x in 0..w {
+                    let off = x * step
+                    rgba.push_byte(rview[off])
+                    rgba.push_byte(if (bit_depth == 16) { rview[off + 2] } else { rview[off + 1] })
+                    rgba.push_byte(if (bit_depth == 16) { rview[off + 4] } else { rview[off + 2] })
+                    rgba.push_byte(if (bit_depth == 16) { rview[off + 6] } else { rview[off + 3] })
+                }
+            }
+            _ => return .Err("unsupported PNG color type")
+        }
+
+        for x in 0..row_bytes {
+            prev_row[x] = cur_row[x]
+        }
+    }
+
+    .Ok(DecodedImage {
+        width: width,
+        height: height,
+        rgba: std.bytes.Bytes.into_vec(move rgba),
+    })
+}
+
+/// Decodes a PNG byte slice into an RGBA8 `DecodedImage`, returning `.None` on error.
+pub fn decode_png(bytes: [u8]) -> Option<DecodedImage> {
+    match decode_png_result(bytes) {
+        .Ok(img) => .Some(img)
+        .Err(_) => .None
+    }
+}
