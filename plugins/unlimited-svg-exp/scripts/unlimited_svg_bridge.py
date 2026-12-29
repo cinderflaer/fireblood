@@ -14,6 +14,8 @@ import io
 import json
 import os
 import re
+import subprocess
+import tempfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from PIL import Image
 
@@ -104,7 +106,25 @@ def lookup_cached_svg(cache_dir: str, sha: str, img_id: str) -> bytes | None:
     return None
 
 
-def make_handler(cache_dir: str):
+def vectorize_via_fireblood_tool(tool_bin: str, raw: bytes, mime_ext: str) -> bytes | None:
+    if not tool_bin or not os.path.isfile(tool_bin):
+        return None
+    ext = ".webp" if "webp" in mime_ext else ".png"
+    with tempfile.TemporaryDirectory(prefix="usvg-fb-") as td:
+        in_p = os.path.join(td, f"in{ext}")
+        out_p = os.path.join(td, "out.svg")
+        with open(in_p, "wb") as f:
+            f.write(raw)
+        proc = subprocess.run([tool_bin, "vectorize", in_p, out_p], capture_output=True, text=True, timeout=10)
+        if proc.returncode == 0 and os.path.isfile(out_p):
+            with open(out_p, "rb") as f:
+                data = f.read()
+            if data.strip():
+                return data
+    return None
+
+
+def make_handler(cache_dir: str, tool_bin: str = ""):
     class BridgeHandler(BaseHTTPRequestHandler):
         def _send_json(self, code: int, body: dict):
             raw = json.dumps(body).encode("utf-8")
@@ -150,13 +170,20 @@ def make_handler(cache_dir: str):
                     self._send_json(200, {"ok": True, "status": "skipped_photo", "sha256": sha, **info})
                     return
                 svg_bytes = lookup_cached_svg(cache_dir, sha, payload.get("id", ""))
+                status = "cached_svg"
+                if svg_bytes is None and tool_bin:
+                    svg_bytes = vectorize_via_fireblood_tool(tool_bin, raw, m.group(1).lower())
+                    status = "vectorized_live"
+                    if svg_bytes is not None and cache_dir and os.path.isdir(cache_dir):
+                        with open(os.path.join(cache_dir, f"{sha}.svg"), "wb") as cf:
+                            cf.write(svg_bytes)
                 if svg_bytes is None:
                     self._send_json(200, {"ok": False, "status": "cache_miss", "sha256": sha, **info})
                     return
                 b64 = base64.b64encode(svg_bytes).decode("ascii")
                 self._send_json(200, {
                     "ok": True,
-                    "status": "cached_svg",
+                    "status": status,
                     "sha256": sha,
                     "data_uri": f"data:image/svg+xml;base64,{b64}",
                     "svg": svg_bytes.decode("utf-8", errors="replace"),
@@ -174,9 +201,10 @@ def make_handler(cache_dir: str):
 def main():
     ap = argparse.ArgumentParser(description="Unlimited-SVG local cache bridge (127.0.0.1)")
     ap.add_argument("--cache-dir", required=True, help="Directory containing <sha256>.svg outputs")
+    ap.add_argument("--tool", default="", help="Optional path to fireblood-tool for live millisecond vectorization")
     ap.add_argument("--port", type=int, default=11439)
     args = ap.parse_args()
-    server = HTTPServer(("127.0.0.1", args.port), make_handler(os.path.abspath(args.cache_dir)))
+    server = HTTPServer(("127.0.0.1", args.port), make_handler(os.path.abspath(args.cache_dir), args.tool))
     print(f"unlimited-svg bridge listening on http://127.0.0.1:{args.port} (cache={args.cache_dir})", flush=True)
     server.serve_forever()
 

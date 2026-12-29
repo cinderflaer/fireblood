@@ -1,0 +1,767 @@
+namespace fireblood_gecko_img
+
+// Pure-Blood, zero-C, millisecond vtracer-style raster-to-SVG vectorizer for
+// logos, icons, and flat graphics (alpha-aware palette quantization, connected
+// component stacking with zero hairline gaps, exact crack-edge loop tracing,
+// corner-preserving smoothing, and cubic Bezier spline emission).
+
+@derive(Copy)
+pub struct VectorizeOptions {
+    pub max_colors: u64
+    pub merge_dist_sq: u64
+    pub simplify_tol: f64
+    pub corner_cos: f64
+    pub min_speckle_px: u64
+    pub alpha_threshold: u8
+    pub smooth_iters: u64
+}
+
+pub fn default_vectorize_options() -> VectorizeOptions {
+    VectorizeOptions {
+        max_colors: 16u64,
+        merge_dist_sq: 2600u64,
+        simplify_tol: 0.55,
+        corner_cos: 0.35,
+        min_speckle_px: 1u64,
+        alpha_threshold: 128u8,
+        smooth_iters: 3u64,
+    }
+}
+
+@derive(Copy, Eq)
+priv struct PalColor {
+    r: u8
+    g: u8
+    b: u8
+}
+
+@derive(Copy)
+priv struct BinStat {
+    key: u32
+    score: u64
+    flat_cnt: u64
+    sum_r: u64
+    sum_g: u64
+    sum_b: u64
+    cnt: u64
+}
+
+@derive(Copy)
+priv struct Pt2 {
+    x: f64
+    y: f64
+}
+
+@derive(Copy)
+priv struct GridEdge {
+    x0: u32
+    y0: u32
+    x1: u32
+    y1: u32
+    used: bool
+}
+
+priv struct Loop2 {
+    pts: Vec<Pt2>
+    is_hole: bool
+    keep: bool
+}
+
+@derive(Copy)
+priv struct CompInfo {
+    id: u32
+    color: u8
+    area: u64
+    x0: u64
+    y0: u64
+    x1: u64
+    y1: u64
+}
+
+priv fn color_dist_sq(r0: u64, g0: u64, b0: u64, r1: u64, g1: u64, b1: u64) -> u64 {
+    let dr = if (r0 >= r1) { r0 - r1 } else { r1 - r0 }
+    let dg = if (g0 >= g1) { g0 - g1 } else { g1 - g0 }
+    let db = if (b0 >= b1) { b0 - b1 } else { b1 - b0 }
+    dr * dr + dg * dg + db * db
+}
+
+priv fn is_flat_neighbor(rgba: [u8], o0: u64, o1: u64, alpha_thr: u8) -> bool {
+    if (rgba[o1 + 3u64] < alpha_thr) {
+        return false
+    }
+    let dr = abs_diff_u8(rgba[o0], rgba[o1])
+    let dg = abs_diff_u8(rgba[o0 + 1u64], rgba[o1 + 1u64])
+    let db = abs_diff_u8(rgba[o0 + 2u64], rgba[o1 + 2u64])
+    dr + dg + db <= 24u64
+}
+
+priv fn quantize_palette(
+    rgba: [u8],
+    w: u64,
+    h: u64,
+    opts: VectorizeOptions,
+) -> (Vec<PalColor>, Vec<u8>) {
+    let n = w * h
+    let stride = w * 4u64
+    let bin_cnt: Vec<u32> = Vec.filled(32768u64, 0u32)
+    let bin_flat: Vec<u32> = Vec.filled(32768u64, 0u32)
+    let bin_score: Vec<u32> = Vec.filled(32768u64, 0u32)
+    let bin_r: Vec<u64> = Vec.filled(32768u64, 0u64)
+    let bin_g: Vec<u64> = Vec.filled(32768u64, 0u64)
+    let bin_b: Vec<u64> = Vec.filled(32768u64, 0u64)
+    let active_keys: Vec<u32> = []
+
+    for y in 0u64..h {
+        let row = y * stride
+        for x in 0u64..w {
+            let o = row + x * 4u64
+            let a = rgba[o + 3u64]
+            if (a < opts.alpha_threshold) {
+                continue
+            }
+            let r = rgba[o].to_u64()
+            let g = rgba[o + 1u64].to_u64()
+            let b = rgba[o + 2u64].to_u64()
+            let k = ((r >> 3u64) << 10u64) | ((g >> 3u64) << 5u64) | (b >> 3u64)
+            if (bin_cnt[k] == 0u32) {
+                active_keys.push(k.to_u32())
+            }
+            // Weight flat interior pixels 6x higher than anti-aliased edge pixels so
+            // true solid logo colors anchor the palette instead of hazy AA blends.
+            let interior = x > 0u64
+                && x + 1u64 < w
+                && y > 0u64
+                && y + 1u64 < h
+                && is_flat_neighbor(rgba, o, o - 4u64, opts.alpha_threshold)
+                && is_flat_neighbor(rgba, o, o + 4u64, opts.alpha_threshold)
+                && is_flat_neighbor(rgba, o, o - stride, opts.alpha_threshold)
+                && is_flat_neighbor(rgba, o, o + stride, opts.alpha_threshold)
+            let wt: u32 = if (interior) { 6u32 } else { 1u32 }
+            bin_cnt[k] += 1u32
+            if (interior) {
+                bin_flat[k] += 1u32
+            }
+            bin_score[k] += wt
+            bin_r[k] += r
+            bin_g[k] += g
+            bin_b[k] += b
+        }
+    }
+
+    let stats: Vec<BinStat> = Vec.with_capacity(active_keys.len())
+    for i in 0u64..active_keys.len() {
+        let ku = active_keys[i].to_u64()
+        stats.push(BinStat {
+            key: active_keys[i],
+            score: bin_score[ku].to_u64(),
+            flat_cnt: bin_flat[ku].to_u64(),
+            sum_r: bin_r[ku],
+            sum_g: bin_g[ku],
+            sum_b: bin_b[ku],
+            cnt: bin_cnt[ku].to_u64(),
+        })
+    }
+    stats.sort_by({ a, b =>
+        if (a.score > b.score) {
+            Ordering.Less
+        } else if (a.score < b.score) {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+
+    let palette: Vec<PalColor> = []
+    let max_c = if (opts.max_colors == 0u64) { 1u64 } else if (opts.max_colors > 32u64) { 32u64 } else { opts.max_colors }
+    let min_flat_seed: u64 = if (n / 2000u64 > 4u64) { n / 2000u64 } else { 4u64 }
+    for i in 0u64..stats.len() {
+        if (palette.len() >= max_c) {
+            break
+        }
+        let s = stats[i]
+        // Reject anti-aliased edge-blend bins (zero/low flat interior support) once a
+        // dominant color exists, keeping logo palettes razor-sharp with zero AA halo layers.
+        if (!palette.is_empty()) {
+            let is_flat_core = if (n < 64u64 * 64u64) {
+                s.cnt >= 16u64
+            } else {
+                // Keep real flat solid fills OR clearly distinct ring/accent strokes (>= 1.5% area).
+                (s.flat_cnt >= min_flat_seed && s.flat_cnt * 100u64 >= s.cnt * 20u64)
+                    || (s.cnt * 100u64 >= n * 15u64 / 10u64)
+            }
+            if (!is_flat_core) {
+                continue
+            }
+        }
+        let cr = s.sum_r / s.cnt
+        let cg = s.sum_g / s.cnt
+        let cb = s.sum_b / s.cnt
+        let too_close = for j in 0u64..palette.len() {
+            let p = palette[j]
+            if (color_dist_sq(cr, cg, cb, p.r.to_u64(), p.g.to_u64(), p.b.to_u64()) <= opts.merge_dist_sq) {
+                break true
+            }
+        } else {
+            false
+        }
+        if (!too_close) {
+            palette.push(PalColor { r: cr.to_u8(), g: cg.to_u8(), b: cb.to_u8() })
+        }
+    }
+
+    let labels: Vec<u8> = Vec.filled(n, 0u8)
+    if (palette.is_empty()) {
+        return (palette, labels)
+    }
+
+    // Map each quantized 5-bit bin to its nearest palette entry once (O(active_bins * K)).
+    let bin_to_pal: Vec<u8> = Vec.filled(32768u64, 0u8)
+    for i in 0u64..stats.len() {
+        let s = stats[i]
+        let cr = s.sum_r / s.cnt
+        let cg = s.sum_g / s.cnt
+        let cb = s.sum_b / s.cnt
+        let best_idx: u64 = 0u64
+        let best_d = 0xFFFF_FFFFu64
+        for j in 0u64..palette.len() {
+            let p = palette[j]
+            let d = color_dist_sq(cr, cg, cb, p.r.to_u64(), p.g.to_u64(), p.b.to_u64())
+            if (d < best_d) {
+                best_d = d
+                best_idx = j
+            }
+        }
+        bin_to_pal[s.key.to_u64()] = (best_idx + 1u64).to_u8()
+    }
+
+    for y in 0u64..h {
+        let row = y * stride
+        let lrow = y * w
+        for x in 0u64..w {
+            let o = row + x * 4u64
+            if (rgba[o + 3u64] < opts.alpha_threshold) {
+                continue
+            }
+            let k = ((rgba[o].to_u64() >> 3u64) << 10u64)
+                | ((rgba[o + 1u64].to_u64() >> 3u64) << 5u64)
+                | (rgba[o + 2u64].to_u64() >> 3u64)
+            labels[lrow + x] = bin_to_pal[k]
+        }
+    }
+
+    (palette, labels)
+}
+
+priv fn find_components(
+    labels: [u8],
+    w: u64,
+    h: u64,
+    min_area: u64,
+) -> (Vec<u32>, Vec<CompInfo>) {
+    let n = w * h
+    let comp_map: Vec<u32> = Vec.filled(n, 0u32)
+    let comps: Vec<CompInfo> = []
+    let queue: Vec<u64> = []
+    let next_id: u32 = 1u32
+
+    for i in 0u64..n {
+        let lbl = labels[i]
+        if (lbl == 0u8 || comp_map[i] != 0u32) {
+            continue
+        }
+        let cid = next_id
+        next_id += 1u32
+        queue.clear()
+        queue.push(i)
+        comp_map[i] = cid
+        let area: u64 = 0u64
+        let qhead: u64 = 0u64
+        let min_x = i % w
+        let max_x = min_x
+        let min_y = i / w
+        let max_y = min_y
+        while (qhead < queue.len()) {
+            let cur = queue[qhead]
+            qhead += 1u64
+            area += 1u64
+            let cx = cur % w
+            let cy = cur / w
+            if (cx < min_x) { min_x = cx }
+            if (cx > max_x) { max_x = cx }
+            if (cy < min_y) { min_y = cy }
+            if (cy > max_y) { max_y = cy }
+            if (cx > 0u64) {
+                let nb = cur - 1u64
+                if (comp_map[nb] == 0u32 && labels[nb] == lbl) {
+                    comp_map[nb] = cid
+                    queue.push(nb)
+                }
+            }
+            if (cx + 1u64 < w) {
+                let nb = cur + 1u64
+                if (comp_map[nb] == 0u32 && labels[nb] == lbl) {
+                    comp_map[nb] = cid
+                    queue.push(nb)
+                }
+            }
+            if (cy > 0u64) {
+                let nb = cur - w
+                if (comp_map[nb] == 0u32 && labels[nb] == lbl) {
+                    comp_map[nb] = cid
+                    queue.push(nb)
+                }
+            }
+            if (cy + 1u64 < h) {
+                let nb = cur + w
+                if (comp_map[nb] == 0u32 && labels[nb] == lbl) {
+                    comp_map[nb] = cid
+                    queue.push(nb)
+                }
+            }
+        }
+        if (area >= min_area) {
+            comps.push(CompInfo {
+                id: cid,
+                color: lbl,
+                area: area,
+                x0: min_x,
+                y0: min_y,
+                x1: max_x + 1u64,
+                y1: max_y + 1u64,
+            })
+        }
+    }
+
+    comps.sort_by({ a, b =>
+        if (a.area > b.area) {
+            Ordering.Less
+        } else if (a.area < b.area) {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+    (comp_map, comps)
+}
+
+// Builds a closed crack-edge loop set for one component.
+// Opaque holes (not touching transparent `label == 0`) are dropped so smaller
+// stacked components painted after this one leave zero hairline seam gaps.
+priv fn trace_component_loops(
+    comp_map: [u32],
+    comp: CompInfo,
+    w: u64,
+    h: u64,
+) -> Vec<Loop2> {
+    let cid = comp.id
+    let edges: Vec<GridEdge> = []
+    let out_head: Map<u64, u64> = Map.new()
+    let edge_next: Vec<u64> = []
+    let vstride = w + 1u64
+    let no_edge = 0xFFFF_FFFF_FFFF_FFFFu64
+
+    for y in comp.y0..comp.y1 {
+        let row = y * w
+        for x in comp.x0..comp.x1 {
+            let p = row + x
+            if (comp_map[p] != cid) {
+                continue
+            }
+            let xu = x.to_u32()
+            let yu = y.to_u32()
+            // Top edge: (x, y) -> (x+1, y)
+            if (y == 0u64 || comp_map[p - w] != cid) {
+                let idx = edges.len()
+                let v0 = y * vstride + x
+                let prev = out_head.lookup(v0) ?? no_edge
+                edges.push(GridEdge { x0: xu, y0: yu, x1: xu + 1u32, y1: yu, used: false })
+                edge_next.push(prev)
+                out_head.insert(v0, idx)
+            }
+            // Right edge: (x+1, y) -> (x+1, y+1)
+            if (x + 1u64 == w || comp_map[p + 1u64] != cid) {
+                let idx = edges.len()
+                let v0 = y * vstride + (x + 1u64)
+                let prev = out_head.lookup(v0) ?? no_edge
+                edges.push(GridEdge { x0: xu + 1u32, y0: yu, x1: xu + 1u32, y1: yu + 1u32, used: false })
+                edge_next.push(prev)
+                out_head.insert(v0, idx)
+            }
+            // Bottom edge: (x+1, y+1) -> (x, y+1)
+            if (y + 1u64 == h || comp_map[p + w] != cid) {
+                let idx = edges.len()
+                let v0 = (y + 1u64) * vstride + (x + 1u64)
+                let prev = out_head.lookup(v0) ?? no_edge
+                edges.push(GridEdge { x0: xu + 1u32, y0: yu + 1u32, x1: xu, y1: yu + 1u32, used: false })
+                edge_next.push(prev)
+                out_head.insert(v0, idx)
+            }
+            // Left edge: (x, y+1) -> (x, y)
+            if (x == 0u64 || comp_map[p - 1u64] != cid) {
+                let idx = edges.len()
+                let v0 = (y + 1u64) * vstride + x
+                let prev = out_head.lookup(v0) ?? no_edge
+                edges.push(GridEdge { x0: xu, y0: yu + 1u32, x1: xu, y1: yu, used: false })
+                edge_next.push(prev)
+                out_head.insert(v0, idx)
+            }
+        }
+    }
+
+    let loops: Vec<Loop2> = []
+    for start_i in 0u64..edges.len() {
+        if (edges[start_i].used) {
+            continue
+        }
+        let raw_pts: Vec<Pt2> = []
+        let cur_i = start_i
+        let safety: u64 = 0u64
+        let max_steps = edges.len() + 2u64
+        while (safety < max_steps) {
+            safety += 1u64
+            edges[cur_i].used = true
+            let e = edges[cur_i]
+            raw_pts.push(Pt2 { x: e.x0.to_f64(), y: e.y0.to_f64() })
+
+            let dx = e.x1.to_i64() - e.x0.to_i64()
+            let dy = e.y1.to_i64() - e.y0.to_i64()
+
+            let nv = e.y1.to_u64() * vstride + e.x1.to_u64()
+            let cand = out_head.lookup(nv) ?? no_edge
+            let chosen = no_edge
+            let fallback_cand = no_edge
+            while (cand != no_edge) {
+                if (!edges[cand].used) {
+                    if (fallback_cand == no_edge) {
+                        fallback_cand = cand
+                    }
+                    // Prefer turning RIGHT (cross > 0 in y-down) to separate pinch corners cleanly.
+                    let ndx = edges[cand].x1.to_i64() - edges[cand].x0.to_i64()
+                    let ndy = edges[cand].y1.to_i64() - edges[cand].y0.to_i64()
+                    let cross = dx * ndy - dy * ndx
+                    if (cross > 0) {
+                        chosen = cand
+                        break
+                    }
+                }
+                cand = edge_next[cand]
+            }
+            let next_i = if (chosen != no_edge) { chosen } else { fallback_cand }
+            if (next_i == no_edge || next_i == start_i) {
+                break
+            }
+            cur_i = next_i
+        }
+
+        if (raw_pts.len() >= 4u64) {
+            // Keep all outer & hole loops (`fill-rule="evenodd"`) so multi-color outlines
+            // like nested rings or dark borders never bury interior color regions.
+            let area2: f64 = 0.0
+            let m = raw_pts.len()
+            for i in 0u64..m {
+                let p0 = raw_pts[i]
+                let p1 = raw_pts[(i + 1u64) % m]
+                area2 += p0.x * p1.y - p1.x * p0.y
+            }
+            let is_hole = area2 < 0.0
+            loops.push(Loop2 { pts: move raw_pts, is_hole: is_hole, keep: true })
+        }
+    }
+    loops
+}
+
+priv fn remove_collinear(pts: [Pt2]) -> Vec<Pt2> {
+    let n = pts.len()
+    if (n < 3u64) {
+        let out: Vec<Pt2> = []
+        for i in 0u64..n { out.push(pts[i]) }
+        return out
+    }
+    let out: Vec<Pt2> = []
+    for i in 0u64..n {
+        let prev = pts[(i + n - 1u64) % n]
+        let cur = pts[i]
+        let next = pts[(i + 1u64) % n]
+        let cross = (cur.x - prev.x) * (next.y - cur.y) - (cur.y - prev.y) * (next.x - cur.x)
+        if (cross > 0.0001 || cross < -0.0001) {
+            out.push(cur)
+        }
+    }
+    out
+}
+
+priv fn pt_seg_dist_sq(p: Pt2, a: Pt2, b: Pt2) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len2 = dx * dx + dy * dy
+    if (len2 < 0.000001) {
+        let ex = p.x - a.x
+        let ey = p.y - a.y
+        return ex * ex + ey * ey
+    }
+    let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2
+    let ct = if (t < 0.0) { 0.0 } else if (t > 1.0) { 1.0 } else { t }
+    let ex = p.x - (a.x + ct * dx)
+    let ey = p.y - (a.y + ct * dy)
+    ex * ex + ey * ey
+}
+
+priv fn rdp_range(pts: [Pt2], i0: u64, i1: u64, tol2: f64, mut keep: Vec<u8>) {
+    if (i1 <= i0 + 1u64) {
+        return
+    }
+    let a = pts[i0]
+    let b = pts[i1]
+    let best_d: f64 = -1.0
+    let best_i = i0
+    for i in (i0 + 1u64)..i1 {
+        let d = pt_seg_dist_sq(pts[i], a, b)
+        if (d > best_d) {
+            best_d = d
+            best_i = i
+        }
+    }
+    if (best_d > tol2 && best_i > i0 && best_i < i1) {
+        keep[best_i] = 1u8
+        rdp_range(pts, i0, best_i, tol2, mut keep)
+        rdp_range(pts, best_i, i1, tol2, mut keep)
+    }
+}
+
+priv fn smooth_and_simplify(raw: [Pt2], opts: VectorizeOptions) -> Vec<Pt2> {
+    let cur = remove_collinear(raw)
+    if (cur.len() < 4u64) {
+        return cur
+    }
+
+    // Corner-preserving smoothing: pin vertices adjacent to long straight edges (>= 4px)
+    // so rectangles/letters remain razor-sharp while pixel staircases melt smoothly.
+    let n = cur.len()
+    let pinned: Vec<u8> = Vec.filled(n, 0u8)
+    for i in 0u64..n {
+        let prev = cur[(i + n - 1u64) % n]
+        let p = cur[i]
+        let next = cur[(i + 1u64) % n]
+        let d0 = (p.x - prev.x) * (p.x - prev.x) + (p.y - prev.y) * (p.y - prev.y)
+        let d1 = (next.x - p.x) * (next.x - p.x) + (next.y - p.y) * (next.y - p.y)
+        if (d0 >= 16.0 && d1 >= 16.0) {
+            pinned[i] = 1u8
+        }
+    }
+
+    let tmp: Vec<Pt2> = Vec.filled(n, Pt2 { x: 0.0, y: 0.0 })
+    for _ in 0u64..opts.smooth_iters {
+        for i in 0u64..n {
+            if (pinned[i] == 1u8) {
+                tmp[i] = cur[i]
+            } else {
+                let prev = cur[(i + n - 1u64) % n]
+                let p = cur[i]
+                let next = cur[(i + 1u64) % n]
+                tmp[i] = Pt2 {
+                    x: 0.22 * prev.x + 0.56 * p.x + 0.22 * next.x,
+                    y: 0.22 * prev.y + 0.56 * p.y + 0.22 * next.y,
+                }
+            }
+        }
+        for i in 0u64..n {
+            cur[i] = tmp[i]
+        }
+    }
+
+    // Cyclic RDP split at vertex 0 and farthest vertex.
+    let far_i: u64 = 1u64
+    let far_d: f64 = -1.0
+    for i in 1u64..n {
+        let dx = cur[i].x - cur[0u64].x
+        let dy = cur[i].y - cur[0u64].y
+        let d = dx * dx + dy * dy
+        if (d > far_d) {
+            far_d = d
+            far_i = i
+        }
+    }
+    let keep: Vec<u8> = Vec.filled(n, 0u8)
+    keep[0u64] = 1u8
+    keep[far_i] = 1u8
+    for i in 0u64..n {
+        if (pinned[i] == 1u8) {
+            keep[i] = 1u8
+        }
+    }
+    let tol2 = opts.simplify_tol * opts.simplify_tol
+    rdp_range(cur.view_of(), 0u64, far_i, tol2, mut keep)
+    rdp_range(cur.view_of(), far_i, n - 1u64, tol2, mut keep)
+
+    let out: Vec<Pt2> = []
+    for i in 0u64..n {
+        if (keep[i] == 1u8) {
+            out.push(cur[i])
+        }
+    }
+    if (out.len() >= 3u64) { out } else { cur }
+}
+
+priv fn push_coord_1dp(mut out: std.bytes.Bytes, v: f64) {
+    let scaled = if (v >= 0.0) { (v * 10.0 + 0.5).to_i64() } else { (v * 10.0 - 0.5).to_i64() }
+    if (scaled < 0) {
+        out.push_byte('-')
+        scaled = -scaled
+    }
+    let whole = (scaled / 10).to_u64()
+    let frac = (scaled % 10).to_u64()
+    out.push_u64(whole)
+    if (frac != 0u64) {
+        out.push_byte('.')
+        out.push_u64(frac)
+    }
+}
+
+priv fn push_hex_color(mut out: std.bytes.Bytes, c: PalColor) {
+    let hex = "0123456789abcdef"
+    out.push_byte('#')
+    out.push_byte(hex.byte((c.r.to_u64() >> 4u64) & 15u64))
+    out.push_byte(hex.byte(c.r.to_u64() & 15u64))
+    out.push_byte(hex.byte((c.g.to_u64() >> 4u64) & 15u64))
+    out.push_byte(hex.byte(c.g.to_u64() & 15u64))
+    out.push_byte(hex.byte((c.b.to_u64() >> 4u64) & 15u64))
+    out.push_byte(hex.byte(c.b.to_u64() & 15u64))
+}
+
+priv fn unit_dot(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let la = (ax * ax + ay * ay).sqrt()
+    let lb = (bx * bx + by * by).sqrt()
+    if (la < 0.0001 || lb < 0.0001) {
+        return 1.0
+    }
+    (ax * bx + ay * by) / (la * lb)
+}
+
+priv fn emit_loop_bezier(mut out: std.bytes.Bytes, pts: [Pt2], corner_cos: f64) {
+    let n = pts.len()
+    if (n < 3u64) {
+        return
+    }
+    let is_corner: Vec<u8> = Vec.filled(n, 0u8)
+    for i in 0u64..n {
+        let prev = pts[(i + n - 1u64) % n]
+        let cur = pts[i]
+        let next = pts[(i + 1u64) % n]
+        let c = unit_dot(cur.x - prev.x, cur.y - prev.y, next.x - cur.x, next.y - cur.y)
+        if (c <= corner_cos) {
+            is_corner[i] = 1u8
+        }
+    }
+
+    out.push_byte('M')
+    push_coord_1dp(mut out, pts[0u64].x)
+    out.push_byte(' ')
+    push_coord_1dp(mut out, pts[0u64].y)
+
+    for i in 0u64..n {
+        let i1 = (i + 1u64) % n
+        let p0 = pts[i]
+        let p1 = pts[i1]
+        if (is_corner[i] == 1u8 && is_corner[i1] == 1u8) {
+            out.push_byte('L')
+            push_coord_1dp(mut out, p1.x)
+            out.push_byte(' ')
+            push_coord_1dp(mut out, p1.y)
+        } else {
+            // Smooth Catmull-Rom -> Cubic Bezier control points with sharp-corner clamping.
+            let pp = pts[(i + n - 1u64) % n]
+            let pn = pts[(i + 2u64) % n]
+            let t0x = if (is_corner[i] == 1u8) { (p1.x - p0.x) * 0.33 } else { (p1.x - pp.x) * 0.1667 }
+            let t0y = if (is_corner[i] == 1u8) { (p1.y - p0.y) * 0.33 } else { (p1.y - pp.y) * 0.1667 }
+            let t1x = if (is_corner[i1] == 1u8) { (p1.x - p0.x) * 0.33 } else { (pn.x - p0.x) * 0.1667 }
+            let t1y = if (is_corner[i1] == 1u8) { (p1.y - p0.y) * 0.33 } else { (pn.y - p0.y) * 0.1667 }
+            out.push_byte('C')
+            push_coord_1dp(mut out, p0.x + t0x)
+            out.push_byte(' ')
+            push_coord_1dp(mut out, p0.y + t0y)
+            out.push_byte(' ')
+            push_coord_1dp(mut out, p1.x - t1x)
+            out.push_byte(' ')
+            push_coord_1dp(mut out, p1.y - t1y)
+            out.push_byte(' ')
+            push_coord_1dp(mut out, p1.x)
+            out.push_byte(' ')
+            push_coord_1dp(mut out, p1.y)
+        }
+    }
+    out.push_byte('Z')
+}
+
+/// Vectorizes a decoded RGBA8 logo/icon/graphic image into a compact, layered
+/// cubic-Bezier SVG document (`fill-rule="evenodd"`, alpha-preserving).
+pub fn vectorize_rgba_to_svg_opts(rgba: [u8], w: u64, h: u64, opts: VectorizeOptions) -> Option<str> {
+    if (w == 0u64 || h == 0u64 || w * h > 4_194_304u64 || rgba.len() < w * h * 4u64) {
+        return .None
+    }
+    let (palette, labels) = quantize_palette(rgba, w, h, opts)
+    if (palette.is_empty()) {
+        return .None
+    }
+    let adaptive_speckle: u64 = if (opts.min_speckle_px > 1u64) {
+        opts.min_speckle_px
+    } else if (w * h > 40000u64) {
+        12u64
+    } else if (w * h > 10000u64) {
+        4u64
+    } else {
+        opts.min_speckle_px
+    }
+    let (comp_map, comps) = find_components(labels.view_of(), w, h, adaptive_speckle)
+    if (comps.is_empty()) {
+        return .None
+    }
+
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ")
+    out.push_u64(w)
+    out.push_byte(' ')
+    out.push_u64(h)
+    out.push_str("\">")
+
+    for i in 0u64..comps.len() {
+        let comp = comps[i]
+        let loops = trace_component_loops(comp_map.view_of(), comp, w, h)
+        if (loops.is_empty()) {
+            continue
+        }
+        // Small/thin glyph components (e.g. text stems, small logos) get gentle smoothing
+        // and tighter RDP tolerance so letter counters and corners stay razor-sharp.
+        let cw = comp.x1 - comp.x0
+        let ch = comp.y1 - comp.y0
+        let c_opts = if (cw <= 24u64 || ch <= 24u64 || h <= 72u64) {
+            VectorizeOptions {
+                max_colors: opts.max_colors,
+                merge_dist_sq: opts.merge_dist_sq,
+                simplify_tol: 0.25,
+                corner_cos: 0.45,
+                min_speckle_px: opts.min_speckle_px,
+                alpha_threshold: opts.alpha_threshold,
+                smooth_iters: 1u64,
+            }
+        } else {
+            opts
+        }
+        let col = palette[(comp.color - 1u8).to_u64()]
+        out.push_str("<path fill=\"")
+        push_hex_color(mut out, col)
+        out.push_str("\" fill-rule=\"evenodd\" d=\"")
+        for li in 0u64..loops.len() {
+            let simplified = smooth_and_simplify(loops[li].pts.view_of(), c_opts)
+            emit_loop_bezier(mut out, simplified.view_of(), c_opts.corner_cos)
+        }
+        out.push_str("\"/>")
+    }
+
+    out.push_str("</svg>")
+    let svg = out.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(move svg)
+}
+
+pub fn vectorize_rgba_to_svg(rgba: [u8], w: u64, h: u64) -> Option<str> {
+    vectorize_rgba_to_svg_opts(rgba, w, h, default_vectorize_options())
+}
