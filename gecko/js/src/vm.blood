@@ -1,0 +1,1440 @@
+namespace fireblood_gecko_js
+
+// Sandboxed stack bytecode VM with lexical closures, fuel budgets, and W3C DOM/BOM bindings.
+
+@derive(Copy, Eq)
+pub enum NativeFnKind {
+    MatchMedia
+    GetElementById
+    QuerySelector
+    QuerySelectorAll
+    AddEventListener
+    ArrayFrom
+    ArrayIsArray
+    DecodeUri
+    EncodeUri
+    ParseInt
+    ParseFloat
+    IsNaN
+    SetTimeout
+    Noop
+}
+
+pub enum JsVal {
+    Undefined
+    Null
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    Obj(u32)
+    Arr(u32)
+    Func(u32)
+    DomNode(u32)
+    ClassList(u32)
+    StyleDecl(u32)
+    Dataset(u32)
+    MediaQueryList { matches: bool, media: str }
+    Storage { is_session: bool }
+    Document
+    Window
+    Location
+    Console
+    ArrayCtor
+    ObjectCtor
+    StringCtor
+    NumberCtor
+    BooleanCtor
+    MathObj
+    NativeFn(NativeFnKind)
+    Noop
+}
+
+pub struct JsObj {
+    pub keys: Vec<str>
+    pub vals: Vec<JsVal>
+}
+
+pub struct JsArr {
+    pub items: Vec<JsVal>
+}
+
+@derive(Copy)
+pub struct JsClosure {
+    pub func_id: u32
+    pub env_id: u32
+}
+
+pub struct EnvFrame {
+    pub keys: Vec<str>
+    pub vals: Vec<JsVal>
+    pub parent: u32
+}
+
+priv const NO_ENV: u32 = 0xFFFF_FFFFu32
+priv const MAX_CALL_DEPTH: u64 = 64u64
+
+@derive(Copy)
+pub struct CallFrame {
+    pub chunk_is_top: bool
+    pub func_id: u32
+    pub pc: u32
+    pub env_id: u32
+    pub base_stack: u64
+    pub return_to_sync: bool
+}
+
+@derive(Copy, Eq)
+pub struct TryHandler {
+    pub catch_pc: u32
+    pub finally_pc: u32
+    pub has_catch: bool
+    pub has_finally: bool
+    pub frame_depth: u64
+    pub stack_depth: u64
+    pub env_id: u32
+}
+
+pub struct JsVm {
+    pub cfg: JsEnvConfig
+    pub funcs: Vec<FuncProto>
+    pub closures: Vec<JsClosure>
+    pub objs: Vec<JsObj>
+    pub arrs: Vec<JsArr>
+    pub envs: Vec<EnvFrame>
+    pub local_storage: Map<str, str>
+    pub session_storage: Map<str, str>
+    pub dom_mutations: u32
+    pub ops_executed: u64
+    pub fuel_remaining: u64
+    pub fuel_hit: bool
+    pub uncaught_err: Option<str>
+    priv stack: Vec<JsVal>
+    priv frames: Vec<CallFrame>
+    priv tries: Vec<TryHandler>
+    priv top_chunk: Chunk
+}
+
+pub fn JsVm.new(cfg: JsEnvConfig) -> JsVm {
+    let envs: Vec<EnvFrame> = []
+    envs.push(EnvFrame { keys: [], vals: [], parent: NO_ENV })
+    JsVm {
+        fuel_remaining: cfg.max_ops_per_script,
+        cfg: cfg.clone(),
+        funcs: [],
+        closures: [],
+        objs: [],
+        arrs: [],
+        envs: move envs,
+        local_storage: Map.new(),
+        session_storage: Map.new(),
+        dom_mutations: 0u32,
+        ops_executed: 0u64,
+        fuel_hit: false,
+        uncaught_err: .None,
+        stack: [],
+        frames: [],
+        tries: [],
+        top_chunk: Chunk.new(),
+    }
+}
+
+priv fn alloc_env(mut vm: JsVm, parent: u32) -> u32 {
+    let id = vm.envs.len().to_u32()
+    vm.envs.push(EnvFrame { keys: [], vals: [], parent: parent })
+    id
+}
+
+priv fn alloc_obj(mut vm: JsVm) -> u32 {
+    let id = vm.objs.len().to_u32()
+    vm.objs.push(JsObj { keys: [], vals: [] })
+    id
+}
+
+priv fn alloc_arr(mut vm: JsVm, move items: Vec<JsVal>) -> u32 {
+    let id = vm.arrs.len().to_u32()
+    vm.arrs.push(JsArr { items: move items })
+    id
+}
+
+priv fn obj_get(vm: JsVm, oid: u32, key: str) -> JsVal {
+    let idx = oid.to_u64()
+    if idx >= vm.objs.len() {
+        return .Undefined
+    }
+    let obj = vm.objs[idx].clone()
+    for i in 0..obj.keys.len() {
+        if obj.keys[i] == key {
+            return obj.vals[i].clone()
+        }
+    }
+    .Undefined
+}
+
+priv fn obj_set(mut vm: JsVm, oid: u32, key: str, move val: JsVal) {
+    let idx = oid.to_u64()
+    if idx >= vm.objs.len() {
+        return
+    }
+    let n = vm.objs[idx].keys.len()
+    for i in 0..n {
+        if vm.objs[idx].keys[i] == key {
+            vm.objs[idx].vals[i] = move val
+            return
+        }
+    }
+    vm.objs[idx].keys.push(key.clone())
+    vm.objs[idx].vals.push(move val)
+}
+
+priv fn env_decl(mut vm: JsVm, env_id: u32, key: str, move val: JsVal) {
+    let idx = env_id.to_u64()
+    if idx >= vm.envs.len() {
+        return
+    }
+    let n = vm.envs[idx].keys.len()
+    for i in 0..n {
+        if vm.envs[idx].keys[i] == key {
+            vm.envs[idx].vals[i] = move val
+            return
+        }
+    }
+    vm.envs[idx].keys.push(key.clone())
+    vm.envs[idx].vals.push(move val)
+}
+
+priv fn env_get(vm: JsVm, start_env: u32, key: str) -> Option<JsVal> {
+    let cur = start_env
+    let steps: u32 = 0u32
+    while cur != NO_ENV && cur.to_u64() < vm.envs.len() && steps < 128u32 {
+        steps += 1u32
+        let ci = cur.to_u64()
+        let n = vm.envs[ci].keys.len()
+        for i in 0..n {
+            if vm.envs[ci].keys[i] == key {
+                return .Some(vm.envs[ci].vals[i].clone())
+            }
+        }
+        cur = vm.envs[ci].parent
+    }
+    .None
+}
+
+priv fn env_set(mut vm: JsVm, start_env: u32, key: str, move val: JsVal) {
+    let cur = start_env
+    let steps: u32 = 0u32
+    while cur != NO_ENV && cur.to_u64() < vm.envs.len() && steps < 128u32 {
+        steps += 1u32
+        let ci = cur.to_u64()
+        let n = vm.envs[ci].keys.len()
+        for i in 0..n {
+            if vm.envs[ci].keys[i] == key {
+                vm.envs[ci].vals[i] = move val
+                return
+            }
+        }
+        cur = vm.envs[ci].parent
+    }
+    // Unbound assignment lands on global object (sloppy mode).
+    env_decl(mut vm, 0u32, key, move val)
+}
+
+pub fn js_val_is_truthy(val: JsVal) -> bool {
+    match val {
+        .Undefined => false,
+        .Null => false,
+        .Bool(b) => b,
+        .Num(n) => n != 0.0 && n == n,
+        .Str(s) => !s.is_empty(),
+        _ => true,
+    }
+}
+
+pub fn js_val_typeof(val: JsVal) -> str {
+    match val {
+        .Undefined => "undefined",
+        .Null => "object",
+        .Bool(_) => "boolean",
+        .Num(_) => "number",
+        .Str(_) => "string",
+        .Func(_) => "function",
+        .NativeFn(_) => "function",
+        .ArrayCtor => "function",
+        .ObjectCtor => "function",
+        .StringCtor => "function",
+        .NumberCtor => "function",
+        .BooleanCtor => "function",
+        .Noop => "function",
+        _ => "object",
+    }
+}
+
+priv fn format_js_num(n: f64) -> str {
+    if n != n {
+        return "NaN"
+    }
+    if n == 0.0 {
+        return "0"
+    }
+    let iv = n.to_i64()
+    if iv.to_f64() == n && n >= -9007199254740991.0 && n <= 9007199254740991.0 {
+        return std.text.show(iv)
+    }
+    std.text.show(n)
+}
+
+pub fn js_val_to_str(val: JsVal) -> str {
+    match val {
+        .Undefined => "undefined",
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(n) => format_js_num(n),
+        .Str(s) => s.clone(),
+        .Func(_) => "[Function]",
+        .NativeFn(_) => "[Function]",
+        .Obj(_) => "[object Object]",
+        .Arr(_) => "[Array]",
+        .DomNode(_) => "[object Element]",
+        .Document => "[object Document]",
+        .Window => "[object Window]",
+        _ => "[object Object]",
+    }
+}
+
+priv fn js_val_to_num(val: JsVal) -> f64 {
+    match val {
+        .Undefined => 0.0 / 0.0,
+        .Null => 0.0,
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        .Num(n) => n,
+        .Str(s) => {
+            let t = s.trim()
+            if t.is_empty() { 0.0 } else { std.num.parse_f64(t) catch { Malformed { .. } => 0.0 / 0.0 } }
+        }
+        _ => 0.0 / 0.0,
+    }
+}
+
+priv fn js_strict_eq(a: JsVal, b: JsVal) -> bool {
+    match (a, b) {
+        (.Undefined, .Undefined) => true,
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Num(x), .Num(y)) => x == y,
+        (.Str(x), .Str(y)) => x == y,
+        (.Obj(x), .Obj(y)) => x == y,
+        (.Arr(x), .Arr(y)) => x == y,
+        (.Func(x), .Func(y)) => x == y,
+        (.DomNode(x), .DomNode(y)) => x == y,
+        (.Document, .Document) => true,
+        (.Window, .Window) => true,
+        (.Location, .Location) => true,
+        (.Console, .Console) => true,
+        _ => false,
+    }
+}
+
+priv fn js_loose_eq(a: JsVal, b: JsVal) -> bool {
+    match (a.clone(), b.clone()) {
+        (.Null, .Undefined) => true,
+        (.Undefined, .Null) => true,
+        (.Bool(x), _) => js_loose_eq(.Num(if x { 1.0 } else { 0.0 }), b),
+        (_, .Bool(y)) => js_loose_eq(a, .Num(if y { 1.0 } else { 0.0 })),
+        (.Num(x), .Str(_)) => x == js_val_to_num(b),
+        (.Str(_), .Num(y)) => js_val_to_num(a) == y,
+        _ => js_strict_eq(a, b),
+    }
+}
+
+priv fn pop_val(mut vm: JsVm) -> JsVal {
+    vm.stack.pop() catch { NotFound { .. } => .Undefined }
+}
+
+priv fn lookup_global(vm: JsVm, env_id: u32, name: str) -> JsVal {
+    if env_get(vm, env_id, name) is .Some(v) {
+        return v
+    }
+    match name {
+        "window" => .Window,
+        "globalThis" => .Window,
+        "self" => .Window,
+        "document" => .Document,
+        "localStorage" => .Storage { is_session: false },
+        "sessionStorage" => .Storage { is_session: true },
+        "location" => .Location,
+        "console" => .Console,
+        "Array" => .ArrayCtor,
+        "Object" => .ObjectCtor,
+        "String" => .StringCtor,
+        "Number" => .NumberCtor,
+        "Boolean" => .BooleanCtor,
+        "Math" => .MathObj,
+        "undefined" => .Undefined,
+        "NaN" => .Num(0.0 / 0.0),
+        "Infinity" => .Num(1.0 / 0.0),
+        "decodeURI" => .NativeFn(.DecodeUri),
+        "decodeURIComponent" => .NativeFn(.DecodeUri),
+        "encodeURI" => .NativeFn(.EncodeUri),
+        "encodeURIComponent" => .NativeFn(.EncodeUri),
+        "parseInt" => .NativeFn(.ParseInt),
+        "parseFloat" => .NativeFn(.ParseFloat),
+        "isNaN" => .NativeFn(.IsNaN),
+        "setTimeout" => .NativeFn(.SetTimeout),
+        "matchMedia" => .NativeFn(.MatchMedia),
+        _ => .Undefined,
+    }
+}
+
+priv fn vm_throw_val(mut vm: JsVm, move val: JsVal) -> bool {
+    if vm.tries.is_empty() {
+        vm.uncaught_err = .Some(js_val_to_str(val))
+        return false
+    }
+    let h = vm.tries.pop() catch {
+        NotFound { .. } => {
+            vm.uncaught_err = .Some(js_val_to_str(val))
+            return false
+        }
+    }
+    while vm.frames.len() > h.frame_depth {
+        vm.frames.pop() catch { NotFound { .. } => break }
+    }
+    while vm.stack.len() > h.stack_depth {
+        vm.stack.pop() catch { NotFound { .. } => break }
+    }
+    if vm.frames.is_empty() {
+        vm.uncaught_err = .Some(js_val_to_str(val))
+        return false
+    }
+    let top_i = vm.frames.len() - 1u64
+    vm.frames[top_i].env_id = h.env_id
+    if h.has_catch {
+        vm.stack.push(move val)
+        vm.frames[top_i].pc = h.catch_pc
+        true
+    } else if h.has_finally {
+        vm.frames[top_i].pc = h.finally_pc
+        true
+    } else {
+        vm_throw_val(mut vm, move val)
+    }
+}
+
+priv fn get_prop_val(mut vm: JsVm, doc: fireblood_gecko_html5.HtmlDocument, recv: JsVal, prop: str) -> Result<JsVal, str> {
+    match recv {
+        .Null => .Err("TypeError: Cannot read properties of null"),
+        .Undefined => .Err("TypeError: Cannot read properties of undefined"),
+        .Str(s) => {
+            if prop == "length" {
+                .Ok(.Num(s.len().to_f64()))
+            } else {
+                .Ok(.Undefined)
+            }
+        }
+        .Arr(aid) => {
+            if prop == "length" {
+                let len = if aid.to_u64() < vm.arrs.len() { vm.arrs[aid.to_u64()].items.len() } else { 0u64 }
+                .Ok(.Num(len.to_f64()))
+            } else {
+                .Ok(.Undefined)
+            }
+        }
+        .Obj(oid) => .Ok(obj_get(vm, oid, prop)),
+        .Window => {
+            if env_get(vm, 0u32, prop) is .Some(v) {
+                return .Ok(v)
+            }
+            let res: JsVal = match prop {
+                "window" => .Window,
+                "self" => .Window,
+                "globalThis" => .Window,
+                "document" => .Document,
+                "localStorage" => .Storage { is_session: false },
+                "sessionStorage" => .Storage { is_session: true },
+                "location" => .Location,
+                "console" => .Console,
+                "innerWidth" => .Num(vm.cfg.viewport_w.to_f64()),
+                "innerHeight" => .Num(vm.cfg.viewport_h.to_f64()),
+                "pageYOffset" => .Num(0.0),
+                "scrollY" => .Num(0.0),
+                "matchMedia" => .NativeFn(.MatchMedia),
+                "addEventListener" => .NativeFn(.AddEventListener),
+                "decodeURI" => .NativeFn(.DecodeUri),
+                "decodeURIComponent" => .NativeFn(.DecodeUri),
+                "encodeURI" => .NativeFn(.EncodeUri),
+                "encodeURIComponent" => .NativeFn(.EncodeUri),
+                "setTimeout" => .NativeFn(.SetTimeout),
+                "scrollTo" => .NativeFn(.Noop),
+                _ => .Undefined,
+            }
+            .Ok(res)
+        }
+        .Document => {
+            let res: JsVal = match prop {
+                "documentElement" => if doc.html_node != fireblood_gecko_html5.NO_NODE { .DomNode(doc.html_node) } else { .Null },
+                "head" => if doc.head_node != fireblood_gecko_html5.NO_NODE { .DomNode(doc.head_node) } else { .Null },
+                "body" => if doc.body_node != fireblood_gecko_html5.NO_NODE { .DomNode(doc.body_node) } else { .Null },
+                "cookie" => .Str(""),
+                "readyState" => .Str("interactive"),
+                "getElementById" => .NativeFn(.GetElementById),
+                "querySelector" => .NativeFn(.QuerySelector),
+                "querySelectorAll" => .NativeFn(.QuerySelectorAll),
+                "addEventListener" => .NativeFn(.AddEventListener),
+                _ => .Undefined,
+            }
+            .Ok(res)
+        }
+        .DomNode(nid) => {
+            let res: JsVal = match prop {
+                "classList" => .ClassList(nid),
+                "style" => .StyleDecl(nid),
+                "dataset" => .Dataset(nid),
+                "className" => .Str(fireblood_gecko_html5.node_attr(doc, nid, "class") ?? ""),
+                "id" => .Str(fireblood_gecko_html5.node_attr(doc, nid, "id") ?? ""),
+                "tagName" => .Str(fireblood_gecko_html5.node_tag(doc, nid)),
+                "clientWidth" => .Num(vm.cfg.viewport_w.to_f64()),
+                "clientHeight" => .Num(vm.cfg.viewport_h.to_f64()),
+                "scrollTop" => .Num(0.0),
+                "clientTop" => .Num(0.0),
+                "checked" => .Bool(fireblood_gecko_html5.node_attr(doc, nid, "checked").is_some()),
+                "addEventListener" => .NativeFn(.AddEventListener),
+                _ => .Undefined,
+            }
+            .Ok(res)
+        }
+        .StyleDecl(nid) => {
+            let kebab = dom_camel_to_kebab(prop)
+            .Ok(.Str(dom_style_get_property(doc, nid, kebab)))
+        }
+        .Dataset(nid) => {
+            let attr = "data-${dom_camel_to_kebab(prop)}"
+            .Ok(match fireblood_gecko_html5.node_attr(doc, nid, attr) {
+                .Some(v) => .Str(v),
+                .None => .Undefined,
+            })
+        }
+        .MediaQueryList { matches, media } => {
+            match prop {
+                "matches" => .Ok(.Bool(matches)),
+                "media" => .Ok(.Str(media.clone())),
+                "addListener" => .Ok(.NativeFn(.Noop)),
+                "removeListener" => .Ok(.NativeFn(.Noop)),
+                "addEventListener" => .Ok(.NativeFn(.Noop)),
+                _ => .Ok(.Undefined),
+            }
+        }
+        .Location => {
+            match prop {
+                "hash" => .Ok(.Str("")),
+                "pathname" => .Ok(.Str("/")),
+                "search" => .Ok(.Str("")),
+                "protocol" => .Ok(.Str("https:")),
+                "href" => .Ok(.Str(vm.cfg.url.clone())),
+                _ => .Ok(.Undefined),
+            }
+        }
+        .Storage { .. } => {
+            if prop == "getItem" || prop == "setItem" || prop == "removeItem" || prop == "clear" {
+                .Ok(.NativeFn(.Noop))
+            } else {
+                .Ok(.Undefined)
+            }
+        }
+        .ArrayCtor => {
+            match prop {
+                "from" => .Ok(.NativeFn(.ArrayFrom)),
+                "isArray" => .Ok(.NativeFn(.ArrayIsArray)),
+                _ => .Ok(.Undefined),
+            }
+        }
+        _ => .Ok(.Undefined),
+    }
+}
+
+priv fn set_prop_val(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, recv: JsVal, prop: str, move val: JsVal) {
+    match recv {
+        .Obj(oid) => { obj_set(mut vm, oid, prop, move val) }
+        .Window => { env_decl(mut vm, 0u32, prop, move val) }
+        .DomNode(nid) => {
+            if prop == "className" {
+                dom_set_attr(mut doc, nid, "class", js_val_to_str(val))
+                vm.dom_mutations += 1u32
+            } else if prop == "id" {
+                dom_set_attr(mut doc, nid, "id", js_val_to_str(val))
+                vm.dom_mutations += 1u32
+            } else if prop == "checked" {
+                if js_val_is_truthy(val) {
+                    dom_set_attr(mut doc, nid, "checked", "")
+                } else {
+                    dom_remove_attr(mut doc, nid, "checked")
+                }
+                vm.dom_mutations += 1u32
+            }
+        }
+        .StyleDecl(nid) => {
+            dom_style_set_property(mut doc, nid, dom_camel_to_kebab(prop), js_val_to_str(val))
+            vm.dom_mutations += 1u32
+        }
+        .Dataset(nid) => {
+            dom_set_attr(mut doc, nid, "data-${dom_camel_to_kebab(prop)}", js_val_to_str(val))
+            vm.dom_mutations += 1u32
+        }
+        _ => {}
+    }
+}
+
+priv fn call_native(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, kind: NativeFnKind, args: [JsVal]) -> JsVal {
+    let arg0: JsVal = if args.len() > 0u64 { args[0u64].clone() } else { .Undefined }
+    match kind {
+        .MatchMedia => {
+            let q = js_val_to_str(arg0)
+            let m = eval_match_media(q, vm.cfg)
+            .MediaQueryList { matches: m, media: q }
+        }
+        .GetElementById => {
+            let id = js_val_to_str(arg0)
+            match fireblood_gecko_html5.query_by_id(doc, id) {
+                .Some(nid) => .DomNode(nid),
+                .None => .Null,
+            }
+        }
+        .QuerySelector => {
+            let sel = js_val_to_str(arg0)
+            match dom_query_selector(doc, doc.root, sel) {
+                .Some(nid) => .DomNode(nid),
+                .None => .Null,
+            }
+        }
+        .QuerySelectorAll => {
+            let sel = js_val_to_str(arg0)
+            let hits = dom_query_selector_all(doc, doc.root, sel)
+            let items: Vec<JsVal> = []
+            for i in 0..hits.len() {
+                items.push(.DomNode(hits[i]))
+            }
+            .Arr(alloc_arr(mut vm, move items))
+        }
+        .ArrayFrom => {
+            match arg0 {
+                .Arr(aid) => {
+                    let copied: Vec<JsVal> = []
+                    if aid.to_u64() < vm.arrs.len() {
+                        for i in 0..vm.arrs[aid.to_u64()].items.len() {
+                            copied.push(vm.arrs[aid.to_u64()].items[i].clone())
+                        }
+                    }
+                    .Arr(alloc_arr(mut vm, move copied))
+                }
+                _ => .Arr(alloc_arr(mut vm, [])),
+            }
+        }
+        .ArrayIsArray => {
+            match arg0 {
+                .Arr(_) => .Bool(true),
+                _ => .Bool(false),
+            }
+        }
+        .DecodeUri => .Str(js_val_to_str(arg0)),
+        .EncodeUri => .Str(js_val_to_str(arg0)),
+        .ParseInt => {
+            let t = js_val_to_str(arg0).trim()
+            let iv = std.num.parse_i64(t) catch { Malformed { .. } => return .Num(0.0 / 0.0), std.Overflow { .. } => return .Num(0.0 / 0.0) }
+            .Num(iv.to_f64())
+        }
+        .ParseFloat => .Num(js_val_to_num(arg0)),
+        .IsNaN => {
+            let n = js_val_to_num(arg0)
+            .Bool(n != n)
+        }
+        _ => .Undefined,
+    }
+}
+
+priv fn str_slice_idx(len: i64, raw: i64) -> u64 {
+    let clamped = if raw < 0 { len + raw } else { raw }
+    if clamped < 0 { 0u64 } else if clamped > len { len.to_u64() } else { clamped.to_u64() }
+}
+
+priv fn call_string_method(s: str, method: str, args: [JsVal]) -> JsVal {
+    let a0 = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+    let a1 = if args.len() > 1u64 { js_val_to_str(args[1u64].clone()) } else { "" }
+    match method {
+        "startsWith" => .Bool(s.starts_with(a0)),
+        "endsWith" => .Bool(s.ends_with(a0)),
+        "includes" => .Bool(s.contains(a0)),
+        "indexOf" => {
+            let idx = s.find(a0) catch { NotFound { .. } => return .Num(-1.0) }
+            .Num(idx.to_f64())
+        }
+        "trim" => .Str(s.trim().clone()),
+        "toLowerCase" => .Str(dom_ascii_lower(s)),
+        "toUpperCase" => {
+            let raw = std.bytes.of_str(s)
+            let buf = std.bytes.Bytes.with_capacity(raw.len())
+            for i in 0..raw.len() {
+                let b = raw[i]
+                buf.push_byte(if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b })
+            }
+            .Str(buf.to_str() catch { Malformed { .. } => s.clone() })
+        }
+        "slice" => {
+            let len = s.len().to_i64()
+            let st_raw = if args.len() > 0u64 { js_val_to_num(args[0u64].clone()).to_i64() } else { 0 }
+            let en_raw = if args.len() > 1u64 { js_val_to_num(args[1u64].clone()).to_i64() } else { len }
+            let si = s.floor_char_boundary(str_slice_idx(len, st_raw))
+            let ei = s.floor_char_boundary(str_slice_idx(len, en_raw))
+            if si >= ei { .Str("") } else { .Str(s[si..ei].clone()) }
+        }
+        "substring" => {
+            let len = s.len().to_i64()
+            let r0 = if args.len() > 0u64 { js_val_to_num(args[0u64].clone()).to_i64() } else { 0 }
+            let r1 = if args.len() > 1u64 { js_val_to_num(args[1u64].clone()).to_i64() } else { len }
+            let c0 = if r0 < 0 { 0 } else if r0 > len { len } else { r0 }
+            let c1 = if r1 < 0 { 0 } else if r1 > len { len } else { r1 }
+            let lo = s.floor_char_boundary((if c0 <= c1 { c0 } else { c1 }).to_u64())
+            let hi = s.floor_char_boundary((if c0 <= c1 { c1 } else { c0 }).to_u64())
+            .Str(s[lo..hi].clone())
+        }
+        "replace" => {
+            if a0.is_empty() {
+                return .Str("$a1$s")
+            }
+            let pos = s.find(a0) catch { NotFound { .. } => return .Str(s.clone()) }
+            let pre = s[0u64..pos]
+            let post = s[(pos + a0.len())..s.len()]
+            .Str("$pre$a1$post")
+        }
+        _ => .Undefined,
+    }
+}
+
+priv fn vm_push_closure_call(mut vm: JsVm, closure_id: u32, args: [JsVal], sync_ret: bool) -> bool {
+    if vm.frames.len() >= MAX_CALL_DEPTH || closure_id.to_u64() >= vm.closures.len() {
+        return false
+    }
+    let cl = vm.closures[closure_id.to_u64()]
+    if cl.func_id.to_u64() >= vm.funcs.len() {
+        return false
+    }
+    let fenv = alloc_env(mut vm, cl.env_id)
+    let plen = vm.funcs[cl.func_id.to_u64()].params.len()
+    for i in 0..plen {
+        let pni = vm.funcs[cl.func_id.to_u64()].params[i].to_u64()
+        let pname = vm.funcs[cl.func_id.to_u64()].chunk.names[pni].clone()
+        let aval: JsVal = if i < args.len() { args[i].clone() } else { .Undefined }
+        env_decl(mut vm, fenv, pname, move aval)
+    }
+    vm.frames.push(CallFrame {
+        chunk_is_top: false,
+        func_id: cl.func_id,
+        pc: 0u32,
+        env_id: fenv,
+        base_stack: vm.stack.len(),
+        return_to_sync: sync_ret,
+    })
+    true
+}
+
+priv fn vm_call_closure_sync(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, closure_id: u32, args: [JsVal]) -> JsVal {
+    let saved_depth = vm.frames.len()
+    if !vm_push_closure_call(mut vm, closure_id, args, true) {
+        return .Undefined
+    }
+    if vm_run_loop(mut vm, mut doc, saved_depth) {
+        pop_val(mut vm)
+    } else {
+        .Undefined
+    }
+}
+
+priv fn vm_eval_binop(op: BinOpKind, lhs: JsVal, rhs: JsVal) -> JsVal {
+    match op {
+        .StrictEq => .Bool(js_strict_eq(lhs, rhs)),
+        .StrictNeq => .Bool(!js_strict_eq(lhs, rhs)),
+        .Eq => .Bool(js_loose_eq(lhs, rhs)),
+        .Neq => .Bool(!js_loose_eq(lhs, rhs)),
+        .Add => {
+            if (lhs is .Str(_)) || (rhs is .Str(_)) {
+                let ls = js_val_to_str(lhs)
+                let rs = js_val_to_str(rhs)
+                .Str("$ls$rs")
+            } else {
+                .Num(js_val_to_num(lhs) + js_val_to_num(rhs))
+            }
+        }
+        .Sub => .Num(js_val_to_num(lhs) - js_val_to_num(rhs)),
+        .Mul => .Num(js_val_to_num(lhs) * js_val_to_num(rhs)),
+        .Div => .Num(js_val_to_num(lhs) / js_val_to_num(rhs)),
+        .Mod => {
+            let a = js_val_to_num(lhs)
+            let b = js_val_to_num(rhs)
+            if b == 0.0 {
+                .Num(0.0 / 0.0)
+            } else {
+                let q = (a / b).to_i64().to_f64()
+                .Num(a - q * b)
+            }
+        }
+        .Lt => {
+            if (lhs is .Str(ls)) && (rhs is .Str(rs)) {
+                .Bool(ls < rs)
+            } else {
+                .Bool(js_val_to_num(lhs) < js_val_to_num(rhs))
+            }
+        }
+        .Lte => {
+            if (lhs is .Str(ls)) && (rhs is .Str(rs)) {
+                .Bool(ls <= rs)
+            } else {
+                .Bool(js_val_to_num(lhs) <= js_val_to_num(rhs))
+            }
+        }
+        .Gt => {
+            if (lhs is .Str(ls)) && (rhs is .Str(rs)) {
+                .Bool(ls > rs)
+            } else {
+                .Bool(js_val_to_num(lhs) > js_val_to_num(rhs))
+            }
+        }
+        .Gte => {
+            if (lhs is .Str(ls)) && (rhs is .Str(rs)) {
+                .Bool(ls >= rs)
+            } else {
+                .Bool(js_val_to_num(lhs) >= js_val_to_num(rhs))
+            }
+        }
+        .In => .Bool(false),
+    }
+}
+
+priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, recv: JsVal, method: str, args: [JsVal]) -> Result<JsVal, str> {
+    match recv {
+        .Null => .Err("TypeError: Cannot call method on null"),
+        .Undefined => .Err("TypeError: Cannot call method on undefined"),
+        .Str(s) => {
+            if method == "split" {
+                let sep = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+                let parts = s.split(sep)
+                let items: Vec<JsVal> = []
+                for i in 0..parts.len() {
+                    items.push(.Str(parts[i].clone()))
+                }
+                .Ok(.Arr(alloc_arr(mut vm, move items)))
+            } else {
+                .Ok(call_string_method(s, method, args))
+            }
+        }
+        .Arr(aid) => {
+            let ai = aid.to_u64()
+            if ai >= vm.arrs.len() {
+                return .Ok(.Undefined)
+            }
+            match method {
+                "push" => {
+                    for i in 0..args.len() {
+                        vm.arrs[ai].items.push(args[i].clone())
+                    }
+                    .Ok(.Num(vm.arrs[ai].items.len().to_f64()))
+                }
+                "pop" => .Ok(vm.arrs[ai].items.pop() catch { NotFound { .. } => .Undefined }),
+                "indexOf" => {
+                    let needle: JsVal = if args.len() > 0u64 { args[0u64].clone() } else { .Undefined }
+                    let found: f64 = for i in 0..vm.arrs[ai].items.len() {
+                        if js_strict_eq(vm.arrs[ai].items[i], needle) {
+                            break i.to_f64()
+                        }
+                    } else {
+                        -1.0
+                    }
+                    .Ok(.Num(found))
+                }
+                "includes" => {
+                    let needle: JsVal = if args.len() > 0u64 { args[0u64].clone() } else { .Undefined }
+                    let found = for i in 0..vm.arrs[ai].items.len() {
+                        if js_strict_eq(vm.arrs[ai].items[i], needle) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    .Ok(.Bool(found))
+                }
+                "join" => {
+                    let sep = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "," }
+                    let strs: Vec<str> = []
+                    for i in 0..vm.arrs[ai].items.len() {
+                        strs.push(js_val_to_str(vm.arrs[ai].items[i].clone()))
+                    }
+                    .Ok(.Str(std.text.join(strs, sep)))
+                }
+                "forEach" => {
+                    if args.len() > 0u64 {
+                        if args[0u64] is .Func(cid) {
+                            let len = vm.arrs[ai].items.len()
+                            for i in 0..len {
+                                let item = vm.arrs[ai].items[i].clone()
+                                let cb_args: Vec<JsVal> = []
+                                cb_args.push(move item)
+                                cb_args.push(.Num(i.to_f64()))
+                                cb_args.push(.Arr(aid))
+                                vm_call_closure_sync(mut vm, mut doc, cid, cb_args.view_of())
+                                if vm.fuel_hit || vm.uncaught_err.is_some() {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    .Ok(.Undefined)
+                }
+                _ => .Ok(.Undefined),
+            }
+        }
+        .ClassList(nid) => {
+            match method {
+                "add" => {
+                    for i in 0..args.len() {
+                        dom_class_list_add(mut doc, nid, js_val_to_str(args[i].clone()))
+                    }
+                    vm.dom_mutations += 1u32
+                    .Ok(.Undefined)
+                }
+                "remove" => {
+                    for i in 0..args.len() {
+                        dom_class_list_remove(mut doc, nid, js_val_to_str(args[i].clone()))
+                    }
+                    vm.dom_mutations += 1u32
+                    .Ok(.Undefined)
+                }
+                "toggle" => {
+                    let cls = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+                    let r = dom_class_list_toggle(mut doc, nid, cls)
+                    vm.dom_mutations += 1u32
+                    .Ok(.Bool(r))
+                }
+                "contains" => {
+                    let cls = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+                    .Ok(.Bool(dom_class_list_contains(doc, nid, cls)))
+                }
+                "replace" => {
+                    let a0 = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+                    let a1 = if args.len() > 1u64 { js_val_to_str(args[1u64].clone()) } else { "" }
+                    let r = dom_class_list_replace(mut doc, nid, a0, a1)
+                    vm.dom_mutations += 1u32
+                    .Ok(.Bool(r))
+                }
+                _ => .Ok(.Undefined),
+            }
+        }
+        .StyleDecl(nid) => {
+            match method {
+                "setProperty" => {
+                    if args.len() >= 2u64 {
+                        dom_style_set_property(mut doc, nid, js_val_to_str(args[0u64].clone()), js_val_to_str(args[1u64].clone()))
+                        vm.dom_mutations += 1u32
+                    }
+                    .Ok(.Undefined)
+                }
+                "getPropertyValue" => {
+                    let k = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+                    .Ok(.Str(dom_style_get_property(doc, nid, k)))
+                }
+                "removeProperty" => {
+                    let k = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+                    let prev = dom_style_get_property(doc, nid, k)
+                    dom_style_set_property(mut doc, nid, k, "")
+                    vm.dom_mutations += 1u32
+                    .Ok(.Str(prev))
+                }
+                _ => .Ok(.Undefined),
+            }
+        }
+        .DomNode(nid) => {
+            match method {
+                "getAttribute" => {
+                    let k = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+                    .Ok(match fireblood_gecko_html5.node_attr(doc, nid, k) {
+                        .Some(v) => .Str(v),
+                        .None => .Null,
+                    })
+                }
+                "setAttribute" => {
+                    if args.len() >= 2u64 {
+                        dom_set_attr(mut doc, nid, js_val_to_str(args[0u64].clone()), js_val_to_str(args[1u64].clone()))
+                        vm.dom_mutations += 1u32
+                    }
+                    .Ok(.Undefined)
+                }
+                "removeAttribute" => {
+                    if args.len() >= 1u64 {
+                        dom_remove_attr(mut doc, nid, js_val_to_str(args[0u64].clone()))
+                        vm.dom_mutations += 1u32
+                    }
+                    .Ok(.Undefined)
+                }
+                "hasAttribute" => {
+                    let k = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+                    .Ok(.Bool(fireblood_gecko_html5.node_attr(doc, nid, k).is_some()))
+                }
+                "querySelector" => {
+                    let sel = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+                    .Ok(match dom_query_selector(doc, nid, sel) {
+                        .Some(hit) => .DomNode(hit),
+                        .None => .Null,
+                    })
+                }
+                "querySelectorAll" => {
+                    let sel = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+                    let hits = dom_query_selector_all(doc, nid, sel)
+                    let items: Vec<JsVal> = []
+                    for i in 0..hits.len() {
+                        items.push(.DomNode(hits[i]))
+                    }
+                    .Ok(.Arr(alloc_arr(mut vm, move items)))
+                }
+                _ => .Ok(.Undefined),
+            }
+        }
+        .Document => {
+            match method {
+                "getElementById" => .Ok(call_native(mut vm, mut doc, .GetElementById, args)),
+                "querySelector" => .Ok(call_native(mut vm, mut doc, .QuerySelector, args)),
+                "querySelectorAll" => .Ok(call_native(mut vm, mut doc, .QuerySelectorAll, args)),
+                _ => .Ok(.Undefined),
+            }
+        }
+        .Window => {
+            match method {
+                "matchMedia" => .Ok(call_native(mut vm, mut doc, .MatchMedia, args)),
+                "decodeURI" => .Ok(call_native(mut vm, mut doc, .DecodeUri, args)),
+                "decodeURIComponent" => .Ok(call_native(mut vm, mut doc, .DecodeUri, args)),
+                "encodeURI" => .Ok(call_native(mut vm, mut doc, .EncodeUri, args)),
+                "encodeURIComponent" => .Ok(call_native(mut vm, mut doc, .EncodeUri, args)),
+                _ => {
+                    if env_get(vm, 0u32, method) is .Some(v) {
+                        if v is .Func(cid) {
+                            return .Ok(vm_call_closure_sync(mut vm, mut doc, cid, args))
+                        }
+                    }
+                    .Ok(.Undefined)
+                }
+            }
+        }
+        .Storage { is_session } => {
+            let k = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+            match method {
+                "getItem" => {
+                    let hit = if is_session { vm.session_storage.lookup(k) } else { vm.local_storage.lookup(k) }
+                    .Ok(match hit {
+                        .Some(v) => .Str(v),
+                        .None => .Null,
+                    })
+                }
+                "setItem" => {
+                    let v = if args.len() > 1u64 { js_val_to_str(args[1u64].clone()) } else { "" }
+                    if is_session {
+                        vm.session_storage.insert(move k, move v)
+                    } else {
+                        vm.local_storage.insert(move k, move v)
+                    }
+                    .Ok(.Undefined)
+                }
+                "removeItem" => {
+                    if is_session {
+                        vm.session_storage.remove(k)
+                    } else {
+                        vm.local_storage.remove(k)
+                    }
+                    .Ok(.Undefined)
+                }
+                "clear" => {
+                    if is_session {
+                        vm.session_storage = Map.new()
+                    } else {
+                        vm.local_storage = Map.new()
+                    }
+                    .Ok(.Undefined)
+                }
+                _ => .Ok(.Undefined),
+            }
+        }
+        .ArrayCtor => {
+            match method {
+                "from" => .Ok(call_native(mut vm, mut doc, .ArrayFrom, args)),
+                "isArray" => .Ok(call_native(mut vm, mut doc, .ArrayIsArray, args)),
+                _ => .Ok(.Undefined),
+            }
+        }
+        .ObjectCtor => {
+            if method == "keys" {
+                let items: Vec<JsVal> = []
+                if args.len() > 0u64 {
+                    if args[0u64] is .Obj(oid) {
+                        if oid.to_u64() < vm.objs.len() {
+                            for i in 0..vm.objs[oid.to_u64()].keys.len() {
+                                items.push(.Str(vm.objs[oid.to_u64()].keys[i].clone()))
+                            }
+                        }
+                    }
+                }
+                .Ok(.Arr(alloc_arr(mut vm, move items)))
+            } else {
+                .Ok(.Undefined)
+            }
+        }
+        .MathObj => {
+            let n0 = if args.len() > 0u64 { js_val_to_num(args[0u64].clone()) } else { 0.0 / 0.0 }
+            let n1 = if args.len() > 1u64 { js_val_to_num(args[1u64].clone()) } else { 0.0 / 0.0 }
+            match method {
+                "abs" => .Ok(.Num(if n0 < 0.0 { -n0 } else { n0 })),
+                "floor" => {
+                    let iv = n0.to_i64().to_f64()
+                    .Ok(.Num(if n0 < iv { iv - 1.0 } else { iv }))
+                }
+                "ceil" => {
+                    let iv = n0.to_i64().to_f64()
+                    .Ok(.Num(if n0 > iv { iv + 1.0 } else { iv }))
+                }
+                "round" => {
+                    let r = if n0 >= 0.0 { (n0 + 0.5).to_i64().to_f64() } else { (n0 - 0.5).to_i64().to_f64() }
+                    .Ok(.Num(r))
+                }
+                "min" => .Ok(.Num(if n0 <= n1 { n0 } else { n1 })),
+                "max" => .Ok(.Num(if n0 >= n1 { n0 } else { n1 })),
+                _ => .Ok(.Undefined),
+            }
+        }
+        .Obj(oid) => {
+            let prop_val = obj_get(vm, oid, method)
+            if prop_val is .Func(cid) {
+                .Ok(vm_call_closure_sync(mut vm, mut doc, cid, args))
+            } else {
+                .Ok(.Undefined)
+            }
+        }
+        _ => .Ok(.Undefined),
+    }
+}
+
+priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, stop_depth: u64) -> bool {
+    while vm.frames.len() > stop_depth {
+        if vm.fuel_remaining == 0u64 {
+            vm.fuel_hit = true
+            return false
+        }
+        vm.fuel_remaining -= 1u64
+        vm.ops_executed += 1u64
+
+        let fi = vm.frames.len() - 1u64
+        let is_top = vm.frames[fi].chunk_is_top
+        let fid = vm.frames[fi].func_id.to_u64()
+        let pc = vm.frames[fi].pc.to_u64()
+        let env_id = vm.frames[fi].env_id
+
+        let code_len = if is_top { vm.top_chunk.code.len() } else { vm.funcs[fid].chunk.code.len() }
+        if pc >= code_len {
+            vm.frames.pop() catch { NotFound { .. } => break }
+            vm.stack.push(.Undefined)
+            continue
+        }
+        vm.frames[fi].pc = (pc + 1u64).to_u32()
+        let op = if is_top { vm.top_chunk.code[pc] } else { vm.funcs[fid].chunk.code[pc] }
+
+        match op {
+            .Nop => {}
+            .PushUndefined => { vm.stack.push(.Undefined) }
+            .PushNull => { vm.stack.push(.Null) }
+            .PushBool(b) => { vm.stack.push(.Bool(b)) }
+            .PushConst(ci) => {
+                let cv = if is_top { vm.top_chunk.consts[ci.to_u64()].clone() } else { vm.funcs[fid].chunk.consts[ci.to_u64()].clone() }
+                match cv {
+                    .Num(n) => { vm.stack.push(.Num(n)) }
+                    .Str(s) => { vm.stack.push(.Str(move s)) }
+                }
+            }
+            .LoadVar(ni) => {
+                let name = if is_top { vm.top_chunk.names[ni.to_u64()].clone() } else { vm.funcs[fid].chunk.names[ni.to_u64()].clone() }
+                vm.stack.push(lookup_global(vm, env_id, name))
+            }
+            .StoreVar(ni) => {
+                let name = if is_top { vm.top_chunk.names[ni.to_u64()].clone() } else { vm.funcs[fid].chunk.names[ni.to_u64()].clone() }
+                let val: JsVal = if vm.stack.is_empty() { .Undefined } else { vm.stack[vm.stack.len() - 1u64].clone() }
+                env_set(mut vm, env_id, name, move val)
+            }
+            .DeclVar { name: ni, is_block, .. } => {
+                let name = if is_top { vm.top_chunk.names[ni.to_u64()].clone() } else { vm.funcs[fid].chunk.names[ni.to_u64()].clone() }
+                let val = pop_val(mut vm)
+                let target_env = if is_block { env_id } else { 0u32 }
+                env_decl(mut vm, target_env, name, move val)
+            }
+            .GetProp(ni) => {
+                let prop = if is_top { vm.top_chunk.names[ni.to_u64()].clone() } else { vm.funcs[fid].chunk.names[ni.to_u64()].clone() }
+                let recv = pop_val(mut vm)
+                match get_prop_val(mut vm, doc, recv, prop) {
+                    .Ok(v) => { vm.stack.push(move v) }
+                    .Err(msg) => {
+                        if !vm_throw_val(mut vm, .Str(move msg)) {
+                            return false
+                        }
+                    }
+                }
+            }
+            .SetProp(ni) => {
+                let prop = if is_top { vm.top_chunk.names[ni.to_u64()].clone() } else { vm.funcs[fid].chunk.names[ni.to_u64()].clone() }
+                let val = pop_val(mut vm)
+                let recv = pop_val(mut vm)
+                set_prop_val(mut vm, mut doc, recv, prop, val.clone())
+                vm.stack.push(move val)
+            }
+            .GetIndex => {
+                let key = pop_val(mut vm)
+                let recv = pop_val(mut vm)
+                match recv {
+                    .Arr(aid) => {
+                        let idx = js_val_to_num(key).to_i64()
+                        if idx >= 0 && aid.to_u64() < vm.arrs.len() && idx.to_u64() < vm.arrs[aid.to_u64()].items.len() {
+                            vm.stack.push(vm.arrs[aid.to_u64()].items[idx.to_u64()].clone())
+                        } else {
+                            vm.stack.push(.Undefined)
+                        }
+                    }
+                    .Obj(oid) => { vm.stack.push(obj_get(vm, oid, js_val_to_str(key))) }
+                    .Str(s) => {
+                        let idx = js_val_to_num(key).to_i64()
+                        if idx >= 0 && idx.to_u64() < s.len() {
+                            let u = idx.to_u64()
+                            vm.stack.push(.Str(s[u..(u + 1u64)].clone()))
+                        } else {
+                            vm.stack.push(.Undefined)
+                        }
+                    }
+                    _ => { vm.stack.push(.Undefined) }
+                }
+            }
+            .SetIndex => {
+                let val = pop_val(mut vm)
+                let key = pop_val(mut vm)
+                let recv = pop_val(mut vm)
+                match recv {
+                    .Arr(aid) => {
+                        let idx = js_val_to_num(key).to_i64()
+                        if idx >= 0 && aid.to_u64() < vm.arrs.len() && idx.to_u64() < vm.arrs[aid.to_u64()].items.len() {
+                            vm.arrs[aid.to_u64()].items[idx.to_u64()] = val.clone()
+                        }
+                    }
+                    .Obj(oid) => { obj_set(mut vm, oid, js_val_to_str(key), val.clone()) }
+                    _ => {}
+                }
+                vm.stack.push(move val)
+            }
+            .MakeClosure(target_fid) => {
+                let cid = vm.closures.len().to_u32()
+                vm.closures.push(JsClosure { func_id: target_fid, env_id: env_id })
+                vm.stack.push(.Func(cid))
+            }
+            .MakeObj(n_pairs) => {
+                let oid = alloc_obj(mut vm)
+                let tmp_keys: Vec<str> = []
+                let tmp_vals: Vec<JsVal> = []
+                for _i in 0..n_pairs {
+                    let v = pop_val(mut vm)
+                    let k = js_val_to_str(pop_val(mut vm))
+                    tmp_keys.push(move k)
+                    tmp_vals.push(move v)
+                }
+                let p = tmp_keys.len()
+                while p > 0u64 {
+                    p -= 1u64
+                    obj_set(mut vm, oid, tmp_keys[p].clone(), tmp_vals[p].clone())
+                }
+                vm.stack.push(.Obj(oid))
+            }
+            .MakeArr(n_items) => {
+                let rev: Vec<JsVal> = []
+                for _i in 0..n_items {
+                    rev.push(pop_val(mut vm))
+                }
+                let items: Vec<JsVal> = []
+                let p = rev.len()
+                while p > 0u64 {
+                    p -= 1u64
+                    items.push(rev[p].clone())
+                }
+                vm.stack.push(.Arr(alloc_arr(mut vm, move items)))
+            }
+            .Call(argc) => {
+                let rev: Vec<JsVal> = []
+                for _i in 0..argc {
+                    rev.push(pop_val(mut vm))
+                }
+                let args: Vec<JsVal> = []
+                let p = rev.len()
+                while p > 0u64 {
+                    p -= 1u64
+                    args.push(rev[p].clone())
+                }
+                let callee = pop_val(mut vm)
+                match callee {
+                    .Func(cid) => {
+                        if !vm_push_closure_call(mut vm, cid, args.view_of(), false) {
+                            vm.stack.push(.Undefined)
+                        }
+                    }
+                    .NativeFn(nk) => { vm.stack.push(call_native(mut vm, mut doc, nk, args.view_of())) }
+                    .StringCtor => {
+                        let a0 = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+                        vm.stack.push(.Str(move a0))
+                    }
+                    .NumberCtor => {
+                        let a0 = if args.len() > 0u64 { js_val_to_num(args[0u64].clone()) } else { 0.0 }
+                        vm.stack.push(.Num(a0))
+                    }
+                    .BooleanCtor => {
+                        let a0 = if args.len() > 0u64 { js_val_is_truthy(args[0u64].clone()) } else { false }
+                        vm.stack.push(.Bool(a0))
+                    }
+                    _ => { vm.stack.push(.Undefined) }
+                }
+            }
+            .CallMethod { name: ni, argc } => {
+                let method = if is_top { vm.top_chunk.names[ni.to_u64()].clone() } else { vm.funcs[fid].chunk.names[ni.to_u64()].clone() }
+                let rev: Vec<JsVal> = []
+                for _i in 0..argc {
+                    rev.push(pop_val(mut vm))
+                }
+                let args: Vec<JsVal> = []
+                let p = rev.len()
+                while p > 0u64 {
+                    p -= 1u64
+                    args.push(rev[p].clone())
+                }
+                let recv = pop_val(mut vm)
+                match vm_call_method(mut vm, mut doc, recv, method, args.view_of()) {
+                    .Ok(res) => { vm.stack.push(move res) }
+                    .Err(msg) => {
+                        if !vm_throw_val(mut vm, .Str(move msg)) {
+                            return false
+                        }
+                    }
+                }
+            }
+            .BinOp(bop) => {
+                let rhs = pop_val(mut vm)
+                let lhs = pop_val(mut vm)
+                vm.stack.push(vm_eval_binop(bop, lhs, rhs))
+            }
+            .UnaryOp(uop) => {
+                let val = pop_val(mut vm)
+                match uop {
+                    .Neg => { vm.stack.push(.Num(-js_val_to_num(val))) }
+                    .Pos => { vm.stack.push(.Num(js_val_to_num(val))) }
+                    .Not => { vm.stack.push(.Bool(!js_val_is_truthy(val))) }
+                    .Typeof => { vm.stack.push(.Str(js_val_typeof(val))) }
+                    .Void => { vm.stack.push(.Undefined) }
+                }
+            }
+            .Jump(target) => { vm.frames[fi].pc = target }
+            .JumpIfFalse(target) => {
+                if !js_val_is_truthy(pop_val(mut vm)) {
+                    vm.frames[fi].pc = target
+                }
+            }
+            .JumpIfTrue(target) => {
+                if js_val_is_truthy(pop_val(mut vm)) {
+                    vm.frames[fi].pc = target
+                }
+            }
+            .JumpIfFalseKeep(target) => {
+                let top: JsVal = if vm.stack.is_empty() { .Undefined } else { vm.stack[vm.stack.len() - 1u64].clone() }
+                if !js_val_is_truthy(top) {
+                    vm.frames[fi].pc = target
+                }
+            }
+            .JumpIfTrueKeep(target) => {
+                let top: JsVal = if vm.stack.is_empty() { .Undefined } else { vm.stack[vm.stack.len() - 1u64].clone() }
+                if js_val_is_truthy(top) {
+                    vm.frames[fi].pc = target
+                }
+            }
+            .TryEnter { catch_pc, finally_pc, has_catch, has_finally } => {
+                vm.tries.push(TryHandler {
+                    catch_pc: catch_pc,
+                    finally_pc: finally_pc,
+                    has_catch: has_catch,
+                    has_finally: has_finally,
+                    frame_depth: vm.frames.len(),
+                    stack_depth: vm.stack.len(),
+                    env_id: env_id,
+                })
+            }
+            .TryExit => {
+                vm.tries.pop() catch { NotFound { .. } => TryHandler { catch_pc: 0u32, finally_pc: 0u32, has_catch: false, has_finally: false, frame_depth: 0u64, stack_depth: 0u64, env_id: 0u32 } }
+            }
+            .Throw => {
+                let v = pop_val(mut vm)
+                if !vm_throw_val(mut vm, move v) {
+                    return false
+                }
+            }
+            .PushScope => {
+                let child = alloc_env(mut vm, env_id)
+                vm.frames[fi].env_id = child
+            }
+            .PopScope => {
+                let eidx = env_id.to_u64()
+                if eidx < vm.envs.len() && vm.envs[eidx].parent != NO_ENV {
+                    vm.frames[fi].env_id = vm.envs[eidx].parent
+                }
+            }
+            .Dup => {
+                let top: JsVal = if vm.stack.is_empty() { .Undefined } else { vm.stack[vm.stack.len() - 1u64].clone() }
+                vm.stack.push(move top)
+            }
+            .Pop => { pop_val(mut vm) }
+            .Return => {
+                let ret = pop_val(mut vm)
+                let frame = vm.frames.pop() catch { NotFound { .. } => break }
+                while vm.stack.len() > frame.base_stack {
+                    vm.stack.pop() catch { NotFound { .. } => break }
+                }
+                vm.stack.push(move ret)
+                if frame.return_to_sync {
+                    return true
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn JsVm.eval_script(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, src: str) -> Result<JsVal, str> {
+    let base_fid = vm.funcs.len().to_u32()
+    let comp = compile_script(src, base_fid)
+    if !comp.ok {
+        return .Err(comp.err)
+    }
+    for i in 0..comp.funcs.len() {
+        vm.funcs.push(comp.funcs[i].clone())
+    }
+    vm.top_chunk = move comp.chunk
+    vm.fuel_remaining = vm.cfg.max_ops_per_script
+    vm.fuel_hit = false
+    vm.uncaught_err = .None
+    vm.stack.clear()
+    vm.frames.clear()
+    vm.tries.clear()
+    vm.frames.push(CallFrame {
+        chunk_is_top: true,
+        func_id: 0u32,
+        pc: 0u32,
+        env_id: 0u32,
+        base_stack: 0u64,
+        return_to_sync: false,
+    })
+    let ok = vm_run_loop(mut vm, mut doc, 0u64)
+    if vm.fuel_hit {
+        return .Err("FuelExhausted")
+    }
+    if !ok {
+        return .Err((vm.uncaught_err ?? "RuntimeError").clone())
+    }
+    .Ok(pop_val(mut vm))
+}
