@@ -1,0 +1,340 @@
+namespace fireblood_gecko_img
+
+// Pure-Blood, zero-C GIF87a/GIF89a decoder (first frame, global/local color
+// tables, Graphic Control Extension transparency, variable-width LZW with
+// 4096-entry cap, interlaced & non-interlaced).
+
+priv fn gif_read_u16_le(data: [u8], pos: u64) -> u16 {
+    if (pos + 2 > data.len()) { return 0 }
+    data[pos].to_u16() | (data[pos + 1].to_u16() << 8)
+}
+
+priv fn gif_has_sig(bytes: [u8]) -> bool {
+    if (bytes.len() < 13) { return false }
+    bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8' &&
+    (bytes[4] == '7' || bytes[4] == '9') && bytes[5] == 'a'
+}
+
+priv fn gif_skip_subblocks(bytes: [u8], mut pos: u64) -> u64 {
+    let p = pos
+    while (p < bytes.len()) {
+        let sz = bytes[p].to_u64()
+        p += 1
+        if (sz == 0) {
+            return p
+        }
+        if (p + sz > bytes.len()) {
+            return bytes.len()
+        }
+        p += sz
+    }
+    p
+}
+
+priv fn gif_lzw_decode(data: [u8], min_cs: u64, expected_px: u64) -> Result<Vec<u8>, str> {
+    if (min_cs < 2 || min_cs > 8) {
+        return .Err("invalid GIF LZW min code size")
+    }
+    let clear_code = 1u32 << min_cs.to_u32()
+    let eoi_code = clear_code + 1
+    let init_bits = min_cs + 1
+    let code_size = init_bits
+    let next_code = eoi_code + 1
+
+    let prefix: Vec<u16> = Vec.filled(4096, 0u16)
+    let suffix: Vec<u8> = Vec.filled(4096, 0u8)
+    let stack: Vec<u8> = Vec.with_capacity(4096)
+    for i in 0..clear_code.to_u64() {
+        suffix[i] = i.to_u8()
+    }
+
+    let out = std.bytes.Bytes.with_capacity(expected_px)
+    let bit_buf: u64 = 0
+    let bit_count: u64 = 0
+    let pos: u64 = 0
+    let prev_code: u32 = 0xFFFF_FFFF
+
+    loop {
+        while (bit_count < code_size && pos < data.len()) {
+            bit_buf = bit_buf | (data[pos].to_u64() << bit_count)
+            pos += 1
+            bit_count += 8
+        }
+        if (bit_count < code_size) {
+            break
+        }
+        let mask = (1u64 << code_size) - 1
+        let code = (bit_buf & mask).to_u32()
+        bit_buf = bit_buf >> code_size
+        bit_count -= code_size
+
+        if (code == clear_code) {
+            code_size = init_bits
+            next_code = eoi_code + 1
+            prev_code = 0xFFFF_FFFF
+            continue
+        }
+        if (code == eoi_code) {
+            break
+        }
+
+        if (prev_code == 0xFFFF_FFFF) {
+            if (code >= clear_code) {
+                return .Err("invalid initial GIF LZW code")
+            }
+            if (out.len() < expected_px) {
+                out.push_byte(code.to_u8())
+            }
+            prev_code = code
+            continue
+        }
+
+        let in_code = code
+        stack.clear()
+        if (code >= next_code) {
+            if (code > next_code || prev_code >= next_code) {
+                return .Err("corrupt GIF LZW stream")
+            }
+            // Classic KwKwK case: emit prev_code string + its first byte.
+            let fc = prev_code
+            let guard: u64 = 0
+            while (fc >= clear_code && guard < 4096) {
+                fc = prefix[fc.to_u64()].to_u32()
+                guard += 1
+            }
+            stack.push(fc.to_u8())
+            code = prev_code
+        }
+
+        let cur = code
+        let guard: u64 = 0
+        while (cur >= clear_code && guard < 4096) {
+            if (cur >= 4096) {
+                return .Err("GIF LZW code out of range")
+            }
+            stack.push(suffix[cur.to_u64()])
+            cur = prefix[cur.to_u64()].to_u32()
+            guard += 1
+        }
+        if (guard >= 4096) {
+            return .Err("GIF LZW cycle detected")
+        }
+        let first_byte = cur.to_u8()
+        stack.push(first_byte)
+
+        let k = stack.len()
+        while (k > 0) {
+            k -= 1
+            if (out.len() < expected_px) {
+                out.push_byte(stack[k])
+            }
+        }
+
+        if (next_code < 4096) {
+            prefix[next_code.to_u64()] = prev_code.to_u16()
+            suffix[next_code.to_u64()] = first_byte
+            next_code += 1
+            if (next_code == (1u32 << code_size.to_u32()) && code_size < 12) {
+                code_size += 1
+            }
+        }
+        prev_code = in_code
+        if (out.len() >= expected_px) {
+            break
+        }
+    }
+
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Decodes the first frame of a GIF87a/GIF89a byte slice into RGBA8.
+pub fn decode_gif_result(bytes: [u8]) -> Result<DecodedImage, str> {
+    if (!gif_has_sig(bytes)) {
+        return .Err("invalid GIF signature")
+    }
+    let canvas_w = gif_read_u16_le(bytes, 6).to_u32()
+    let canvas_h = gif_read_u16_le(bytes, 8).to_u32()
+    let lsd_packed = bytes[10]
+    let pos: u64 = 13
+
+    if (canvas_w == 0 || canvas_h == 0 || canvas_w > MAX_IMAGE_DIM || canvas_h > MAX_IMAGE_DIM) {
+        return .Err("GIF dimensions out of allowed range")
+    }
+    if (canvas_w.to_u64() * canvas_h.to_u64() > MAX_IMAGE_PIXELS) {
+        return .Err("GIF pixel count exceeds limit")
+    }
+
+    let gct: Vec<u8> = []
+    if ((lsd_packed & 0x80) != 0) {
+        let gct_entries = 1u64 << ((lsd_packed & 0x07).to_u64() + 1)
+        let gct_bytes = gct_entries * 3
+        if (pos + gct_bytes > bytes.len()) {
+            return .Err("truncated GIF global color table")
+        }
+        for k in 0..gct_bytes {
+            gct.push(bytes[pos + k])
+        }
+        pos += gct_bytes
+    }
+
+    let has_trans = false
+    let trans_idx: u8 = 0
+
+    while (pos < bytes.len()) {
+        let intro = bytes[pos]
+        pos += 1
+        if (intro == 0x3B) {
+            return .Err("GIF contains no image frames")
+        }
+        if (intro == 0x21) {
+            if (pos >= bytes.len()) {
+                return .Err("truncated GIF extension")
+            }
+            let label = bytes[pos]
+            pos += 1
+            if (label == 0xF9 && pos + 5 < bytes.len() && bytes[pos] == 4) {
+                let gce_packed = bytes[pos + 1]
+                has_trans = (gce_packed & 0x01) != 0
+                trans_idx = bytes[pos + 4]
+                pos += 5
+                if (pos < bytes.len() && bytes[pos] == 0) {
+                    pos += 1
+                } else {
+                    pos = gif_skip_subblocks(bytes, mut pos)
+                }
+            } else {
+                pos = gif_skip_subblocks(bytes, mut pos)
+            }
+            continue
+        }
+        if (intro == 0x2C) {
+            if (pos + 9 > bytes.len()) {
+                return .Err("truncated GIF image descriptor")
+            }
+            let left = gif_read_u16_le(bytes, pos).to_u64()
+            let top = gif_read_u16_le(bytes, pos + 2).to_u64()
+            let img_w = gif_read_u16_le(bytes, pos + 4).to_u64()
+            let img_h = gif_read_u16_le(bytes, pos + 6).to_u64()
+            let id_packed = bytes[pos + 8]
+            pos += 9
+
+            if (img_w == 0 || img_h == 0 || img_w > MAX_IMAGE_DIM.to_u64() || img_h > MAX_IMAGE_DIM.to_u64()) {
+                return .Err("invalid GIF frame dimensions")
+            }
+            let interlaced = (id_packed & 0x40) != 0
+            let has_lct = (id_packed & 0x80) != 0
+            let ct: [u8] = if (has_lct) {
+                let lct_entries = 1u64 << ((id_packed & 0x07).to_u64() + 1)
+                let lct_bytes = lct_entries * 3
+                if (pos + lct_bytes > bytes.len()) {
+                    return .Err("truncated GIF local color table")
+                }
+                let start = pos
+                pos += lct_bytes
+                bytes[start..pos]
+            } else {
+                gct.view_of()
+            }
+            if (ct.is_empty()) {
+                return .Err("GIF frame has no color table")
+            }
+            if (pos >= bytes.len()) {
+                return .Err("truncated GIF LZW min code size")
+            }
+            let min_cs = bytes[pos].to_u64()
+            pos += 1
+
+            let lzw_buf = std.bytes.Bytes.new()
+            while (pos < bytes.len()) {
+                let sz = bytes[pos].to_u64()
+                pos += 1
+                if (sz == 0) {
+                    break
+                }
+                if (pos + sz > bytes.len()) {
+                    return .Err("truncated GIF LZW sub-block")
+                }
+                if (lzw_buf.len() + sz > MAX_DECOMPRESSED_BYTES) {
+                    return .Err("GIF LZW data exceeds cap")
+                }
+                lzw_buf.push_bytes(bytes[pos..pos + sz])
+                pos += sz
+            }
+
+            let expected_px = img_w * img_h
+            let indices = gif_lzw_decode(lzw_buf.view_of(), min_cs, expected_px)?
+            let cw = canvas_w.to_u64()
+            let ch = canvas_h.to_u64()
+            let rgba: Vec<u8> = Vec.filled(cw * ch * 4, 0u8)
+            let num_colors = ct.len() / 3
+
+            let starts: [u64; 4] = [0, 4, 2, 1]
+            let steps: [u64; 4] = [8, 8, 4, 2]
+            let src_row: u64 = 0
+            if (interlaced) {
+                for pass in 0..4u64 {
+                    let iy = starts[pass]
+                    while (iy < img_h && src_row < img_h) {
+                        let dy = top + iy
+                        if (dy < ch) {
+                            for ix in 0..img_w {
+                                let dx = left + ix
+                                let si = src_row * img_w + ix
+                                if (dx < cw && si < indices.len()) {
+                                    let ci = indices[si]
+                                    if (!has_trans || ci != trans_idx) {
+                                        let cu = ci.to_u64()
+                                        if (cu < num_colors) {
+                                            let di = (dy * cw + dx) * 4
+                                            rgba[di] = ct[cu * 3]
+                                            rgba[di + 1] = ct[cu * 3 + 1]
+                                            rgba[di + 2] = ct[cu * 3 + 2]
+                                            rgba[di + 3] = 255
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        iy += steps[pass]
+                        src_row += 1
+                    }
+                }
+            } else {
+                for iy in 0..img_h {
+                    let dy = top + iy
+                    if (dy >= ch) {
+                        break
+                    }
+                    for ix in 0..img_w {
+                        let dx = left + ix
+                        let si = iy * img_w + ix
+                        if (dx < cw && si < indices.len()) {
+                            let ci = indices[si]
+                            if (!has_trans || ci != trans_idx) {
+                                let cu = ci.to_u64()
+                                if (cu < num_colors) {
+                                    let di = (dy * cw + dx) * 4
+                                    rgba[di] = ct[cu * 3]
+                                    rgba[di + 1] = ct[cu * 3 + 1]
+                                    rgba[di + 2] = ct[cu * 3 + 2]
+                                    rgba[di + 3] = 255
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return .Ok(DecodedImage { width: canvas_w, height: canvas_h, rgba: rgba })
+        }
+        return .Err("unknown GIF block introducer")
+    }
+    .Err("incomplete GIF stream")
+}
+
+/// Decodes a GIF byte slice into an RGBA8 `DecodedImage`.
+pub fn decode_gif(bytes: [u8]) -> Option<DecodedImage> {
+    match decode_gif_result(bytes) {
+        .Ok(img) => .Some(img)
+        .Err(_) => .None
+    }
+}

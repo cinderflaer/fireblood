@@ -1,0 +1,150 @@
+namespace fireblood_gecko_img
+
+// Pure-Blood adaptive-filter compressed PNG encoder (`encode_png_rgba`).
+// Selects the minimum-abs-residual scanline filter among None/Sub/Up/Paeth,
+// compresses with `compress_zlib`, and writes IEEE CRC-32 checksummed chunks.
+
+priv fn crc32_table() -> Vec<u32> {
+    let tbl: Vec<u32> = Vec.with_capacity(256)
+    for n in 0..256u32 {
+        let c = n
+        for _ in 0..8 {
+            if ((c & 1) != 0) {
+                c = 0xEDB88320 ^ (c >> 1)
+            } else {
+                c = c >> 1
+            }
+        }
+        tbl.push(c)
+    }
+    tbl
+}
+
+priv fn crc32_update(c: u32, data: [u8], tbl: [u32]) -> u32 {
+    let v = c
+    for i in 0..data.len() {
+        let idx = ((v ^ data[i].to_u32()) & 0xFF).to_u64()
+        v = tbl[idx] ^ (v >> 8)
+    }
+    v
+}
+
+priv fn push_u32_be(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v >> 24) & 0xFF).to_u8())
+    out.push_byte(((v >> 16) & 0xFF).to_u8())
+    out.push_byte(((v >> 8) & 0xFF).to_u8())
+    out.push_byte((v & 0xFF).to_u8())
+}
+
+priv fn write_png_chunk(mut out: std.bytes.Bytes, ctype: [u8], data: [u8], tbl: [u32]) {
+    push_u32_be(mut out, data.len().to_u32())
+    out.push_bytes(ctype)
+    out.push_bytes(data)
+    let crc = 0xFFFF_FFFFu32
+    crc = crc32_update(crc, ctype, tbl)
+    crc = crc32_update(crc, data, tbl)
+    push_u32_be(mut out, crc ^ 0xFFFF_FFFF)
+}
+
+priv fn abs_residual(b: u8) -> u64 {
+    if (b < 128) { b.to_u64() } else { (256 - b.to_u64()) }
+}
+
+/// Encodes an RGBA8 buffer as a zlib-compressed PNG using adaptive per-row
+/// filter selection (None / Sub / Up / Paeth).
+pub fn encode_png_rgba(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
+    if (width == 0 || height == 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM) {
+        return []
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let row_bytes = w * 4
+    if (rgba.len() < h * row_bytes) {
+        return []
+    }
+
+    let raw = std.bytes.Bytes.with_capacity(h * (1 + row_bytes))
+    let prev_zeros: Vec<u8> = Vec.filled(row_bytes, 0u8)
+    let f_sub: Vec<u8> = Vec.filled(row_bytes, 0u8)
+    let f_up: Vec<u8> = Vec.filled(row_bytes, 0u8)
+    let f_paeth: Vec<u8> = Vec.filled(row_bytes, 0u8)
+
+    for y in 0..h {
+        let base = y * row_bytes
+        let cur = rgba[base..base + row_bytes]
+        let prev = if (y == 0) { prev_zeros.view_of() } else { rgba[base - row_bytes..base] }
+
+        // Check Up first: if identical to previous row, score is 0 -> emit immediately!
+        let score_up: u64 = 0
+        for x in 0..row_bytes {
+            let d = ((cur[x].to_u16() + 256 - prev[x].to_u16()) & 0xFF).to_u8()
+            f_up[x] = d
+            score_up += abs_residual(d)
+        }
+        if (score_up == 0) {
+            raw.push_byte(2)
+            raw.push_bytes(f_up.view_of())
+            continue
+        }
+
+        let score_none: u64 = 0
+        let score_sub: u64 = 0
+        let score_paeth: u64 = 0
+        for x in 0..row_bytes {
+            let c = cur[x]
+            score_none += abs_residual(c)
+            let left = if (x >= 4) { cur[x - 4] } else { 0 }
+            let up = prev[x]
+            let up_left = if (x >= 4) { prev[x - 4] } else { 0 }
+            let ds = ((c.to_u16() + 256 - left.to_u16()) & 0xFF).to_u8()
+            f_sub[x] = ds
+            score_sub += abs_residual(ds)
+            let p = paeth_predictor(left, up, up_left)
+            let dp = ((c.to_u16() + 256 - p.to_u16()) & 0xFF).to_u8()
+            f_paeth[x] = dp
+            score_paeth += abs_residual(dp)
+        }
+
+        let best_ft: u8 = 2
+        let best_score = score_up
+        if (score_sub < best_score) {
+            best_ft = 1
+            best_score = score_sub
+        }
+        if (score_paeth < best_score) {
+            best_ft = 4
+            best_score = score_paeth
+        }
+        if (score_none < best_score) {
+            best_ft = 0
+        }
+
+        raw.push_byte(best_ft)
+        match best_ft {
+            0 => raw.push_bytes(cur)
+            1 => raw.push_bytes(f_sub.view_of())
+            2 => raw.push_bytes(f_up.view_of())
+            _ => raw.push_bytes(f_paeth.view_of())
+        }
+    }
+
+    let zdata = compress_zlib(raw.view_of())
+    let tbl = crc32_table()
+    let tview = tbl.view_of()
+
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    push_u32_be(mut ihdr, width)
+    push_u32_be(mut ihdr, height)
+    ihdr.push_byte(8) // bit depth
+    ihdr.push_byte(6) // color type RGBA
+    ihdr.push_byte(0) // compression
+    ihdr.push_byte(0) // filter
+    ihdr.push_byte(0) // interlace
+
+    let out = std.bytes.Bytes.with_capacity(8 + 25 + 12 + zdata.len() + 12)
+    out.push_bytes([137, 80, 78, 71, 13, 10, 26, 10])
+    write_png_chunk(mut out, ['I', 'H', 'D', 'R'], ihdr.view_of(), tview)
+    write_png_chunk(mut out, ['I', 'D', 'A', 'T'], zdata.view_of(), tview)
+    write_png_chunk(mut out, ['I', 'E', 'N', 'D'], [], tview)
+    std.bytes.Bytes.into_vec(move out)
+}
