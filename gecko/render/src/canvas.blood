@@ -868,8 +868,38 @@ pub fn fill_rounded_rect_gradient(
     )
 }
 
-// Draws a soft box-shadow using a rounded mask + 2-pass separable horizontal/vertical box blur.
-pub fn draw_box_shadow(
+// Computes 3 odd box-blur radii whose combined variance matches a CSS Gaussian
+// shadow with standard deviation `sigma = blur / 2.0` (Kovesi / SVG §15.17).
+priv fn shadow_gauss_radii(blur: i64) -> (i64, i64, i64) {
+    if (blur <= 0) {
+        return (0, 0, 0)
+    }
+    let sigma = blur.to_f64() * 0.5
+    let w_ideal = (blur.to_f64() * blur.to_f64() + 1.0).sqrt()
+    let wl = w_ideal.floor().to_i64()
+    if (wl < 1) {
+        wl = 1
+    }
+    if (wl % 2 == 0) {
+        wl -= 1
+    }
+    if (wl < 1) {
+        wl = 1
+    }
+    let wu = wl + 2
+    let wlf = wl.to_f64()
+    let num = 12.0 * sigma * sigma - 3.0 * wlf * wlf - 12.0 * wlf - 9.0
+    let den = -4.0 * wlf - 4.0
+    let m = clamp_i64((num / den + 0.5).floor().to_i64(), 0, 3)
+    let rl = clamp_i64((wl - 1) / 2, 0, 48)
+    let ru = clamp_i64((wu - 1) / 2, 0, 48)
+    let r0 = if (0 < m) { rl } else { ru }
+    let r1 = if (1 < m) { rl } else { ru }
+    let r2 = if (2 < m) { rl } else { ru }
+    (r0, r1, r2)
+}
+
+priv fn box_shadow_blur_impl(
     mut c: Canvas,
     x: i64,
     y: i64,
@@ -880,15 +910,20 @@ pub fn draw_box_shadow(
     dy: i64,
     blur: i64,
     color: Color,
+    outer_only: bool,
+    clip_x0: i64,
+    clip_y0: i64,
+    clip_x1: i64,
+    clip_y1: i64,
 ) {
     if (w <= 0 || h <= 0 || color.a == 0) {
         return
     }
-    let rad = clamp_i64(blur / 2, 0, 24)
-    let pad = rad * 2 + 2
+    let (r0, r1, r2) = shadow_gauss_radii(blur)
+    let pad = r0 + r1 + r2 + 2
     let sw = w + pad * 2
     let sh = h + pad * 2
-    if (sw <= 0 || sh <= 0 || sw > 2048 || sh > 2048) {
+    if (sw <= 0 || sh <= 0 || sw > 2560 || sh > 2560 || sw.to_u64() * sh.to_u64() > 4_194_304) {
         return
     }
     let ox = x + dx - pad
@@ -918,10 +953,17 @@ pub fn draw_box_shadow(
         }
     }
 
-    // Two separable box-blur passes approximate a smooth Gaussian shadow.
-    if (rad > 0) {
-        let win = rad * 2 + 1
-        for _ in 0..2 {
+    // Three separable box-blur passes approximate a true CSS Gaussian shadow
+    // (sigma = blur / 2.0) with exact half-up integer rounding.
+    if (blur > 0) {
+        let passes = [r0, r1, r2]
+        for pass_idx in 0..3 {
+            let rad = passes[pass_idx]
+            if (rad <= 0) {
+                continue
+            }
+            let win = rad * 2 + 1
+            let half = win / 2
             // Horizontal pass: buf_a -> buf_b
             for py in 0..sh {
                 let row = (py * sw).to_u64()
@@ -931,7 +973,7 @@ pub fn draw_box_shadow(
                     acc += buf_a[row + ix.to_u64()]
                 }
                 for px in 0..sw {
-                    buf_b[row + px.to_u64()] = acc / win
+                    buf_b[row + px.to_u64()] = (acc + half) / win
                     let out_x = clamp_i64(px - rad, 0, sw - 1)
                     let in_x = clamp_i64(px + rad + 1, 0, sw - 1)
                     acc = acc - buf_a[row + out_x.to_u64()] + buf_a[row + in_x.to_u64()]
@@ -946,7 +988,7 @@ pub fn draw_box_shadow(
                     acc += buf_b[iy.to_u64() * sw.to_u64() + col]
                 }
                 for py in 0..sh {
-                    buf_a[py.to_u64() * sw.to_u64() + col] = acc / win
+                    buf_a[py.to_u64() * sw.to_u64() + col] = (acc + half) / win
                     let out_y = clamp_i64(py - rad, 0, sh - 1)
                     let in_y = clamp_i64(py + rad + 1, 0, sh - 1)
                     acc = acc
@@ -957,30 +999,87 @@ pub fn draw_box_shadow(
         }
     }
 
-    // Composite blurred shadow onto canvas.
+    // Composite blurred shadow onto canvas with exact half-up alpha rounding.
     let cw = c.width.to_u64().to_i64()
     let ch = c.height.to_u64().to_i64()
+    let lx0 = clamp_i64(clip_x0, 0, cw)
+    let ly0 = clamp_i64(clip_y0, 0, ch)
+    let lx1 = clamp_i64(clip_x1, 0, cw)
+    let ly1 = clamp_i64(clip_y1, 0, ch)
     let base_a = color.a.to_i64()
+    let brx0 = x * 4
+    let bry0 = y * 4
+    let brx1 = (x + w) * 4
+    let bry1 = (y + h) * 4
     for py in 0..sh {
         let dy_c = oy + py
-        if (dy_c < 0 || dy_c >= ch) {
+        if (dy_c < ly0 || dy_c >= ly1) {
             continue
         }
+        let in_y_box = outer_only && dy_c >= y && dy_c < y + h
         let row = (py * sw).to_u64()
         for px in 0..sw {
             let dx_c = ox + px
-            if (dx_c < 0 || dx_c >= cw) {
+            if (dx_c < lx0 || dx_c >= lx1) {
                 continue
+            }
+            if (in_y_box && dx_c >= x && dx_c < x + w) {
+                if (r == 0 || point_in_rounded_rect(dx_c * 4 + 2, dy_c * 4 + 2, brx0, bry0, brx1, bry1, r4)) {
+                    continue
+                }
             }
             let mask_a = buf_a[row + px.to_u64()]
             if (mask_a > 0) {
-                let out_a = (mask_a * base_a) / 255
+                let out_a = (mask_a * base_a + 127) / 255
                 if (out_a > 0) {
                     blend_pixel(mut c, dx_c, dy_c, rgba(color.r, color.g, color.b, out_a.to_u8()))
                 }
             }
         }
     }
+}
+
+// Draws a soft box-shadow using a rounded mask + 3-pass separable Gaussian-approx box blur.
+pub fn draw_box_shadow(
+    mut c: Canvas,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    radius: i64,
+    dx: i64,
+    dy: i64,
+    blur: i64,
+    color: Color,
+) {
+    box_shadow_blur_impl(
+        mut c, x, y, w, h, radius, dx, dy, blur, color, false,
+        0, 0, c.width.to_u64().to_i64(), c.height.to_u64().to_i64(),
+    )
+}
+
+// Draws a CSS Backgrounds L3 §7.1.2 outer box-shadow (3-pass Gaussian-approx blur,
+// clipped strictly outside the border-box and inside `[clip_x0..clip_x1, clip_y0..clip_y1]`).
+pub fn draw_box_shadow_clipped(
+    mut c: Canvas,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    radius: i64,
+    dx: i64,
+    dy: i64,
+    blur: i64,
+    color: Color,
+    clip_x0: i64,
+    clip_y0: i64,
+    clip_x1: i64,
+    clip_y1: i64,
+) {
+    box_shadow_blur_impl(
+        mut c, x, y, w, h, radius, dx, dy, blur, color, true,
+        clip_x0, clip_y0, clip_x1, clip_y1,
+    )
 }
 
 // W3C Filter Effects L1 §11 & §16.2: Applies `invert(invert_bp / 10000)` followed by
