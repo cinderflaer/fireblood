@@ -43,6 +43,9 @@ pub struct TtfFont {
     pub has_serif_bold: bool
     priv italic_slot: Vec<TtfFont>
     pub has_italic: bool
+    priv kern_pairs_off: u64
+    priv kern_num_pairs: u32
+    pub has_kern: bool
 }
 
 @derive(Copy, Eq)
@@ -207,6 +210,42 @@ pub fn ttf_parse(bytes: [u8]) -> Option<TtfFont> {
 
     let .Some(cmap_sub) = find_cmap_format4(bytes, cmap_off) else { return .None }
 
+    // Optional OpenType `kern` table (version 0, horizontal format-0 pair subtable).
+    let kern_pairs_off: u64 = 0
+    let kern_num_pairs: u32 = 0
+    let has_kern = false
+    if (find_table(bytes, num_tables, 107, 101, 114, 110) is .Some(kern_rec)) {
+        let k_off = read_u32(bytes, kern_rec + 8).to_u64()
+        let k_len = read_u32(bytes, kern_rec + 12).to_u64()
+        if (k_off + 4 <= bytes.len() && k_len >= 4) {
+            let k_ver = read_u16(bytes, k_off)
+            let k_nsub = read_u16(bytes, k_off + 2).to_u64()
+            if (k_ver == 0 && k_nsub > 0) {
+                let st = k_off + 4
+                let k_end = if (k_off + k_len <= bytes.len()) { k_off + k_len } else { bytes.len() }
+                for _ in 0..k_nsub {
+                    if (st + 6 > k_end) { break }
+                    let s_len = read_u16(bytes, st + 2).to_u64()
+                    let s_cov = read_u16(bytes, st + 4)
+                    if (s_len < 6 || st + s_len > k_end) { break }
+                    let fmt = (s_cov >> 8) & 0xFF
+                    // Horizontal (bit 0), not minimum (bit 1), not cross-stream (bit 2).
+                    if (fmt == 0 && (s_cov & 0x07) == 0x01 && s_len >= 14) {
+                        let np = read_u16(bytes, st + 6).to_u64()
+                        let p_off = st + 14
+                        if (np > 0 && p_off + np * 6 <= k_end) {
+                            kern_pairs_off = p_off
+                            kern_num_pairs = np.to_u32()
+                            has_kern = true
+                            break
+                        }
+                    }
+                    st += s_len
+                }
+            }
+        }
+    }
+
     let copy = std.bytes.Bytes.with_capacity(bytes.len())
     copy.push_bytes(bytes)
 
@@ -236,6 +275,9 @@ pub fn ttf_parse(bytes: [u8]) -> Option<TtfFont> {
         has_serif_bold: false,
         italic_slot: [],
         has_italic: false,
+        kern_pairs_off: kern_pairs_off,
+        kern_num_pairs: kern_num_pairs,
+        has_kern: has_kern,
     })
 }
 
@@ -356,6 +398,37 @@ pub fn ttf_advance_px(font: TtfFont, glyph_id: u16, px_size: i64) -> f64 {
     }
     let adv_u = read_u16(d, off).to_f64()
     adv_u * px_size.to_f64() / font.units_per_em.to_f64()
+}
+
+/// Binary-searches the OpenType format-0 `kern` pair table for `(left_gid, right_gid)`
+/// and returns the horizontal kerning adjustment in pixels (0.0 when absent).
+pub fn ttf_kern_px(font: TtfFont, left_gid: u16, right_gid: u16, px_size: i64) -> f64 {
+    if (!font.has_kern || left_gid == 0 || right_gid == 0 || font.kern_num_pairs == 0) {
+        return 0.0
+    }
+    let d = font.data.view_of()
+    let target = (left_gid.to_u32() << 16) | right_gid.to_u32()
+    let base = font.kern_pairs_off
+    let lo: u64 = 0
+    let hi: u64 = font.kern_num_pairs.to_u64()
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2
+        let off = base + mid * 6
+        if (off + 6 > d.len()) {
+            return 0.0
+        }
+        let k = (read_u16(d, off).to_u32() << 16) | read_u16(d, off + 2).to_u32()
+        if (k == target) {
+            let val = read_i16(d, off + 4).to_f64()
+            return val * px_size.to_f64() / font.units_per_em.to_f64()
+        }
+        if (k < target) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    0.0
 }
 
 pub fn ttf_ascent_px(font: TtfFont, px_size: i64) -> i64 {
@@ -923,10 +996,13 @@ priv fn next_utf8_cp(raw: [u8], pos: u64) -> (u32, u64) {
     (0xFFFD, pos + 1)
 }
 
-pub fn ttf_measure_text(font: TtfFont, px_size: i64, text: str) -> i64 {
+pub fn ttf_measure_text_spaced(font: TtfFont, px_size: i64, text: str, letter_spacing_px: f64) -> i64 {
+    let sz = if (px_size < 6) { 6 } else if (px_size > 96) { 96 } else { px_size }
     let raw = std.bytes.of_str(text)
     let pos: u64 = 0
     let pen: f64 = 0.0
+    let prev_gid: u16 = 0
+    let has_ls = letter_spacing_px != 0.0
     while (pos < raw.len()) {
         let (cp, next_pos) = next_utf8_cp(raw, pos)
         pos = next_pos
@@ -934,16 +1010,27 @@ pub fn ttf_measure_text(font: TtfFont, px_size: i64, text: str) -> i64 {
         if (gid == 0 && cp != 32 && font.has_fallback && font.fallback.len() > 0) {
             let fb_gid = ttf_glyph_id(font.fallback[0], cp)
             if (fb_gid != 0) {
-                pen += ttf_advance_px(font.fallback[0], fb_gid, px_size)
+                pen += ttf_advance_px(font.fallback[0], fb_gid, sz)
+                if (has_ls) { pen += letter_spacing_px }
+                prev_gid = 0
                 continue
             }
         }
-        pen += ttf_advance_px(font, gid, px_size)
+        if (prev_gid != 0 && font.has_kern) {
+            pen += ttf_kern_px(font, prev_gid, gid, sz)
+        }
+        pen += ttf_advance_px(font, gid, sz)
+        if (has_ls) { pen += letter_spacing_px }
+        prev_gid = gid
     }
     (pen + 0.5).to_i64()
 }
 
-pub fn ttf_draw_text_aa_styled_clipped(
+pub fn ttf_measure_text(font: TtfFont, px_size: i64, text: str) -> i64 {
+    ttf_measure_text_spaced(font, px_size, text, 0.0)
+}
+
+pub fn ttf_draw_text_aa_styled_spaced_clipped(
     mut canvas: Canvas,
     mut font: TtfFont,
     x: i64,
@@ -952,6 +1039,7 @@ pub fn ttf_draw_text_aa_styled_clipped(
     lh: i64,
     color: Color,
     italic: bool,
+    letter_spacing_px: f64,
     text: str,
     clip_x0: i64,
     clip_y0: i64,
@@ -963,6 +1051,8 @@ pub fn ttf_draw_text_aa_styled_clipped(
     let raw = std.bytes.of_str(text)
     let pos: u64 = 0
     let pen: f64 = x.to_f64()
+    let prev_gid: u16 = 0
+    let has_ls = letter_spacing_px != 0.0
 
     while (pos < raw.len()) {
         let (cp, next_pos) = next_utf8_cp(raw, pos)
@@ -998,7 +1088,12 @@ pub fn ttf_draw_text_aa_styled_clipped(
                 }
             }
             pen += ttf_advance_px(font.fallback[0], fb_gid, sz)
+            if (has_ls) { pen += letter_spacing_px }
+            prev_gid = 0
             continue
+        }
+        if (prev_gid != 0 && font.has_kern) {
+            pen += ttf_kern_px(font, prev_gid, gid, sz)
         }
         let idx = get_cached_glyph(mut font, gid, sz)
         let gx = (pen + 0.5).to_i64() + font.cache[idx].bearing_x
@@ -1038,7 +1133,29 @@ pub fn ttf_draw_text_aa_styled_clipped(
             }
         }
         pen += ttf_advance_px(font, gid, sz)
+        if (has_ls) { pen += letter_spacing_px }
+        prev_gid = gid
     }
+}
+
+pub fn ttf_draw_text_aa_styled_clipped(
+    mut canvas: Canvas,
+    mut font: TtfFont,
+    x: i64,
+    y: i64,
+    px_size: i64,
+    lh: i64,
+    color: Color,
+    italic: bool,
+    text: str,
+    clip_x0: i64,
+    clip_y0: i64,
+    clip_x1: i64,
+    clip_y1: i64,
+) {
+    ttf_draw_text_aa_styled_spaced_clipped(
+        mut canvas, mut font, x, y, px_size, lh, color, italic, 0.0, text, clip_x0, clip_y0, clip_x1, clip_y1,
+    )
 }
 
 pub fn ttf_draw_text_aa_with_lh_clipped(
