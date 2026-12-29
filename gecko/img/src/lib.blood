@@ -191,9 +191,115 @@ priv fn clamp_u16_round(v: f64) -> u16 {
     }
 }
 
-/// Center-aligned premultiplied-alpha separable RGBA resize:
+priv fn bilerp_u8_swgl(c00: u8, c10: u8, c01: u8, c11: u8, ifx: u32, ify: u32) -> u8 {
+    let inv_x = 128u32 - ifx
+    let inv_y = 128u32 - ify
+    let top = c00.to_u32() * inv_x + c10.to_u32() * ifx
+    let bot = c01.to_u32() * inv_x + c11.to_u32() * ifx
+    ((top * inv_y + bot * ify) >> 14).to_u8()
+}
+
+/// 1-pass WebRender/SWGL `GL_LINEAR` bilinear upscale using 7-bit (1/128) subpixel
+/// weights and `>> 14` floor truncation (no double-rounding or `+0.5` upward bias).
+priv fn upscale_bilinear_swgl(src: [u8], sw: u32, sh: u32, dst_w: u32, dst_h: u32) -> DecodedImage {
+    let sw_u = sw.to_u64()
+    let sx_scale = sw.to_f64() / dst_w.to_f64()
+    let sy_scale = sh.to_f64() / dst_h.to_f64()
+    let max_sx = (sw - 1).to_f64()
+    let max_sy = (sh - 1).to_f64()
+
+    let xs0: Vec<u64> = Vec.with_capacity(dst_w.to_u64())
+    let xs1: Vec<u64> = Vec.with_capacity(dst_w.to_u64())
+    let xfs: Vec<u32> = Vec.with_capacity(dst_w.to_u64())
+    for dx in 0..dst_w {
+        let fc = (dx.to_f64() + 0.5) * sx_scale - 0.5
+        let clamped = if (fc < 0.0) { 0.0 } else if (fc > max_sx) { max_sx } else { fc }
+        let x0 = clamped.floor().to_u32()
+        let x1 = if (x0 + 1 < sw) { x0 + 1 } else { x0 }
+        let ifx = ((clamped - x0.to_f64()) * 128.0 + 0.5).to_u32()
+        let fx_c = if (ifx > 128u32) { 128u32 } else { ifx }
+        xs0.push(x0.to_u64() * 4u64)
+        xs1.push(x1.to_u64() * 4u64)
+        xfs.push(fx_c)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(dst_w.to_u64() * dst_h.to_u64() * 4u64)
+    for dy in 0..dst_h {
+        let fcy = (dy.to_f64() + 0.5) * sy_scale - 0.5
+        let cy_cl = if (fcy < 0.0) { 0.0 } else if (fcy > max_sy) { max_sy } else { fcy }
+        let y0 = cy_cl.floor().to_u32()
+        let y1 = if (y0 + 1 < sh) { y0 + 1 } else { y0 }
+        let ify_raw = ((cy_cl - y0.to_f64()) * 128.0 + 0.5).to_u32()
+        let ify = if (ify_raw > 128u32) { 128u32 } else { ify_raw }
+        let inv_y = 128u32 - ify
+        let row0 = y0.to_u64() * sw_u * 4u64
+        let row1 = y1.to_u64() * sw_u * 4u64
+        for dx in 0..dst_w {
+            let dxi = dx.to_u64()
+            let ox0 = xs0[dxi]
+            let ox1 = xs1[dxi]
+            let ifx = xfs[dxi]
+            let o00 = row0 + ox0
+            let o10 = row0 + ox1
+            let o01 = row1 + ox0
+            let o11 = row1 + ox1
+            let a00 = src[o00 + 3u64]
+            let a10 = src[o10 + 3u64]
+            let a01 = src[o01 + 3u64]
+            let a11 = src[o11 + 3u64]
+            if (a00 == 255u8 && a10 == 255u8 && a01 == 255u8 && a11 == 255u8) {
+                out.push_byte(bilerp_u8_swgl(src[o00], src[o10], src[o01], src[o11], ifx, ify))
+                out.push_byte(bilerp_u8_swgl(src[o00 + 1u64], src[o10 + 1u64], src[o01 + 1u64], src[o11 + 1u64], ifx, ify))
+                out.push_byte(bilerp_u8_swgl(src[o00 + 2u64], src[o10 + 2u64], src[o01 + 2u64], src[o11 + 2u64], ifx, ify))
+                out.push_byte(255u8)
+            } else {
+                let inv_x = 128u32 - ifx
+                let pa00 = a00.to_u64()
+                let pa10 = a10.to_u64()
+                let pa01 = a01.to_u64()
+                let pa11 = a11.to_u64()
+                let ix = inv_x.to_u64()
+                let fx = ifx.to_u64()
+                let iy = inv_y.to_u64()
+                let fy = ify.to_u64()
+                let pa_t = pa00 * ix + pa10 * fx
+                let pa_b = pa01 * ix + pa11 * fx
+                let pa_raw = pa_t * iy + pa_b * fy
+                let pa = pa_raw >> 14
+                if (pa == 0u64) {
+                    out.push_byte(0u8)
+                    out.push_byte(0u8)
+                    out.push_byte(0u8)
+                    out.push_byte(0u8)
+                } else {
+                    let w00 = ix * iy
+                    let w10 = fx * iy
+                    let w01 = ix * fy
+                    let w11 = fx * fy
+                    let pr = src[o00].to_u64() * pa00 * w00 + src[o10].to_u64() * pa10 * w10 + src[o01].to_u64() * pa01 * w01 + src[o11].to_u64() * pa11 * w11
+                    let pg = src[o00 + 1u64].to_u64() * pa00 * w00 + src[o10 + 1u64].to_u64() * pa10 * w10 + src[o01 + 1u64].to_u64() * pa01 * w01 + src[o11 + 1u64].to_u64() * pa11 * w11
+                    let pb = src[o00 + 2u64].to_u64() * pa00 * w00 + src[o10 + 2u64].to_u64() * pa10 * w10 + src[o01 + 2u64].to_u64() * pa01 * w01 + src[o11 + 2u64].to_u64() * pa11 * w11
+                    let r = (pr + (pa_raw >> 1)) / pa_raw
+                    let g = (pg + (pa_raw >> 1)) / pa_raw
+                    let b = (pb + (pa_raw >> 1)) / pa_raw
+                    out.push_byte(if (r > 255u64) { 255u8 } else { r.to_u8() })
+                    out.push_byte(if (g > 255u64) { 255u8 } else { g.to_u8() })
+                    out.push_byte(if (b > 255u64) { 255u8 } else { b.to_u8() })
+                    out.push_byte(if (pa > 255u64) { 255u8 } else { pa.to_u8() })
+                }
+            }
+        }
+    }
+    DecodedImage {
+        width: dst_w,
+        height: dst_h,
+        rgba: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+/// Center-aligned premultiplied-alpha RGBA resize:
 /// uses Lanczos3 filtering when downscaling (matching Gecko/WebRender/Skia)
-/// and bilinear filtering when upscaling.
+/// and 1-pass SWGL `GL_LINEAR` bilinear filtering when upscaling.
 pub fn resize_rgba(img: DecodedImage, dst_w: u32, dst_h: u32) -> DecodedImage {
     let sw = img.width
     let sh = img.height
@@ -209,6 +315,9 @@ pub fn resize_rgba(img: DecodedImage, dst_w: u32, dst_h: u32) -> DecodedImage {
             height: dst_h,
             rgba: img.rgba.clone(),
         }
+    }
+    if (sw <= dst_w && sh <= dst_h) {
+        return upscale_bilinear_swgl(img.rgba.view_of(), sw, sh, dst_w, dst_h)
     }
 
     let x_weights: Vec<f64> = []
