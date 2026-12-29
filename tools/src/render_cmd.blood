@@ -283,6 +283,78 @@ priv fn resolve_css_stack_via_index(
     (move def_fam, move def_path)
 }
 
+priv fn hex_val_byte(b: u8) -> i64 {
+    if (b >= 48u8 && b <= 57u8) { return (b - 48u8).to_i64() }
+    if (b >= 65u8 && b <= 70u8) { return (b - 55u8).to_i64() }
+    if (b >= 97u8 && b <= 102u8) { return (b - 87u8).to_i64() }
+    -1
+}
+
+priv fn parse_u_range_token(tok: str) -> Option<(u32, u32)> {
+    let t = tok.trim()
+    if (t.len() < 3) { return .None }
+    let b0 = t.byte(0)
+    if (b0 != 85u8 && b0 != 117u8) { return .None }
+    if (t.byte(1) != 43u8) { return .None }
+    let body = t[2..t.len()]
+    let lo: u32 = 0u32
+    let hi: u32 = 0u32
+    let seen_dash = false
+    let cur_lo: u32 = 0u32
+    let cur_hi: u32 = 0u32
+    let digits: u64 = 0
+    for i in 0..body.len() {
+        let ch = body.byte(i)
+        if (ch == 45u8) {
+            if (seen_dash || digits == 0) { return .None }
+            lo = cur_lo
+            cur_lo = 0u32
+            cur_hi = 0u32
+            digits = 0
+            seen_dash = true
+            continue
+        }
+        if (ch == 63u8) {
+            cur_lo = cur_lo << 4
+            cur_hi = (cur_hi << 4) | 15u32
+            digits += 1
+            continue
+        }
+        let hv = hex_val_byte(ch)
+        if (hv < 0) { return .None }
+        let hu = hv.to_u32()
+        cur_lo = (cur_lo << 4) | hu
+        cur_hi = (cur_hi << 4) | hu
+        digits += 1
+    }
+    if (digits == 0) { return .None }
+    if (seen_dash) {
+        hi = cur_hi
+    } else {
+        lo = cur_lo
+        hi = cur_hi
+    }
+    if (lo <= hi) { .Some((lo, hi)) } else { .None }
+}
+
+// Returns true when a `@font-face` `unicode-range` covers ASCII letters (`A-Z` and `a-z`)
+// or is omitted, ensuring partial non-Latin subsets (e.g. Cyrillic `U+460-52F`) never
+// hijack Basic Latin glyphs.
+priv fn font_face_covers_basic_latin(unicode_range: str) -> bool {
+    let raw = unicode_range.trim()
+    if (raw.is_empty()) { return true }
+    let has_upper = false
+    let has_lower = false
+    let parts = raw.split(",")
+    for i in 0..parts.len() {
+        if (parse_u_range_token(parts[i]) is .Some((lo, hi))) {
+            if (lo <= 65u32 && hi >= 90u32) { has_upper = true }
+            if (lo <= 97u32 && hi >= 122u32) { has_lower = true }
+        }
+    }
+    has_upper && has_lower
+}
+
 pub fn run_render_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     for i in 0u64..args.len() {
         if (args[i] == "-h" || args[i] == "--help") {
@@ -558,6 +630,44 @@ pub fn run_render_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, st
             }
         }
     }
+    let embedded_faces = fireblood_gecko_render.extract_document_font_faces(doc)
+    if (!embedded_faces.is_empty()) {
+        let embedded_slots: Map<str, u8> = Map.new()
+        for fi in 0..embedded_faces.len() {
+            let face = embedded_faces[fi]
+            if (face.italic || face.weight > 500 || face.weight_max < 400) {
+                continue
+            }
+            if (!font_face_covers_basic_latin(face.unicode_range)) {
+                continue
+            }
+            let fam_key = ascii_lower_cmd(face.family.trim())
+            if (fam_key.is_empty() || embedded_slots.contains(fam_key)) {
+                continue
+            }
+            let slot = fireblood_gecko_render.attach_embedded_font_face_to_alt(mut fonts, face, fallback_bytes.view_of())
+            if (slot > 0u8) {
+                embedded_slots.insert(fam_key.clone(), slot)
+                ext.font_family_slots.insert(face.family.trim().clone(), slot)
+                ext.font_family_slots.insert(fam_key, slot)
+            }
+        }
+        if (!embedded_slots.is_empty()) {
+            let alt_stacks2 = fireblood_gecko_render.extract_alt_sans_font_families(ext, sans_stack)
+            for ai in 0..alt_stacks2.len() {
+                let a_stack = alt_stacks2[ai].trim()
+                let fams = fireblood_gecko_render.parse_font_family_list(a_stack)
+                for ki in 0..fams.len() {
+                    let fk = ascii_lower_cmd(fams[ki].trim())
+                    if (embedded_slots.lookup(fk) is .Some(eslot)) {
+                        ext.font_family_slots.insert(a_stack.clone(), eslot)
+                        ext.font_family_slots.insert(ascii_lower_cmd(a_stack), eslot)
+                        break
+                    }
+                }
+            }
+        }
+    }
     let canvas = fireblood_gecko_render.render_document_full_mode_to_canvas(
         doc,
         mut fonts,
@@ -657,6 +767,16 @@ test "render_cmd executes inline theme JS before cascade and honors --no-js" {
         td.close_quiet()
         assert(ok)
     }
+}
+
+test "render_cmd font_face_covers_basic_latin guards partial subsets" {
+    assert(font_face_covers_basic_latin(""))
+    assert(font_face_covers_basic_latin("U+0000-00FF, U+0131"))
+    assert(font_face_covers_basic_latin("U+0-7F"))
+    assert(font_face_covers_basic_latin("U+00??"))
+    assert(!font_face_covers_basic_latin("U+460-52F,U+1C80-1C8A,U+20B4,U+2DE0-2DFF,U+A640-A69F,U+FE2E-FE2F"))
+    assert(!font_face_covers_basic_latin("U+4??"))
+    assert(!font_face_covers_basic_latin("invalid"))
 }
 
 test "render_cmd writes valid PNG end-to-end" {
