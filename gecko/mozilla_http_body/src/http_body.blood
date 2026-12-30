@@ -1,0 +1,237 @@
+namespace fireblood_gecko_mozilla_http_body
+
+// Pure-Blood port of `http-body` v1 + `http-body-util`
+// (`engine/third_party/rust/http-body/`): streaming HTTP body frames, exact &
+// saturating `SizeHint` algebra, `BodyStream` (`empty`/`full`/`from_frames`),
+// and OOM-guarded RFC 9110 `LimitedCollector`. Zero unsafe.
+
+@derive(Copy, Eq)
+pub struct SizeHint {
+    pub lower: u64,
+    pub upper: Option<u64>,
+}
+
+pub fn sh_default() -> SizeHint {
+    SizeHint { lower: 0u64, upper: .None }
+}
+
+pub fn sh_exact(n: u64) -> SizeHint {
+    SizeHint { lower: n, upper: .Some(n) }
+}
+
+pub fn sh_with_bounds(lower: u64, upper: Option<u64>) -> SizeHint {
+    SizeHint { lower: lower, upper: upper }
+}
+
+pub fn sh_set_lower(h: SizeHint, lower: u64) -> SizeHint {
+    SizeHint { lower: lower, upper: h.upper }
+}
+
+pub fn sh_set_upper(h: SizeHint, upper: Option<u64>) -> SizeHint {
+    SizeHint { lower: h.lower, upper: upper }
+}
+
+pub fn sh_is_exact(h: SizeHint) -> bool {
+    match h.upper {
+        .Some(u) => u == h.lower,
+        .None => false,
+    }
+}
+
+pub fn sh_exact_value(h: SizeHint) -> Option<u64> {
+    match h.upper {
+        .Some(u) => if u == h.lower { .Some(u) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+pub fn sh_add_hints(a: SizeHint, b: SizeHint) -> SizeHint {
+    let lo = sat_add_u64(a.lower, b.lower)
+    let hi: Option<u64> = match (a.upper, b.upper) {
+        (.Some(ua), .Some(ub)) => {
+            if ua > std.u64.MAX - ub { .None } else { .Some(ua + ub) }
+        }
+        _ => .None,
+    }
+    SizeHint { lower: lo, upper: hi }
+}
+
+pub struct TrailerPair {
+    pub name: str,
+    pub value: str,
+}
+
+pub enum BodyFrame {
+    Data(Vec<u8>),
+    Trailers(Vec<TrailerPair>),
+}
+
+@derive(Copy, Eq)
+pub enum BodyErr {
+    LengthLimitExceeded { limit: u64, seen: u64 },
+    InvalidTrailerName,
+}
+
+pub struct CollectedBody {
+    pub bytes: Vec<u8>,
+    pub trailers: Vec<TrailerPair>,
+}
+
+priv fn is_rfc9110_tchar(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) // 0-9
+        || (b >= 65u8 && b <= 90u8) // A-Z
+        || (b >= 97u8 && b <= 122u8) // a-z
+        || b == 33u8 // !
+        || b == 35u8 // #
+        || b == 36u8 // $
+        || b == 37u8 // %
+        || b == 38u8 // &
+        || b == 39u8 // '
+        || b == 42u8 // *
+        || b == 43u8 // +
+        || b == 45u8 // -
+        || b == 46u8 // .
+        || b == 94u8 // ^
+        || b == 95u8 // _
+        || b == 96u8 // `
+        || b == 124u8 // |
+        || b == 126u8 // ~
+}
+
+/// Strict RFC 9110 §5.6.2 token check; also rejects empty names & HTTP/2 pseudo-headers (`:`).
+pub fn is_rfc9110_trailer_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 || name.byte(0u64) == 58u8 {
+        return false
+    }
+    for i in 0u64..n {
+        if !is_rfc9110_tchar(name.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub struct BodyStream {
+    frames: Vec<BodyFrame>,
+    cursor: u64,
+    remaining_bytes: u64,
+}
+
+pub fn bs_empty() -> BodyStream {
+    BodyStream {
+        frames: Vec.new<BodyFrame>(),
+        cursor: 0u64,
+        remaining_bytes: 0u64,
+    }
+}
+
+pub fn bs_full(move bytes: Vec<u8>) -> BodyStream {
+    let rem = bytes.len()
+    let frames: Vec<BodyFrame> = Vec.with_capacity(1u64)
+    if rem > 0u64 {
+        frames.push(.Data(move bytes))
+    }
+    BodyStream {
+        frames: frames,
+        cursor: 0u64,
+        remaining_bytes: rem,
+    }
+}
+
+pub fn bs_from_frames(move frames: Vec<BodyFrame>) -> BodyStream {
+    let rem: u64 = 0u64
+    let n = frames.len()
+    for i in 0u64..n {
+        match frames[i] {
+            .Data(d) => rem = sat_add_u64(rem, d.len()),
+            .Trailers(_) => {}
+        }
+    }
+    BodyStream {
+        frames: frames,
+        cursor: 0u64,
+        remaining_bytes: rem,
+    }
+}
+
+pub fn bs_is_end_stream(s: BodyStream) -> bool {
+    s.cursor >= s.frames.len()
+}
+
+pub fn bs_size_hint(s: BodyStream) -> SizeHint {
+    sh_exact(s.remaining_bytes)
+}
+
+pub fn bs_poll_frame(mut s: BodyStream) -> Option<BodyFrame> {
+    if s.cursor >= s.frames.len() {
+        return .None
+    }
+    let idx = s.cursor
+    s.cursor += 1u64
+    match s.frames[idx] {
+        .Data(d) => {
+            let dlen = d.len()
+            s.remaining_bytes = if s.remaining_bytes >= dlen { s.remaining_bytes - dlen } else { 0u64 }
+            .Some(.Data(d.clone()))
+        }
+        .Trailers(ts) => {
+            let out: Vec<TrailerPair> = Vec.with_capacity(ts.len())
+            for j in 0u64..ts.len() {
+                out.push(TrailerPair {
+                    name: ts[j].name.clone(),
+                    value: ts[j].value.clone(),
+                })
+            }
+            .Some(.Trailers(out))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct LimitedCollector {
+    pub max_bytes: u64,
+}
+
+pub fn collector_new(max_bytes: u64) -> LimitedCollector {
+    LimitedCollector { max_bytes: max_bytes }
+}
+
+pub fn collector_collect(c: LimitedCollector, mut s: BodyStream) -> Result<CollectedBody, BodyErr> {
+    let out_bytes: Vec<u8> = Vec.new<u8>()
+    let out_trailers: Vec<TrailerPair> = Vec.new<TrailerPair>()
+    let seen: u64 = 0u64
+
+    while true {
+        match bs_poll_frame(mut s) {
+            .None => break,
+            .Some(.Data(chunk)) => {
+                let clen = chunk.len()
+                if clen > c.max_bytes || seen > c.max_bytes - clen {
+                    let over = sat_add_u64(seen, clen)
+                    return .Err(.LengthLimitExceeded { limit: c.max_bytes, seen: over })
+                }
+                seen += clen
+                for i in 0u64..clen {
+                    out_bytes.push(chunk[i])
+                }
+            }
+            .Some(.Trailers(ts)) => {
+                for j in 0u64..ts.len() {
+                    if !is_rfc9110_trailer_name(ts[j].name) {
+                        return .Err(.InvalidTrailerName)
+                    }
+                    out_trailers.push(TrailerPair {
+                        name: ts[j].name.clone(),
+                        value: ts[j].value.clone(),
+                    })
+                }
+            }
+        }
+    }
+    .Ok(CollectedBody { bytes: out_bytes, trailers: out_trailers })
+}
