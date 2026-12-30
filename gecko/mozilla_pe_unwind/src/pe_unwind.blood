@@ -1,0 +1,316 @@
+namespace fireblood_gecko_mozilla_pe_unwind
+
+// Windows x64 PE Exception Data (`.pdata` / `.xdata`) parser & prolog stack-delta analyzer,
+// modeled on Mozilla's `pe-unwind-info` crate (`x86_64.rs`).
+
+/// Size in bytes of one `.pdata` `RUNTIME_FUNCTION` entry.
+pub const RUNTIME_FUNCTION_SIZE: u64 = 12
+
+/// `UNW_FLAG_EHANDLER`: function has an exception handler RVA trailer.
+pub const UNW_FLAG_EHANDLER: u8 = 1
+
+/// `UNW_FLAG_UHANDLER`: function has a termination handler RVA trailer.
+pub const UNW_FLAG_UHANDLER: u8 = 2
+
+/// `UNW_FLAG_CHAININFO`: trailer is a chained `RUNTIME_FUNCTION` entry.
+pub const UNW_FLAG_CHAININFO: u8 = 4
+
+/// Errors produced when parsing `.pdata` or `.xdata` buffers.
+@derive(Copy, Eq)
+pub enum UnwindError {
+    Truncated,
+    UnalignedTable,
+    InvalidVersion,
+    InvalidOpCode,
+    InvalidOpInfo,
+    InvalidFlags,
+}
+
+/// One 12-byte `.pdata` `RUNTIME_FUNCTION` entry.
+@derive(Copy, Eq)
+pub struct RuntimeFunction {
+    pub begin_address: u32,
+    pub end_address: u32,
+    pub unwind_info_address: u32,
+}
+
+/// Decoded x64 `UNWIND_CODE` operation paired with its prolog offset.
+@derive(Copy, Eq)
+pub enum UnwindOp {
+    PushNonvol { reg: u8 },
+    AllocLarge { size: u32 },
+    AllocSmall { size: u32 },
+    SetFpreg,
+    SaveNonvol { reg: u8, frame_offset: u32 },
+    SaveNonvolFar { reg: u8, frame_offset: u32 },
+    Epilog { size_or_offset_low: u8, info_high: u8 },
+    SaveXmm128 { reg: u8, frame_offset: u32 },
+    SaveXmm128Far { reg: u8, frame_offset: u32 },
+    PushMachFrame { error_code: bool },
+}
+
+/// One decoded unwind code entry with byte offset from the start of the function prolog.
+@derive(Copy, Eq)
+pub struct UnwindCodeEntry {
+    pub prolog_offset: u8,
+    pub op: UnwindOp,
+}
+
+/// Parsed `.xdata` `UNWIND_INFO` block.
+@derive(Eq)
+pub struct UnwindInfo {
+    pub version: u8,
+    pub flags: u8,
+    pub size_of_prolog: u8,
+    pub count_of_codes: u8,
+    pub frame_register: u8,
+    pub frame_offset: u8,
+    pub codes: Vec<UnwindCodeEntry>,
+    pub exception_handler_rva: Option<u32>,
+    pub chained_function: Option<RuntimeFunction>,
+}
+
+priv fn read_u16_le(data: [u8], off: u64) -> u16 {
+    let b0 = data[off].to_u16()
+    let b1 = data[off + 1].to_u16()
+    b0 | (b1 << 8)
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    let b0 = data[off].to_u32()
+    let b1 = data[off + 1].to_u32()
+    let b2 = data[off + 2].to_u32()
+    let b3 = data[off + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+/// Parse one 12-byte `RuntimeFunction` at byte offset `off`.
+pub fn parse_runtime_function_at(data: [u8], off: u64) -> RuntimeFunction fails { UnwindError } {
+    if off > data.len() || data.len() - off < RUNTIME_FUNCTION_SIZE {
+        fail .Truncated
+    }
+    RuntimeFunction {
+        begin_address: read_u32_le(data, off),
+        end_address: read_u32_le(data, off + 4),
+        unwind_info_address: read_u32_le(data, off + 8),
+    }
+}
+
+/// Parse all `RuntimeFunction` records in a `.pdata` section slice.
+pub fn parse_runtime_functions(pdata: [u8]) -> Vec<RuntimeFunction> fails { UnwindError } {
+    if (pdata.len() % RUNTIME_FUNCTION_SIZE) != 0 {
+        fail .UnalignedTable
+    }
+    let count = pdata.len() / RUNTIME_FUNCTION_SIZE
+    let out = Vec.with_capacity<RuntimeFunction>(count)
+    let i: u64 = 0
+    while i < count {
+        out.push(parse_runtime_function_at(pdata, i * RUNTIME_FUNCTION_SIZE)?)
+        i += 1
+    }
+    out
+}
+
+/// O(log N) binary-search lookup in a sorted `.pdata` slice for the `RuntimeFunction`
+/// containing `rva` (`begin_address <= rva < end_address`).
+pub fn lookup_runtime_function(pdata: [u8], rva: u32) -> Option<RuntimeFunction> fails { UnwindError } {
+    if (pdata.len() % RUNTIME_FUNCTION_SIZE) != 0 {
+        fail .UnalignedTable
+    }
+    let count = pdata.len() / RUNTIME_FUNCTION_SIZE
+    if count == 0 {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let begin_addr = read_u32_le(pdata, mid * RUNTIME_FUNCTION_SIZE)
+        if begin_addr <= rva {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        return .None
+    }
+    let rf = parse_runtime_function_at(pdata, (lo - 1) * RUNTIME_FUNCTION_SIZE)?
+    if rva >= rf.begin_address && rva < rf.end_address {
+        .Some(rf)
+    } else {
+        .None
+    }
+}
+
+/// Parse a Windows x64 `.xdata` `UNWIND_INFO` record starting at byte 0 of `data`.
+pub fn parse_unwind_info(data: [u8]) -> UnwindInfo fails { UnwindError } {
+    if data.len() < 4 {
+        fail .Truncated
+    }
+    let b0 = data[0]
+    let version = b0 & 7
+    if version != 1 && version != 2 {
+        fail .InvalidVersion
+    }
+    let flags = b0 >> 3
+    let has_eh = (flags & UNW_FLAG_EHANDLER) != 0
+    let has_uh = (flags & UNW_FLAG_UHANDLER) != 0
+    let has_chain = (flags & UNW_FLAG_CHAININFO) != 0
+    if has_chain && (has_eh || has_uh) {
+        fail .InvalidFlags
+    }
+    let size_of_prolog = data[1]
+    let count_of_codes = data[2]
+    let b3 = data[3]
+    let frame_register = b3 & 15
+    let frame_offset = (b3 >> 4) * 16
+
+    let code_bytes = count_of_codes.to_u64() * 2
+    if data.len() - 4 < code_bytes {
+        fail .Truncated
+    }
+    let codes_end = 4 + code_bytes
+    let codes = Vec.with_capacity<UnwindCodeEntry>(count_of_codes.to_u64())
+    let pos: u64 = 4
+    while pos < codes_end {
+        if codes_end - pos < 2 {
+            fail .Truncated
+        }
+        let prolog_offset = data[pos]
+        let code_byte = data[pos + 1]
+        let op_code = code_byte & 15
+        let op_info = code_byte >> 4
+        pos += 2
+
+        if op_code == 0 {
+            codes.push(UnwindCodeEntry { prolog_offset: prolog_offset, op: .PushNonvol { reg: op_info } })
+        } else if op_code == 1 {
+            if op_info == 0 {
+                if codes_end - pos < 2 {
+                    fail .Truncated
+                }
+                let size = read_u16_le(data, pos).to_u32() * 8
+                pos += 2
+                codes.push(UnwindCodeEntry { prolog_offset: prolog_offset, op: .AllocLarge { size: size } })
+            } else if op_info == 1 {
+                if codes_end - pos < 4 {
+                    fail .Truncated
+                }
+                let size = read_u32_le(data, pos)
+                pos += 4
+                codes.push(UnwindCodeEntry { prolog_offset: prolog_offset, op: .AllocLarge { size: size } })
+            } else {
+                fail .InvalidOpInfo
+            }
+        } else if op_code == 2 {
+            let size = (op_info.to_u32() + 1) * 8
+            codes.push(UnwindCodeEntry { prolog_offset: prolog_offset, op: .AllocSmall { size: size } })
+        } else if op_code == 3 {
+            codes.push(UnwindCodeEntry { prolog_offset: prolog_offset, op: .SetFpreg })
+        } else if op_code == 4 {
+            if codes_end - pos < 2 {
+                fail .Truncated
+            }
+            let foff = read_u16_le(data, pos).to_u32() * 8
+            pos += 2
+            codes.push(UnwindCodeEntry { prolog_offset: prolog_offset, op: .SaveNonvol { reg: op_info, frame_offset: foff } })
+        } else if op_code == 5 {
+            if codes_end - pos < 4 {
+                fail .Truncated
+            }
+            let foff = read_u32_le(data, pos)
+            pos += 4
+            codes.push(UnwindCodeEntry { prolog_offset: prolog_offset, op: .SaveNonvolFar { reg: op_info, frame_offset: foff } })
+        } else if op_code == 6 {
+            if version != 2 {
+                fail .InvalidOpCode
+            }
+            codes.push(UnwindCodeEntry { prolog_offset: prolog_offset, op: .Epilog { size_or_offset_low: prolog_offset, info_high: op_info } })
+        } else if op_code == 7 {
+            if version != 2 {
+                fail .InvalidOpCode
+            }
+            // UWOP_SPARE_CODE occupies 2 extra u16 slots (4 bytes) and is skipped.
+            if codes_end - pos < 4 {
+                fail .Truncated
+            }
+            pos += 4
+        } else if op_code == 8 {
+            if codes_end - pos < 2 {
+                fail .Truncated
+            }
+            let foff = read_u16_le(data, pos).to_u32() * 16
+            pos += 2
+            codes.push(UnwindCodeEntry { prolog_offset: prolog_offset, op: .SaveXmm128 { reg: op_info, frame_offset: foff } })
+        } else if op_code == 9 {
+            if codes_end - pos < 4 {
+                fail .Truncated
+            }
+            let foff = read_u32_le(data, pos)
+            pos += 4
+            codes.push(UnwindCodeEntry { prolog_offset: prolog_offset, op: .SaveXmm128Far { reg: op_info, frame_offset: foff } })
+        } else if op_code == 10 {
+            if op_info > 1 {
+                fail .InvalidOpInfo
+            }
+            codes.push(UnwindCodeEntry { prolog_offset: prolog_offset, op: .PushMachFrame { error_code: op_info == 1 } })
+        } else {
+            fail .InvalidOpCode
+        }
+    }
+
+    // Odd count_of_codes is padded by one u16 (2 bytes) before the 4-byte-aligned trailer.
+    let padded_slots = count_of_codes.to_u64() + (count_of_codes.to_u64() & 1)
+    let trailer_off = 4 + padded_slots * 2
+
+    let exception_handler_rva: Option<u32> = .None
+    let chained_function: Option<RuntimeFunction> = .None
+
+    if has_eh || has_uh {
+        if trailer_off > data.len() || data.len() - trailer_off < 4 {
+            fail .Truncated
+        }
+        exception_handler_rva = .Some(read_u32_le(data, trailer_off))
+    } else if has_chain {
+        if trailer_off > data.len() || data.len() - trailer_off < RUNTIME_FUNCTION_SIZE {
+            fail .Truncated
+        }
+        chained_function = .Some(parse_runtime_function_at(data, trailer_off)?)
+    }
+
+    UnwindInfo {
+        version: version,
+        flags: flags,
+        size_of_prolog: size_of_prolog,
+        count_of_codes: count_of_codes,
+        frame_register: frame_register,
+        frame_offset: frame_offset,
+        codes: codes,
+        exception_handler_rva: exception_handler_rva,
+        chained_function: chained_function,
+    }
+}
+
+/// Compute cumulative `RSP` stack allocation delta (bytes) at `offset_in_prolog`
+/// by summing all unwind operations executed at offsets `<= offset_in_prolog`.
+pub fn compute_prolog_stack_delta(info: UnwindInfo, offset_in_prolog: u8) -> u64 {
+    let delta: u64 = 0
+    let i: u64 = 0
+    while i < info.codes.len() {
+        let entry = info.codes[i]
+        if entry.prolog_offset <= offset_in_prolog {
+            match entry.op {
+                .PushNonvol { .. } => { delta += 8 }
+                .AllocLarge { size } => { delta += size.to_u64() }
+                .AllocSmall { size } => { delta += size.to_u64() }
+                .PushMachFrame { error_code } => {
+                    delta += if error_code { 48 } else { 40 }
+                }
+                _ => {}
+            }
+        }
+        i += 1
+    }
+    delta
+}

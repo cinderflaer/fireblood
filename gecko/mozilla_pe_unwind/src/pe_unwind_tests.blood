@@ -1,0 +1,148 @@
+namespace fireblood_gecko_mozilla_pe_unwind
+
+// Tests for Windows x64 `.pdata` / `.xdata` unwind parser & prolog stack-delta analyzer.
+
+priv fn push_u16_le(mut buf: Vec<u8>, v: u16) {
+    buf.push((v & 255).to_u8())
+    buf.push(((v >> 8) & 255).to_u8())
+}
+
+priv fn push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 255).to_u8())
+    buf.push(((v >> 8) & 255).to_u8())
+    buf.push(((v >> 16) & 255).to_u8())
+    buf.push(((v >> 24) & 255).to_u8())
+}
+
+priv fn expect_unwind_err(data: [u8], expected: UnwindError) -> bool {
+    match (try { parse_unwind_info(data)? }) {
+        .Ok(_) => false,
+        .Err(e) => e == expected,
+    }
+}
+
+test "pe_unwind .pdata binary search lookup and validation" {
+    let pdata = Vec.new<u8>()
+    // Three sorted functions: [0x1000, 0x1050), [0x2000, 0x2120), [0x5000, 0x5010)
+    push_u32_le(mut pdata, 4096)
+    push_u32_le(mut pdata, 4176)
+    push_u32_le(mut pdata, 32768)
+
+    push_u32_le(mut pdata, 8192)
+    push_u32_le(mut pdata, 8480)
+    push_u32_le(mut pdata, 32800)
+
+    push_u32_le(mut pdata, 20480)
+    push_u32_le(mut pdata, 20496)
+    push_u32_le(mut pdata, 32840)
+
+    let all = parse_runtime_functions(pdata.view_of()) catch {
+        _ => { assert(false); return }
+    }
+    assert(all.len() == 3)
+
+    // Before first, exact begin, interior, end-exclusive, gap, exact last
+    assert((lookup_runtime_function(pdata.view_of(), 4095)?).is_none())
+    let f0 = lookup_runtime_function(pdata.view_of(), 4096)?
+    assert(f0 == .Some(RuntimeFunction { begin_address: 4096, end_address: 4176, unwind_info_address: 32768 }))
+    let f1 = lookup_runtime_function(pdata.view_of(), 8300)?
+    assert(f1 == .Some(RuntimeFunction { begin_address: 8192, end_address: 8480, unwind_info_address: 32800 }))
+    assert((lookup_runtime_function(pdata.view_of(), 8480)?).is_none())
+    assert((lookup_runtime_function(pdata.view_of(), 20496)?).is_none())
+    let f2 = lookup_runtime_function(pdata.view_of(), 20495)?
+    assert(f2 == .Some(RuntimeFunction { begin_address: 20480, end_address: 20496, unwind_info_address: 32840 }))
+
+    // Unaligned table rejection
+    let bad: [u8; 5] = [1, 2, 3, 4, 5]
+    let unaligned = match (try { parse_runtime_functions(bad)? }) {
+        .Ok(_) => false,
+        .Err(e) => e == .UnalignedTable,
+    }
+    assert(unaligned)
+}
+
+test "pe_unwind x64 prolog ops, stack delta, EHANDLER, and CHAININFO" {
+    // Realistic prolog (version 1, EHANDLER):
+    //   off 0x01: push rbp (op=0, info=5)           [1 slot]  delta +8
+    //   off 0x02: push r12 (op=0, info=12)          [1 slot]  delta +8
+    //   off 0x06: sub rsp, 0x28 (op=2, info=4)      [1 slot]  delta +40
+    //   off 0x0D: sub rsp, 0x1000 (op=1, info=0)    [2 slots] delta +4096
+    //   off 0x12: mov [rsp+0x20], rbx (op=4, info=3)[2 slots] delta +0
+    //   off 0x16: lea rbp, [rsp+0x20] (op=3, info=0)[1 slot]  delta +0
+    //   Total slots = 8 (even -> no padding). Trailer: exception handler RVA 0x9ABC.
+    let buf = Vec.new<u8>()
+    buf.push(1 | (UNW_FLAG_EHANDLER << 3))
+    buf.push(22) // size_of_prolog
+    buf.push(8)  // count_of_codes
+    buf.push(5 | (2 << 4)) // frame_reg=RBP(5), frame_offset=2*16=32
+
+    // Descending prolog offsets (as emitted by MSVC/LLVM)
+    buf.push(22)
+    buf.push(3) // SetFpreg
+    buf.push(18)
+    buf.push(4 | (3 << 4)) // SaveNonvol RBX
+    push_u16_le(mut buf, 4) // 4 * 8 = 32
+    buf.push(13)
+    buf.push(1) // AllocLarge op_info=0
+    push_u16_le(mut buf, 512) // 512 * 8 = 4096
+    buf.push(6)
+    buf.push(2 | (4 << 4)) // AllocSmall (4+1)*8 = 40
+    buf.push(2)
+    buf.push(0 | (12 << 4)) // PushNonvol R12
+    buf.push(1)
+    buf.push(0 | (5 << 4)) // PushNonvol RBP
+    push_u32_le(mut buf, 39612) // 0x9ABC handler RVA
+
+    let info = parse_unwind_info(buf.view_of()) catch {
+        _ => { assert(false); return }
+    }
+    assert(info.version == 1 && info.flags == UNW_FLAG_EHANDLER)
+    assert(info.frame_register == 5 && info.frame_offset == 32)
+    assert(info.codes.len() == 6)
+    assert(info.exception_handler_rva == .Some(39612))
+    assert(info.chained_function == .None)
+
+    // Verify exact cumulative stack delta at every step of the prolog
+    assert(compute_prolog_stack_delta(info, 0) == 0)
+    assert(compute_prolog_stack_delta(info, 1) == 8)
+    assert(compute_prolog_stack_delta(info, 2) == 16)
+    assert(compute_prolog_stack_delta(info, 6) == 56)
+    assert(compute_prolog_stack_delta(info, 13) == 4152)
+    assert(compute_prolog_stack_delta(info, 22) == 4152)
+
+    // Odd slot count + CHAININFO + AllocLarge far + SaveXmm128 + PushMachFrame
+    let ch = Vec.new<u8>()
+    ch.push(2 | (UNW_FLAG_CHAININFO << 3))
+    ch.push(10)
+    ch.push(7) // odd -> 2-byte pad before trailer
+    ch.push(0)
+    ch.push(8)
+    ch.push(10 | (1 << 4)) // PushMachFrame error_code=true (+48)
+    ch.push(6)
+    ch.push(8 | (6 << 4)) // SaveXmm128 XMM6
+    push_u16_le(mut ch, 3) // 3 * 16 = 48
+    ch.push(4)
+    ch.push(1 | (1 << 4)) // AllocLarge op_info=1 (u32)
+    push_u32_le(mut ch, 65536)
+    ch.push(0)
+    ch.push(6 | (1 << 4)) // v2 Epilog
+    push_u16_le(mut ch, 0) // odd-count padding
+    // Chained RuntimeFunction
+    push_u32_le(mut ch, 4096)
+    push_u32_le(mut ch, 4200)
+    push_u32_le(mut ch, 16384)
+
+    let ci = parse_unwind_info(ch.view_of()) catch {
+        _ => { assert(false); return }
+    }
+    assert(ci.version == 2 && ci.flags == UNW_FLAG_CHAININFO)
+    assert(ci.chained_function == .Some(RuntimeFunction { begin_address: 4096, end_address: 4200, unwind_info_address: 16384 }))
+    assert(compute_prolog_stack_delta(ci, 10) == 65584)
+
+    // Corrupt / invalid-version / truncated / illegal-flags rejections
+    assert(expect_unwind_err([1, 0], .Truncated))
+    assert(expect_unwind_err([3, 0, 0, 0], .InvalidVersion))
+    assert(expect_unwind_err([1 | ((UNW_FLAG_CHAININFO | UNW_FLAG_EHANDLER) << 3), 0, 0, 0], .InvalidFlags))
+    assert(expect_unwind_err([1, 4, 1, 0, 1, 6], .InvalidOpCode)) // Epilog disallowed in v1
+    assert(expect_unwind_err([1, 4, 1, 0, 1, 1 | (2 << 4)], .InvalidOpInfo)) // AllocLarge info=2
+}
