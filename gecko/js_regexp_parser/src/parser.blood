@@ -1,0 +1,727 @@
+namespace fireblood_gecko_js_regexp_parser
+
+// ECMAScript 2025 RegExp parser, validator (disjoint duplicate named groups,
+// inline modifiers, lookbehind, v-mode set ops) & static ReDoS analyzer.
+
+priv const UNBOUNDED: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_hex(b: u8) -> bool {
+    is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+priv fn is_id_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$' || b >= 0x80u8
+}
+priv fn is_id_cont(b: u8) -> bool { is_id_start(b) || is_digit(b) }
+
+priv fn hex_val(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { (b - '0').to_u32() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10u32 }
+    else { (b - 'A').to_u32() + 10u32 }
+}
+
+/// Strictly validates ES2025 RegExp flags (`dgimsuvy`), rejecting duplicates and `u`+`v`.
+pub fn parse_flags(s: str) -> Result<Flags, RegExpError> {
+    let f = Flags {
+        has_indices: false,
+        global: false,
+        ignore_case: false,
+        multiline: false,
+        dot_all: false,
+        unicode: false,
+        unicode_sets: false,
+        sticky: false,
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 'd' {
+            if f.has_indices { return .Err(.DuplicateFlag) }
+            f.has_indices = true
+        } else if b == 'g' {
+            if f.global { return .Err(.DuplicateFlag) }
+            f.global = true
+        } else if b == 'i' {
+            if f.ignore_case { return .Err(.DuplicateFlag) }
+            f.ignore_case = true
+        } else if b == 'm' {
+            if f.multiline { return .Err(.DuplicateFlag) }
+            f.multiline = true
+        } else if b == 's' {
+            if f.dot_all { return .Err(.DuplicateFlag) }
+            f.dot_all = true
+        } else if b == 'u' {
+            if f.unicode { return .Err(.DuplicateFlag) }
+            f.unicode = true
+        } else if b == 'v' {
+            if f.unicode_sets { return .Err(.DuplicateFlag) }
+            f.unicode_sets = true
+        } else if b == 'y' {
+            if f.sticky { return .Err(.DuplicateFlag) }
+            f.sticky = true
+        } else {
+            return .Err(.InvalidFlag)
+        }
+    }
+    if f.unicode && f.unicode_sets {
+        return .Err(.ConflictingUnicodeFlags)
+    }
+    .Ok(f)
+}
+
+priv struct ParserState {
+    src: str
+    len: u64
+    pos: u64
+    flags: Flags
+    nodes: Vec<AstNode>
+    children: Vec<u64>
+    capture_count: u64
+    all_group_names: Vec<str>
+    active_names: Vec<str>
+    num_backrefs: Vec<u64>
+    named_backrefs: Vec<str>
+}
+
+priv fn add_node(mut st: ParserState, kind: NodeKind) -> Result<u64, RegExpError> {
+    if st.nodes.len() >= MAX_REGEXP_NODES { return .Err(.NodeLimitExceeded) }
+    let idx = st.nodes.len()
+    st.nodes.push(AstNode {
+        kind: kind,
+        ch: 0u32,
+        min_q: 1u64,
+        max_q: 1u64,
+        lazy: false,
+        negated: false,
+        group_idx: 0u64,
+        first_child: 0u64,
+        child_count: 0u64,
+        name: "",
+    })
+    .Ok(idx)
+}
+
+priv fn push_children(mut st: ParserState, list: [u64]) -> (u64, u64) {
+    let first = st.children.len()
+    for i in 0..list.len() {
+        st.children.push(list[i])
+    }
+    (first, list.len())
+}
+
+priv fn name_in_vec(v: [str], target: str) -> bool {
+    for i in 0..v.len() {
+        if v[i] == target { return true }
+    }
+    false
+}
+
+priv fn parse_group_name(mut st: ParserState) -> Result<str, RegExpError> {
+    if st.pos >= st.len || st.src.byte(st.pos) != '<' {
+        return .Err(.InvalidGroupName)
+    }
+    st.pos += 1u64
+    let start = st.pos
+    if st.pos >= st.len || !is_id_start(st.src.byte(st.pos)) {
+        return .Err(.InvalidGroupName)
+    }
+    st.pos += 1u64
+    while st.pos < st.len && is_id_cont(st.src.byte(st.pos)) {
+        st.pos += 1u64
+    }
+    if st.pos >= st.len || st.src.byte(st.pos) != '>' {
+        return .Err(.InvalidGroupName)
+    }
+    let name = st.src[start..st.pos].clone()
+    st.pos += 1u64
+    .Ok(name)
+}
+
+priv fn parse_inline_modifiers(mut st: ParserState) -> Result<(), RegExpError> {
+    let seen_add: u8 = 0u8
+    let seen_rem: u8 = 0u8
+    let in_rem = false
+    while st.pos < st.len && st.src.byte(st.pos) != ':' {
+        let b = st.src.byte(st.pos)
+        if b == '-' {
+            if in_rem { return .Err(.InvalidInlineModifier) }
+            in_rem = true
+            st.pos += 1u64
+            continue
+        }
+        let bit: u8 = if b == 'i' { 1u8 } else if b == 'm' { 2u8 } else if b == 's' { 4u8 } else {
+            return .Err(.InvalidInlineModifier)
+        }
+        if ((seen_add | seen_rem) & bit) != 0u8 {
+            return .Err(.InvalidInlineModifier)
+        }
+        if in_rem { seen_rem = seen_rem | bit } else { seen_add = seen_add | bit }
+        st.pos += 1u64
+    }
+    if st.pos >= st.len || (seen_add == 0u8 && seen_rem == 0u8) {
+        return .Err(.InvalidInlineModifier)
+    }
+    st.pos += 1u64 // consume ':'
+    .Ok(())
+}
+
+priv fn parse_unicode_property(mut st: ParserState) -> Result<str, RegExpError> {
+    if st.pos >= st.len || st.src.byte(st.pos) != '{' {
+        return .Err(.InvalidPropertyEscape)
+    }
+    st.pos += 1u64
+    let start = st.pos
+    while st.pos < st.len && st.src.byte(st.pos) != '}' {
+        let b = st.src.byte(st.pos)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || is_digit(b) || b == '_' || b == '='
+        if !ok { return .Err(.InvalidPropertyEscape) }
+        st.pos += 1u64
+    }
+    if st.pos >= st.len || st.pos == start {
+        return .Err(.InvalidPropertyEscape)
+    }
+    let prop = st.src[start..st.pos].clone()
+    st.pos += 1u64
+    .Ok(prop)
+}
+
+priv fn parse_hex_escape(mut st: ParserState) -> Result<u32, RegExpError> {
+    let ch = st.src.byte(st.pos)
+    st.pos += 1u64
+    if ch == 'x' {
+        if st.pos + 2u64 > st.len { return .Err(.InvalidEscape) }
+        let a = st.src.byte(st.pos)
+        let b = st.src.byte(st.pos + 1u64)
+        if !is_hex(a) || !is_hex(b) { return .Err(.InvalidEscape) }
+        st.pos += 2u64
+        return .Ok((hex_val(a) << 4u32) | hex_val(b))
+    }
+    if ch == 'u' {
+        if st.pos < st.len && st.src.byte(st.pos) == '{' {
+            if !st.flags.unicode && !st.flags.unicode_sets {
+                return .Ok(117u32)
+            }
+            st.pos += 1u64
+            let cp: u32 = 0u32
+            let digits: u64 = 0u64
+            while st.pos < st.len && st.src.byte(st.pos) != '}' {
+                let hb = st.src.byte(st.pos)
+                if !is_hex(hb) { return .Err(.InvalidEscape) }
+                if cp <= 0x10FFFFu32 { cp = (cp << 4u32) | hex_val(hb) }
+                digits += 1u64
+                st.pos += 1u64
+            }
+            if st.pos >= st.len || digits == 0u64 || cp > 0x10FFFFu32 {
+                return .Err(.InvalidEscape)
+            }
+            st.pos += 1u64
+            return .Ok(cp)
+        }
+        if st.pos + 4u64 > st.len { return .Err(.InvalidEscape) }
+        let cp: u32 = 0u32
+        for k in 0..4u64 {
+            let hb = st.src.byte(st.pos + k)
+            if !is_hex(hb) { return .Err(.InvalidEscape) }
+            cp = (cp << 4u32) | hex_val(hb)
+        }
+        st.pos += 4u64
+        return .Ok(cp)
+    }
+    match ch {
+        'n' => .Ok(10u32),
+        'r' => .Ok(13u32),
+        't' => .Ok(9u32),
+        'f' => .Ok(12u32),
+        'v' => .Ok(11u32),
+        _ => .Ok(ch.to_u32()),
+    }
+}
+
+priv fn parse_class_atom(mut st: ParserState) -> Result<u32, RegExpError> {
+    if st.pos >= st.len { return .Err(.UnclosedCharClass) }
+    let b = st.src.byte(st.pos)
+    if b == '\\' {
+        st.pos += 1u64
+        if st.pos >= st.len { return .Err(.InvalidEscape) }
+        let esc = st.src.byte(st.pos)
+        if esc == 'p' || esc == 'P' {
+            st.pos += 1u64
+            let _ = parse_unicode_property(mut st)?
+            return .Ok(0u32)
+        }
+        return parse_hex_escape(mut st)
+    }
+    st.pos += 1u64
+    .Ok(b.to_u32())
+}
+
+priv fn parse_char_class(mut st: ParserState, depth: u64) -> Result<u64, RegExpError> {
+    if depth > MAX_REGEXP_DEPTH { return .Err(.DepthExceeded) }
+    st.pos += 1u64 // consume '['
+    let negated = false
+    if st.pos < st.len && st.src.byte(st.pos) == '^' {
+        negated = true
+        st.pos += 1u64
+    }
+    let first_ch: u32 = 0u32
+    let has_first = false
+    while st.pos < st.len {
+        let b = st.src.byte(st.pos)
+        if b == ']' {
+            st.pos += 1u64
+            let id = add_node(mut st, .CharClass)?
+            st.nodes[id].negated = negated
+            st.nodes[id].ch = first_ch
+            return .Ok(id)
+        }
+        // ES2024 v-mode nested class or `--`/`&&` set operations.
+        if st.flags.unicode_sets && b == '[' {
+            let _ = parse_char_class(mut st, depth + 1u64)?
+            continue
+        }
+        if st.flags.unicode_sets && st.pos + 1u64 < st.len {
+            let nb = st.src.byte(st.pos + 1u64)
+            if (b == '-' && nb == '-') || (b == '&' && nb == '&') {
+                st.pos += 2u64
+                if st.pos >= st.len || st.src.byte(st.pos) == ']' {
+                    return .Err(.InvalidSetOp)
+                }
+                continue
+            }
+        }
+        let lo = parse_class_atom(mut st)?
+        if !has_first {
+            first_ch = lo
+            has_first = true
+        }
+        if st.pos + 1u64 < st.len && st.src.byte(st.pos) == '-' && st.src.byte(st.pos + 1u64) != ']' {
+            st.pos += 1u64
+            let hi = parse_class_atom(mut st)?
+            if lo > hi { return .Err(.InvalidRange) }
+        }
+    }
+    .Err(.UnclosedCharClass)
+}
+
+priv fn parse_quant_num(mut st: ParserState) -> Result<u64, RegExpError> {
+    if st.pos >= st.len || !is_digit(st.src.byte(st.pos)) {
+        return .Err(.InvalidQuantifier)
+    }
+    let val: u64 = 0u64
+    while st.pos < st.len && is_digit(st.src.byte(st.pos)) {
+        let d = (st.src.byte(st.pos) - '0').to_u64()
+        if val > (0xFFFFFFFFu64 - d) / 10u64 { return .Err(.InvalidQuantifier) }
+        val = val * 10u64 + d
+        st.pos += 1u64
+    }
+    .Ok(val)
+}
+
+priv fn try_parse_quantifier(mut st: ParserState) -> Result<Option<(u64, u64, bool)>, RegExpError> {
+    if st.pos >= st.len { return .Ok(.None) }
+    let b = st.src.byte(st.pos)
+    let min_q: u64 = 0u64
+    let max_q: u64 = 0u64
+    if b == '*' {
+        min_q = 0u64
+        max_q = UNBOUNDED
+        st.pos += 1u64
+    } else if b == '+' {
+        min_q = 1u64
+        max_q = UNBOUNDED
+        st.pos += 1u64
+    } else if b == '?' {
+        min_q = 0u64
+        max_q = 1u64
+        st.pos += 1u64
+    } else if b == '{' {
+        let save = st.pos
+        st.pos += 1u64
+        if st.pos >= st.len || !is_digit(st.src.byte(st.pos)) {
+            if st.flags.unicode || st.flags.unicode_sets {
+                return .Err(.InvalidQuantifier)
+            }
+            st.pos = save
+            return .Ok(.None)
+        }
+        min_q = parse_quant_num(mut st)?
+        if st.pos < st.len && st.src.byte(st.pos) == ',' {
+            st.pos += 1u64
+            if st.pos < st.len && st.src.byte(st.pos) == '}' {
+                max_q = UNBOUNDED
+                st.pos += 1u64
+            } else {
+                max_q = parse_quant_num(mut st)?
+                if st.pos >= st.len || st.src.byte(st.pos) != '}' {
+                    return .Err(.InvalidQuantifier)
+                }
+                st.pos += 1u64
+                if min_q > max_q { return .Err(.QuantifierOutOfOrder) }
+            }
+        } else if st.pos < st.len && st.src.byte(st.pos) == '}' {
+            max_q = min_q
+            st.pos += 1u64
+        } else {
+            return .Err(.InvalidQuantifier)
+        }
+    } else {
+        return .Ok(.None)
+    }
+
+    let lazy = false
+    if st.pos < st.len && st.src.byte(st.pos) == '?' {
+        lazy = true
+        st.pos += 1u64
+    }
+    .Ok(.Some((min_q, max_q, lazy)))
+}
+
+priv fn parse_group(mut st: ParserState, depth: u64) -> Result<u64, RegExpError> {
+    if depth > MAX_REGEXP_DEPTH { return .Err(.DepthExceeded) }
+    st.pos += 1u64 // consume '('
+    if st.pos >= st.len { return .Err(.UnclosedGroup) }
+
+    let kind: NodeKind = .Group
+    let group_idx: u64 = 0u64
+    let gname: str = ""
+    let is_lookaround = false
+
+    if st.src.byte(st.pos) == '?' {
+        st.pos += 1u64
+        if st.pos >= st.len { return .Err(.UnclosedGroup) }
+        let c = st.src.byte(st.pos)
+        if c == ':' {
+            st.pos += 1u64
+        } else if c == '=' || c == '!' {
+            st.pos += 1u64
+            kind = .Lookaround
+            is_lookaround = true
+        } else if c == '<' {
+            if st.pos + 1u64 < st.len && (st.src.byte(st.pos + 1u64) == '=' || st.src.byte(st.pos + 1u64) == '!') {
+                st.pos += 2u64
+                kind = .Lookaround
+                is_lookaround = true
+            } else {
+                let nm = parse_group_name(mut st)?
+                if name_in_vec(st.active_names, nm) {
+                    return .Err(.DuplicateGroupName)
+                }
+                st.active_names.push(nm.clone())
+                if !name_in_vec(st.all_group_names, nm) {
+                    st.all_group_names.push(nm.clone())
+                }
+                st.capture_count += 1u64
+                group_idx = st.capture_count
+                gname = nm
+            }
+        } else if c == 'i' || c == 'm' || c == 's' || c == '-' {
+            parse_inline_modifiers(mut st)?
+        } else {
+            return .Err(.InvalidInlineModifier)
+        }
+    } else {
+        st.capture_count += 1u64
+        group_idx = st.capture_count
+    }
+
+    let inner = parse_disjunction(mut st, depth + 1u64)?
+    if st.pos >= st.len || st.src.byte(st.pos) != ')' {
+        return .Err(.UnclosedGroup)
+    }
+    st.pos += 1u64
+
+    let id = add_node(mut st, kind)?
+    st.nodes[id].group_idx = group_idx
+    st.nodes[id].name = gname
+    let (fc, cc) = push_children(mut st, [inner])
+    st.nodes[id].first_child = fc
+    st.nodes[id].child_count = cc
+    let _ = is_lookaround
+    .Ok(id)
+}
+
+priv fn parse_alternative(mut st: ParserState, depth: u64) -> Result<u64, RegExpError> {
+    let items: Vec<u64> = Vec.new()
+    while st.pos < st.len {
+        let b = st.src.byte(st.pos)
+        if b == '|' || b == ')' { break }
+
+        let is_assertion = false
+        let atom: u64 = 0u64
+
+        if b == '^' || b == '$' {
+            st.pos += 1u64
+            atom = add_node(mut st, .Anchor)?
+            st.nodes[atom].ch = b.to_u32()
+            is_assertion = true
+        } else if b == '.' {
+            st.pos += 1u64
+            atom = add_node(mut st, .Dot)?
+        } else if b == '(' {
+            atom = parse_group(mut st, depth)?
+            if st.nodes[atom].kind == .Lookaround {
+                is_assertion = true
+            }
+        } else if b == '[' {
+            atom = parse_char_class(mut st, depth)?
+        } else if b == '*' || b == '+' || b == '?' {
+            return .Err(.NothingToRepeat)
+        } else if b == '{' {
+            let save = st.pos
+            let q = try_parse_quantifier(mut st)?
+            if q is .Some(_) {
+                return .Err(.NothingToRepeat)
+            }
+            st.pos = save + 1u64
+            atom = add_node(mut st, .Literal)?
+            st.nodes[atom].ch = 123u32
+        } else if b == '\\' {
+            st.pos += 1u64
+            if st.pos >= st.len { return .Err(.InvalidEscape) }
+            let esc = st.src.byte(st.pos)
+            if esc == 'b' || esc == 'B' {
+                st.pos += 1u64
+                atom = add_node(mut st, .Anchor)?
+                st.nodes[atom].ch = esc.to_u32()
+                is_assertion = true
+            } else if esc == 'p' || esc == 'P' {
+                st.pos += 1u64
+                let prop = parse_unicode_property(mut st)?
+                atom = add_node(mut st, .PropertyEscape)?
+                st.nodes[atom].name = prop
+                st.nodes[atom].negated = esc == 'P'
+            } else if esc == 'k' && st.pos + 1u64 < st.len && st.src.byte(st.pos + 1u64) == '<' {
+                st.pos += 1u64
+                let nm = parse_group_name(mut st)?
+                st.named_backrefs.push(nm.clone())
+                atom = add_node(mut st, .Backref)?
+                st.nodes[atom].name = nm
+            } else if esc >= '1' && esc <= '9' {
+                let num = parse_quant_num(mut st)?
+                st.num_backrefs.push(num)
+                atom = add_node(mut st, .Backref)?
+                st.nodes[atom].group_idx = num
+            } else {
+                let cp = parse_hex_escape(mut st)?
+                atom = add_node(mut st, .Literal)?
+                st.nodes[atom].ch = cp
+            }
+        } else {
+            st.pos += 1u64
+            atom = add_node(mut st, .Literal)?
+            st.nodes[atom].ch = b.to_u32()
+        }
+
+        if try_parse_quantifier(mut st)? is .Some((min_q, max_q, lazy)) {
+            if is_assertion && (st.flags.unicode || st.flags.unicode_sets) {
+                return .Err(.UnquantifiableAssertion)
+            }
+            let qid = add_node(mut st, .Quantifier)?
+            st.nodes[qid].min_q = min_q
+            st.nodes[qid].max_q = max_q
+            st.nodes[qid].lazy = lazy
+            let (fc, cc) = push_children(mut st, [atom])
+            st.nodes[qid].first_child = fc
+            st.nodes[qid].child_count = cc
+            items.push(qid)
+        } else {
+            items.push(atom)
+        }
+    }
+
+    if items.is_empty() {
+        return add_node(mut st, .Empty)
+    }
+    if items.len() == 1u64 {
+        return .Ok(items[0])
+    }
+    let sid = add_node(mut st, .Seq)?
+    let (fc, cc) = push_children(mut st, items)
+    st.nodes[sid].first_child = fc
+    st.nodes[sid].child_count = cc
+    .Ok(sid)
+}
+
+priv fn parse_disjunction(mut st: ParserState, depth: u64) -> Result<u64, RegExpError> {
+    if depth > MAX_REGEXP_DEPTH { return .Err(.DepthExceeded) }
+    // Snapshot active named groups before disjunction so disjoint branches may reuse names (ES2025).
+    let base_len = st.active_names.len()
+    let union_names: Vec<str> = Vec.new()
+    let branches: Vec<u64> = Vec.new()
+
+    while true {
+        while st.active_names.len() > base_len {
+            let popped = st.active_names.pop() catch { NotFound { .. } => break }
+            if !popped.is_empty() && !name_in_vec(union_names, popped) {
+                union_names.push(popped)
+            }
+        }
+        let br = parse_alternative(mut st, depth)?
+        branches.push(br)
+        if st.pos < st.len && st.src.byte(st.pos) == '|' {
+            st.pos += 1u64
+        } else {
+            break
+        }
+    }
+
+    // Merge all names introduced by any branch into active_names.
+    while st.active_names.len() > base_len {
+        let popped = st.active_names.pop() catch { NotFound { .. } => break }
+        if !popped.is_empty() && !name_in_vec(union_names, popped) {
+            union_names.push(popped)
+        }
+    }
+    for i in 0..union_names.len() {
+        st.active_names.push(union_names[i].clone())
+    }
+
+    if branches.len() == 1u64 {
+        return .Ok(branches[0])
+    }
+    let aid = add_node(mut st, .Alt)?
+    let (fc, cc) = push_children(mut st, branches)
+    st.nodes[aid].first_child = fc
+    st.nodes[aid].child_count = cc
+    .Ok(aid)
+}
+
+/// Returns `(has_unbounded_quant, max_star_height, has_nested, has_overlap)`.
+priv fn analyze_node(
+    nodes: [AstNode],
+    children: [u64],
+    id: u64,
+    in_unbounded: bool,
+) -> (bool, u64, bool, bool) {
+    let kind = nodes[id].kind
+    let fc = nodes[id].first_child
+    let cc = nodes[id].child_count
+
+    if kind == .Quantifier {
+        let is_unbounded = nodes[id].max_q == UNBOUNDED || nodes[id].max_q > 1u64
+        let nested = in_unbounded && is_unbounded
+        let child_id = children[fc]
+        let (cu, ch, cn, co) = analyze_node(nodes, children, child_id, in_unbounded || is_unbounded)
+        let my_height = if is_unbounded { ch + 1u64 } else { ch }
+        let overlap = co
+        // Unwrap Group wrappers to detect overlapping alternation inside `(a|aa)+` / `(?:a|aa)+`.
+        let inner_id = child_id
+        while nodes[inner_id].kind == .Group && nodes[inner_id].child_count == 1u64 {
+            inner_id = children[nodes[inner_id].first_child]
+        }
+        if is_unbounded && nodes[inner_id].kind == .Alt {
+            let ac = nodes[inner_id].child_count
+            let af = nodes[inner_id].first_child
+            let first_lits: Vec<u32> = Vec.new()
+            let has_dot = false
+            for i in 0..ac {
+                let br = children[af + i]
+                let head = if nodes[br].kind == .Seq && nodes[br].child_count > 0u64 {
+                    children[nodes[br].first_child]
+                } else {
+                    br
+                }
+                if nodes[head].kind == .Dot {
+                    has_dot = true
+                } else if nodes[head].kind == .Literal {
+                    first_lits.push(nodes[head].ch)
+                }
+            }
+            if has_dot && ac > 1u64 {
+                overlap = true
+            }
+            for i in 0..first_lits.len() {
+                for j in (i + 1u64)..first_lits.len() {
+                    if first_lits[i] == first_lits[j] {
+                        overlap = true
+                    }
+                }
+            }
+        }
+        return (is_unbounded || cu, my_height, nested || cn, overlap)
+    }
+
+    let any_unbounded = false
+    let max_h: u64 = 0u64
+    let any_nested = false
+    let any_overlap = false
+    for i in 0..cc {
+        let (u, h, n, o) = analyze_node(nodes, children, children[fc + i], in_unbounded)
+        if u { any_unbounded = true }
+        if h > max_h { max_h = h }
+        if n { any_nested = true }
+        if o { any_overlap = true }
+    }
+    (any_unbounded, max_h, any_nested, any_overlap)
+}
+
+priv fn compute_redos(nodes: [AstNode], children: [u64], root: u64) -> RedosReport {
+    let (_, star_h, nested, overlap) = analyze_node(nodes, children, root, false)
+    let seq_unbounded: u64 = 0u64
+    if nodes[root].kind == .Seq {
+        let fc = nodes[root].first_child
+        for i in 0..nodes[root].child_count {
+            let cid = children[fc + i]
+            if nodes[cid].kind == .Quantifier && nodes[cid].max_q == UNBOUNDED {
+                seq_unbounded += 1u64
+            }
+        }
+    }
+    let risk: RedosRisk = if nested || overlap {
+        .Exponential
+    } else if seq_unbounded >= 2u64 {
+        .Polynomial
+    } else {
+        .Safe
+    }
+    RedosReport {
+        risk: risk,
+        star_height: star_h,
+        has_nested_quantifier: nested,
+        has_overlapping_alt: overlap,
+    }
+}
+
+/// Parses & validates an ECMAScript 2025 RegExp pattern and flags, plus static ReDoS analysis.
+pub fn parse_regexp(pattern: str, flags_str: str) -> Result<ParsedRegExp, RegExpError> {
+    let flags = parse_flags(flags_str)?
+    let st = ParserState {
+        src: pattern.clone(),
+        len: pattern.len(),
+        pos: 0u64,
+        flags: flags,
+        nodes: Vec.new(),
+        children: Vec.new(),
+        capture_count: 0u64,
+        all_group_names: Vec.new(),
+        active_names: Vec.new(),
+        num_backrefs: Vec.new(),
+        named_backrefs: Vec.new(),
+    }
+    let root = parse_disjunction(mut st, 0u64)?
+    if st.pos != st.len {
+        return .Err(.UnmatchedParen)
+    }
+    if flags.unicode || flags.unicode_sets {
+        for i in 0..st.num_backrefs.len() {
+            if st.num_backrefs[i] > st.capture_count {
+                return .Err(.InvalidBackref)
+            }
+        }
+        for i in 0..st.named_backrefs.len() {
+            if !name_in_vec(st.all_group_names, st.named_backrefs[i]) {
+                return .Err(.InvalidBackref)
+            }
+        }
+    }
+    let redos = compute_redos(st.nodes, st.children, root)
+    .Ok(ParsedRegExp {
+        pattern: pattern.clone(),
+        flags: flags,
+        root: root,
+        nodes: st.nodes,
+        children: st.children,
+        capture_count: st.capture_count,
+        group_names: st.all_group_names,
+        redos: redos,
+    })
+}
