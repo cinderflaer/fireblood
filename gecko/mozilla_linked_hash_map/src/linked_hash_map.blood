@@ -1,0 +1,845 @@
+namespace fireblood_gecko_mozilla_linked_hash_map
+
+// Pure-Blood port of `linked-hash-map` (`engine/third_party/rust/linked-hash-map/`):
+// Arena-backed O(1) doubly-linked insertion-ordered hash map (`LinkedHashMapU64`,
+// `LinkedHashMapStr<V>`) with open-addressed index table, free-list slot reuse,
+// and bounded `LruCacheU64`. Zero unsafe, zero dependencies.
+
+const LHM_NONE: u32 = 0xffffffff
+const LHM_TOMB: u32 = 0xfffffffe
+const LHM_INIT_BUCKETS: u64 = 16
+const LHM_NO_SLOT: u64 = 0xffffffffffffffff
+
+@overflow(wrap)
+priv fn hash_u64(k: u64) -> u64 {
+    let x = k ^ (k >> 30)
+    let y = x * 0xbf58476d1ce4e5b9
+    let z = y ^ (y >> 27)
+    let w = z * 0x94d049bb133111eb
+    w ^ (w >> 31)
+}
+
+@overflow(wrap)
+priv fn hash_str(s: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        h = (h ^ s.byte(i).to_u64()) * 0x100000001b3
+        i += 1
+    }
+    hash_u64(h ^ n)
+}
+
+priv fn next_pow2(n: u64) -> u64 {
+    let p: u64 = LHM_INIT_BUCKETS
+    while p < n {
+        p = p << 1
+    }
+    p
+}
+
+priv fn bucket_cap_for(cap: u64) -> u64 {
+    if cap == 0 {
+        return LHM_INIT_BUCKETS
+    }
+    let need = (cap / 3) * 4 + ((cap % 3) * 4) / 3 + 2
+    next_pow2(need)
+}
+
+// ============================================================================
+// LinkedHashMapU64 (u64 -> u64, insertion/MRU ordered)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct NodeU64 {
+    key: u64,
+    val: u64,
+    prev: u32,
+    next: u32,
+    alive: bool,
+}
+
+/// Arena-backed O(1) doubly-linked hash map from `u64` to `u64`.
+/// Iteration runs from `front()` (oldest / LRU) to `back()` (newest / MRU).
+pub struct LinkedHashMapU64 {
+    buckets: Vec<u32>,
+    nodes: Vec<NodeU64>,
+    head: u32,
+    tail: u32,
+    free_head: u32,
+    len: u64,
+    tombs: u64,
+}
+
+/// Creates an empty linked hash map.
+pub fn LinkedHashMapU64.new() -> LinkedHashMapU64 {
+    LinkedHashMapU64.with_capacity(0)
+}
+
+/// Creates an empty linked hash map pre-sized for `cap` entries.
+pub fn LinkedHashMapU64.with_capacity(cap: u64) -> LinkedHashMapU64 {
+    let bcap = bucket_cap_for(cap)
+    LinkedHashMapU64 {
+        buckets: Vec.filled(bcap, LHM_NONE),
+        nodes: Vec.with_capacity(cap),
+        head: LHM_NONE,
+        tail: LHM_NONE,
+        free_head: LHM_NONE,
+        len: 0,
+        tombs: 0,
+    }
+}
+
+/// Returns the number of live entries.
+pub fn LinkedHashMapU64.len(m: LinkedHashMapU64) -> u64 {
+    m.len
+}
+
+/// Returns `true` when the map holds no entries.
+pub fn LinkedHashMapU64.is_empty(m: LinkedHashMapU64) -> bool {
+    m.len == 0
+}
+
+/// Returns `true` if `key` is present.
+pub fn LinkedHashMapU64.contains_key(m: LinkedHashMapU64, key: u64) -> bool {
+    let (found, _) = m.find_bucket(key)
+    found
+}
+
+/// Returns the value for `key` without modifying order.
+pub fn LinkedHashMapU64.get(m: LinkedHashMapU64, key: u64) -> Option<u64> {
+    let (found, slot) = m.find_bucket(key)
+    if !found {
+        return .None
+    }
+    let idx = m.buckets[slot].to_u64()
+    .Some(m.nodes[idx].val)
+}
+
+/// Returns the value for `key` and promotes it to `back()` (MRU).
+pub fn LinkedHashMapU64.get_refresh(mut m: LinkedHashMapU64, key: u64) -> Option<u64> {
+    let (found, slot) = m.find_bucket(key)
+    if !found {
+        return .None
+    }
+    let idx = m.buckets[slot]
+    let v = m.nodes[idx.to_u64()].val
+    if idx != m.tail {
+        m.detach(idx)
+        m.attach_back(idx)
+    }
+    .Some(v)
+}
+
+/// Inserts `(key, val)` at `back()` (MRU). If `key` already exists, replaces
+/// its value, moves it to `back()`, and returns the previous value.
+pub fn LinkedHashMapU64.insert(mut m: LinkedHashMapU64, key: u64, val: u64) -> Option<u64> {
+    let (found, slot) = m.find_bucket(key)
+    if found {
+        let idx = m.buckets[slot]
+        let old = m.nodes[idx.to_u64()].val
+        m.nodes[idx.to_u64()].val = val
+        if idx != m.tail {
+            m.detach(idx)
+            m.attach_back(idx)
+        }
+        return .Some(old)
+    }
+
+    m.maybe_rehash()
+    let (_, ins_slot) = m.find_bucket(key)
+    if m.buckets[ins_slot] == LHM_TOMB {
+        m.tombs -= 1
+    }
+    let idx = m.alloc_node(key, val)
+    m.buckets[ins_slot] = idx
+    m.attach_back(idx)
+    m.len += 1
+    .None
+}
+
+/// Removes `key` and returns its value, recycling the node slot onto the free list.
+pub fn LinkedHashMapU64.remove(mut m: LinkedHashMapU64, key: u64) -> Option<u64> {
+    let (found, slot) = m.find_bucket(key)
+    if !found {
+        return .None
+    }
+    let idx = m.buckets[slot]
+    m.buckets[slot] = LHM_TOMB
+    m.tombs += 1
+    let val = m.nodes[idx.to_u64()].val
+    m.detach(idx)
+    m.free_node(idx)
+    m.len -= 1
+    .Some(val)
+}
+
+/// Returns the oldest (LRU) `(key, val)` pair without removing it.
+pub fn LinkedHashMapU64.front(m: LinkedHashMapU64) -> Option<(u64, u64)> {
+    if m.head == LHM_NONE {
+        return .None
+    }
+    let n = m.nodes[m.head.to_u64()]
+    .Some((n.key, n.val))
+}
+
+/// Returns the newest (MRU) `(key, val)` pair without removing it.
+pub fn LinkedHashMapU64.back(m: LinkedHashMapU64) -> Option<(u64, u64)> {
+    if m.tail == LHM_NONE {
+        return .None
+    }
+    let n = m.nodes[m.tail.to_u64()]
+    .Some((n.key, n.val))
+}
+
+/// Removes and returns the oldest (LRU) `(key, val)` pair.
+pub fn LinkedHashMapU64.pop_front(mut m: LinkedHashMapU64) -> Option<(u64, u64)> {
+    if m.head == LHM_NONE {
+        return .None
+    }
+    let idx = m.head
+    let key = m.nodes[idx.to_u64()].key
+    let val = m.nodes[idx.to_u64()].val
+    let (found, slot) = m.find_bucket(key)
+    if found {
+        m.buckets[slot] = LHM_TOMB
+        m.tombs += 1
+    }
+    m.detach(idx)
+    m.free_node(idx)
+    m.len -= 1
+    .Some((key, val))
+}
+
+/// Removes and returns the newest (MRU) `(key, val)` pair.
+pub fn LinkedHashMapU64.pop_back(mut m: LinkedHashMapU64) -> Option<(u64, u64)> {
+    if m.tail == LHM_NONE {
+        return .None
+    }
+    let idx = m.tail
+    let key = m.nodes[idx.to_u64()].key
+    let val = m.nodes[idx.to_u64()].val
+    let (found, slot) = m.find_bucket(key)
+    if found {
+        m.buckets[slot] = LHM_TOMB
+        m.tombs += 1
+    }
+    m.detach(idx)
+    m.free_node(idx)
+    m.len -= 1
+    .Some((key, val))
+}
+
+/// Removes all entries while retaining backing storage.
+pub fn LinkedHashMapU64.clear(mut m: LinkedHashMapU64) {
+    let bcap = m.buckets.len()
+    let i: u64 = 0
+    while i < bcap {
+        m.buckets[i] = LHM_NONE
+        i += 1
+    }
+    m.nodes.clear()
+    m.head = LHM_NONE
+    m.tail = LHM_NONE
+    m.free_head = LHM_NONE
+    m.len = 0
+    m.tombs = 0
+}
+
+/// Returns all keys ordered from `front()` (LRU) to `back()` (MRU).
+pub fn LinkedHashMapU64.keys_in_order(m: LinkedHashMapU64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(m.len)
+    let cur = m.head
+    while cur != LHM_NONE {
+        let n = m.nodes[cur.to_u64()]
+        out.push(n.key)
+        cur = n.next
+    }
+    out
+}
+
+/// Returns all values ordered from `front()` (LRU) to `back()` (MRU).
+pub fn LinkedHashMapU64.values_in_order(m: LinkedHashMapU64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(m.len)
+    let cur = m.head
+    while cur != LHM_NONE {
+        let n = m.nodes[cur.to_u64()]
+        out.push(n.val)
+        cur = n.next
+    }
+    out
+}
+
+priv fn LinkedHashMapU64.find_bucket(m: LinkedHashMapU64, key: u64) -> (bool, u64) {
+    let mask = m.buckets.len() - 1
+    let idx = hash_u64(key) & mask
+    let first_tomb: u64 = LHM_NO_SLOT
+    let steps: u64 = 0
+    while steps <= mask {
+        let b = m.buckets[idx]
+        if b == LHM_NONE {
+            let slot = if first_tomb != LHM_NO_SLOT { first_tomb } else { idx }
+            return (false, slot)
+        }
+        if b == LHM_TOMB {
+            if first_tomb == LHM_NO_SLOT {
+                first_tomb = idx
+            }
+        } else if m.nodes[b.to_u64()].key == key {
+            return (true, idx)
+        }
+        idx = (idx + 1) & mask
+        steps += 1
+    }
+    (false, first_tomb)
+}
+
+priv fn LinkedHashMapU64.maybe_rehash(mut m: LinkedHashMapU64) {
+    let bcap = m.buckets.len()
+    if (m.len + m.tombs + 1) * 4 < bcap * 3 {
+        return
+    }
+    let next_cap = if m.len * 2 >= bcap { bcap << 1 } else { bcap }
+    m.rehash(next_cap)
+}
+
+priv fn LinkedHashMapU64.rehash(mut m: LinkedHashMapU64, new_bcap: u64) {
+    let fresh: Vec<u32> = Vec.filled(new_bcap, LHM_NONE)
+    let mask = new_bcap - 1
+    let cur = m.head
+    while cur != LHM_NONE {
+        let key = m.nodes[cur.to_u64()].key
+        let slot = hash_u64(key) & mask
+        while fresh[slot] != LHM_NONE {
+            slot = (slot + 1) & mask
+        }
+        fresh[slot] = cur
+        cur = m.nodes[cur.to_u64()].next
+    }
+    m.buckets = fresh
+    m.tombs = 0
+}
+
+priv fn LinkedHashMapU64.alloc_node(mut m: LinkedHashMapU64, key: u64, val: u64) -> u32 {
+    let node = NodeU64 {
+        key: key,
+        val: val,
+        prev: LHM_NONE,
+        next: LHM_NONE,
+        alive: true,
+    }
+    if m.free_head != LHM_NONE {
+        let idx = m.free_head
+        m.free_head = m.nodes[idx.to_u64()].next
+        m.nodes[idx.to_u64()] = node
+        return idx
+    }
+    let idx = m.nodes.len().to_u32()
+    m.nodes.push(node)
+    idx
+}
+
+priv fn LinkedHashMapU64.free_node(mut m: LinkedHashMapU64, idx: u32) {
+    m.nodes[idx.to_u64()].alive = false
+    m.nodes[idx.to_u64()].prev = LHM_NONE
+    m.nodes[idx.to_u64()].next = m.free_head
+    m.free_head = idx
+}
+
+priv fn LinkedHashMapU64.detach(mut m: LinkedHashMapU64, idx: u32) {
+    let p = m.nodes[idx.to_u64()].prev
+    let n = m.nodes[idx.to_u64()].next
+    if p != LHM_NONE {
+        m.nodes[p.to_u64()].next = n
+    } else {
+        m.head = n
+    }
+    if n != LHM_NONE {
+        m.nodes[n.to_u64()].prev = p
+    } else {
+        m.tail = p
+    }
+    m.nodes[idx.to_u64()].prev = LHM_NONE
+    m.nodes[idx.to_u64()].next = LHM_NONE
+}
+
+priv fn LinkedHashMapU64.attach_back(mut m: LinkedHashMapU64, idx: u32) {
+    let t = m.tail
+    m.nodes[idx.to_u64()].prev = t
+    m.nodes[idx.to_u64()].next = LHM_NONE
+    if t != LHM_NONE {
+        m.nodes[t.to_u64()].next = idx
+    } else {
+        m.head = idx
+    }
+    m.tail = idx
+}
+
+// ============================================================================
+// LruCacheU64 (bounded LRU cache over LinkedHashMapU64)
+// ============================================================================
+
+/// Bounded O(1) LRU cache mapping `u64` keys to `u64` values.
+pub struct LruCacheU64 {
+    map: LinkedHashMapU64,
+    cap: u64,
+}
+
+/// Creates an LRU cache with maximum capacity `cap`.
+pub fn LruCacheU64.new(cap: u64) -> LruCacheU64 {
+    LruCacheU64 {
+        map: LinkedHashMapU64.with_capacity(cap),
+        cap: cap,
+    }
+}
+
+/// Returns the number of cached entries.
+pub fn LruCacheU64.len(c: LruCacheU64) -> u64 {
+    c.map.len()
+}
+
+/// Returns `true` when the cache is empty.
+pub fn LruCacheU64.is_empty(c: LruCacheU64) -> bool {
+    c.map.is_empty()
+}
+
+/// Returns the configured maximum capacity.
+pub fn LruCacheU64.capacity(c: LruCacheU64) -> u64 {
+    c.cap
+}
+
+/// Returns `true` if `key` is currently cached.
+pub fn LruCacheU64.contains_key(c: LruCacheU64, key: u64) -> bool {
+    c.map.contains_key(key)
+}
+
+/// Looks up `key` without changing recency order.
+pub fn LruCacheU64.peek(c: LruCacheU64, key: u64) -> Option<u64> {
+    c.map.get(key)
+}
+
+/// Looks up `key` and promotes it to MRU on hit.
+pub fn LruCacheU64.get(mut c: LruCacheU64, key: u64) -> Option<u64> {
+    c.map.get_refresh(key)
+}
+
+/// Inserts `(key, val)` using the cache's configured `cap`, returning the
+/// evicted `(key, val)` if capacity was exceeded (or `(key, val)` if `cap == 0`).
+pub fn LruCacheU64.put(mut c: LruCacheU64, key: u64, val: u64) -> Option<(u64, u64)> {
+    c.put_bounded(c.cap, key, val)
+}
+
+/// Inserts `(key, val)` enforcing an explicit bound `cap`.
+/// Existing keys update in place and move to MRU without evicting.
+/// New keys evict the LRU entry when `len >= cap` and return it.
+pub fn LruCacheU64.put_bounded(mut c: LruCacheU64, cap: u64, key: u64, val: u64) -> Option<(u64, u64)> {
+    if cap == 0 {
+        return .Some((key, val))
+    }
+    if c.map.contains_key(key) {
+        let _ = c.map.insert(key, val)
+        return .None
+    }
+    let evicted: Option<(u64, u64)> = if c.map.len() >= cap {
+        c.map.pop_front()
+    } else {
+        .None
+    }
+    let _ = c.map.insert(key, val)
+    evicted
+}
+
+/// Removes `key` and returns its value if present.
+pub fn LruCacheU64.remove(mut c: LruCacheU64, key: u64) -> Option<u64> {
+    c.map.remove(key)
+}
+
+/// Evicts and returns the least-recently-used `(key, val)` pair.
+pub fn LruCacheU64.pop_lru(mut c: LruCacheU64) -> Option<(u64, u64)> {
+    c.map.pop_front()
+}
+
+/// Returns the least-recently-used `(key, val)` pair without removing it.
+pub fn LruCacheU64.front(c: LruCacheU64) -> Option<(u64, u64)> {
+    c.map.front()
+}
+
+/// Returns the most-recently-used `(key, val)` pair without removing it.
+pub fn LruCacheU64.back(c: LruCacheU64) -> Option<(u64, u64)> {
+    c.map.back()
+}
+
+/// Clears all entries from the cache.
+pub fn LruCacheU64.clear(mut c: LruCacheU64) {
+    c.map.clear()
+}
+
+/// Returns keys ordered from LRU (`front()`) to MRU (`back()`).
+pub fn LruCacheU64.keys_in_order(c: LruCacheU64) -> Vec<u64> {
+    c.map.keys_in_order()
+}
+
+/// Returns values ordered from LRU (`front()`) to MRU (`back()`).
+pub fn LruCacheU64.values_in_order(c: LruCacheU64) -> Vec<u64> {
+    c.map.values_in_order()
+}
+
+// ============================================================================
+// LinkedHashMapStr<V> (str -> V, insertion/MRU ordered)
+// ============================================================================
+
+priv struct NodeStr<V> {
+    key: str,
+    hash: u64,
+    val: Option<V>,
+    prev: u32,
+    next: u32,
+    alive: bool,
+}
+
+/// Arena-backed O(1) doubly-linked hash map from `str` keys to generic `V` values.
+/// Iteration runs from `front()` (oldest / LRU) to `back()` (newest / MRU).
+pub struct LinkedHashMapStr<V> {
+    buckets: Vec<u32>,
+    nodes: Vec<NodeStr<V>>,
+    head: u32,
+    tail: u32,
+    free_head: u32,
+    len: u64,
+    tombs: u64,
+}
+
+/// Creates an empty string-keyed linked hash map.
+pub fn LinkedHashMapStr.new<V>() -> LinkedHashMapStr<V> {
+    LinkedHashMapStr.with_capacity<V>(0)
+}
+
+/// Creates an empty string-keyed linked hash map pre-sized for `cap` entries.
+pub fn LinkedHashMapStr.with_capacity<V>(cap: u64) -> LinkedHashMapStr<V> {
+    let bcap = bucket_cap_for(cap)
+    LinkedHashMapStr {
+        buckets: Vec.filled(bcap, LHM_NONE),
+        nodes: Vec.with_capacity(cap),
+        head: LHM_NONE,
+        tail: LHM_NONE,
+        free_head: LHM_NONE,
+        len: 0,
+        tombs: 0,
+    }
+}
+
+/// Returns the number of live entries.
+pub fn LinkedHashMapStr.len<V>(m: LinkedHashMapStr<V>) -> u64 {
+    m.len
+}
+
+/// Returns `true` when the map holds no entries.
+pub fn LinkedHashMapStr.is_empty<V>(m: LinkedHashMapStr<V>) -> bool {
+    m.len == 0
+}
+
+/// Returns `true` if `key` is present.
+pub fn LinkedHashMapStr.contains_key<V>(m: LinkedHashMapStr<V>, key: str) -> bool {
+    let h = hash_str(key)
+    let (found, _) = m.find_bucket(key, h)
+    found
+}
+
+/// Inserts `(key, val)` at `back()` (MRU). If `key` already exists, replaces
+/// its value, moves it to `back()`, and returns the previous value.
+pub fn LinkedHashMapStr.insert<V: std.Storable>(mut m: LinkedHashMapStr<V>, key: str, move val: V) -> Option<V> {
+    let h = hash_str(key)
+    let (found, slot) = m.find_bucket(key, h)
+    if found {
+        let idx = m.buckets[slot]
+        let old = std.mem.replace(mut m.nodes[idx.to_u64()].val, .Some(val))
+        if idx != m.tail {
+            m.detach(idx)
+            m.attach_back(idx)
+        }
+        return old
+    }
+
+    m.maybe_rehash()
+    let (_, ins_slot) = m.find_bucket(key, h)
+    if m.buckets[ins_slot] == LHM_TOMB {
+        m.tombs -= 1
+    }
+    let idx = m.alloc_node(key.clone(), h, val)
+    m.buckets[ins_slot] = idx
+    m.attach_back(idx)
+    m.len += 1
+    .None
+}
+
+/// Removes `key` and returns its value, recycling the node slot onto the free list.
+pub fn LinkedHashMapStr.remove<V: std.Storable>(mut m: LinkedHashMapStr<V>, key: str) -> Option<V> {
+    let h = hash_str(key)
+    let (found, slot) = m.find_bucket(key, h)
+    if !found {
+        return .None
+    }
+    let idx = m.buckets[slot]
+    m.buckets[slot] = LHM_TOMB
+    m.tombs += 1
+    let val = std.mem.replace(mut m.nodes[idx.to_u64()].val, .None)
+    m.detach(idx)
+    m.free_node(idx)
+    m.len -= 1
+    val
+}
+
+/// Removes and returns the oldest (LRU) `(key, val)` pair.
+pub fn LinkedHashMapStr.pop_front<V: std.Storable>(mut m: LinkedHashMapStr<V>) -> Option<(str, V)> {
+    if m.head == LHM_NONE {
+        return .None
+    }
+    let idx = m.head
+    let key = m.nodes[idx.to_u64()].key.clone()
+    let h = m.nodes[idx.to_u64()].hash
+    let (found, slot) = m.find_bucket(key, h)
+    if found {
+        m.buckets[slot] = LHM_TOMB
+        m.tombs += 1
+    }
+    let opt_val = std.mem.replace(mut m.nodes[idx.to_u64()].val, .None)
+    m.detach(idx)
+    m.free_node(idx)
+    m.len -= 1
+    let .Some(v) = opt_val else {
+        return .None
+    }
+    .Some((key, v))
+}
+
+/// Removes and returns the newest (MRU) `(key, val)` pair.
+pub fn LinkedHashMapStr.pop_back<V: std.Storable>(mut m: LinkedHashMapStr<V>) -> Option<(str, V)> {
+    if m.tail == LHM_NONE {
+        return .None
+    }
+    let idx = m.tail
+    let key = m.nodes[idx.to_u64()].key.clone()
+    let h = m.nodes[idx.to_u64()].hash
+    let (found, slot) = m.find_bucket(key, h)
+    if found {
+        m.buckets[slot] = LHM_TOMB
+        m.tombs += 1
+    }
+    let opt_val = std.mem.replace(mut m.nodes[idx.to_u64()].val, .None)
+    m.detach(idx)
+    m.free_node(idx)
+    m.len -= 1
+    let .Some(v) = opt_val else {
+        return .None
+    }
+    .Some((key, v))
+}
+
+/// Removes all entries while retaining backing storage.
+pub fn LinkedHashMapStr.clear<V>(mut m: LinkedHashMapStr<V>) {
+    let bcap = m.buckets.len()
+    let i: u64 = 0
+    while i < bcap {
+        m.buckets[i] = LHM_NONE
+        i += 1
+    }
+    m.nodes.clear()
+    m.head = LHM_NONE
+    m.tail = LHM_NONE
+    m.free_head = LHM_NONE
+    m.len = 0
+    m.tombs = 0
+}
+
+/// Returns all keys ordered from `front()` (LRU) to `back()` (MRU).
+pub fn LinkedHashMapStr.keys_in_order<V>(m: LinkedHashMapStr<V>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(m.len)
+    let cur = m.head
+    while cur != LHM_NONE {
+        out.push(m.nodes[cur.to_u64()].key.clone())
+        cur = m.nodes[cur.to_u64()].next
+    }
+    out
+}
+
+/// Returns a cloned value for `key` without modifying order.
+pub fn LinkedHashMapStr.get<V: std.Clone>(m: LinkedHashMapStr<V>, key: str) -> Option<V> {
+    let h = hash_str(key)
+    let (found, slot) = m.find_bucket(key, h)
+    if !found {
+        return .None
+    }
+    let idx = m.buckets[slot].to_u64()
+    let .Some(v) = m.nodes[idx].val else {
+        return .None
+    }
+    .Some(v.clone())
+}
+
+/// Returns a cloned value for `key` and promotes it to `back()` (MRU).
+pub fn LinkedHashMapStr.get_refresh<V: std.Clone>(mut m: LinkedHashMapStr<V>, key: str) -> Option<V> {
+    let h = hash_str(key)
+    let (found, slot) = m.find_bucket(key, h)
+    if !found {
+        return .None
+    }
+    let idx = m.buckets[slot]
+    let .Some(v) = m.nodes[idx.to_u64()].val else {
+        return .None
+    }
+    let cloned = v.clone()
+    if idx != m.tail {
+        m.detach(idx)
+        m.attach_back(idx)
+    }
+    .Some(cloned)
+}
+
+/// Returns the oldest (LRU) `(key, val)` pair without removing it.
+pub fn LinkedHashMapStr.front<V: std.Clone>(m: LinkedHashMapStr<V>) -> Option<(str, V)> {
+    if m.head == LHM_NONE {
+        return .None
+    }
+    let idx = m.head.to_u64()
+    let .Some(v) = m.nodes[idx].val else {
+        return .None
+    }
+    .Some((m.nodes[idx].key.clone(), v.clone()))
+}
+
+/// Returns the newest (MRU) `(key, val)` pair without removing it.
+pub fn LinkedHashMapStr.back<V: std.Clone>(m: LinkedHashMapStr<V>) -> Option<(str, V)> {
+    if m.tail == LHM_NONE {
+        return .None
+    }
+    let idx = m.tail.to_u64()
+    let .Some(v) = m.nodes[idx].val else {
+        return .None
+    }
+    .Some((m.nodes[idx].key.clone(), v.clone()))
+}
+
+/// Returns all values ordered from `front()` (LRU) to `back()` (MRU).
+pub fn LinkedHashMapStr.values_in_order<V: std.Clone>(m: LinkedHashMapStr<V>) -> Vec<V> {
+    let out: Vec<V> = Vec.with_capacity(m.len)
+    let cur = m.head
+    while cur != LHM_NONE {
+        if m.nodes[cur.to_u64()].val is .Some(v) {
+            out.push(v.clone())
+        }
+        cur = m.nodes[cur.to_u64()].next
+    }
+    out
+}
+
+priv fn LinkedHashMapStr.find_bucket<V>(m: LinkedHashMapStr<V>, key: str, h: u64) -> (bool, u64) {
+    let mask = m.buckets.len() - 1
+    let idx = h & mask
+    let first_tomb: u64 = LHM_NO_SLOT
+    let steps: u64 = 0
+    while steps <= mask {
+        let b = m.buckets[idx]
+        if b == LHM_NONE {
+            let slot = if first_tomb != LHM_NO_SLOT { first_tomb } else { idx }
+            return (false, slot)
+        }
+        if b == LHM_TOMB {
+            if first_tomb == LHM_NO_SLOT {
+                first_tomb = idx
+            }
+        } else {
+            let n_idx = b.to_u64()
+            if m.nodes[n_idx].hash == h && m.nodes[n_idx].key == key {
+                return (true, idx)
+            }
+        }
+        idx = (idx + 1) & mask
+        steps += 1
+    }
+    (false, first_tomb)
+}
+
+priv fn LinkedHashMapStr.maybe_rehash<V>(mut m: LinkedHashMapStr<V>) {
+    let bcap = m.buckets.len()
+    if (m.len + m.tombs + 1) * 4 < bcap * 3 {
+        return
+    }
+    let next_cap = if m.len * 2 >= bcap { bcap << 1 } else { bcap }
+    m.rehash(next_cap)
+}
+
+priv fn LinkedHashMapStr.rehash<V>(mut m: LinkedHashMapStr<V>, new_bcap: u64) {
+    let fresh: Vec<u32> = Vec.filled(new_bcap, LHM_NONE)
+    let mask = new_bcap - 1
+    let cur = m.head
+    while cur != LHM_NONE {
+        let slot = m.nodes[cur.to_u64()].hash & mask
+        while fresh[slot] != LHM_NONE {
+            slot = (slot + 1) & mask
+        }
+        fresh[slot] = cur
+        cur = m.nodes[cur.to_u64()].next
+    }
+    m.buckets = fresh
+    m.tombs = 0
+}
+
+priv fn LinkedHashMapStr.alloc_node<V>(mut m: LinkedHashMapStr<V>, move key: str, h: u64, move val: V) -> u32 {
+    let node = NodeStr {
+        key: key,
+        hash: h,
+        val: .Some(val),
+        prev: LHM_NONE,
+        next: LHM_NONE,
+        alive: true,
+    }
+    if m.free_head != LHM_NONE {
+        let idx = m.free_head
+        m.free_head = m.nodes[idx.to_u64()].next
+        m.nodes[idx.to_u64()] = node
+        return idx
+    }
+    let idx = m.nodes.len().to_u32()
+    m.nodes.push(node)
+    idx
+}
+
+priv fn LinkedHashMapStr.free_node<V>(mut m: LinkedHashMapStr<V>, idx: u32) {
+    m.nodes[idx.to_u64()].key = ""
+    m.nodes[idx.to_u64()].hash = 0
+    m.nodes[idx.to_u64()].val = .None
+    m.nodes[idx.to_u64()].alive = false
+    m.nodes[idx.to_u64()].prev = LHM_NONE
+    m.nodes[idx.to_u64()].next = m.free_head
+    m.free_head = idx
+}
+
+priv fn LinkedHashMapStr.detach<V>(mut m: LinkedHashMapStr<V>, idx: u32) {
+    let p = m.nodes[idx.to_u64()].prev
+    let n = m.nodes[idx.to_u64()].next
+    if p != LHM_NONE {
+        m.nodes[p.to_u64()].next = n
+    } else {
+        m.head = n
+    }
+    if n != LHM_NONE {
+        m.nodes[n.to_u64()].prev = p
+    } else {
+        m.tail = p
+    }
+    m.nodes[idx.to_u64()].prev = LHM_NONE
+    m.nodes[idx.to_u64()].next = LHM_NONE
+}
+
+priv fn LinkedHashMapStr.attach_back<V>(mut m: LinkedHashMapStr<V>, idx: u32) {
+    let t = m.tail
+    m.nodes[idx.to_u64()].prev = t
+    m.nodes[idx.to_u64()].next = LHM_NONE
+    if t != LHM_NONE {
+        m.nodes[t.to_u64()].next = idx
+    } else {
+        m.head = idx
+    }
+    m.tail = idx
+}
