@@ -1,0 +1,579 @@
+namespace fireblood_gecko_mozilla_rkv
+
+// Pure-Blood port of Mozilla's `rkv` embedded KV store (SafeMode backend):
+// exact `rkv` tagged value wire codec (BE floats/ints, strict UTF-8 & tag checks),
+// named multi-store namespaces, lexicographically sorted prefix/range scans,
+// atomic `WriteTxn` commit/abort isolation, and checksummed SafeMode snapshot codec.
+
+const SAFEMODE_MAGIC_0: u8 = 82 // 'R'
+const SAFEMODE_MAGIC_1: u8 = 75 // 'K'
+const SAFEMODE_MAGIC_2: u8 = 86 // 'V'
+const SAFEMODE_MAGIC_3: u8 = 83 // 'S'
+const SAFEMODE_VERSION: u32 = 1
+
+const MAX_STORES: u64 = 1024
+const MAX_ENTRIES: u64 = 1048576
+const MAX_ITEM_BYTES: u64 = 16777216 // 16 MiB
+
+/// Errors produced by value decoding, store lookups, and SafeMode snapshot parsing.
+@derive(Copy, Eq)
+pub enum RkvError {
+    Empty,
+    UnknownTag,
+    InvalidBool,
+    InvalidUtf8,
+    TrailingBytes,
+    Truncated,
+    BadMagic,
+    UnsupportedVersion,
+    ChecksumMismatch,
+    StoreNotFound,
+    LimitExceeded,
+}
+
+/// Typed value stored in `rkv` (matching upstream `rkv::value::Type` tag numbers).
+pub enum RkvValue {
+    Bool(bool),
+    U64(u64),
+    I64(i64),
+    F64(f64),
+    Instant(i64),
+    Str(str),
+    Json(str),
+    Blob(Vec<u8>),
+}
+
+/// Raw key-value record returned by sorted scans.
+pub struct KvPair {
+    pub key: Vec<u8>,
+    pub val: Vec<u8>,
+}
+
+priv struct StoreData {
+    name: str,
+    entries: Vec<KvPair>, // sorted lexicographically by `key`
+}
+
+/// Multi-store SafeMode `rkv` environment.
+pub struct RkvEnv {
+    stores: Vec<StoreData>,
+}
+
+priv struct StagedOp {
+    store: str,
+    is_clear: bool,
+    is_delete: bool,
+    key: Vec<u8>,
+    val: Vec<u8>,
+}
+
+/// Atomic staged write transaction (isolated until `rkv_txn_commit`).
+pub struct WriteTxn {
+    ops: Vec<StagedOp>,
+}
+
+/// Create a new empty `RkvEnv`.
+pub fn rkv_env_new() -> RkvEnv {
+    RkvEnv { stores: Vec.new<StoreData>() }
+}
+
+/// Ensure named store exists (idempotent).
+pub fn rkv_open_store(mut env: RkvEnv, name: str) {
+    let i: u64 = 0
+    while i < env.stores.len() {
+        if env.stores[i].name == name {
+            return
+        }
+        i += 1
+    }
+    env.stores.push(StoreData { name: name.clone(), entries: Vec.new<KvPair>() })
+}
+
+priv fn find_store_idx(env: RkvEnv, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < env.stores.len() {
+        if env.stores[i].name == name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Number of named stores in `env`.
+pub fn rkv_store_count(env: RkvEnv) -> u64 {
+    env.stores.len()
+}
+
+priv fn push_u32_be(mut buf: Vec<u8>, v: u32) {
+    buf.push(((v >> 24) & 255).to_u8())
+    buf.push(((v >> 16) & 255).to_u8())
+    buf.push(((v >> 8) & 255).to_u8())
+    buf.push((v & 255).to_u8())
+}
+
+priv fn push_u64_be(mut buf: Vec<u8>, v: u64) {
+    buf.push(((v >> 56) & 255).to_u8())
+    buf.push(((v >> 48) & 255).to_u8())
+    buf.push(((v >> 40) & 255).to_u8())
+    buf.push(((v >> 32) & 255).to_u8())
+    buf.push(((v >> 24) & 255).to_u8())
+    buf.push(((v >> 16) & 255).to_u8())
+    buf.push(((v >> 8) & 255).to_u8())
+    buf.push((v & 255).to_u8())
+}
+
+priv fn read_u32_be(data: [u8], off: u64) -> u32 fails { RkvError } {
+    if off > data.len() || data.len() - off < 4 {
+        fail .Truncated
+    }
+    let b0 = data[off].to_u32()
+    let b1 = data[off + 1].to_u32()
+    let b2 = data[off + 2].to_u32()
+    let b3 = data[off + 3].to_u32()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+priv fn read_u64_be(data: [u8], off: u64) -> u64 fails { RkvError } {
+    if off > data.len() || data.len() - off < 8 {
+        fail .Truncated
+    }
+    let b0 = data[off].to_u64()
+    let b1 = data[off + 1].to_u64()
+    let b2 = data[off + 2].to_u64()
+    let b3 = data[off + 3].to_u64()
+    let b4 = data[off + 4].to_u64()
+    let b5 = data[off + 5].to_u64()
+    let b6 = data[off + 6].to_u64()
+    let b7 = data[off + 7].to_u64()
+    (b0 << 56) | (b1 << 48) | (b2 << 40) | (b3 << 32) | (b4 << 24) | (b5 << 16) | (b6 << 8) | b7
+}
+
+priv fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0
+    while i < src.len() {
+        out.push(src[i])
+        i += 1
+    }
+    out
+}
+
+priv fn push_slice(mut dst: Vec<u8>, src: [u8]) {
+    let i: u64 = 0
+    while i < src.len() {
+        dst.push(src[i])
+        i += 1
+    }
+}
+
+/// Encode an `RkvValue` using exact Mozilla `rkv` type tags and big-endian IEEE-754/int payloads.
+pub fn encode_value(val: RkvValue) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(16)
+    match val {
+        .Bool(b) => {
+            out.push(1)
+            out.push(if b { 1 } else { 0 })
+        }
+        .U64(v) => {
+            out.push(2)
+            push_u64_be(mut out, v)
+        }
+        .I64(v) => {
+            out.push(3)
+            push_u64_be(mut out, v.to_u64())
+        }
+        .F64(v) => {
+            out.push(4)
+            push_u64_be(mut out, std.f64.to_bits(v))
+        }
+        .Instant(ts) => {
+            out.push(5)
+            push_u64_be(mut out, ts.to_u64())
+        }
+        .Str(s) => {
+            out.push(7)
+            let raw = std.bytes.of_str(s)
+            push_u32_be(mut out, raw.len().to_u32())
+            push_slice(mut out, raw.view_of())
+        }
+        .Json(s) => {
+            out.push(8)
+            let raw = std.bytes.of_str(s)
+            push_u32_be(mut out, raw.len().to_u32())
+            push_slice(mut out, raw.view_of())
+        }
+        .Blob(b) => {
+            out.push(9)
+            push_u32_be(mut out, b.len().to_u32())
+            push_slice(mut out, b.view_of())
+        }
+    }
+    out
+}
+
+/// Decode a tagged `RkvValue`, rejecting unknown tags, invalid bool/UTF-8, and trailing bytes.
+pub fn decode_value(data: [u8]) -> RkvValue fails { RkvError } {
+    if data.is_empty() {
+        fail .Empty
+    }
+    let tag = data[0]
+    let n = data.len()
+    if tag == 1 {
+        if n < 2 { fail .Truncated }
+        if n > 2 { fail .TrailingBytes }
+        let b = data[1]
+        if b == 0 { return .Bool(false) }
+        if b == 1 { return .Bool(true) }
+        fail .InvalidBool
+    } else if tag == 2 {
+        if n < 9 { fail .Truncated }
+        if n > 9 { fail .TrailingBytes }
+        return .U64(read_u64_be(data, 1)?)
+    } else if tag == 3 {
+        if n < 9 { fail .Truncated }
+        if n > 9 { fail .TrailingBytes }
+        return .I64(read_u64_be(data, 1)?.to_i64())
+    } else if tag == 4 {
+        if n < 9 { fail .Truncated }
+        if n > 9 { fail .TrailingBytes }
+        return .F64(std.f64.from_bits(read_u64_be(data, 1)?))
+    } else if tag == 5 {
+        if n < 9 { fail .Truncated }
+        if n > 9 { fail .TrailingBytes }
+        return .Instant(read_u64_be(data, 1)?.to_i64())
+    } else if tag == 7 || tag == 8 {
+        let len = read_u32_be(data, 1)?.to_u64()
+        if len > MAX_ITEM_BYTES { fail .LimitExceeded }
+        if n - 5 < len { fail .Truncated }
+        if n - 5 > len { fail .TrailingBytes }
+        let s = std.text.from_utf8_slice(data[5..5 + len]) catch {
+            std.Malformed { .. } => { fail .InvalidUtf8 }
+        }
+        if tag == 7 { return .Str(s) } else { return .Json(s) }
+    } else if tag == 9 {
+        let len = read_u32_be(data, 1)?.to_u64()
+        if len > MAX_ITEM_BYTES { fail .LimitExceeded }
+        if n - 5 < len { fail .Truncated }
+        if n - 5 > len { fail .TrailingBytes }
+        return .Blob(clone_bytes(data[5..5 + len]))
+    }
+    fail .UnknownTag
+}
+
+priv fn cmp_bytes(a: [u8], b: [u8]) -> i32 {
+    let al = a.len()
+    let bl = b.len()
+    let min_l = if al < bl { al } else { bl }
+    let i: u64 = 0
+    while i < min_l {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+        i += 1
+    }
+    if al < bl { -1 } else if al > bl { 1 } else { 0 }
+}
+
+priv fn starts_with_bytes(key: [u8], prefix: [u8]) -> bool {
+    if key.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if key[i] != prefix[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn lower_bound(entries: [KvPair], key: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if cmp_bytes(entries[mid].key.view_of(), key) < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn store_put_raw(mut st: StoreData, key: [u8], val: [u8]) {
+    let idx = lower_bound(st.entries.view_of(), key)
+    if idx < st.entries.len() && cmp_bytes(st.entries[idx].key.view_of(), key) == 0 {
+        st.entries[idx].val = clone_bytes(val)
+        return
+    }
+    let pair = KvPair { key: clone_bytes(key), val: clone_bytes(val) }
+    st.entries.push(pair)
+    // Shift right from end down to `idx` to preserve strict lexicographic order.
+    let p = st.entries.len() - 1
+    while p > idx {
+        let tmp = std.mem.replace(mut st.entries[p - 1], KvPair { key: [], val: [] })
+        let moved = std.mem.replace(mut st.entries[p], tmp)
+        let _ = std.mem.replace(mut st.entries[p - 1], moved)
+        p -= 1
+    }
+}
+
+priv fn store_delete_raw(mut st: StoreData, key: [u8]) {
+    let idx = lower_bound(st.entries.view_of(), key)
+    if idx >= st.entries.len() || cmp_bytes(st.entries[idx].key.view_of(), key) != 0 {
+        return
+    }
+    let p = idx
+    let last = st.entries.len() - 1
+    while p < last {
+        let nxt = std.mem.replace(mut st.entries[p + 1], KvPair { key: [], val: [] })
+        let _ = std.mem.replace(mut st.entries[p], nxt)
+        p += 1
+    }
+    let _ = st.entries.pop() catch { NotFound => KvPair { key: [], val: [] } }
+}
+
+/// Begin an isolated staged write transaction.
+pub fn rkv_write_txn() -> WriteTxn {
+    WriteTxn { ops: Vec.new<StagedOp>() }
+}
+
+/// Stage a raw byte `put` inside `txn` for named store `store_name`.
+pub fn rkv_txn_put_raw(mut txn: WriteTxn, store_name: str, key: [u8], val: [u8]) {
+    txn.ops.push(StagedOp {
+        store: store_name.clone(),
+        is_clear: false,
+        is_delete: false,
+        key: clone_bytes(key),
+        val: clone_bytes(val),
+    })
+}
+
+/// Stage a typed `RkvValue` `put` inside `txn`.
+pub fn rkv_txn_put_value(mut txn: WriteTxn, store_name: str, key: [u8], val: RkvValue) {
+    let enc = encode_value(val)
+    rkv_txn_put_raw(mut txn, store_name, key, enc.view_of())
+}
+
+/// Stage a key deletion inside `txn`.
+pub fn rkv_txn_delete(mut txn: WriteTxn, store_name: str, key: [u8]) {
+    txn.ops.push(StagedOp {
+        store: store_name.clone(),
+        is_clear: false,
+        is_delete: true,
+        key: clone_bytes(key),
+        val: [],
+    })
+}
+
+/// Stage clearing all keys in `store_name` inside `txn`.
+pub fn rkv_txn_clear(mut txn: WriteTxn, store_name: str) {
+    txn.ops.push(StagedOp {
+        store: store_name.clone(),
+        is_clear: true,
+        is_delete: false,
+        key: [],
+        val: [],
+    })
+}
+
+/// Abort `txn`, discarding all staged writes without touching `env`.
+pub fn rkv_txn_abort(move txn: WriteTxn) {
+    let _ = txn.ops.len()
+}
+
+/// Atomically apply all staged operations in `txn` to `env` (auto-opening missing stores).
+pub fn rkv_txn_commit(mut env: RkvEnv, txn: WriteTxn) {
+    let i: u64 = 0
+    while i < txn.ops.len() {
+        let sname = txn.ops[i].store.clone()
+        rkv_open_store(mut env, sname)
+        let .Some(sidx) = find_store_idx(env, sname) else { i += 1; continue }
+        if txn.ops[i].is_clear {
+            env.stores[sidx].entries.clear()
+        } else if txn.ops[i].is_delete {
+            store_delete_raw(mut env.stores[sidx], txn.ops[i].key.view_of())
+        } else {
+            store_put_raw(mut env.stores[sidx], txn.ops[i].key.view_of(), txn.ops[i].val.view_of())
+        }
+        i += 1
+    }
+}
+
+/// Read raw value bytes for `key` from `store_name`.
+pub fn rkv_read_get(env: RkvEnv, store_name: str, key: [u8]) -> Option<Vec<u8>> {
+    let sidx = find_store_idx(env, store_name)?
+    let st = env.stores[sidx]
+    let idx = lower_bound(st.entries.view_of(), key)
+    if idx < st.entries.len() && cmp_bytes(st.entries[idx].key.view_of(), key) == 0 {
+        .Some(clone_bytes(st.entries[idx].val.view_of()))
+    } else {
+        .None
+    }
+}
+
+/// Read and decode a typed `RkvValue` for `key` from `store_name`.
+pub fn rkv_read_get_value(env: RkvEnv, store_name: str, key: [u8]) -> Option<RkvValue> fails { RkvError } {
+    let .Some(raw) = rkv_read_get(env, store_name, key) else { return .None }
+    .Some(decode_value(raw.view_of())?)
+}
+
+/// Number of entries in named store `store_name` (`0` if absent).
+pub fn rkv_read_len(env: RkvEnv, store_name: str) -> u64 {
+    let .Some(sidx) = find_store_idx(env, store_name) else { return 0 }
+    env.stores[sidx].entries.len()
+}
+
+/// Lexicographically sorted range scan starting at the first key `>= start_key`.
+pub fn rkv_read_iter_from(env: RkvEnv, store_name: str, start_key: [u8]) -> Vec<KvPair> {
+    let out = Vec.new<KvPair>()
+    let .Some(sidx) = find_store_idx(env, store_name) else { return out }
+    let st = env.stores[sidx]
+    let idx = lower_bound(st.entries.view_of(), start_key)
+    while idx < st.entries.len() {
+        out.push(KvPair {
+            key: clone_bytes(st.entries[idx].key.view_of()),
+            val: clone_bytes(st.entries[idx].val.view_of()),
+        })
+        idx += 1
+    }
+    out
+}
+
+/// Lexicographically sorted prefix scan matching all keys starting with `prefix`.
+pub fn rkv_read_iter_prefix(env: RkvEnv, store_name: str, prefix: [u8]) -> Vec<KvPair> {
+    let out = Vec.new<KvPair>()
+    let .Some(sidx) = find_store_idx(env, store_name) else { return out }
+    let st = env.stores[sidx]
+    let idx = lower_bound(st.entries.view_of(), prefix)
+    while idx < st.entries.len() && starts_with_bytes(st.entries[idx].key.view_of(), prefix) {
+        out.push(KvPair {
+            key: clone_bytes(st.entries[idx].key.view_of()),
+            val: clone_bytes(st.entries[idx].val.view_of()),
+        })
+        idx += 1
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn fnv1a_checksum(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    let i: u64 = 0
+    while i < bytes.len() {
+        h = (h ^ bytes[i].to_u64()) * 0x100000001b3
+        i += 1
+    }
+    h
+}
+
+/// Encode the entire `RkvEnv` as a checksummed SafeMode binary snapshot.
+pub fn encode_safemode_db(env: RkvEnv) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(64)
+    out.push(SAFEMODE_MAGIC_0)
+    out.push(SAFEMODE_MAGIC_1)
+    out.push(SAFEMODE_MAGIC_2)
+    out.push(SAFEMODE_MAGIC_3)
+    push_u32_be(mut out, SAFEMODE_VERSION)
+    push_u32_be(mut out, env.stores.len().to_u32())
+
+    let s: u64 = 0
+    while s < env.stores.len() {
+        let st = env.stores[s]
+        let name_b = std.bytes.of_str(st.name)
+        push_u32_be(mut out, name_b.len().to_u32())
+        push_slice(mut out, name_b.view_of())
+        push_u32_be(mut out, st.entries.len().to_u32())
+        let e: u64 = 0
+        while e < st.entries.len() {
+            push_u32_be(mut out, st.entries[e].key.len().to_u32())
+            push_slice(mut out, st.entries[e].key.view_of())
+            push_u32_be(mut out, st.entries[e].val.len().to_u32())
+            push_slice(mut out, st.entries[e].val.view_of())
+            e += 1
+        }
+        s += 1
+    }
+
+    let csum = fnv1a_checksum(out.view_of())
+    push_u64_be(mut out, csum)
+    out
+}
+
+/// Decode and integrity-verify a SafeMode binary snapshot.
+pub fn decode_safemode_db(data: [u8]) -> RkvEnv fails { RkvError } {
+    if data.len() < 20 {
+        fail .Truncated
+    }
+    if data[0] != SAFEMODE_MAGIC_0 || data[1] != SAFEMODE_MAGIC_1 || data[2] != SAFEMODE_MAGIC_2 || data[3] != SAFEMODE_MAGIC_3 {
+        fail .BadMagic
+    }
+    let version = read_u32_be(data, 4)?
+    if version != SAFEMODE_VERSION {
+        fail .UnsupportedVersion
+    }
+
+    let body_len = data.len() - 8
+    let stored_csum = read_u64_be(data, body_len)?
+    let actual_csum = fnv1a_checksum(data[0..body_len])
+    if stored_csum != actual_csum {
+        fail .ChecksumMismatch
+    }
+
+    let store_count = read_u32_be(data, 8)?.to_u64()
+    if store_count > MAX_STORES {
+        fail .LimitExceeded
+    }
+    let pos: u64 = 12
+    let env = rkv_env_new()
+
+    let s: u64 = 0
+    while s < store_count {
+        if pos > body_len { fail .Truncated }
+        let name_len = read_u32_be(data[0..body_len], pos)?.to_u64()
+        pos += 4
+        if name_len > MAX_ITEM_BYTES || body_len - pos < name_len {
+            fail .Truncated
+        }
+        let sname = std.text.from_utf8_slice(data[pos..pos + name_len]) catch {
+            std.Malformed { .. } => { fail .InvalidUtf8 }
+        }
+        pos += name_len
+
+        let entry_count = read_u32_be(data[0..body_len], pos)?.to_u64()
+        pos += 4
+        if entry_count > MAX_ENTRIES {
+            fail .LimitExceeded
+        }
+        let st = StoreData { name: sname, entries: Vec.with_capacity<KvPair>(entry_count) }
+        let e: u64 = 0
+        while e < entry_count {
+            let klen = read_u32_be(data[0..body_len], pos)?.to_u64()
+            pos += 4
+            if klen > MAX_ITEM_BYTES || body_len - pos < klen {
+                fail .Truncated
+            }
+            let key = data[pos..pos + klen]
+            pos += klen
+
+            let vlen = read_u32_be(data[0..body_len], pos)?.to_u64()
+            pos += 4
+            if vlen > MAX_ITEM_BYTES || body_len - pos < vlen {
+                fail .Truncated
+            }
+            let val = data[pos..pos + vlen]
+            pos += vlen
+            store_put_raw(mut st, key, val)
+            e += 1
+        }
+        env.stores.push(st)
+        s += 1
+    }
+
+    if pos != body_len {
+        fail .TrailingBytes
+    }
+    env
+}

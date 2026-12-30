@@ -1,0 +1,143 @@
+namespace fireblood_gecko_mozilla_rkv
+
+// Tests for Mozilla `rkv` SafeMode KV engine, tagged values, atomic txns,
+// prefix scans, snapshots, and 2,000-op randomized txn commit/abort verifier.
+
+priv fn expect_val_err(data: [u8], expected: RkvError) -> bool {
+    match (try { decode_value(data)? }) {
+        .Ok(_) => false,
+        .Err(e) => e == expected,
+    }
+}
+
+priv fn expect_db_err(data: [u8], expected: RkvError) -> bool {
+    match (try { decode_safemode_db(data)? }) {
+        .Ok(_) => false,
+        .Err(e) => e == expected,
+    }
+}
+
+test "rkv all 8 tagged value roundtrips and strict decode rejections" {
+    let b_t = decode_value(encode_value(.Bool(true)).view_of())?
+    assert(match b_t { .Bool(v) => v, _ => false })
+    let u = decode_value(encode_value(.U64(0x123456789abcdef0)).view_of())?
+    assert(match u { .U64(v) => v == 0x123456789abcdef0, _ => false })
+    let iv = decode_value(encode_value(.I64(-42)).view_of())?
+    assert(match iv { .I64(v) => v == -42, _ => false })
+    let fv = decode_value(encode_value(.F64(3.14159)).view_of())?
+    assert(match fv { .F64(v) => v == 3.14159, _ => false })
+    let ts = decode_value(encode_value(.Instant(1700000000123)).view_of())?
+    assert(match ts { .Instant(v) => v == 1700000000123, _ => false })
+    let sv = decode_value(encode_value(.Str("glean-é")).view_of())?
+    assert(match sv { .Str(s) => s == "glean-é", _ => false })
+    let jv = decode_value(encode_value(.Json("{\"ok\":true}")).view_of())?
+    assert(match jv { .Json(s) => s == "{\"ok\":true}", _ => false })
+    let bl = decode_value(encode_value(.Blob([1, 2, 3, 255])).view_of())?
+    assert(match bl { .Blob(vec) => vec.len() == 4 && vec[3] == 255, _ => false })
+
+    // Strict rejections
+    let empty: [u8; 0] = []
+    assert(expect_val_err(empty, .Empty))
+    assert(expect_val_err([99], .UnknownTag))
+    assert(expect_val_err([1, 2], .InvalidBool))
+    assert(expect_val_err([2, 0, 0, 0], .Truncated))
+    assert(expect_val_err([1, 1, 0], .TrailingBytes))
+    assert(expect_val_err([7, 0, 0, 0, 2, 0xff, 0xff], .InvalidUtf8))
+}
+
+test "rkv multi-store isolation, atomic commit/abort, prefix scan, and SafeMode snapshot" {
+    let env = rkv_env_new()
+    let tx1 = rkv_write_txn()
+    rkv_txn_put_value(mut tx1, "metrics", std.bytes.of_str("app.a").view_of(), .U64(10))
+    rkv_txn_put_value(mut tx1, "metrics", std.bytes.of_str("app.b").view_of(), .Str("hi"))
+    rkv_txn_put_value(mut tx1, "metrics", std.bytes.of_str("net.x").view_of(), .Bool(true))
+    rkv_txn_put_value(mut tx1, "prefs", std.bytes.of_str("app.a").view_of(), .I64(-9))
+    rkv_txn_commit(mut env, tx1)
+
+    // Aborted transaction MUST NOT mutate live env
+    let tx_bad = rkv_write_txn()
+    rkv_txn_put_value(mut tx_bad, "metrics", std.bytes.of_str("app.a").view_of(), .U64(999))
+    rkv_txn_delete(mut tx_bad, "metrics", std.bytes.of_str("net.x").view_of())
+    rkv_txn_abort(move tx_bad)
+
+    let got_a = rkv_read_get_value(env, "metrics", std.bytes.of_str("app.a").view_of())?
+    assert(match got_a { .Some(.U64(v)) => v == 10, _ => false })
+    let got_p = rkv_read_get_value(env, "prefs", std.bytes.of_str("app.a").view_of())?
+    assert(match got_p { .Some(.I64(v)) => v == -9, _ => false })
+    assert(rkv_read_len(env, "metrics") == 3)
+
+    // Lexicographic prefix & range scans
+    let pref = rkv_read_iter_prefix(env, "metrics", std.bytes.of_str("app.").view_of())
+    assert(pref.len() == 2)
+    assert(std.text.from_utf8_slice(pref[0].key.view_of())? == "app.a")
+    assert(std.text.from_utf8_slice(pref[1].key.view_of())? == "app.b")
+    let from_b = rkv_read_iter_from(env, "metrics", std.bytes.of_str("app.b").view_of())
+    assert(from_b.len() == 2)
+
+    // SafeMode snapshot roundtrip & corruption rejection
+    let snap = encode_safemode_db(env)
+    let env2 = decode_safemode_db(snap.view_of())?
+    assert(rkv_store_count(env2) == 2 && rkv_read_len(env2, "metrics") == 3)
+    let got_b = rkv_read_get_value(env2, "metrics", std.bytes.of_str("app.b").view_of())?
+    assert(match got_b { .Some(.Str(s)) => s == "hi", _ => false })
+
+    // Flip one byte -> ChecksumMismatch
+    let corrupt = snap.clone()
+    corrupt[10] = corrupt[10] ^ 1
+    assert(expect_db_err(corrupt.view_of(), .ChecksumMismatch))
+    assert(expect_db_err(std.bytes.of_str("XXXX0000000000000000").view_of(), .BadMagic))
+    assert(expect_db_err([1, 2, 3], .Truncated))
+}
+
+@overflow(wrap)
+priv fn rkv_lcg(x: u64) -> u64 {
+    x * 6364136223846793005 + 1442695040888963407
+}
+
+test "rkv 2000-op randomized commit/abort differential verifier" {
+    let env = rkv_env_new()
+    let ref_m: Map<str, u64> = Map.new()
+    let rng: u64 = 0x9876543210fedcba
+
+    let step: u64 = 0
+    while step < 2000 {
+        rng = rkv_lcg(rng)
+        let commit = (rng & 1) == 0
+        let tx = rkv_write_txn()
+        let k_id = (rng >> 8) % 64
+        let key_s = "k$k_id"
+        let key_b = std.bytes.of_str(key_s)
+        let op = (rng >> 20) % 3
+        if op == 0 || op == 1 {
+            let v = (rng >> 32) & 0xffff
+            rkv_txn_put_value(mut tx, "s", key_b.view_of(), .U64(v))
+            if commit {
+                ref_m.insert(key_s, v)
+            }
+        } else {
+            rkv_txn_delete(mut tx, "s", key_b.view_of())
+            if commit {
+                let _ = ref_m.remove(key_s)
+            }
+        }
+        if commit {
+            rkv_txn_commit(mut env, tx)
+        } else {
+            rkv_txn_abort(move tx)
+        }
+        assert(rkv_read_len(env, "s") == ref_m.len())
+        step += 1
+    }
+
+    // Verify every key matches reference oracle exactly.
+    let k: u64 = 0
+    while k < 64 {
+        let key_s = "k$k"
+        let got = rkv_read_get_value(env, "s", std.bytes.of_str(key_s).view_of())?
+        match ref_m.lookup(key_s) {
+            .None => assert(got.is_none()),
+            .Some(exp) => assert(match got { .Some(.U64(v)) => v == exp, _ => false }),
+        }
+        k += 1
+    }
+}
