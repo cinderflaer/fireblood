@@ -1,0 +1,696 @@
+namespace fireblood_gecko_mozilla_gpu_allocator
+
+// Pure-Blood GPU memory sub-allocator modeled on Mozilla WebGPU's `gpu-allocator`:
+// segregated free-list `OffsetAllocator` with Vulkan `buffer_image_granularity`
+// page-conflict separation, neighbor coalescing, generational handles,
+// `DedicatedBlockAllocator`, and multi-block `GpuAllocator` pool manager.
+
+const NO_IDX: u32 = 0xffffffff
+const NUM_BINS: u64 = 32
+
+/// GPU memory heap placement preference.
+@derive(Copy, Eq)
+pub enum MemoryLocation {
+    Unknown,
+    GpuOnly,
+    CpuToGpu,
+    GpuToCpu,
+}
+
+/// Resource tiling type for Vulkan `buffer_image_granularity` conflict separation.
+@derive(Copy, Eq)
+pub enum AllocationType {
+    Free,
+    Linear,
+    NonLinear,
+}
+
+/// Allocation & free errors.
+@derive(Copy, Eq)
+pub enum AllocError {
+    OutOfMemory,
+    InvalidAlignment,
+    InvalidSize,
+    InvalidHandle,
+    DoubleFree,
+}
+
+/// Generational handle identifying a live sub-allocation or dedicated block.
+@derive(Copy, Eq)
+pub struct AllocHandle {
+    pub block_idx: u32,
+    pub chunk_idx: u32,
+    pub gen: u32,
+}
+
+/// Live allocation descriptor returned by `allocate`.
+@derive(Copy, Eq)
+pub struct GpuAllocation {
+    pub handle: AllocHandle,
+    pub offset: u64,
+    pub size: u64,
+    pub location: MemoryLocation,
+    pub allocation_type: AllocationType,
+    pub dedicated: bool,
+}
+
+/// Single live allocation entry inside an `AllocatorReport` or leak audit.
+pub struct AllocationReport {
+    pub name: str,
+    pub block_idx: u32,
+    pub offset: u64,
+    pub size: u64,
+    pub allocation_type: AllocationType,
+    pub dedicated: bool,
+}
+
+/// Aggregate heap utilization & fragmentation summary.
+@derive(Copy, Eq)
+pub struct AllocatorReport {
+    pub total_allocated_bytes: u64,
+    pub total_capacity_bytes: u64,
+    pub live_allocations: u64,
+    pub free_blocks: u64,
+    pub block_count: u64,
+    pub largest_free_block: u64,
+}
+
+priv struct Chunk {
+    active: bool,
+    offset: u64,
+    size: u64,
+    allocation_type: AllocationType,
+    gen: u32,
+    prev: u32,
+    next: u32,
+    bin: u8,
+    bin_pos: u32,
+    name: str,
+}
+
+/// Segregated free-list sub-allocator over a single contiguous GPU memory block.
+pub struct OffsetAllocator {
+    pub capacity: u64,
+    pub allocated_bytes: u64,
+    pub live_count: u64,
+    pub free_count: u64,
+    pub location: MemoryLocation,
+    chunks: Vec<Chunk>,
+    free_slots: Vec<u32>,
+    free_mask: u32,
+    bins: Vec<Vec<u32>>,
+}
+
+/// Dedicated single-allocation GPU memory block.
+pub struct DedicatedBlockAllocator {
+    pub size: u64,
+    pub location: MemoryLocation,
+    pub allocation_type: AllocationType,
+    pub allocated: bool,
+    pub gen: u32,
+    pub name: str,
+}
+
+/// Multi-block GPU allocator combining segregated sub-allocation pools & dedicated blocks.
+pub struct GpuAllocator {
+    pub default_block_size: u64,
+    pub buffer_image_granularity: u64,
+    pub pools: Vec<OffsetAllocator>,
+    pub dedicated: Vec<DedicatedBlockAllocator>,
+}
+
+priv fn is_pow2(x: u64) -> bool {
+    x != 0 && (x & (x - 1)) == 0
+}
+
+priv fn align_down(val: u64, alignment: u64) -> u64 {
+    val & ((alignment - 1) ^ std.u64.MAX)
+}
+
+priv fn align_up_checked(val: u64, alignment: u64) -> Option<u64> {
+    let rem = alignment - 1
+    if val > std.u64.MAX - rem {
+        return .None
+    }
+    .Some(align_down(val + rem, alignment))
+}
+
+priv fn size_to_bin(size: u64) -> u64 {
+    if size <= 1 {
+        return 0
+    }
+    let v = size
+    let b: u64 = 0
+    if v >= 4294967296 { v = v >> 32; b += 32 }
+    if v >= 65536 { v = v >> 16; b += 16 }
+    if v >= 256 { v = v >> 8; b += 8 }
+    if v >= 16 { v = v >> 4; b += 4 }
+    if v >= 4 { v = v >> 2; b += 2 }
+    if v >= 2 { b += 1 }
+    if b >= NUM_BINS { NUM_BINS - 1 } else { b }
+}
+
+/// Test whether the end of `[offset_a, offset_a + size_a)` shares a granularity page with `offset_b`.
+pub fn is_on_same_page(offset_a: u64, size_a: u64, offset_b: u64, page_size: u64) -> bool {
+    if page_size <= 1 || size_a == 0 {
+        return false
+    }
+    let end_a = offset_a + size_a - 1
+    align_down(end_a, page_size) == align_down(offset_b, page_size)
+}
+
+/// Test whether two adjacent allocation types conflict under Vulkan `buffer_image_granularity`.
+pub fn has_granularity_conflict(t0: AllocationType, t1: AllocationType) -> bool {
+    if t0 == .Free || t1 == .Free {
+        return false
+    }
+    t0 != t1
+}
+
+priv fn bin_add(mut a: OffsetAllocator, idx: u32) {
+    let b = size_to_bin(a.chunks[idx.to_u64()].size)
+    let pos = a.bins[b].len().to_u32()
+    a.bins[b].push(idx)
+    a.free_mask = a.free_mask | (1u32 << b.to_u32())
+    a.chunks[idx.to_u64()].bin = b.to_u8()
+    a.chunks[idx.to_u64()].bin_pos = pos
+    a.free_count += 1
+}
+
+priv fn bin_remove(mut a: OffsetAllocator, idx: u32) {
+    let b = a.chunks[idx.to_u64()].bin.to_u64()
+    let pos = a.chunks[idx.to_u64()].bin_pos.to_u64()
+    let last_idx = a.bins[b].pop() catch { NotFound => NO_IDX }
+    if last_idx != NO_IDX && last_idx != idx {
+        a.bins[b][pos] = last_idx
+        a.chunks[last_idx.to_u64()].bin_pos = pos.to_u32()
+    }
+    if a.bins[b].is_empty() {
+        a.free_mask = a.free_mask & ((1u32 << b.to_u32()) ^ 0xffffffffu32)
+    }
+    a.chunks[idx.to_u64()].bin_pos = NO_IDX
+    a.free_count -= 1
+}
+
+priv fn alloc_slot(
+    mut a: OffsetAllocator,
+    offset: u64,
+    size: u64,
+    alloc_type: AllocationType,
+    prev: u32,
+    next: u32,
+    name: str,
+) -> u32 {
+    let reused = a.free_slots.pop() catch { NotFound => NO_IDX }
+    if reused != NO_IDX {
+        let u = reused.to_u64()
+        let next_gen = a.chunks[u].gen + 1
+        a.chunks[u] = Chunk {
+            active: true,
+            offset: offset,
+            size: size,
+            allocation_type: alloc_type,
+            gen: if next_gen == 0 { 1 } else { next_gen },
+            prev: prev,
+            next: next,
+            bin: 0,
+            bin_pos: NO_IDX,
+            name: name.clone(),
+        }
+        reused
+    } else {
+        let idx = a.chunks.len().to_u32()
+        a.chunks.push(Chunk {
+            active: true,
+            offset: offset,
+            size: size,
+            allocation_type: alloc_type,
+            gen: 1,
+            prev: prev,
+            next: next,
+            bin: 0,
+            bin_pos: NO_IDX,
+            name: name.clone(),
+        })
+        idx
+    }
+}
+
+priv fn recycle_slot(mut a: OffsetAllocator, idx: u32) {
+    let u = idx.to_u64()
+    a.chunks[u].active = false
+    a.chunks[u].allocation_type = .Free
+    a.chunks[u].gen = a.chunks[u].gen + 1
+    if a.chunks[u].gen == 0 {
+        a.chunks[u].gen = 1
+    }
+    a.chunks[u].prev = NO_IDX
+    a.chunks[u].next = NO_IDX
+    a.chunks[u].bin_pos = NO_IDX
+    a.chunks[u].name = ""
+    a.free_slots.push(idx)
+}
+
+/// Create a new `OffsetAllocator` managing `[0, capacity)` for `location`.
+pub fn offset_allocator_new(capacity: u64, location: MemoryLocation) -> OffsetAllocator {
+    let bins: Vec<Vec<u32>> = Vec.with_capacity(NUM_BINS)
+    for _ in 0u64..NUM_BINS {
+        bins.push(Vec.new<u32>())
+    }
+    let a = OffsetAllocator {
+        capacity: capacity,
+        allocated_bytes: 0,
+        live_count: 0,
+        free_count: 0,
+        location: location,
+        chunks: Vec.with_capacity(64),
+        free_slots: Vec.new<u32>(),
+        free_mask: 0,
+        bins: bins,
+    }
+    if capacity > 0 {
+        let root = alloc_slot(mut a, 0, capacity, .Free, NO_IDX, NO_IDX, "")
+        bin_add(mut a, root)
+    }
+    a
+}
+
+priv fn try_fit_chunk(
+    a: OffsetAllocator,
+    chunk_idx: u32,
+    size: u64,
+    alignment: u64,
+    alloc_type: AllocationType,
+    granularity: u64,
+) -> Option<u64> {
+    let ch = a.chunks[chunk_idx.to_u64()]
+    if ch.size < size {
+        return .None
+    }
+    let start = align_up_checked(ch.offset, alignment)?
+    if granularity > 1 && ch.prev != NO_IDX {
+        let prev_ch = a.chunks[ch.prev.to_u64()]
+        if has_granularity_conflict(prev_ch.allocation_type, alloc_type)
+            && is_on_same_page(prev_ch.offset, prev_ch.size, start, granularity)
+        {
+            start = align_up_checked(start, granularity)?
+            if is_on_same_page(prev_ch.offset, prev_ch.size, start, granularity) {
+                start = align_up_checked(start + granularity, alignment)?
+            }
+        }
+    }
+    let chunk_end = ch.offset + ch.size
+    if start > chunk_end || chunk_end - start < size {
+        return .None
+    }
+    if granularity > 1 && ch.next != NO_IDX {
+        let next_ch = a.chunks[ch.next.to_u64()]
+        if has_granularity_conflict(alloc_type, next_ch.allocation_type)
+            && is_on_same_page(start, size, next_ch.offset, granularity)
+        {
+            return .None
+        }
+    }
+    .Some(start)
+}
+
+/// Sub-allocate `size` bytes aligned to `alignment` with Vulkan `granularity` conflict separation.
+pub fn offset_alloc(
+    mut a: OffsetAllocator,
+    block_idx: u32,
+    size: u64,
+    alignment: u64,
+    alloc_type: AllocationType,
+    granularity: u64,
+    name: str,
+) -> GpuAllocation fails { AllocError } {
+    if size == 0 {
+        fail .InvalidSize
+    }
+    if !is_pow2(alignment) {
+        fail .InvalidAlignment
+    }
+    if granularity != 0 && !is_pow2(granularity) {
+        fail .InvalidAlignment
+    }
+    let min_bin = size_to_bin(size)
+    let best_chunk: u32 = NO_IDX
+    let best_offset: u64 = 0
+    let best_waste: u64 = std.u64.MAX
+
+    let b = min_bin
+    while b < NUM_BINS {
+        if (a.free_mask & (1u32 << b.to_u32())) != 0 {
+            let blen = a.bins[b].len()
+            let i: u64 = 0
+            while i < blen {
+                let cidx = a.bins[b][i]
+                if try_fit_chunk(a, cidx, size, alignment, alloc_type, granularity) is .Some(off) {
+                    let waste = a.chunks[cidx.to_u64()].size - size
+                    if waste < best_waste {
+                        best_waste = waste
+                        best_chunk = cidx
+                        best_offset = off
+                        if waste == 0 {
+                            break
+                        }
+                    }
+                }
+                i += 1
+            }
+            if best_chunk != NO_IDX {
+                break
+            }
+        }
+        b += 1
+    }
+
+    if best_chunk == NO_IDX {
+        fail .OutOfMemory
+    }
+
+    bin_remove(mut a, best_chunk)
+    let cu = best_chunk.to_u64()
+    let old_off = a.chunks[cu].offset
+    let old_end = old_off + a.chunks[cu].size
+    let old_prev = a.chunks[cu].prev
+    let old_next = a.chunks[cu].next
+
+    let target_idx = best_chunk
+    // Split leading free space if alignment/granularity bumped the offset forward.
+    if best_offset > old_off {
+        let lead_size = best_offset - old_off
+        let alloc_idx = alloc_slot(mut a, best_offset, size, alloc_type, best_chunk, old_next, name)
+        a.chunks[cu].size = lead_size
+        a.chunks[cu].allocation_type = .Free
+        a.chunks[cu].next = alloc_idx
+        if old_next != NO_IDX {
+            a.chunks[old_next.to_u64()].prev = alloc_idx
+        }
+        bin_add(mut a, best_chunk)
+        target_idx = alloc_idx
+    } else {
+        a.chunks[cu].offset = best_offset
+        a.chunks[cu].size = size
+        a.chunks[cu].allocation_type = alloc_type
+        a.chunks[cu].prev = old_prev
+        a.chunks[cu].next = old_next
+        a.chunks[cu].name = name.clone()
+    }
+
+    // Split trailing free space if chunk extends beyond `best_offset + size`.
+    let alloc_end = best_offset + size
+    if old_end > alloc_end {
+        let cur_next = a.chunks[target_idx.to_u64()].next
+        let trail_idx = alloc_slot(mut a, alloc_end, old_end - alloc_end, .Free, target_idx, cur_next, "")
+        a.chunks[target_idx.to_u64()].next = trail_idx
+        if cur_next != NO_IDX {
+            a.chunks[cur_next.to_u64()].prev = trail_idx
+        }
+        bin_add(mut a, trail_idx)
+    }
+
+    a.allocated_bytes += size
+    a.live_count += 1
+    let gen = a.chunks[target_idx.to_u64()].gen
+    GpuAllocation {
+        handle: AllocHandle { block_idx: block_idx, chunk_idx: target_idx, gen: gen },
+        offset: best_offset,
+        size: size,
+        location: a.location,
+        allocation_type: alloc_type,
+        dedicated: false,
+    }
+}
+
+/// Free a sub-allocation and coalesce immediately with free left/right neighbors.
+pub fn offset_free(mut a: OffsetAllocator, handle: AllocHandle) fails { AllocError } {
+    let cu = handle.chunk_idx.to_u64()
+    if cu >= a.chunks.len() {
+        fail .InvalidHandle
+    }
+    if !a.chunks[cu].active || a.chunks[cu].gen != handle.gen {
+        fail .DoubleFree
+    }
+    if a.chunks[cu].allocation_type == .Free {
+        fail .DoubleFree
+    }
+
+    let freed_size = a.chunks[cu].size
+    a.chunks[cu].allocation_type = .Free
+    a.chunks[cu].name = ""
+    a.allocated_bytes -= freed_size
+    a.live_count -= 1
+
+    let merged_idx = handle.chunk_idx
+
+    // Coalesce with free right neighbor first.
+    let r = a.chunks[merged_idx.to_u64()].next
+    if r != NO_IDX && a.chunks[r.to_u64()].active && a.chunks[r.to_u64()].allocation_type == .Free {
+        bin_remove(mut a, r)
+        let r_size = a.chunks[r.to_u64()].size
+        let r_next = a.chunks[r.to_u64()].next
+        a.chunks[merged_idx.to_u64()].size += r_size
+        a.chunks[merged_idx.to_u64()].next = r_next
+        if r_next != NO_IDX {
+            a.chunks[r_next.to_u64()].prev = merged_idx
+        }
+        recycle_slot(mut a, r)
+    }
+
+    // Coalesce into free left neighbor if present.
+    let l = a.chunks[merged_idx.to_u64()].prev
+    if l != NO_IDX && a.chunks[l.to_u64()].active && a.chunks[l.to_u64()].allocation_type == .Free {
+        bin_remove(mut a, l)
+        let m_size = a.chunks[merged_idx.to_u64()].size
+        let m_next = a.chunks[merged_idx.to_u64()].next
+        a.chunks[l.to_u64()].size += m_size
+        a.chunks[l.to_u64()].next = m_next
+        if m_next != NO_IDX {
+            a.chunks[m_next.to_u64()].prev = l
+        }
+        recycle_slot(mut a, merged_idx)
+        merged_idx = l
+    }
+
+    bin_add(mut a, merged_idx)
+}
+
+/// Compute largest currently free contiguous region inside `a`.
+pub fn offset_largest_free(a: OffsetAllocator) -> u64 {
+    let best: u64 = 0
+    let b = NUM_BINS
+    while b > 0 {
+        b -= 1
+        if (a.free_mask & (1u32 << b.to_u32())) != 0 {
+            let i: u64 = 0
+            while i < a.bins[b].len() {
+                let sz = a.chunks[a.bins[b][i].to_u64()].size
+                if sz > best {
+                    best = sz
+                }
+                i += 1
+            }
+            return best
+        }
+    }
+    best
+}
+
+/// Create a dedicated single-allocation GPU memory block.
+pub fn dedicated_alloc(
+    size: u64,
+    location: MemoryLocation,
+    alloc_type: AllocationType,
+    name: str,
+) -> DedicatedBlockAllocator fails { AllocError } {
+    if size == 0 {
+        fail .InvalidSize
+    }
+    DedicatedBlockAllocator {
+        size: size,
+        location: location,
+        allocation_type: alloc_type,
+        allocated: true,
+        gen: 1,
+        name: name.clone(),
+    }
+}
+
+/// Free a dedicated GPU memory block (rejects double-free via generational flag).
+pub fn dedicated_free(mut d: DedicatedBlockAllocator, gen: u32) fails { AllocError } {
+    if !d.allocated || d.gen != gen {
+        fail .DoubleFree
+    }
+    d.allocated = false
+    d.gen = d.gen + 1
+    if d.gen == 0 {
+        d.gen = 1
+    }
+    d.name = ""
+}
+
+/// Create a multi-block `GpuAllocator` pool manager.
+pub fn gpu_allocator_new(default_block_size: u64, buffer_image_granularity: u64) -> GpuAllocator {
+    GpuAllocator {
+        default_block_size: default_block_size,
+        buffer_image_granularity: buffer_image_granularity,
+        pools: Vec.new<OffsetAllocator>(),
+        dedicated: Vec.new<DedicatedBlockAllocator>(),
+    }
+}
+
+/// Allocate GPU memory from an existing matching pool, grow a new block, or create a dedicated block.
+pub fn gpu_allocate(
+    mut g: GpuAllocator,
+    size: u64,
+    alignment: u64,
+    location: MemoryLocation,
+    alloc_type: AllocationType,
+    name: str,
+) -> GpuAllocation fails { AllocError } {
+    if size == 0 {
+        fail .InvalidSize
+    }
+    if !is_pow2(alignment) {
+        fail .InvalidAlignment
+    }
+    if size >= g.default_block_size {
+        let d = dedicated_alloc(size, location, alloc_type, name)?
+        let gen = d.gen
+        let idx = g.dedicated.len().to_u32()
+        g.dedicated.push(d)
+        return GpuAllocation {
+            handle: AllocHandle { block_idx: idx | 0x80000000, chunk_idx: 0, gen: gen },
+            offset: 0,
+            size: size,
+            location: location,
+            allocation_type: alloc_type,
+            dedicated: true,
+        }
+    }
+
+    let i: u64 = 0
+    while i < g.pools.len() {
+        if g.pools[i].location == location {
+            let attempt = (try {
+                offset_alloc(mut g.pools[i], i.to_u32(), size, alignment, alloc_type, g.buffer_image_granularity, name)?
+            }).ok()
+            if attempt is .Some(alloc) {
+                return alloc
+            }
+        }
+        i += 1
+    }
+
+    let block_size = if size > g.default_block_size { size } else { g.default_block_size }
+    let new_idx = g.pools.len().to_u32()
+    let pool = offset_allocator_new(block_size, location)
+    let res = offset_alloc(mut pool, new_idx, size, alignment, alloc_type, g.buffer_image_granularity, name)?
+    g.pools.push(pool)
+    res
+}
+
+/// Free a `GpuAllocation` handle back to its pool or dedicated block.
+pub fn gpu_free(mut g: GpuAllocator, handle: AllocHandle) fails { AllocError } {
+    if (handle.block_idx & 0x80000000) != 0 {
+        let di = (handle.block_idx & 0x7fffffff).to_u64()
+        if di >= g.dedicated.len() {
+            fail .InvalidHandle
+        }
+        dedicated_free(mut g.dedicated[di], handle.gen)?
+        return
+    }
+    let pi = handle.block_idx.to_u64()
+    if pi >= g.pools.len() {
+        fail .InvalidHandle
+    }
+    offset_free(mut g.pools[pi], handle)?
+}
+
+/// Generate aggregate utilization & fragmentation metrics across all pools and dedicated blocks.
+pub fn gpu_allocator_report(g: GpuAllocator) -> AllocatorReport {
+    let total_alloc: u64 = 0
+    let total_cap: u64 = 0
+    let live: u64 = 0
+    let free_blocks: u64 = 0
+    let blocks: u64 = 0
+    let largest_free: u64 = 0
+
+    let i: u64 = 0
+    while i < g.pools.len() {
+        let p = g.pools[i]
+        total_alloc += p.allocated_bytes
+        total_cap += p.capacity
+        live += p.live_count
+        free_blocks += p.free_count
+        blocks += 1
+        let lf = offset_largest_free(p)
+        if lf > largest_free {
+            largest_free = lf
+        }
+        i += 1
+    }
+
+    let j: u64 = 0
+    while j < g.dedicated.len() {
+        let d = g.dedicated[j]
+        if d.allocated {
+            total_alloc += d.size
+            total_cap += d.size
+            live += 1
+            blocks += 1
+        }
+        j += 1
+    }
+
+    AllocatorReport {
+        total_allocated_bytes: total_alloc,
+        total_capacity_bytes: total_cap,
+        live_allocations: live,
+        free_blocks: free_blocks,
+        block_count: blocks,
+        largest_free_block: largest_free,
+    }
+}
+
+/// Return descriptors for all currently leaked (unfreed) allocations.
+pub fn gpu_audit_leaks(g: GpuAllocator) -> Vec<AllocationReport> {
+    let out: Vec<AllocationReport> = Vec.new()
+    let i: u64 = 0
+    while i < g.pools.len() {
+        let p = g.pools[i]
+        let k: u64 = 0
+        while k < p.chunks.len() {
+            let ch = p.chunks[k]
+            if ch.active && ch.allocation_type != .Free {
+                out.push(AllocationReport {
+                    name: ch.name.clone(),
+                    block_idx: i.to_u32(),
+                    offset: ch.offset,
+                    size: ch.size,
+                    allocation_type: ch.allocation_type,
+                    dedicated: false,
+                })
+            }
+            k += 1
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < g.dedicated.len() {
+        let d = g.dedicated[j]
+        if d.allocated {
+            out.push(AllocationReport {
+                name: d.name.clone(),
+                block_idx: (j.to_u32()) | 0x80000000,
+                offset: 0,
+                size: d.size,
+                allocation_type: d.allocation_type,
+                dedicated: true,
+            })
+        }
+        j += 1
+    }
+    out
+}

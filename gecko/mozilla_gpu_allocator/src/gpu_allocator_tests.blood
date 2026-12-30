@@ -1,0 +1,117 @@
+namespace fireblood_gecko_mozilla_gpu_allocator
+
+// Stress & invariant tests for `mozilla_gpu_allocator` (alignment, Vulkan granularity,
+// coalescing, generational double-free rejection, pool growth, leak audit, 5,000-op fuzz).
+
+priv fn expect_err(res: Result<(), AllocError>, expected: AllocError) -> bool {
+    match res {
+        .Ok(_) => false,
+        .Err(e) => e == expected,
+    }
+}
+
+test "gpu_allocator granularity separation, coalescing, double-free, and dedicated blocks" {
+    let g = gpu_allocator_new(65536, 4096)
+
+    // Linear buffer at [0, 100)
+    let a1 = gpu_allocate(mut g, 100, 16, .GpuOnly, .Linear, "vbuf")?
+    assert(a1.offset == 0 && !a1.dedicated)
+
+    // NonLinear image MUST NOT share page 0 [0, 4096) with Linear buffer!
+    let a2 = gpu_allocate(mut g, 512, 64, .GpuOnly, .NonLinear, "tex0")?
+    assert(a2.offset >= 4096)
+    assert(!is_on_same_page(a1.offset, a1.size, a2.offset, 4096))
+
+    // Another NonLinear image CAN share page 1 with a2 (no conflict)!
+    let a3 = gpu_allocate(mut g, 256, 64, .GpuOnly, .NonLinear, "tex1")?
+    assert(a3.offset == a2.offset + a2.size)
+
+    // Oversized allocation takes dedicated block fast path.
+    let big = gpu_allocate(mut g, 131072, 256, .CpuToGpu, .Linear, "staging")?
+    assert(big.dedicated && big.offset == 0)
+
+    // Leak audit sees exactly 4 live allocations.
+    let leaks = gpu_audit_leaks(g)
+    assert(leaks.len() == 4)
+
+    // Free everything and verify coalescing back to 100% free single block.
+    gpu_free(mut g, a2.handle)?
+    // Double-free rejected via generational handle!
+    assert(expect_err(try { gpu_free(mut g, a2.handle)? }, .DoubleFree))
+
+    gpu_free(mut g, a1.handle)?
+    gpu_free(mut g, a3.handle)?
+    gpu_free(mut g, big.handle)?
+    assert(expect_err(try { gpu_free(mut g, big.handle)? }, .DoubleFree))
+
+    let rep = gpu_allocator_report(g)
+    assert(rep.live_allocations == 0 && rep.total_allocated_bytes == 0)
+    assert(rep.free_blocks == 1 && rep.largest_free_block == 65536)
+    assert(gpu_audit_leaks(g).len() == 0)
+
+    // Invalid alignment & zero size rejections.
+    assert(match (try { gpu_allocate(mut g, 0, 16, .GpuOnly, .Linear, "z")? }) { .Ok(_) => false, .Err(e) => e == .InvalidSize })
+    assert(match (try { gpu_allocate(mut g, 16, 3, .GpuOnly, .Linear, "bad")? }) { .Ok(_) => false, .Err(e) => e == .InvalidAlignment })
+}
+
+@overflow(wrap)
+priv fn lcg_next(x: u64) -> u64 {
+    x * 6364136223846793005 + 1442695040888963407
+}
+
+test "gpu_allocator 5000-op randomized overlap and granularity invariant verifier" {
+    let cap: u64 = 1048576 // 1 MiB
+    let gran: u64 = 4096
+    let a = offset_allocator_new(cap, .GpuOnly)
+    let live: Vec<GpuAllocation> = Vec.with_capacity(256)
+    let rng: u64 = 0xdeadbeefcafebabe
+
+    let step: u64 = 0
+    while step < 5000 {
+        rng = lcg_next(rng)
+        let do_alloc = live.is_empty() || ((rng >> 62) != 0 && live.len() < 128)
+        if do_alloc {
+            let sz = 64 + ((rng >> 16) % 8192)
+            let al_shift = ((rng >> 32) % 7) // 1..64
+            let al = 1u64 << al_shift
+            let at = if ((rng >> 40) & 1) == 0 { AllocationType.Linear } else { AllocationType.NonLinear }
+            let got = (try { offset_alloc(mut a, 0, sz, al, at, gran, "")? }).ok()
+            if got is .Some(al_rec) {
+                assert((al_rec.offset & (al - 1)) == 0)
+                assert(al_rec.offset + al_rec.size <= cap)
+                // Check non-overlap & granularity isolation against every live allocation.
+                let k: u64 = 0
+                while k < live.len() {
+                    let other = live[k]
+                    let disjoint = (al_rec.offset + al_rec.size <= other.offset) || (other.offset + other.size <= al_rec.offset)
+                    assert(disjoint)
+                    if has_granularity_conflict(al_rec.allocation_type, other.allocation_type) {
+                        if al_rec.offset < other.offset {
+                            assert(!is_on_same_page(al_rec.offset, al_rec.size, other.offset, gran))
+                        } else {
+                            assert(!is_on_same_page(other.offset, other.size, al_rec.offset, gran))
+                        }
+                    }
+                    k += 1
+                }
+                live.push(al_rec)
+            }
+        } else {
+            let idx = (rng >> 12) % live.len()
+            let last = live.len() - 1
+            let victim = live[idx]
+            live[idx] = live[last]
+            let _ = live.pop()?
+            offset_free(mut a, victim.handle)?
+        }
+        step += 1
+    }
+
+    // Drain remaining and assert exact 100% coalesced recovery!
+    while !live.is_empty() {
+        let victim = live.pop()?
+        offset_free(mut a, victim.handle)?
+    }
+    assert(a.live_count == 0 && a.allocated_bytes == 0)
+    assert(a.free_count == 1 && offset_largest_free(a) == cap)
+}
