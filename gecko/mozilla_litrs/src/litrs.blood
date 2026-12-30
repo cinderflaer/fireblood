@@ -1,0 +1,742 @@
+namespace fireblood_gecko_mozilla_litrs
+
+// Pure-Blood port of `litrs` (`engine/third_party/rust/litrs/`):
+// Rust/IDL literal classifier, parser, and unescaper supporting booleans,
+// 128-bit integers (bin/oct/dec/hex + suffixes + overflow check), floats,
+// chars, bytes, regular & raw strings (`r#"..."#`), and byte strings. Zero unsafe.
+
+@derive(Copy, Eq)
+pub enum LitKind {
+    Bool,
+    Int,
+    Float,
+    Char,
+    Byte,
+    Str,
+    ByteStr,
+}
+
+@derive(Copy, Eq)
+pub enum IntBase {
+    Binary,
+    Octal,
+    Decimal,
+    Hex,
+}
+
+@derive(Copy, Eq)
+pub enum LitParseErr {
+    Empty,
+    InvalidKind,
+    InvalidDigit,
+    IntegerOverflow,
+    InvalidSuffix,
+    Unterminated,
+    UnknownEscape,
+    InvalidXEscape,
+    NonAsciiXEscape,
+    InvalidUnicodeEscape,
+    InvalidSurrogate,
+    UnicodeInByteLit,
+    EmptyChar,
+    TooManyChars,
+    NonAsciiInByte,
+    HashMismatch,
+    InvalidFloat,
+}
+
+@derive(Eq)
+pub struct IntLit {
+    pub value_lo: u64,
+    pub value_hi: u64,
+    pub base: IntBase,
+    pub suffix: str,
+}
+
+@derive(Eq)
+pub struct FloatLit {
+    pub raw_digits: str,
+    pub suffix: str,
+    pub is_scientific: bool,
+}
+
+@derive(Eq)
+pub struct CharLit {
+    pub codepoint: u32,
+    pub suffix: str,
+}
+
+@derive(Eq)
+pub struct ByteLit {
+    pub value: u8,
+    pub suffix: str,
+}
+
+@derive(Eq)
+pub struct StrLit {
+    pub value: str,
+    pub is_raw: bool,
+    pub hash_count: u32,
+    pub suffix: str,
+}
+
+@derive(Eq)
+pub struct ByteStrLit {
+    pub bytes: Vec<u8>,
+    pub is_raw: bool,
+    pub hash_count: u32,
+    pub suffix: str,
+}
+
+@derive(Copy)
+priv struct U128Val {
+    hi: u64,
+    lo: u64,
+}
+
+@derive(Copy)
+priv struct EscapeRes {
+    cp: u32,
+    next_pos: u64,
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some((b - 48u8).to_u32())
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some((b - 97u8 + 10u8).to_u32())
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some((b - 65u8 + 10u8).to_u32())
+    }
+    .None
+}
+
+priv fn digit_val(b: u8, base: u32) -> Option<u32> {
+    let .Some(d) = hex_val(b) else { return .None }
+    if d < base { .Some(d) } else { .None }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_int_suffix(s: str) -> bool {
+    s == "" || s == "u8" || s == "u16" || s == "u32" || s == "u64" || s == "u128" || s == "usize"
+        || s == "i8" || s == "i16" || s == "i32" || s == "i64" || s == "i128" || s == "isize"
+}
+
+priv fn is_float_suffix(s: str) -> bool {
+    s == "" || s == "f32" || s == "f64"
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+priv fn is_valid_suffix(s: str) -> bool {
+    if s.is_empty() {
+        return true
+    }
+    let first = s.byte(0)
+    if is_ascii_digit(first) {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_ident_char(s.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn u128_add_u64(a: U128Val, add: u64) -> Option<U128Val> {
+    let max = 0xFFFFFFFFFFFFFFFFu64
+    if a.lo > max - add {
+        if a.hi == max {
+            return .None
+        }
+        .Some(U128Val { hi: a.hi + 1u64, lo: a.lo - (max - add) - 1u64 })
+    } else {
+        .Some(U128Val { hi: a.hi, lo: a.lo + add })
+    }
+}
+
+priv fn u128_shl(a: U128Val, shift: u32) -> Option<U128Val> {
+    if (a.hi >> (64u32 - shift)) != 0u64 {
+        return .None
+    }
+    let carry = a.lo >> (64u32 - shift)
+    .Some(U128Val { hi: (a.hi << shift) | carry, lo: a.lo << shift })
+}
+
+priv fn u128_mul_base_add(a: U128Val, base: u32, digit: u32) -> Option<U128Val> {
+    let shifted: Option<U128Val> = if base == 2u32 {
+        u128_shl(a, 1u32)
+    } else if base == 8u32 {
+        u128_shl(a, 3u32)
+    } else if base == 16u32 {
+        u128_shl(a, 4u32)
+    } else {
+        // base 10: (a << 3) + (a << 1)
+        let .Some(x8) = u128_shl(a, 3u32) else { return .None }
+        let .Some(x2) = u128_shl(a, 1u32) else { return .None }
+        let .Some(s1) = u128_add_u64(x8, x2.lo) else { return .None }
+        let max = 0xFFFFFFFFFFFFFFFFu64
+        if s1.hi > max - x2.hi {
+            return .None
+        }
+        .Some(U128Val { hi: s1.hi + x2.hi, lo: s1.lo })
+    }
+    let .Some(m) = shifted else { return .None }
+    u128_add_u64(m, digit.to_u64())
+}
+
+/// Parses a boolean literal (`"true"` or `"false"`).
+pub fn parse_bool_lit(src: str) -> Result<bool, LitParseErr> {
+    if src == "true" {
+        .Ok(true)
+    } else if src == "false" {
+        .Ok(false)
+    } else if src.is_empty() {
+        .Err(.Empty)
+    } else {
+        .Err(.InvalidKind)
+    }
+}
+
+/// Parses a Rust integer literal (bin/oct/dec/hex, `_` separators, integer suffixes, 128-bit overflow check).
+pub fn parse_int_lit(src: str) -> Result<IntLit, LitParseErr> {
+    if src.is_empty() {
+        return .Err(.Empty)
+    }
+    let pos: u64 = 0
+    let base: IntBase = .Decimal
+    let radix: u32 = 10u32
+    if src.byte(0) == 48u8 && src.len() >= 2 {
+        let p = src.byte(1)
+        if p == 120u8 || p == 88u8 {
+            base = .Hex
+            radix = 16u32
+            pos = 2
+        } else if p == 111u8 || p == 79u8 {
+            base = .Octal
+            radix = 8u32
+            pos = 2
+        } else if p == 98u8 || p == 66u8 {
+            base = .Binary
+            radix = 2u32
+            pos = 2
+        }
+    }
+
+    let acc = U128Val { hi: 0u64, lo: 0u64 }
+    let digits: u64 = 0
+    while pos < src.len() {
+        let b = src.byte(pos)
+        if b == 95u8 {
+            // Trailing `_` before suffix starts the suffix scan if next is alpha (e.g. `0xff_u16`).
+            if pos + 1 < src.len() {
+                let nb = src.byte(pos + 1)
+                if (nb >= 97u8 && nb <= 122u8) || (nb >= 65u8 && nb <= 90u8) {
+                    if digit_val(nb, radix).is_none() {
+                        pos += 1
+                        break
+                    }
+                }
+            }
+            pos += 1
+            continue
+        }
+        let .Some(d) = digit_val(b, radix) else {
+            break
+        }
+        let .Some(next) = u128_mul_base_add(acc, radix, d) else {
+            return .Err(.IntegerOverflow)
+        }
+        acc = next
+        digits += 1
+        pos += 1
+    }
+
+    if digits == 0 {
+        return .Err(.InvalidDigit)
+    }
+
+    let suffix = src[pos..src.len()].clone()
+    if !is_int_suffix(suffix) {
+        return .Err(.InvalidSuffix)
+    }
+    .Ok(IntLit { value_lo: acc.lo, value_hi: acc.hi, base: base, suffix: suffix })
+}
+
+/// Parses a Rust floating-point literal (decimal/frac/exponent, `_` separators, `f32`/`f64` suffix).
+pub fn parse_float_lit(src: str) -> Result<FloatLit, LitParseErr> {
+    if src.is_empty() {
+        return .Err(.Empty)
+    }
+    if !is_ascii_digit(src.byte(0)) {
+        return .Err(.InvalidFloat)
+    }
+    let pos: u64 = 0
+    let digits_end: u64 = 0
+    let has_dot = false
+    let has_exp = false
+    let int_digits: u64 = 0
+    let frac_digits: u64 = 0
+    let exp_digits: u64 = 0
+
+    while pos < src.len() {
+        let b = src.byte(pos)
+        if is_ascii_digit(b) {
+            int_digits += 1
+            pos += 1
+            digits_end = pos
+        } else if b == 95u8 {
+            if pos + 1 < src.len() && src.byte(pos + 1) == 102u8 {
+                pos += 1
+                break
+            }
+            pos += 1
+        } else {
+            break
+        }
+    }
+
+    if pos < src.len() && src.byte(pos) == 46u8 {
+        has_dot = true
+        pos += 1
+        while pos < src.len() {
+            let b = src.byte(pos)
+            if is_ascii_digit(b) {
+                frac_digits += 1
+                pos += 1
+                digits_end = pos
+            } else if b == 95u8 {
+                if pos + 1 < src.len() && src.byte(pos + 1) == 102u8 {
+                    pos += 1
+                    break
+                }
+                pos += 1
+            } else {
+                break
+            }
+        }
+        if frac_digits == 0 {
+            return .Err(.InvalidFloat)
+        }
+    }
+
+    if pos < src.len() && (src.byte(pos) == 101u8 || src.byte(pos) == 69u8) {
+        has_exp = true
+        pos += 1
+        if pos < src.len() && (src.byte(pos) == 43u8 || src.byte(pos) == 45u8) {
+            pos += 1
+        }
+        while pos < src.len() {
+            let b = src.byte(pos)
+            if is_ascii_digit(b) {
+                exp_digits += 1
+                pos += 1
+                digits_end = pos
+            } else if b == 95u8 {
+                if pos + 1 < src.len() && src.byte(pos + 1) == 102u8 {
+                    pos += 1
+                    break
+                }
+                pos += 1
+            } else {
+                break
+            }
+        }
+        if exp_digits == 0 {
+            return .Err(.InvalidFloat)
+        }
+    }
+
+    let suffix = src[pos..src.len()].clone()
+    if !is_float_suffix(suffix) {
+        return .Err(.InvalidSuffix)
+    }
+    if int_digits == 0 || (!has_dot && !has_exp && suffix.is_empty()) {
+        return .Err(.InvalidFloat)
+    }
+    .Ok(FloatLit {
+        raw_digits: src[0..digits_end].clone(),
+        suffix: suffix,
+        is_scientific: has_exp,
+    })
+}
+
+priv fn is_valid_scalar(cp: u32) -> bool {
+    cp <= 0x10FFFFu32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32)
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn decode_utf8_scalar(src: str, pos: u64) -> Result<EscapeRes, LitParseErr> {
+    let b0 = src.byte(pos)
+    if b0 < 0x80u8 {
+        return .Ok(EscapeRes { cp: b0.to_u32(), next_pos: pos + 1 })
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 2 <= src.len() {
+        let cp = ((b0 & 0x1Fu8).to_u32() << 6) | (src.byte(pos + 1) & 0x3Fu8).to_u32()
+        return .Ok(EscapeRes { cp: cp, next_pos: pos + 2 })
+    }
+    if (b0 & 0xF0u8) == 0xE0u8 && pos + 3 <= src.len() {
+        let cp = ((b0 & 0x0Fu8).to_u32() << 12)
+            | ((src.byte(pos + 1) & 0x3Fu8).to_u32() << 6)
+            | (src.byte(pos + 2) & 0x3Fu8).to_u32()
+        return .Ok(EscapeRes { cp: cp, next_pos: pos + 3 })
+    }
+    if (b0 & 0xF8u8) == 0xF0u8 && pos + 4 <= src.len() {
+        let cp = ((b0 & 0x07u8).to_u32() << 18)
+            | ((src.byte(pos + 1) & 0x3Fu8).to_u32() << 12)
+            | ((src.byte(pos + 2) & 0x3Fu8).to_u32() << 6)
+            | (src.byte(pos + 3) & 0x3Fu8).to_u32()
+        return .Ok(EscapeRes { cp: cp, next_pos: pos + 4 })
+    }
+    .Err(.InvalidUnicodeEscape)
+}
+
+priv fn parse_escape(src: str, pos: u64, allow_unicode: bool) -> Result<EscapeRes, LitParseErr> {
+    if pos + 1 >= src.len() {
+        return .Err(.Unterminated)
+    }
+    let ch = src.byte(pos + 1)
+    if ch == 110u8 { return .Ok(EscapeRes { cp: 10u32, next_pos: pos + 2 }) }   // \n
+    if ch == 114u8 { return .Ok(EscapeRes { cp: 13u32, next_pos: pos + 2 }) }   // \r
+    if ch == 116u8 { return .Ok(EscapeRes { cp: 9u32, next_pos: pos + 2 }) }    // \t
+    if ch == 92u8  { return .Ok(EscapeRes { cp: 92u32, next_pos: pos + 2 }) }   // \\
+    if ch == 39u8  { return .Ok(EscapeRes { cp: 39u32, next_pos: pos + 2 }) }   // \'
+    if ch == 34u8  { return .Ok(EscapeRes { cp: 34u32, next_pos: pos + 2 }) }   // \"
+    if ch == 48u8  { return .Ok(EscapeRes { cp: 0u32, next_pos: pos + 2 }) }    // \0
+    if ch == 120u8 {
+        if pos + 3 >= src.len() {
+            return .Err(.InvalidXEscape)
+        }
+        let .Some(hi) = hex_val(src.byte(pos + 2)) else { return .Err(.InvalidXEscape) }
+        let .Some(lo) = hex_val(src.byte(pos + 3)) else { return .Err(.InvalidXEscape) }
+        let val = (hi << 4) | lo
+        if allow_unicode && val > 0x7Fu32 {
+            return .Err(.NonAsciiXEscape)
+        }
+        return .Ok(EscapeRes { cp: val, next_pos: pos + 4 })
+    }
+    if ch == 117u8 {
+        if !allow_unicode {
+            return .Err(.UnicodeInByteLit)
+        }
+        if pos + 3 >= src.len() || src.byte(pos + 2) != 123u8 {
+            return .Err(.InvalidUnicodeEscape)
+        }
+        let p = pos + 3
+        let cp: u32 = 0u32
+        let digits: u32 = 0u32
+        if p < src.len() && src.byte(p) == 95u8 {
+            return .Err(.InvalidUnicodeEscape)
+        }
+        while p < src.len() && src.byte(p) != 125u8 {
+            let b = src.byte(p)
+            if b == 95u8 {
+                p += 1
+                continue
+            }
+            let .Some(d) = hex_val(b) else { return .Err(.InvalidUnicodeEscape) }
+            if digits >= 6u32 {
+                return .Err(.InvalidUnicodeEscape)
+            }
+            cp = (cp << 4) | d
+            digits += 1u32
+            p += 1
+        }
+        if p >= src.len() || digits == 0u32 {
+            return .Err(.InvalidUnicodeEscape)
+        }
+        if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+            return .Err(.InvalidSurrogate)
+        }
+        if !is_valid_scalar(cp) {
+            return .Err(.InvalidUnicodeEscape)
+        }
+        return .Ok(EscapeRes { cp: cp, next_pos: p + 1 })
+    }
+    .Err(.UnknownEscape)
+}
+
+/// Parses a Rust character literal (`'a'`, `'\n'`, `'\x7f'`, `'\u{1F419}'`).
+pub fn parse_char_lit(src: str) -> Result<CharLit, LitParseErr> {
+    if src.is_empty() {
+        return .Err(.Empty)
+    }
+    if src.byte(0) != 39u8 {
+        return .Err(.InvalidKind)
+    }
+    if src.len() < 2 {
+        return .Err(.Unterminated)
+    }
+    if src.byte(1) == 39u8 {
+        return .Err(.EmptyChar)
+    }
+    let res: EscapeRes = if src.byte(1) == 92u8 {
+        parse_escape(src, 1, true)?
+    } else {
+        decode_utf8_scalar(src, 1)?
+    }
+    if res.next_pos >= src.len() || src.byte(res.next_pos) != 39u8 {
+        return .Err(.TooManyChars)
+    }
+    let suffix = src[res.next_pos + 1..src.len()].clone()
+    if !is_valid_suffix(suffix) {
+        return .Err(.InvalidSuffix)
+    }
+    .Ok(CharLit { codepoint: res.cp, suffix: suffix })
+}
+
+/// Parses a Rust byte literal (`b'a'`, `b'\xff'`).
+pub fn parse_byte_lit(src: str) -> Result<ByteLit, LitParseErr> {
+    if src.is_empty() {
+        return .Err(.Empty)
+    }
+    if src.len() < 3 || src.byte(0) != 98u8 || src.byte(1) != 39u8 {
+        return .Err(.InvalidKind)
+    }
+    if src.byte(2) == 39u8 {
+        return .Err(.EmptyChar)
+    }
+    let res: EscapeRes = if src.byte(2) == 92u8 {
+        parse_escape(src, 2, false)?
+    } else {
+        let b = src.byte(2)
+        if b > 0x7Fu8 {
+            return .Err(.NonAsciiInByte)
+        }
+        EscapeRes { cp: b.to_u32(), next_pos: 3 }
+    }
+    if res.next_pos >= src.len() || src.byte(res.next_pos) != 39u8 {
+        return .Err(.TooManyChars)
+    }
+    let suffix = src[res.next_pos + 1..src.len()].clone()
+    if !is_valid_suffix(suffix) {
+        return .Err(.InvalidSuffix)
+    }
+    .Ok(ByteLit { value: res.cp.to_u8(), suffix: suffix })
+}
+
+priv fn count_leading_hashes(src: str, start: u64) -> u64 {
+    let n: u64 = 0
+    while start + n < src.len() && src.byte(start + n) == 35u8 {
+        n += 1
+    }
+    n
+}
+
+priv fn match_closing_raw(src: str, pos: u64, hashes: u64) -> bool {
+    if pos + 1 + hashes > src.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < hashes {
+        if src.byte(pos + 1 + i) != 35u8 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_ws_skip(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Parses a Rust regular (`"..."`) or raw (`r#"..."#`) string literal.
+pub fn parse_string_lit(src: str) -> Result<StrLit, LitParseErr> {
+    if src.is_empty() {
+        return .Err(.Empty)
+    }
+    if src.byte(0) == 114u8 {
+        let hashes = count_leading_hashes(src, 1)
+        let qpos = 1 + hashes
+        if qpos >= src.len() || src.byte(qpos) != 34u8 {
+            return .Err(.InvalidKind)
+        }
+        let pos = qpos + 1
+        while pos < src.len() {
+            if src.byte(pos) == 34u8 && match_closing_raw(src, pos, hashes) {
+                let inner = src[qpos + 1..pos].clone()
+                let suffix = src[pos + 1 + hashes..src.len()].clone()
+                if !is_valid_suffix(suffix) {
+                    return .Err(.InvalidSuffix)
+                }
+                return .Ok(StrLit {
+                    value: inner,
+                    is_raw: true,
+                    hash_count: hashes.to_u32(),
+                    suffix: suffix,
+                })
+            }
+            pos += 1
+        }
+        return .Err(.HashMismatch)
+    }
+    if src.byte(0) != 34u8 {
+        return .Err(.InvalidKind)
+    }
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 1
+    while pos < src.len() {
+        let b = src.byte(pos)
+        if b == 34u8 {
+            let suffix = src[pos + 1..src.len()].clone()
+            if !is_valid_suffix(suffix) {
+                return .Err(.InvalidSuffix)
+            }
+            let s = out.to_str() catch { std.Malformed { .. } => { return .Err(.InvalidUnicodeEscape) } }
+            return .Ok(StrLit { value: s, is_raw: false, hash_count: 0u32, suffix: suffix })
+        }
+        if b == 92u8 {
+            if pos + 1 < src.len() && (src.byte(pos + 1) == 10u8 || src.byte(pos + 1) == 13u8) {
+                // String line continuation
+                pos += 2
+                while pos < src.len() && is_ws_skip(src.byte(pos)) {
+                    pos += 1
+                }
+                continue
+            }
+            let esc = parse_escape(src, pos, true)?
+            push_utf8_scalar(mut out, esc.cp)
+            pos = esc.next_pos
+        } else {
+            out.push_byte(b)
+            pos += 1
+        }
+    }
+    .Err(.Unterminated)
+}
+
+/// Parses a Rust regular (`b"..."`) or raw (`br#"..."#`) byte string literal.
+pub fn parse_byte_string_lit(src: str) -> Result<ByteStrLit, LitParseErr> {
+    if src.len() < 2 || src.byte(0) != 98u8 {
+        return .Err(.InvalidKind)
+    }
+    if src.byte(1) == 114u8 {
+        let hashes = count_leading_hashes(src, 2)
+        let qpos = 2 + hashes
+        if qpos >= src.len() || src.byte(qpos) != 34u8 {
+            return .Err(.InvalidKind)
+        }
+        let pos = qpos + 1
+        while pos < src.len() {
+            if src.byte(pos) == 34u8 && match_closing_raw(src, pos, hashes) {
+                let bytes: Vec<u8> = Vec.with_capacity(pos - (qpos + 1))
+                let k = qpos + 1
+                while k < pos {
+                    let b = src.byte(k)
+                    if b > 0x7Fu8 {
+                        return .Err(.NonAsciiInByte)
+                    }
+                    bytes.push(b)
+                    k += 1
+                }
+                let suffix = src[pos + 1 + hashes..src.len()].clone()
+                if !is_valid_suffix(suffix) {
+                    return .Err(.InvalidSuffix)
+                }
+                return .Ok(ByteStrLit {
+                    bytes: bytes,
+                    is_raw: true,
+                    hash_count: hashes.to_u32(),
+                    suffix: suffix,
+                })
+            }
+            pos += 1
+        }
+        return .Err(.HashMismatch)
+    }
+    if src.byte(1) != 34u8 {
+        return .Err(.InvalidKind)
+    }
+    let bytes: Vec<u8> = Vec.new()
+    let pos: u64 = 2
+    while pos < src.len() {
+        let b = src.byte(pos)
+        if b == 34u8 {
+            let suffix = src[pos + 1..src.len()].clone()
+            if !is_valid_suffix(suffix) {
+                return .Err(.InvalidSuffix)
+            }
+            return .Ok(ByteStrLit { bytes: bytes, is_raw: false, hash_count: 0u32, suffix: suffix })
+        }
+        if b == 92u8 {
+            if pos + 1 < src.len() && (src.byte(pos + 1) == 10u8 || src.byte(pos + 1) == 13u8) {
+                pos += 2
+                while pos < src.len() && is_ws_skip(src.byte(pos)) {
+                    pos += 1
+                }
+                continue
+            }
+            let esc = parse_escape(src, pos, false)?
+            bytes.push(esc.cp.to_u8())
+            pos = esc.next_pos
+        } else {
+            if b > 0x7Fu8 {
+                return .Err(.NonAsciiInByte)
+            }
+            bytes.push(b)
+            pos += 1
+        }
+    }
+    .Err(.Unterminated)
+}
+
+/// Classifies a literal token source into its `LitKind`.
+pub fn classify_literal(src: str) -> Result<LitKind, LitParseErr> {
+    if src.is_empty() {
+        return .Err(.Empty)
+    }
+    if src == "true" || src == "false" {
+        return .Ok(.Bool)
+    }
+    let b0 = src.byte(0)
+    if b0 == 34u8 || b0 == 114u8 {
+        return .Ok(.Str)
+    }
+    if b0 == 39u8 {
+        return .Ok(.Char)
+    }
+    if b0 == 98u8 && src.len() >= 2 {
+        let b1 = src.byte(1)
+        if b1 == 39u8 { return .Ok(.Byte) }
+        if b1 == 34u8 || b1 == 114u8 { return .Ok(.ByteStr) }
+    }
+    if is_ascii_digit(b0) {
+        if parse_float_lit(src) is .Ok(_) {
+            return .Ok(.Float)
+        }
+        if parse_int_lit(src) is .Ok(_) {
+            return .Ok(.Int)
+        }
+        return .Err(.InvalidKind)
+    }
+    .Err(.InvalidKind)
+}
