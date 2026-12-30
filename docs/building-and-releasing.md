@@ -41,7 +41,7 @@ Build targets supported by `fireblood-tool build <mode>`:
 
 `build all` builds the launcher, allocator, and tools, not the browser. Without a runtime, `./target/fireblood` exits with `failed to exec fireblood-browser`. Provide one of:
 
-- **Prebuilt Gargoyle runtime:** `gargoyle-<ver>-linux-x86_64.tar.xz` from [GitHub Releases](https://github.com/cinderflaer/octopus/releases). The `0.1.15` build needs glibc `2.44` or newer, so it does not start on Ubuntu 24.04 (glibc `2.39`).
+- **Prebuilt GARGO runtime:** `gargo-<ver>-linux-x86_64.tar.xz` (legacy `gargoyle-<ver>-linux-x86_64.tar.xz` fallback) from [GitHub Releases](https://github.com/cinderflaer/octopus/releases). The `0.1.15` build needs glibc `2.44` or newer, so it does not start on Ubuntu 24.04 (glibc `2.39`).
 - **Official Firefox build from Mozilla:** works on older distributions, but lacks the runtime patches (branding, smart cache, and DNS modules).
 
 ```sh
