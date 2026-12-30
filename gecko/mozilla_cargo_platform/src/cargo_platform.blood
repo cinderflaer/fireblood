@@ -1,0 +1,461 @@
+// Pure-Blood port of `cargo-platform` (`engine/third_party/rust/cargo-platform/`):
+// `cfg(...)` lexer, depth-bounded recursive-descent parser, AST, canonical
+// formatter, and target triple/feature matcher. Zero unsafe.
+
+pub const CP_MAX_DEPTH: u64 = 64u64;
+
+@derive(Copy, Eq)
+pub enum ParseCfgErr {
+    Empty,
+    UnexpectedChar,
+    UnexpectedEof,
+    UnclosedParen,
+    UnterminatedString,
+    InvalidEscape,
+    InvalidTarget,
+    ExpectedIdent,
+    ExpectedArg,
+    TrailingTokens,
+    MaxDepthExceeded,
+    InvalidPredicate,
+}
+
+pub enum CfgExpr {
+    Name(str),
+    KeyValue(str, str),
+    All(Vec<CfgExpr>),
+    Any(Vec<CfgExpr>),
+    Not(std.Box<CfgExpr>),
+    True,
+    False,
+}
+
+pub enum Platform {
+    Triple(str),
+    Cfg(CfgExpr),
+}
+
+pub struct TargetInfo {
+    pub triple: str,
+    pub os: str,
+    pub arch: str,
+    pub family: str,
+    pub env: str,
+    pub endian: str,
+    pub pointer_width: str,
+    pub features: Vec<str>,
+}
+
+// ---- Lexer ----
+
+enum CpTok {
+    LParen,
+    RParen,
+    Comma,
+    Equals,
+    Ident(str),
+    StrLit(str),
+    Eof,
+}
+
+fn cp_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn cp_is_ident_start(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || b == 95u8
+}
+
+fn cp_is_ident_cont(b: u8) -> bool {
+    cp_is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+fn cp_is_triple_char(b: u8) -> bool {
+    cp_is_ident_cont(b) || b == 45u8 || b == 46u8 // '-' or '.'
+}
+
+fn cp_tokenize(src: str) -> Result<Vec<CpTok>, ParseCfgErr> {
+    let toks: Vec<CpTok> = Vec.new();
+    let n = src.len();
+    let i: u64 = 0u64;
+    while i < n {
+        let b = src.byte(i);
+        if cp_is_ws(b) {
+            i = i + 1u64;
+            continue;
+        }
+        if b == 40u8 { toks.push(.LParen); i = i + 1u64; continue; }
+        if b == 41u8 { toks.push(.RParen); i = i + 1u64; continue; }
+        if b == 44u8 { toks.push(.Comma); i = i + 1u64; continue; }
+        if b == 61u8 { toks.push(.Equals); i = i + 1u64; continue; }
+        if b == 34u8 {
+            // Double-quoted string with escapes.
+            i = i + 1u64;
+            let buf = std.bytes.Bytes.new();
+            let closed = false;
+            while i < n {
+                let c = src.byte(i);
+                if c == 34u8 {
+                    closed = true;
+                    i = i + 1u64;
+                    break;
+                }
+                if c == 92u8 { // '\\'
+                    i = i + 1u64;
+                    if i >= n {
+                        return .Err(.UnterminatedString);
+                    }
+                    let e = src.byte(i);
+                    if e == 34u8 { buf.push_byte(34u8); }
+                    else if e == 92u8 { buf.push_byte(92u8); }
+                    else if e == 110u8 { buf.push_byte(10u8); }
+                    else if e == 114u8 { buf.push_byte(13u8); }
+                    else if e == 116u8 { buf.push_byte(9u8); }
+                    else { return .Err(.InvalidEscape); }
+                    i = i + 1u64;
+                } else {
+                    buf.push_byte(c);
+                    i = i + 1u64;
+                }
+            }
+            if !closed {
+                return .Err(.UnterminatedString);
+            }
+            let s = buf.to_str() catch { std.Malformed { .. } => return .Err(.UnexpectedChar) };
+            toks.push(.StrLit(s));
+            continue;
+        }
+        if cp_is_ident_start(b) {
+            let start = i;
+            // Support optional raw ident prefix `r#`.
+            if b == 114u8 && i + 2u64 < n && src.byte(i + 1u64) == 35u8 && cp_is_ident_start(src.byte(i + 2u64)) {
+                i = i + 2u64;
+                start = i;
+            }
+            while i < n && cp_is_ident_cont(src.byte(i)) {
+                i = i + 1u64;
+            }
+            toks.push(.Ident(src[start..i].clone()));
+            continue;
+        }
+        return .Err(.UnexpectedChar);
+    }
+    toks.push(.Eof);
+    .Ok(toks)
+}
+
+// ---- Recursive-Descent Parser (depth <= CP_MAX_DEPTH) ----
+
+struct CpParser {
+    toks: Vec<CpTok>,
+    pos: u64,
+}
+
+fn cp_peek(p: CpParser) -> CpTok {
+    if p.pos < p.toks.len() {
+        p.toks[p.pos].clone()
+    } else {
+        .Eof
+    }
+}
+
+fn cp_advance(mut p: CpParser) {
+    if p.pos < p.toks.len() {
+        p.pos = p.pos + 1u64;
+    }
+}
+
+fn cp_parse_list(mut p: CpParser, depth: u64) -> Result<Vec<CfgExpr>, ParseCfgErr> {
+    if !(cp_peek(p) is .LParen) {
+        return .Err(.ExpectedArg);
+    }
+    cp_advance(mut p);
+    let items: Vec<CfgExpr> = Vec.new();
+    while true {
+        if cp_peek(p) is .RParen {
+            cp_advance(mut p);
+            return .Ok(items);
+        }
+        if cp_peek(p) is .Eof {
+            return .Err(.UnclosedParen);
+        }
+        let item = match cp_parse_expr(mut p, depth + 1u64) {
+            .Ok(e) => e,
+            .Err(err) => return .Err(err),
+        };
+        items.push(item);
+        match cp_peek(p) {
+            .Comma => cp_advance(mut p),
+            .RParen => {
+                cp_advance(mut p);
+                return .Ok(items);
+            }
+            .Eof => return .Err(.UnclosedParen),
+            _ => return .Err(.UnexpectedChar),
+        }
+    }
+    .Err(.UnclosedParen)
+}
+
+fn cp_parse_expr(mut p: CpParser, depth: u64) -> Result<CfgExpr, ParseCfgErr> {
+    if depth > CP_MAX_DEPTH {
+        return .Err(.MaxDepthExceeded);
+    }
+    let name = match cp_peek(p) {
+        .Ident(s) => s,
+        .Eof => return .Err(.UnexpectedEof),
+        _ => return .Err(.ExpectedIdent),
+    };
+    cp_advance(mut p);
+    match cp_peek(p) {
+        .LParen => {
+            if name == "all" {
+                let items = match cp_parse_list(mut p, depth) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                };
+                .Ok(.All(items))
+            } else if name == "any" {
+                let items = match cp_parse_list(mut p, depth) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                };
+                .Ok(.Any(items))
+            } else if name == "not" {
+                cp_advance(mut p); // consume '('
+                if cp_peek(p) is .RParen {
+                    return .Err(.ExpectedArg);
+                }
+                let inner = match cp_parse_expr(mut p, depth + 1u64) {
+                    .Ok(e) => e,
+                    .Err(err) => return .Err(err),
+                };
+                // Allow optional trailing comma before ')'.
+                if cp_peek(p) is .Comma {
+                    cp_advance(mut p);
+                }
+                if !(cp_peek(p) is .RParen) {
+                    return .Err(.UnclosedParen);
+                }
+                cp_advance(mut p);
+                .Ok(.Not(std.Box.new(inner)))
+            } else {
+                .Err(.InvalidPredicate)
+            }
+        }
+        .Equals => {
+            cp_advance(mut p);
+            let val = match cp_peek(p) {
+                .StrLit(v) => v,
+                .Eof => return .Err(.UnexpectedEof),
+                _ => return .Err(.UnexpectedChar),
+            };
+            cp_advance(mut p);
+            .Ok(.KeyValue(name, val))
+        }
+        _ => {
+            if name == "true" {
+                .Ok(.True)
+            } else if name == "false" {
+                .Ok(.False)
+            } else {
+                .Ok(.Name(name))
+            }
+        }
+    }
+}
+
+pub fn parse_cfg_expr(expr: str) -> Result<CfgExpr, ParseCfgErr> {
+    let trimmed = expr.trim();
+    if trimmed.len() == 0u64 {
+        return .Err(.Empty);
+    }
+    let toks = match cp_tokenize(trimmed) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    };
+    let p = CpParser { toks, pos: 0u64 };
+    let res = match cp_parse_expr(mut p, 0u64) {
+        .Ok(e) => e,
+        .Err(err) => return .Err(err),
+    };
+    if !(cp_peek(p) is .Eof) {
+        return .Err(.TrailingTokens);
+    }
+    .Ok(res)
+}
+
+fn cp_validate_triple(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false;
+    }
+    let i: u64 = 0u64;
+    while i < s.len() {
+        if !cp_is_triple_char(s.byte(i)) {
+            return false;
+        }
+        i = i + 1u64;
+    }
+    true
+}
+
+pub fn parse_platform(spec: str) -> Result<Platform, ParseCfgErr> {
+    let trimmed = spec.trim();
+    if trimmed.len() == 0u64 {
+        return .Err(.Empty);
+    }
+    if trimmed.starts_with("cfg(") {
+        if !trimmed.ends_with(")") {
+            return .Err(.UnclosedParen);
+        }
+        let inner = trimmed[4u64..(trimmed.len() - 1u64)];
+        match parse_cfg_expr(inner) {
+            .Ok(e) => .Ok(.Cfg(e)),
+            .Err(err) => .Err(err),
+        }
+    } else {
+        if !cp_validate_triple(trimmed) {
+            return .Err(.InvalidTarget);
+        }
+        .Ok(.Triple(trimmed.clone()))
+    }
+}
+
+// ---- Target Evaluator ----
+
+fn cp_has_feature(target: TargetInfo, feat: str) -> bool {
+    let i: u64 = 0u64;
+    while i < target.features.len() {
+        if target.features[i] == feat {
+            return true;
+        }
+        i = i + 1u64;
+    }
+    false
+}
+
+pub fn matches_cfg(expr: CfgExpr, target: TargetInfo) -> bool {
+    match expr {
+        .True => true,
+        .False => false,
+        .Name(name) => {
+            if name == "unix" || name == "windows" || name == "wasm" {
+                target.family == name
+            } else {
+                cp_has_feature(target, name)
+            }
+        }
+        .KeyValue(k, v) => {
+            if k == "target_os" { target.os == v }
+            else if k == "target_arch" { target.arch == v }
+            else if k == "target_family" { target.family == v }
+            else if k == "target_env" { target.env == v }
+            else if k == "target_endian" { target.endian == v }
+            else if k == "target_pointer_width" { target.pointer_width == v }
+            else if k == "target_feature" { cp_has_feature(target, v) }
+            else { false }
+        }
+        .Not(inner) => !matches_cfg(inner.get(), target),
+        .All(items) => {
+            let i: u64 = 0u64;
+            while i < items.len() {
+                if !matches_cfg(items[i], target) {
+                    return false;
+                }
+                i = i + 1u64;
+            }
+            true // empty all() == true
+        }
+        .Any(items) => {
+            let i: u64 = 0u64;
+            while i < items.len() {
+                if matches_cfg(items[i], target) {
+                    return true;
+                }
+                i = i + 1u64;
+            }
+            false // empty any() == false
+        }
+    }
+}
+
+pub fn matches_platform(platform: Platform, target: TargetInfo) -> bool {
+    match platform {
+        .Triple(t) => t == target.triple,
+        .Cfg(expr) => matches_cfg(expr, target),
+    }
+}
+
+// ---- Canonical Formatter ----
+
+fn cp_push_escaped(mut buf: std.bytes.Bytes, s: str) {
+    let i: u64 = 0u64;
+    while i < s.len() {
+        let b = s.byte(i);
+        if b == 34u8 { buf.push_str("\\\""); }
+        else if b == 92u8 { buf.push_str("\\\\"); }
+        else if b == 10u8 { buf.push_str("\\n"); }
+        else if b == 13u8 { buf.push_str("\\r"); }
+        else if b == 9u8 { buf.push_str("\\t"); }
+        else { buf.push_byte(b); }
+        i = i + 1u64;
+    }
+}
+
+fn cp_fmt_expr_into(expr: CfgExpr, mut buf: std.bytes.Bytes) {
+    match expr {
+        .True => buf.push_str("true"),
+        .False => buf.push_str("false"),
+        .Name(name) => buf.push_str(name),
+        .KeyValue(k, v) => {
+            buf.push_str(k);
+            buf.push_str(" = \"");
+            cp_push_escaped(mut buf, v);
+            buf.push_byte(34u8);
+        }
+        .Not(inner) => {
+            buf.push_str("not(");
+            cp_fmt_expr_into(inner.get(), mut buf);
+            buf.push_byte(41u8);
+        }
+        .All(items) => {
+            buf.push_str("all(");
+            let i: u64 = 0u64;
+            while i < items.len() {
+                if i > 0u64 { buf.push_str(", "); }
+                cp_fmt_expr_into(items[i], mut buf);
+                i = i + 1u64;
+            }
+            buf.push_byte(41u8);
+        }
+        .Any(items) => {
+            buf.push_str("any(");
+            let i: u64 = 0u64;
+            while i < items.len() {
+                if i > 0u64 { buf.push_str(", "); }
+                cp_fmt_expr_into(items[i], mut buf);
+                i = i + 1u64;
+            }
+            buf.push_byte(41u8);
+        }
+    }
+}
+
+pub fn format_cfg_expr(expr: CfgExpr) -> str {
+    let buf = std.bytes.Bytes.new();
+    cp_fmt_expr_into(expr, mut buf);
+    buf.to_str() ?? ""
+}
+
+pub fn format_platform(platform: Platform) -> str {
+    match platform {
+        .Triple(t) => t.clone(),
+        .Cfg(expr) => {
+            let buf = std.bytes.Bytes.new();
+            buf.push_str("cfg(");
+            cp_fmt_expr_into(expr, mut buf);
+            buf.push_byte(41u8);
+            buf.to_str() ?? ""
+        }
+    }
+}
