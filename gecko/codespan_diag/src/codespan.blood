@@ -1,0 +1,290 @@
+namespace fireblood_gecko_codespan_diag
+
+// Pure-Blood port of Mozilla's vendored `codespan-reporting` crate.
+// Multi-file source map, line/col lookup, and rich terminal diagnostic renderer
+// (Primary/Secondary spans, aligned gutters, caret/dash underlines, notes, ANSI option).
+// Zero unsafe, deps: [].
+
+@derive(Copy, Eq)
+pub enum Severity {
+    Bug,
+    Error,
+    Warning,
+    Note,
+    Help,
+}
+
+@derive(Copy, Eq)
+pub enum LabelStyle {
+    Primary,
+    Secondary,
+}
+
+pub struct Label {
+    pub style: LabelStyle
+    pub file_id: u64
+    pub start: u64
+    pub end: u64
+    pub message: str
+}
+
+pub struct Diagnostic {
+    pub severity: Severity
+    pub code: Option<str>
+    pub message: str
+    pub labels: Vec<Label>
+    pub notes: Vec<str>
+}
+
+@derive(Copy, Eq)
+pub struct RenderConfig {
+    pub tab_width: u64
+    pub color: bool
+    pub start_context_lines: u64
+    pub end_context_lines: u64
+}
+
+pub fn default_config() -> RenderConfig {
+    RenderConfig {
+        tab_width: 4u64,
+        color: false,
+        start_context_lines: 1u64,
+        end_context_lines: 1u64,
+    }
+}
+
+pub struct SourceFile {
+    pub name: str
+    pub source: str
+    line_starts: Vec<u64>
+}
+
+pub struct SourceFiles {
+    files: Vec<SourceFile>
+}
+
+priv fn compute_line_starts(src: str) -> Vec<u64> {
+    let bs = std.bytes.of_str(src)
+    let starts: Vec<u64> = [0u64]
+    for i in 0u64..bs.len() {
+        if bs[i] == 10u8 { // '\n'
+            starts.push(i + 1u64)
+        }
+    }
+    starts
+}
+
+pub fn files_new() -> SourceFiles {
+    SourceFiles { files: [] }
+}
+
+pub fn files_add(mut sf: SourceFiles, name: str, source: str) -> u64 {
+    let id = sf.files.len()
+    sf.files.push(SourceFile {
+        name: name.clone(),
+        source: source.clone(),
+        line_starts: compute_line_starts(source),
+    })
+    id
+}
+
+// Binary search returning 0-based line index for byte offset `byte_idx`.
+pub fn line_index(file: SourceFile, byte_idx: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = file.line_starts.len()
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if file.line_starts[mid] <= byte_idx {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+// Returns 1-based (line, col) where col counts UTF-8 scalar starts (expanded tabs optional).
+pub fn byte_to_line_col(file: SourceFile, byte_idx: u64) -> (u64, u64) {
+    let bs = std.bytes.of_str(file.source)
+    let clamped = if byte_idx > bs.len() { bs.len() } else { byte_idx }
+    let li = line_index(file, clamped)
+    let lstart = file.line_starts[li]
+    let col: u64 = 0u64
+    for i in lstart..clamped {
+        // Count UTF-8 leading bytes (not continuation 0b10xxxxxx)
+        if (bs[i] & 0xC0u8) != 0x80u8 {
+            col += 1u64
+        }
+    }
+    (li + 1u64, col + 1u64)
+}
+
+priv fn line_slice_trimmed(file: SourceFile, line_idx: u64) -> (u64, u64, str) {
+    let bs = std.bytes.of_str(file.source)
+    let start = file.line_starts[line_idx]
+    let end = if line_idx + 1u64 < file.line_starts.len() {
+        file.line_starts[line_idx + 1u64]
+    } else {
+        bs.len()
+    }
+    // Strip trailing '\n' and '\r'
+    while end > start && (bs[end - 1u64] == 10u8 || bs[end - 1u64] == 13u8) {
+        end -= 1u64
+    }
+    (start, end, std.text.from_utf8_slice(bs[start..end]) ?? "")
+}
+
+priv fn push_str(mut out: Vec<u8>, s: str) {
+    let bs = std.bytes.of_str(s)
+    for i in 0u64..bs.len() { out.push(bs[i]) }
+}
+
+priv fn push_repeat(mut out: Vec<u8>, b: u8, count: u64) {
+    for _ in 0u64..count { out.push(b) }
+}
+
+priv fn digit_count(n: u64) -> u64 {
+    if n < 10u64 { return 1u64 }
+    let v = n
+    let d: u64 = 0u64
+    while v > 0u64 {
+        d += 1u64
+        v /= 10u64
+    }
+    d
+}
+
+priv fn severity_name(sev: Severity) -> str {
+    match sev {
+        .Bug => "error[internal]",
+        .Error => "error",
+        .Warning => "warning",
+        .Note => "note",
+        .Help => "help",
+    }
+}
+
+priv fn severity_ansi(sev: Severity) -> str {
+    match sev {
+        .Bug | .Error => "\x1b[1;31m",
+        .Warning => "\x1b[1;33m",
+        .Note => "\x1b[1;34m",
+        .Help => "\x1b[1;36m",
+    }
+}
+
+priv fn display_col(src: [u8], line_start: u64, byte_pos: u64, tab_width: u64) -> u64 {
+    let col: u64 = 0u64
+    let end = if byte_pos > src.len() { src.len() } else { byte_pos }
+    for i in line_start..end {
+        let b = src[i]
+        if b == 9u8 {
+            let tw = if tab_width == 0u64 { 4u64 } else { tab_width }
+            col += tw - (col % tw)
+        } else if (b & 0xC0u8) != 0x80u8 {
+            col += 1u64
+        }
+    }
+    col
+}
+
+priv fn push_expanded_line(mut out: Vec<u8>, line_str: str, tab_width: u64) {
+    let bs = std.bytes.of_str(line_str)
+    let col: u64 = 0u64
+    let tw = if tab_width == 0u64 { 4u64 } else { tab_width }
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b == 9u8 {
+            let pad = tw - (col % tw)
+            push_repeat(mut out, 32u8, pad)
+            col += pad
+        } else {
+            out.push(b)
+            if (b & 0xC0u8) != 0x80u8 { col += 1u64 }
+        }
+    }
+}
+
+pub fn render_diagnostic(sf: SourceFiles, diag: Diagnostic, cfg: RenderConfig) -> str {
+    let out: Vec<u8> = []
+
+    // Header: `error[E001]: message`
+    if cfg.color { push_str(mut out, severity_ansi(diag.severity)) }
+    push_str(mut out, severity_name(diag.severity))
+    if diag.code is .Some(c) {
+        push_str(mut out, "[${c}]")
+    }
+    if cfg.color { push_str(mut out, "\x1b[0m\x1b[1m") }
+    push_str(mut out, ": ${diag.message}\n")
+    if cfg.color { push_str(mut out, "\x1b[0m") }
+
+    // Compute max gutter width across all labels
+    let gutter_w: u64 = 1u64
+    for i in 0u64..diag.labels.len() {
+        let lbl = diag.labels[i]
+        if lbl.file_id < sf.files.len() {
+            let f = sf.files[lbl.file_id]
+            let (ln, _) = byte_to_line_col(f, lbl.end)
+            let w = digit_count(ln)
+            if w > gutter_w { gutter_w = w }
+        }
+    }
+
+    // Render each label snippet
+    for i in 0u64..diag.labels.len() {
+        let lbl = diag.labels[i]
+        if lbl.file_id >= sf.files.len() { continue }
+        let f = sf.files[lbl.file_id]
+        let fbs = std.bytes.of_str(f.source)
+        let lo = if lbl.start > fbs.len() { fbs.len() } else { lbl.start }
+        let hi = if lbl.end > fbs.len() { fbs.len() } else { lbl.end }
+        if hi < lo { hi = lo }
+        let (line_no, col_no) = byte_to_line_col(f, lo)
+        let li = line_no - 1u64
+
+        // `  ┌─ file:line:col`
+        push_repeat(mut out, 32u8, gutter_w)
+        push_str(mut out, " ┌─ ${f.name}:${line_no}:${col_no}\n")
+        push_repeat(mut out, 32u8, gutter_w)
+        push_str(mut out, " │\n")
+
+        let (lstart, lend, ltext) = line_slice_trimmed(f, li)
+        let lnum_str = "${line_no}"
+        push_repeat(mut out, 32u8, gutter_w - std.bytes.of_str(lnum_str).len())
+        push_str(mut out, "${lnum_str} │ ")
+        push_expanded_line(mut out, ltext, cfg.tab_width)
+        out.push(10u8)
+
+        // Underline line
+        let c_start = display_col(fbs.view_of(), lstart, lo, cfg.tab_width)
+        let span_end = if hi > lend { lend } else { hi }
+        let c_end = display_col(fbs.view_of(), lstart, span_end, cfg.tab_width)
+        let width = if c_end > c_start { c_end - c_start } else { 1u64 }
+        let mark: u8 = if lbl.style == .Primary { 94u8 } else { 45u8 } // '^' or '-'
+
+        push_repeat(mut out, 32u8, gutter_w)
+        push_str(mut out, " │ ")
+        push_repeat(mut out, 32u8, c_start)
+        if cfg.color {
+            push_str(mut out, if lbl.style == .Primary { severity_ansi(diag.severity) } else { "\x1b[1;34m" })
+        }
+        push_repeat(mut out, mark, width)
+        if !lbl.message.is_empty() {
+            out.push(32u8)
+            push_str(mut out, lbl.message)
+        }
+        if cfg.color { push_str(mut out, "\x1b[0m") }
+        out.push(10u8)
+
+        push_repeat(mut out, 32u8, gutter_w)
+        push_str(mut out, " │\n")
+    }
+
+    // Notes
+    for i in 0u64..diag.notes.len() {
+        push_repeat(mut out, 32u8, gutter_w)
+        push_str(mut out, " = ${diag.notes[i]}\n")
+    }
+
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
