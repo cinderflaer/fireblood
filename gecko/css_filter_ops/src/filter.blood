@@ -1,0 +1,444 @@
+namespace fireblood_gecko_css_filter_ops
+
+// W3C Filter Effects Level 1 CSS `filter:` parser and fused RGBA8 pipeline.
+
+pub const MAX_DIM: u64 = 8192u64
+pub const MAX_PIXELS: u64 = 16777216u64
+pub const MAX_BLUR_PX: f64 = 256.0
+pub const MAX_FILTERS: u64 = 64u64
+
+@derive(Copy, Eq)
+pub enum FilterError {
+    EmptyInput
+    InvalidSyntax
+    UnknownFunction
+    NegativeValue
+    InvalidColor
+    InvalidDimensions
+    InvalidBuffer
+    LimitExceeded
+}
+
+@derive(Copy)
+pub enum FilterOp {
+    Blur { radius_px: f64 }
+    Brightness { amount: f64 }
+    Contrast { amount: f64 }
+    Grayscale { amount: f64 }
+    Sepia { amount: f64 }
+    Saturate { amount: f64 }
+    HueRotate { angle_rad: f64 }
+    Invert { amount: f64 }
+    Opacity { amount: f64 }
+    DropShadow { offset_x: f64, offset_y: f64, blur_px: f64, r: u8, g: u8, b: u8, a: u8 }
+}
+
+pub fn validate_dims(w: u64, h: u64, pixel_len: u64) fails { FilterError } {
+    if w > MAX_DIM || h > MAX_DIM {
+        fail .InvalidDimensions
+    }
+    if h > 0u64 && w > MAX_PIXELS / h {
+        fail .InvalidDimensions
+    }
+    let expected = w * h * 4u64
+    if pixel_len != expected {
+        fail .InvalidBuffer
+    }
+}
+
+pub fn filter_op_matrix(op: FilterOp) -> Option<ColorMatrix> {
+    match op {
+        .Brightness { amount } => .Some(matrix_brightness(amount)),
+        .Contrast { amount } => .Some(matrix_contrast(amount)),
+        .Grayscale { amount } => .Some(matrix_grayscale(amount)),
+        .Sepia { amount } => .Some(matrix_sepia(amount)),
+        .Saturate { amount } => .Some(matrix_saturate(amount)),
+        .HueRotate { angle_rad } => .Some(matrix_hue_rotate(angle_rad)),
+        .Invert { amount } => .Some(matrix_invert(amount)),
+        .Opacity { amount } => .Some(matrix_opacity(amount)),
+        .Blur { .. } => .None,
+        .DropShadow { .. } => .None,
+    }
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn ascii_lower_b(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn lower_str(s: str) -> str fails { FilterError } {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        out.push_byte(ascii_lower_b(raw[i]))
+    }
+    out.to_str() catch { std.Malformed { .. } => { fail .InvalidSyntax } }
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) ||
+    (b >= 65u8 && b <= 90u8) ||
+    is_digit(b) ||
+    b == 45u8 ||
+    b == 95u8
+}
+
+// Scans a CSS <number> prefix from s, returning (value, unit_start_index).
+priv fn scan_number_prefix(s: str) -> (f64, u64) fails { FilterError } {
+    let n = s.len()
+    if n == 0u64 {
+        fail .InvalidSyntax
+    }
+    let i: u64 = 0u64
+    let b0 = s.byte(0u64)
+    if b0 == 43u8 || b0 == 45u8 {
+        i = 1u64
+    }
+    let has_digits = false
+    while i < n && is_digit(s.byte(i)) {
+        has_digits = true
+        i += 1u64
+    }
+    if i < n && s.byte(i) == 46u8 {
+        if i + 1u64 < n && is_digit(s.byte(i + 1u64)) {
+            i += 1u64
+            while i < n && is_digit(s.byte(i)) {
+                has_digits = true
+                i += 1u64
+            }
+        }
+    }
+    if !has_digits {
+        fail .InvalidSyntax
+    }
+    if i < n && (s.byte(i) == 101u8 || s.byte(i) == 69u8) {
+        let j = i + 1u64
+        if j < n && (s.byte(j) == 43u8 || s.byte(j) == 45u8) {
+            j += 1u64
+        }
+        let exp_digits = false
+        while j < n && is_digit(s.byte(j)) {
+            exp_digits = true
+            j += 1u64
+        }
+        if exp_digits {
+            i = j
+        }
+    }
+    let v = std.num.parse_f64(s[0u64..i]) catch { std.Malformed { .. } => { fail .InvalidSyntax } }
+    if !std.f64.is_finite(v) {
+        fail .InvalidSyntax
+    }
+    (v, i)
+}
+
+priv fn parse_number_or_pct(raw: str, clamp_unit: bool) -> f64 fails { FilterError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        return 1.0
+    }
+    let (v, idx) = scan_number_prefix(s)?
+    if v < 0.0 {
+        fail .NegativeValue
+    }
+    let unit = s[idx..s.len()]
+    let scaled = if unit.is_empty() {
+        v
+    } else if unit == "%" {
+        v * 0.01
+    } else {
+        fail .InvalidSyntax
+    }
+    if clamp_unit {
+        std.f64.clamp(scaled, 0.0, 1.0)
+    } else {
+        scaled
+    }
+}
+
+priv fn parse_length_px(raw: str) -> f64 fails { FilterError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        return 0.0
+    }
+    let (v, idx) = scan_number_prefix(s)?
+    let unit = lower_str(s[idx..s.len()])?
+    if unit.is_empty() {
+        if v == 0.0 { 0.0 } else { fail .InvalidSyntax }
+    } else if unit == "px" {
+        v
+    } else if unit == "em" || unit == "rem" || unit == "pc" {
+        v * 16.0
+    } else if unit == "pt" {
+        v * (96.0 / 72.0)
+    } else if unit == "in" {
+        v * 96.0
+    } else if unit == "cm" {
+        v * (96.0 / 2.54)
+    } else if unit == "mm" {
+        v * (96.0 / 25.4)
+    } else {
+        fail .InvalidSyntax
+    }
+}
+
+priv fn parse_angle_rad(raw: str) -> f64 fails { FilterError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        return 0.0
+    }
+    let (v, idx) = scan_number_prefix(s)?
+    let unit = lower_str(s[idx..s.len()])?
+    if unit.is_empty() {
+        if v == 0.0 { 0.0 } else { fail .InvalidSyntax }
+    } else if unit == "deg" {
+        v * (std.f64.PI / 180.0)
+    } else if unit == "rad" {
+        v
+    } else if unit == "grad" {
+        v * (std.f64.PI / 200.0)
+    } else if unit == "turn" {
+        v * std.f64.TAU
+    } else {
+        fail .InvalidSyntax
+    }
+}
+
+// Splits a string on ASCII whitespace while keeping balanced (...) groups intact.
+priv fn split_top_level_tokens(s: str) -> Vec<str> fails { FilterError } {
+    let tokens: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_ws(s.byte(i)) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        let depth: u64 = 0u64
+        while i < n {
+            let b = s.byte(i)
+            if b == 40u8 {
+                depth += 1u64
+            } else if b == 41u8 {
+                if depth == 0u64 {
+                    fail .InvalidSyntax
+                }
+                depth -= 1u64
+            } else if is_ws(b) && depth == 0u64 {
+                break
+            }
+            i += 1u64
+        }
+        if depth != 0u64 {
+            fail .InvalidSyntax
+        }
+        tokens.push(s[start..i].clone())
+    }
+    tokens
+}
+
+priv fn parse_drop_shadow(args: str) -> FilterOp fails { FilterError } {
+    let tokens = split_top_level_tokens(args)?
+    let nt = tokens.len()
+    if nt < 2u64 || nt > 4u64 {
+        fail .InvalidSyntax
+    }
+    let color_opt: Option<str> = .None
+    let lengths: Vec<f64> = []
+    for i in 0u64..nt {
+        let tok = tokens[i].clone()
+        let first = tok.byte(0u64)
+        let looks_like_len = is_digit(first) || first == 43u8 || first == 45u8 || first == 46u8
+        if looks_like_len {
+            let px = parse_length_px(tok)?
+            lengths.push(px)
+        } else {
+            // Color may appear either before or after lengths, never in between.
+            if color_opt.is_some() {
+                fail .InvalidSyntax
+            }
+            if !lengths.is_empty() && i + 1u64 < nt {
+                fail .InvalidSyntax
+            }
+            color_opt = .Some(tok)
+        }
+    }
+    let nl = lengths.len()
+    if nl < 2u64 || nl > 3u64 {
+        fail .InvalidSyntax
+    }
+    let ox = lengths[0u64]
+    let oy = lengths[1u64]
+    let blur_px = if nl == 3u64 { lengths[2u64] } else { 0.0 }
+    if blur_px < 0.0 {
+        fail .NegativeValue
+    }
+    if blur_px > MAX_BLUR_PX {
+        fail .LimitExceeded
+    }
+    let r: u8 = 0u8
+    let g: u8 = 0u8
+    let b: u8 = 0u8
+    let a: u8 = 255u8
+    if color_opt is .Some(cstr) {
+        let parsed = fireblood_gecko_css_color4.parse_css_color(cstr)
+        let .Some(col) = parsed else { fail .InvalidColor }
+        let rgba = fireblood_gecko_css_color4.to_srgb_rgba8(col)
+        r = rgba.r
+        g = rgba.g
+        b = rgba.b
+        a = rgba.a
+    }
+    .DropShadow { offset_x: ox, offset_y: oy, blur_px: blur_px, r: r, g: g, b: b, a: a }
+}
+
+priv fn parse_single_op(name: str, args: str) -> FilterOp fails { FilterError } {
+    if name == "blur" {
+        let px = parse_length_px(args)?
+        if px < 0.0 {
+            fail .NegativeValue
+        }
+        if px > MAX_BLUR_PX {
+            fail .LimitExceeded
+        }
+        .Blur { radius_px: px }
+    } else if name == "brightness" {
+        .Brightness { amount: parse_number_or_pct(args, false)? }
+    } else if name == "contrast" {
+        .Contrast { amount: parse_number_or_pct(args, false)? }
+    } else if name == "grayscale" {
+        .Grayscale { amount: parse_number_or_pct(args, true)? }
+    } else if name == "sepia" {
+        .Sepia { amount: parse_number_or_pct(args, true)? }
+    } else if name == "saturate" {
+        .Saturate { amount: parse_number_or_pct(args, false)? }
+    } else if name == "invert" {
+        .Invert { amount: parse_number_or_pct(args, true)? }
+    } else if name == "opacity" {
+        .Opacity { amount: parse_number_or_pct(args, true)? }
+    } else if name == "hue-rotate" {
+        .HueRotate { angle_rad: parse_angle_rad(args)? }
+    } else if name == "drop-shadow" {
+        parse_drop_shadow(args)?
+    } else {
+        fail .UnknownFunction
+    }
+}
+
+pub fn parse_filter_list(raw: str) -> Vec<FilterOp> fails { FilterError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail .EmptyInput
+    }
+    let low = lower_str(s)?
+    if low == "none" {
+        return []
+    }
+    let ops: Vec<FilterOp> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_ws(s.byte(i)) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let name_start = i
+        while i < n && is_ident_char(s.byte(i)) {
+            i += 1u64
+        }
+        if i == name_start || i >= n || s.byte(i) != 40u8 {
+            fail .InvalidSyntax
+        }
+        let name = lower_str(s[name_start..i])?
+        i += 1u64
+        let arg_start = i
+        let depth: u64 = 1u64
+        while i < n && depth > 0u64 {
+            let ch = s.byte(i)
+            if ch == 40u8 {
+                depth += 1u64
+            } else if ch == 41u8 {
+                depth -= 1u64
+            }
+            i += 1u64
+        }
+        if depth != 0u64 {
+            fail .InvalidSyntax
+        }
+        if ops.len() >= MAX_FILTERS {
+            fail .LimitExceeded
+        }
+        let args = s[arg_start..(i - 1u64)]
+        let op = parse_single_op(name, args)?
+        ops.push(op)
+    }
+    if ops.is_empty() {
+        fail .EmptyInput
+    }
+    ops
+}
+
+// Applies a list of FilterOps to an RGBA8 pixel buffer.
+// Consecutive ColorMatrix-expressible filters are multiplied together and
+// executed in a single fused pass over the image.
+pub fn apply_filters_rgba8(
+    pixels: [u8],
+    w: u64,
+    h: u64,
+    filters: [FilterOp]
+) -> Vec<u8> fails { FilterError } {
+    validate_dims(w, h, pixels.len())?
+    let cur = Vec.with_capacity<u8>(pixels.len())
+    for i in 0u64..pixels.len() {
+        cur.push(pixels[i])
+    }
+    if pixels.is_empty() || filters.is_empty() {
+        return cur
+    }
+    let pending = identity_matrix()
+    let has_pending = false
+
+    for i in 0u64..filters.len() {
+        let op = filters[i]
+        let mopt = filter_op_matrix(op)
+        if mopt is .Some(m) {
+            pending = if has_pending {
+                multiply_matrix(m, pending)
+            } else {
+                m
+            }
+            has_pending = true
+        } else {
+            if has_pending && !is_identity_matrix(pending) {
+                cur = apply_color_matrix_rgba8(cur.view_of(), w, h, pending)?
+            }
+            pending = identity_matrix()
+            has_pending = false
+            match op {
+                .Blur { radius_px } => {
+                    cur = blur_rgba8(cur.view_of(), w, h, radius_px, true)?
+                },
+                .DropShadow { offset_x, offset_y, blur_px, r, g, b, a } => {
+                    cur = apply_drop_shadow_rgba8(cur.view_of(), w, h, offset_x, offset_y, blur_px, r, g, b, a)?
+                },
+                _ => {},
+            }
+        }
+    }
+    if has_pending && !is_identity_matrix(pending) {
+        cur = apply_color_matrix_rgba8(cur.view_of(), w, h, pending)?
+    }
+    cur
+}
