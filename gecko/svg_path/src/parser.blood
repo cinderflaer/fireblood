@@ -1,0 +1,411 @@
+namespace fireblood_gecko_svg_path
+
+// W3C SVG 2 Path Data (`d="..."`) parser & Transform List (`transform="..."`) parser.
+// Handles all 20 commands, implicit repeats, compact `.5.5` / `1-2` floats,
+// and compact arc flags (`A10 10 0 0120 20`).
+
+pub const MAX_SVG_COMMANDS: u64 = 131072u64
+
+@derive(Copy)
+pub enum PathSeg {
+    MoveTo { x: f64, y: f64 },
+    LineTo { x: f64, y: f64 },
+    CubicTo { x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64 },
+    Close,
+}
+
+priv fn is_ws_or_comma(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Cu8 || b == ','
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Cu8
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_cmd_letter(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn skip_wsp_comma(s: str, start_pos: u64) -> u64 {
+    let pos = start_pos
+    let n = s.len()
+    let seen_comma = false
+    while pos < n {
+        let b = s.byte(pos)
+        if is_ws(b) {
+            pos += 1u64
+        } else if b == ',' && !seen_comma {
+            seen_comma = true
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    pos
+}
+
+priv fn skip_ws(s: str, start_pos: u64) -> u64 {
+    let pos = start_pos
+    while pos < s.len() && is_ws(s.byte(pos)) { pos += 1u64 }
+    pos
+}
+
+/// Parses an SVG 2 floating-point number strictly matching `.5.5`, `1-2`, `1e-3`, `+3.14`.
+priv fn parse_svg_number(s: str, start_pos: u64) -> Result<(f64, u64), SvgPathError> {
+    let n = s.len()
+    let pos = skip_wsp_comma(s, start_pos)
+    if pos >= n { return .Err(.UnexpectedEnd) }
+    let num_start = pos
+
+    if s.byte(pos) == '+' || s.byte(pos) == '-' {
+        pos += 1u64
+    }
+    let has_digits = false
+    while pos < n && is_digit(s.byte(pos)) {
+        has_digits = true
+        pos += 1u64
+    }
+    if pos < n && s.byte(pos) == '.' {
+        pos += 1u64
+        while pos < n && is_digit(s.byte(pos)) {
+            has_digits = true
+            pos += 1u64
+        }
+    }
+    if !has_digits { return .Err(.InvalidNumber) }
+
+    if pos < n && (s.byte(pos) == 'e' || s.byte(pos) == 'E') {
+        let ep = pos + 1u64
+        if ep < n && (s.byte(ep) == '+' || s.byte(ep) == '-') { ep += 1u64 }
+        let exp_digits = false
+        while ep < n && is_digit(s.byte(ep)) {
+            exp_digits = true
+            ep += 1u64
+        }
+        if exp_digits { pos = ep }
+    }
+
+    let tok = s[num_start..pos].clone()
+    let val = std.num.parse_f64(tok) catch { _ => return .Err(.InvalidNumber) }
+    if !f64_is_finite(val) { return .Err(.InvalidNumber) }
+    .Ok((val, pos))
+}
+
+/// Parses a single SVG arc flag (`0` or `1`), allowing compact adjacent digits like `0120`.
+priv fn parse_arc_flag(s: str, start_pos: u64) -> Result<(bool, u64), SvgPathError> {
+    let pos = skip_wsp_comma(s, start_pos)
+    if pos >= s.len() { return .Err(.UnexpectedEnd) }
+    let b = s.byte(pos)
+    if b == '0' { .Ok((false, pos + 1u64)) }
+    else if b == '1' { .Ok((true, pos + 1u64)) }
+    else { .Err(.InvalidArcFlag) }
+}
+
+priv fn push_quad_as_cubic(mut segs: Vec<PathSeg>, x0: f64, y0: f64, qx: f64, qy: f64, x: f64, y: f64) {
+    let c1x = x0 + (2.0 / 3.0) * (qx - x0)
+    let c1y = y0 + (2.0 / 3.0) * (qy - y0)
+    let c2x = x + (2.0 / 3.0) * (qx - x)
+    let c2y = y + (2.0 / 3.0) * (qy - y)
+    segs.push(.CubicTo { x1: c1x, y1: c1y, x2: c2x, y2: c2y, x, y })
+}
+
+/// SVG 2 §F.6.5 endpoint-to-center elliptical arc conversion into 1..4 cubic Bézier segments.
+priv fn push_arc_as_cubics(
+    mut segs: Vec<PathSeg>,
+    x1: f64, y1: f64,
+    rx_in: f64, ry_in: f64,
+    x_rot_deg: f64,
+    large_arc: bool,
+    sweep: bool,
+    x2: f64, y2: f64,
+) {
+    if f64_abs(x1 - x2) < 1e-12 && f64_abs(y1 - y2) < 1e-12 {
+        return
+    }
+    let rx = f64_abs(rx_in)
+    let ry = f64_abs(ry_in)
+    if rx < 1e-12 || ry < 1e-12 {
+        segs.push(.LineTo { x: x2, y: y2 })
+        return
+    }
+
+    let phi = x_rot_deg * (SVG_PI / 180.0)
+    let cos_p = f64_cos(phi)
+    let sin_p = f64_sin(phi)
+
+    let dx = 0.5 * (x1 - x2)
+    let dy = 0.5 * (y1 - y2)
+    let x1p = cos_p * dx + sin_p * dy
+    let y1p = (0.0 - sin_p) * dx + cos_p * dy
+
+    // Ensure radii are large enough (F.6.6.3)
+    let lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+    if lambda > 1.0 {
+        let sl = f64_sqrt(lambda)
+        rx = rx * sl
+        ry = ry * sl
+    }
+
+    let rx2 = rx * rx
+    let ry2 = ry * ry
+    let x1p2 = x1p * x1p
+    let y1p2 = y1p * y1p
+    let num = f64_max(0.0, rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2)
+    let den = f64_max(1e-18, rx2 * y1p2 + ry2 * x1p2)
+    let factor = f64_sqrt(num / den)
+    if large_arc == sweep { factor = 0.0 - factor }
+
+    let cxp = factor * ((rx * y1p) / ry)
+    let cyp = factor * (0.0 - (ry * x1p) / rx)
+
+    let cx = cos_p * cxp - sin_p * cyp + 0.5 * (x1 + x2)
+    let cy = sin_p * cxp + cos_p * cyp + 0.5 * (y1 + y2)
+
+    let ux = (x1p - cxp) / rx
+    let uy = (y1p - cyp) / ry
+    let vx = ((0.0 - x1p) - cxp) / rx
+    let vy = ((0.0 - y1p) - cyp) / ry
+
+    let n1 = f64_max(1e-18, f64_sqrt(ux * ux + uy * uy))
+    let theta1 = f64_acos(ux / n1)
+    if uy < 0.0 { theta1 = 0.0 - theta1 }
+
+    let n2 = f64_max(1e-18, f64_sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy)))
+    let dtheta = f64_acos((ux * vx + uy * vy) / n2)
+    if (ux * vy - uy * vx) < 0.0 { dtheta = 0.0 - dtheta }
+    if !sweep && dtheta > 0.0 { dtheta = dtheta - SVG_TAU }
+    else if sweep && dtheta < 0.0 { dtheta = dtheta + SVG_TAU }
+
+    let nsegs = f64_ceil_pos(f64_abs(dtheta) / SVG_HALF_PI)
+    if nsegs == 0u64 { nsegs = 1u64 }
+    if nsegs > 16u64 { nsegs = 16u64 }
+    let step = dtheta / nsegs.to_f64()
+
+    let cur_t = theta1
+    for s_idx in 0..nsegs {
+        let t1 = cur_t
+        let t2 = if s_idx + 1u64 == nsegs { theta1 + dtheta } else { cur_t + step }
+        let dt = t2 - t1
+        let alpha = (4.0 / 3.0) * f64_tan(dt * 0.25)
+
+        let st1 = f64_sin(t1); let ct1 = f64_cos(t1)
+        let st2 = f64_sin(t2); let ct2 = f64_cos(t2)
+
+        // Unit-circle cubic control points -> scale by (rx, ry), rotate by phi, translate by (cx, cy)
+        let p1x = ct1 - alpha * st1; let p1y = st1 + alpha * ct1
+        let p2x = ct2 + alpha * st2; let p2y = st2 - alpha * ct2
+
+        let c1x = cx + cos_p * (rx * p1x) - sin_p * (ry * p1y)
+        let c1y = cy + sin_p * (rx * p1x) + cos_p * (ry * p1y)
+        let c2x = cx + cos_p * (rx * p2x) - sin_p * (ry * p2y)
+        let c2y = cy + sin_p * (rx * p2x) + cos_p * (ry * p2y)
+        let ex = if s_idx + 1u64 == nsegs { x2 } else { cx + cos_p * (rx * ct2) - sin_p * (ry * st2) }
+        let ey = if s_idx + 1u64 == nsegs { y2 } else { cy + sin_p * (rx * ct2) + cos_p * (ry * st2) }
+
+        segs.push(.CubicTo { x1: c1x, y1: c1y, x2: c2x, y2: c2y, x: ex, y: ey })
+        cur_t = t2
+    }
+}
+
+/// Parses a W3C SVG 2 path `d` attribute into normalized cubic/line segments.
+pub fn parse_svg_path(d: str) -> Result<Vec<PathSeg>, SvgPathError> {
+    let n = d.len()
+    let pos = skip_ws(d, 0u64)
+    if pos >= n { return .Err(.Empty) }
+    let first = d.byte(pos)
+    if first != 'M' && first != 'm' { return .Err(.ExpectedMoveTo) }
+
+    let segs: Vec<PathSeg> = Vec.new()
+    let cmd: u8 = 0u8
+    let prev_cmd: u8 = 0u8
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let last_cx: f64 = 0.0
+    let last_cy: f64 = 0.0
+    let count: u64 = 0u64
+
+    while pos < n {
+        pos = skip_wsp_comma(d, pos)
+        if pos >= n { break }
+        if is_cmd_letter(d.byte(pos)) {
+            cmd = d.byte(pos)
+            pos += 1u64
+        } else if cmd == 0u8 {
+            return .Err(.ExpectedMoveTo)
+        }
+        count += 1u64
+        if count > MAX_SVG_COMMANDS { return .Err(.LimitExceeded) }
+
+        if cmd == 'Z' || cmd == 'z' {
+            segs.push(.Close)
+            cx = sx; cy = sy
+            prev_cmd = cmd
+            cmd = 0u8
+            continue
+        }
+
+        if cmd == 'M' || cmd == 'm' {
+            let (x, p1) = parse_svg_number(d, pos)?
+            let (y, p2) = parse_svg_number(d, p1)?
+            pos = p2
+            if cmd == 'm' { cx = cx + x; cy = cy + y; cmd = 'l' } else { cx = x; cy = y; cmd = 'L' }
+            sx = cx; sy = cy
+            segs.push(.MoveTo { x: cx, y: cy })
+            prev_cmd = 'M'
+        } else if cmd == 'L' || cmd == 'l' {
+            let (x, p1) = parse_svg_number(d, pos)?
+            let (y, p2) = parse_svg_number(d, p1)?
+            pos = p2
+            if cmd == 'l' { cx = cx + x; cy = cy + y } else { cx = x; cy = y }
+            segs.push(.LineTo { x: cx, y: cy })
+            prev_cmd = cmd
+        } else if cmd == 'H' || cmd == 'h' {
+            let (x, p1) = parse_svg_number(d, pos)?
+            pos = p1
+            cx = if cmd == 'h' { cx + x } else { x }
+            segs.push(.LineTo { x: cx, y: cy })
+            prev_cmd = cmd
+        } else if cmd == 'V' || cmd == 'v' {
+            let (y, p1) = parse_svg_number(d, pos)?
+            pos = p1
+            cy = if cmd == 'v' { cy + y } else { y }
+            segs.push(.LineTo { x: cx, y: cy })
+            prev_cmd = cmd
+        } else if cmd == 'C' || cmd == 'c' {
+            let (x1, p1) = parse_svg_number(d, pos)?
+            let (y1, p2) = parse_svg_number(d, p1)?
+            let (x2, p3) = parse_svg_number(d, p2)?
+            let (y2, p4) = parse_svg_number(d, p3)?
+            let (x, p5) = parse_svg_number(d, p4)?
+            let (y, p6) = parse_svg_number(d, p5)?
+            pos = p6
+            if cmd == 'c' {
+                x1 = cx + x1; y1 = cy + y1
+                x2 = cx + x2; y2 = cy + y2
+                x = cx + x; y = cy + y
+            }
+            segs.push(.CubicTo { x1, y1, x2, y2, x, y })
+            last_cx = x2; last_cy = y2
+            cx = x; cy = y
+            prev_cmd = 'C'
+        } else if cmd == 'S' || cmd == 's' {
+            let rx1 = if prev_cmd == 'C' { 2.0 * cx - last_cx } else { cx }
+            let ry1 = if prev_cmd == 'C' { 2.0 * cy - last_cy } else { cy }
+            let (x2, p1) = parse_svg_number(d, pos)?
+            let (y2, p2) = parse_svg_number(d, p1)?
+            let (x, p3) = parse_svg_number(d, p2)?
+            let (y, p4) = parse_svg_number(d, p3)?
+            pos = p4
+            if cmd == 's' {
+                x2 = cx + x2; y2 = cy + y2
+                x = cx + x; y = cy + y
+            }
+            segs.push(.CubicTo { x1: rx1, y1: ry1, x2, y2, x, y })
+            last_cx = x2; last_cy = y2
+            cx = x; cy = y
+            prev_cmd = 'C'
+        } else if cmd == 'Q' || cmd == 'q' {
+            let (qx, p1) = parse_svg_number(d, pos)?
+            let (qy, p2) = parse_svg_number(d, p1)?
+            let (x, p3) = parse_svg_number(d, p2)?
+            let (y, p4) = parse_svg_number(d, p3)?
+            pos = p4
+            if cmd == 'q' {
+                qx = cx + qx; qy = cy + qy
+                x = cx + x; y = cy + y
+            }
+            push_quad_as_cubic(mut segs, cx, cy, qx, qy, x, y)
+            last_cx = qx; last_cy = qy
+            cx = x; cy = y
+            prev_cmd = 'Q'
+        } else if cmd == 'T' || cmd == 't' {
+            let qx = if prev_cmd == 'Q' { 2.0 * cx - last_cx } else { cx }
+            let qy = if prev_cmd == 'Q' { 2.0 * cy - last_cy } else { cy }
+            let (x, p1) = parse_svg_number(d, pos)?
+            let (y, p2) = parse_svg_number(d, p1)?
+            pos = p2
+            if cmd == 't' { x = cx + x; y = cy + y }
+            push_quad_as_cubic(mut segs, cx, cy, qx, qy, x, y)
+            last_cx = qx; last_cy = qy
+            cx = x; cy = y
+            prev_cmd = 'Q'
+        } else if cmd == 'A' || cmd == 'a' {
+            let (rx, p1) = parse_svg_number(d, pos)?
+            let (ry, p2) = parse_svg_number(d, p1)?
+            let (rot, p3) = parse_svg_number(d, p2)?
+            let (large_arc, p4) = parse_arc_flag(d, p3)?
+            let (sweep, p5) = parse_arc_flag(d, p4)?
+            let (x, p6) = parse_svg_number(d, p5)?
+            let (y, p7) = parse_svg_number(d, p6)?
+            pos = p7
+            if cmd == 'a' { x = cx + x; y = cy + y }
+            push_arc_as_cubics(mut segs, cx, cy, rx, ry, rot, large_arc, sweep, x, y)
+            cx = x; cy = y
+            prev_cmd = 'A'
+        } else {
+            return .Err(.InvalidCommand)
+        }
+    }
+    .Ok(segs)
+}
+
+/// Parses an SVG `transform="..."` attribute list into a composed `Affine2`.
+pub fn parse_svg_transform(s: str) -> Result<Affine2, SvgPathError> {
+    let mat = AFFINE_IDENTITY
+    let pos: u64 = 0u64
+    let n = s.len()
+    while pos < n {
+        pos = skip_wsp_comma(s, pos)
+        if pos >= n { break }
+        let name_start = pos
+        while pos < n && is_cmd_letter(s.byte(pos)) { pos += 1u64 }
+        let name = s[name_start..pos].clone()
+        pos = skip_ws(s, pos)
+        if pos >= n || s.byte(pos) != '(' { return .Err(.InvalidTransform) }
+        pos += 1u64
+
+        let args: Vec<f64> = Vec.new()
+        loop {
+            pos = skip_wsp_comma(s, pos)
+            if pos >= n { return .Err(.InvalidTransform) }
+            if s.byte(pos) == ')' {
+                pos += 1u64
+                break
+            }
+            let (v, p1) = parse_svg_number(s, pos)?
+            args.push(v)
+            pos = p1
+            if args.len() > 6u64 { return .Err(.InvalidTransform) }
+        }
+
+        let step = if name == "matrix" && args.len() == 6u64 {
+            Affine2 { a: args[0u64], b: args[1u64], c: args[2u64], d: args[3u64], e: args[4u64], f: args[5u64] }
+        } else if name == "translate" && args.len() == 1u64 {
+            Affine2.translate(args[0u64], 0.0)
+        } else if name == "translate" && args.len() == 2u64 {
+            Affine2.translate(args[0u64], args[1u64])
+        } else if name == "scale" && args.len() == 1u64 {
+            Affine2.scale(args[0u64], args[0u64])
+        } else if name == "scale" && args.len() == 2u64 {
+            Affine2.scale(args[0u64], args[1u64])
+        } else if name == "rotate" && args.len() == 1u64 {
+            Affine2.rotate_deg(args[0u64])
+        } else if name == "rotate" && args.len() == 3u64 {
+            Affine2.rotate_around_deg(args[0u64], args[1u64], args[2u64])
+        } else if name == "skewX" && args.len() == 1u64 {
+            Affine2.skew_x_deg(args[0u64])
+        } else if name == "skewY" && args.len() == 1u64 {
+            Affine2.skew_y_deg(args[0u64])
+        } else {
+            return .Err(.InvalidTransform)
+        }
+        mat = Affine2.mul(mat, step)
+    }
+    .Ok(mat)
+}
