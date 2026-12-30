@@ -1,0 +1,206 @@
+namespace fireblood_gecko_rsa_verify
+
+// Variable-limb little-endian u32 Montgomery modular exponentiation supporting
+// RSA-1024/2048/3072/4096 moduli (up to 128 x 32-bit limbs = 4096 bits).
+// Zero `unsafe`; u32*u32 fits directly in u64 with zero wide-mul emulation.
+
+pub const MAX_LIMBS: u64 = 128u64 // 4096 bits
+
+priv fn cmp_limbs(a: [u32], b: [u32], n: u64) -> i64 {
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if a[i] < b[i] { return -1i64 }
+        if a[i] > b[i] { return 1i64 }
+    }
+    0i64
+}
+
+pub fn be_bytes_to_limbs(src: [u8], limb_count: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(limb_count, 0u32)
+    let n = src.len()
+    for i in 0..limb_count {
+        let w: u32 = 0u32
+        for j in 0..4u64 {
+            let off = i * 4u64 + j
+            if off < n {
+                w = w | (src[n - 1u64 - off].to_u32() << (j * 8u64).to_u32())
+            }
+        }
+        out[i] = w
+    }
+    out
+}
+
+pub fn limbs_to_be_bytes(limbs: [u32], out_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(out_len, 0u8)
+    for i in 0..out_len {
+        let limb_idx = i >> 2u64
+        let byte_idx = i & 3u64
+        if limb_idx < limbs.len() {
+            out[out_len - 1u64 - i] = ((limbs[limb_idx] >> (byte_idx * 8u64).to_u32()) & 0xFFu32).to_u8()
+        }
+    }
+    out
+}
+
+pub fn bit_length_be(src: [u8]) -> u64 {
+    for i in 0..src.len() {
+        let b = src[i]
+        if b != 0u8 {
+            let bits: u64 = 8u64
+            let v = b
+            while (v & 0x80u8) == 0u8 {
+                bits -= 1u64
+                v = v << 1u8
+            }
+            return (src.len() - 1u64 - i) * 8u64 + bits
+        }
+    }
+    0u64
+}
+
+pub fn cmp_be_bytes(a: [u8], b: [u8]) -> i64 {
+    let la = a.len()
+    let lb = b.len()
+    let max_l = if la > lb { la } else { lb }
+    for i in 0..max_l {
+        let ba: u8 = if i + la >= max_l { a[i + la - max_l] } else { 0u8 }
+        let bb: u8 = if i + lb >= max_l { b[i + lb - max_l] } else { 0u8 }
+        if ba < bb { return -1i64 }
+        if ba > bb { return 1i64 }
+    }
+    0i64
+}
+
+/// Computes `-m0^-1 mod 2^32` for odd `m0` via 5 Newton-Raphson iterations.
+@overflow(wrap)
+priv fn mont_n0_inv(m0: u32) -> u32 {
+    let x: u32 = 1u32
+    for _ in 0..5u64 {
+        x = x * (2u32 - m0 * x)
+    }
+    0u32 - x
+}
+
+priv fn sub_limbs_in_place(mut a: Vec<u32>, b: [u32], n: u64) {
+    let borrow: u64 = 0u64
+    for i in 0..n {
+        let ai = a[i].to_u64()
+        let bi = b[i].to_u64() + borrow
+        if ai < bi {
+            a[i] = ((ai + 0x100000000u64) - bi).to_u32()
+            borrow = 1u64
+        } else {
+            a[i] = (ai - bi).to_u32()
+            borrow = 0u64
+        }
+    }
+}
+
+/// Computes `R^2 mod m` where `R = 2^(32*n)` via `2 * 32 * n` modular doublings of `1`.
+priv fn compute_r2_mod(m: [u32], n: u64) -> Vec<u32> {
+    let acc: Vec<u32> = Vec.filled(n, 0u32)
+    acc[0] = 1u32
+    let total_bits = 64u64 * n
+    for _ in 0..total_bits {
+        let carry: u64 = 0u64
+        for i in 0..n {
+            let v = (acc[i].to_u64() << 1u64) | carry
+            acc[i] = (v & 0xFFFFFFFFu64).to_u32()
+            carry = v >> 32u64
+        }
+        if carry != 0u64 || cmp_limbs(acc, m, n) >= 0i64 {
+            sub_limbs_in_place(mut acc, m, n)
+        }
+    }
+    acc
+}
+
+/// CIOS Montgomery multiplication: `out = a * b * R^-1 mod m`.
+@overflow(wrap)
+priv fn mont_mul_var(
+    a: [u32],
+    b: [u32],
+    m: [u32],
+    n0_inv: u32,
+    n: u64,
+    mut t: Vec<u32>,
+    mut out: Vec<u32>,
+) {
+    for i in 0..(n + 2u64) { t[i] = 0u32 }
+    for i in 0..n {
+        let bi = b[i].to_u64()
+        let c: u64 = 0u64
+        for j in 0..n {
+            let sum = t[j].to_u64() + a[j].to_u64() * bi + c
+            t[j] = (sum & 0xFFFFFFFFu64).to_u32()
+            c = sum >> 32u64
+        }
+        let s_hi = t[n].to_u64() + c
+        t[n] = (s_hi & 0xFFFFFFFFu64).to_u32()
+        t[n + 1u64] = (s_hi >> 32u64).to_u32()
+
+        let u = (t[0] * n0_inv).to_u64()
+        let mc: u64 = (t[0].to_u64() + u * m[0].to_u64()) >> 32u64
+        for j in 1..n {
+            let sum = t[j].to_u64() + u * m[j].to_u64() + mc
+            t[j - 1u64] = (sum & 0xFFFFFFFFu64).to_u32()
+            mc = sum >> 32u64
+        }
+        let end_hi = t[n].to_u64() + mc
+        t[n - 1u64] = (end_hi & 0xFFFFFFFFu64).to_u32()
+        t[n] = t[n + 1u64] + (end_hi >> 32u64).to_u32()
+        t[n + 1u64] = 0u32
+    }
+    for i in 0..n { out[i] = t[i] }
+    if t[n] != 0u32 || cmp_limbs(out, m, n) >= 0i64 {
+        sub_limbs_in_place(mut out, m, n)
+    }
+}
+
+/// Computes `base^exp mod mod_be` for odd `mod_be` (up to 4096 bits) and returns `out_len` BE bytes.
+pub fn modpow_be(base_be: [u8], exp_be: [u8], mod_be: [u8]) -> Vec<u8> {
+    let out_len = mod_be.len()
+    let n = (out_len + 3u64) >> 2u64
+    let m = be_bytes_to_limbs(mod_be, n)
+    let a = be_bytes_to_limbs(base_be, n)
+    let n0_inv = mont_n0_inv(m[0])
+    let r2 = compute_r2_mod(m, n)
+
+    let t: Vec<u32> = Vec.filled(n + 2u64, 0u32)
+    let one: Vec<u32> = Vec.filled(n, 0u32)
+    one[0] = 1u32
+
+    let base_m: Vec<u32> = Vec.filled(n, 0u32)
+    mont_mul_var(a, r2, m, n0_inv, n, mut t, mut base_m)
+    let acc: Vec<u32> = Vec.filled(n, 0u32)
+    mont_mul_var(one, r2, m, n0_inv, n, mut t, mut acc)
+    let tmp: Vec<u32> = Vec.filled(n, 0u32)
+
+    let started = false
+    for i in 0..exp_be.len() {
+        let eb = exp_be[i]
+        let b: u64 = 8u64
+        while b > 0u64 {
+            b -= 1u64
+            let bit = (eb >> b.to_u8()) & 1u8
+            if started {
+                mont_mul_var(acc, acc, m, n0_inv, n, mut t, mut tmp)
+                for j in 0..n { acc[j] = tmp[j] }
+            }
+            if bit != 0u8 {
+                if !started {
+                    for j in 0..n { acc[j] = base_m[j] }
+                    started = true
+                } else {
+                    mont_mul_var(acc, base_m, m, n0_inv, n, mut t, mut tmp)
+                    for j in 0..n { acc[j] = tmp[j] }
+                }
+            }
+        }
+    }
+
+    mont_mul_var(acc, one, m, n0_inv, n, mut t, mut tmp)
+    limbs_to_be_bytes(tmp, out_len)
+}
