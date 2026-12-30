@@ -1758,6 +1758,12 @@ pub fn run_render_daemon_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs,
             if (!rd_write_response(js, empty_png.view_of())) { return 0u8 }
             continue
         }
+        if (action == "feed_list") {
+            let cfg_dir = default_feed_config_dir()
+            let js = build_feed_list_response_json(req_id, cfg_dir)
+            if (!rd_write_response(js, empty_png.view_of())) { return 0u8 }
+            continue
+        }
         if (action == "scroll") {
             let sx = rd_json_i64_or(obj, "scroll_x", 0)
             let sy = rd_json_i64_or(obj, "scroll_y", 0)
@@ -2101,5 +2107,198 @@ test "render_daemon live :hover/:focus restyle and JS counter click + input upda
         }
         assert(muts2 >= 1u32 && ri.cache_hit == "js_event" && ri.png != rc1.png)
         td.close_quiet()
+    }
+}
+
+pub const MAX_FEED_FILES: u64 = 64u64
+pub const MAX_FEED_FILE_BYTES: u64 = 262144u64
+pub const MAX_FEED_TOTAL_BYTES: u64 = 2097152u64
+
+pub fn default_feed_config_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(v) if !v.is_empty() => std.path.join(v, "octopus")
+        _ => {
+            let home = std.sys.Env.var("HOME") ?? "/tmp"
+            std.path.join(home, ".config/octopus")
+        }
+    }
+}
+
+priv fn rd_is_valid_feed_source_obj(v: view std.json.Value) -> bool {
+    if (!v.is_object()) {
+        return false
+    }
+    let ver = rd_json_u64_or(v, "version", 0u64)
+    if (ver != 1u64) {
+        return false
+    }
+    let id = rd_json_str_or(v, "id", "").trim()
+    let title = rd_json_str_or(v, "title", "").trim()
+    let ty = rd_json_str_or(v, "type", "").trim()
+    if (id.is_empty() || title.is_empty()) {
+        return false
+    }
+    if (ty != "rss" && ty != "atom" && ty != "json" && ty != "items") {
+        return false
+    }
+    if (ty != "items") {
+        let u = rd_json_str_or(v, "url", "").trim()
+        if (!(u.starts_with("http://") || u.starts_with("https://"))) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rd_is_valid_feed_payload(raw_json: str) -> bool {
+    let parsed = try {
+        std.json.Value.parse(raw_json)?
+    } catch {
+        std.json.Bad { .. } => return false
+    }
+    if (parsed.is_object()) {
+        if (rd_is_valid_feed_source_obj(parsed)) {
+            return true
+        }
+        let ver = rd_json_u64_or(parsed, "version", 0u64)
+        if (ver != 1u64) {
+            return false
+        }
+        let .Some(sv) = parsed.get_view("sources") else { return false }
+        if (!sv.is_array()) { return false }
+        for i in 0u64..sv.len() {
+            let .Some(item) = sv.at_view(i) else { return false }
+            if (!rd_is_valid_feed_source_obj(item)) { return false }
+        }
+        true
+    } else if (parsed.is_array()) {
+        for i in 0u64..parsed.len() {
+            let .Some(item) = parsed.at_view(i) else { return false }
+            if (!rd_is_valid_feed_source_obj(item)) { return false }
+        }
+        true
+    } else {
+        false
+    }
+}
+
+priv fn rd_append_feed_file(
+    path: str,
+    label: str,
+    mut configs: Vec<str>,
+    mut errors: Vec<str>,
+    mut total_bytes: u64,
+) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return }
+    if (!exists) {
+        return
+    }
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => {
+            errors.push("${label}: stat failed")
+            return
+        }
+    }
+    if (st.len == 0u64 || st.len > MAX_FEED_FILE_BYTES) {
+        errors.push("${label}: size out of bounds")
+        return
+    }
+    if (total_bytes + st.len > MAX_FEED_TOTAL_BYTES) {
+        errors.push("${label}: total feed config budget exceeded")
+        return
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => {
+            errors.push("${label}: read failed")
+            return
+        }
+        std.Malformed { .. } => {
+            errors.push("${label}: invalid UTF-8")
+            return
+        }
+    }
+    if (!rd_is_valid_feed_payload(text)) {
+        errors.push("${label}: invalid feed schema v1")
+        return
+    }
+    total_bytes += st.len
+    configs.push(text)
+}
+
+pub fn build_feed_list_response_json(req_id: str, config_dir: str) -> str needs { std.sys.Fs } {
+    let configs: Vec<str> = []
+    let errors: Vec<str> = []
+    let total_bytes: u64 = 0u64
+
+    let main_path = std.path.join(config_dir, "feed.json")
+    rd_append_feed_file(main_path, "feed.json", mut configs, mut errors, mut total_bytes)
+
+    let drop_dir = std.path.join(config_dir, "feed.d")
+    let has_drop = std.sys.Fs.exists(drop_dir) catch { std.sys.IoError { .. } => false }
+    if (has_drop) {
+        let entries = std.sys.Fs.list(drop_dir) catch { std.sys.IoError { .. } => [] }
+        let names: Vec<str> = []
+        for i in 0u64..entries.len() {
+            let nm = entries[i].name
+            if (nm.ends_with(".json") && !nm.starts_with(".") && !nm.contains("..")) {
+                names.push(nm.clone())
+            }
+        }
+        names.sort()
+        let lim = std.num.min(names.len(), MAX_FEED_FILES)
+        for i in 0u64..lim {
+            let nm = names[i]
+            let fp = std.path.join(drop_dir, nm)
+            rd_append_feed_file(fp, "feed.d/${nm}", mut configs, mut errors, mut total_bytes)
+        }
+    }
+
+    let b = std.bytes.Bytes.with_capacity(total_bytes + 192u64)
+    b.push_str("{\"ok\":true,\"req_id\":")
+    rd_push_json_str(mut b, req_id)
+    b.push_str(",\"configs\":[")
+    for i in 0u64..configs.len() {
+        if (i > 0u64) { b.push_str(",") }
+        b.push_str(configs[i])
+    }
+    b.push_str("],\"errors\":[")
+    for i in 0u64..errors.len() {
+        if (i > 0u64) { b.push_str(",") }
+        rd_push_json_str(mut b, errors[i])
+    }
+    b.push_str("]}")
+    b.to_str() catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"feed encode error\"}" }
+}
+
+test "feed_list loads valid feed.json and feed.d drop-ins while isolating invalid files" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("octopus-feed-cfg-")?
+        defer { td.close_quiet() }
+        let cfg = td.path().clone()
+        let drop_d = std.path.join(cfg, "feed.d")
+        std.sys.Fs.make_dir_all(drop_d)?
+
+        let main_json = "{\"version\":1,\"id\":\"hn\",\"title\":\"HN\",\"type\":\"rss\",\"url\":\"https://news.ycombinator.com/rss\"}"
+        std.sys.write_text(std.path.join(cfg, "feed.json"), main_json)?
+
+        let d1 = "{\"version\":1,\"id\":\"agent\",\"title\":\"Briefing\",\"type\":\"items\",\"items\":[{\"title\":\"Hi\",\"url\":\"https://example.com\"}]}"
+        std.sys.write_text(std.path.join(drop_d, "01-brief.json"), d1)?
+
+        let d_arr = "[{\"version\":1,\"id\":\"atom1\",\"title\":\"Atom\",\"type\":\"atom\",\"url\":\"https://example.org/atom.xml\"}]"
+        std.sys.write_text(std.path.join(drop_d, "02-array.json"), d_arr)?
+
+        // Invalid files must be isolated into errors[] without breaking valid configs.
+        std.sys.write_text(std.path.join(drop_d, "90-bad-url.json"), "{\"version\":1,\"id\":\"bad\",\"title\":\"Bad\",\"type\":\"rss\",\"url\":\"javascript:alert(1)\"}")?
+        std.sys.write_text(std.path.join(drop_d, "91-broken.json"), "{not json")?
+        std.sys.write_text(std.path.join(drop_d, "92-wrong-ver.json"), "{\"version\":2,\"id\":\"v2\",\"title\":\"V2\",\"type\":\"items\",\"items\":[]}")?
+
+        let resp = build_feed_list_response_json("r1", cfg)
+        let v = std.json.Value.parse(resp)?
+        assert(rd_json_bool_or(v, "ok", false))
+        assert(rd_json_str_or(v, "req_id", "") == "r1")
+        let .Some(cv) = v.get_view("configs") else { assert(false); return }
+        let .Some(ev) = v.get_view("errors") else { assert(false); return }
+        assert(cv.is_array() && cv.len() == 3u64)
+        assert(ev.is_array() && ev.len() == 3u64)
     }
 }
