@@ -1,0 +1,404 @@
+namespace fireblood_gecko_csv_tsv
+
+// High-speed RFC 4180 strict + lenient CSV/TSV parser and canonical writer.
+// Zero unsafe; uses flat zero-copy byte-span indexing (bit-63 tag for unescaped quoted fields)
+// to achieve multi-hundred MB/s parse throughput without per-field heap allocations.
+
+pub const DEFAULT_MAX_BYTES: u64 = 67108864u64     // 64 MiB
+pub const DEFAULT_MAX_ROWS: u64 = 1048576u64       // 1M rows
+pub const DEFAULT_MAX_COLS: u64 = 4096u64
+pub const DEFAULT_MAX_FIELD_BYTES: u64 = 1048576u64 // 1 MiB
+
+priv const ESCAPED_TAG: u64 = 0x8000000000000000u64
+
+@derive(Copy, Eq)
+pub enum CsvError {
+    InputTooLarge
+    TooManyRows
+    TooManyCols
+    FieldTooLarge
+    UnterminatedQuote
+    InvalidQuote
+    ColumnCountMismatch
+}
+
+@derive(Copy)
+pub struct CsvOptions {
+    pub delim: u8
+    pub strict_cols: bool
+    pub strict_quotes: bool
+    pub has_header: bool
+    pub skip_empty_lines: bool
+    pub max_bytes: u64
+    pub max_rows: u64
+    pub max_cols: u64
+    pub max_field_bytes: u64
+}
+
+pub fn default_csv_options() -> CsvOptions {
+    CsvOptions {
+        delim: 44u8, // ','
+        strict_cols: true,
+        strict_quotes: true,
+        has_header: false,
+        skip_empty_lines: false,
+        max_bytes: DEFAULT_MAX_BYTES,
+        max_rows: DEFAULT_MAX_ROWS,
+        max_cols: DEFAULT_MAX_COLS,
+        max_field_bytes: DEFAULT_MAX_FIELD_BYTES,
+    }
+}
+
+pub fn default_tsv_options() -> CsvOptions {
+    CsvOptions {
+        delim: 9u8, // '\t'
+        strict_cols: true,
+        strict_quotes: false,
+        has_header: false,
+        skip_empty_lines: false,
+        max_bytes: DEFAULT_MAX_BYTES,
+        max_rows: DEFAULT_MAX_ROWS,
+        max_cols: DEFAULT_MAX_COLS,
+        max_field_bytes: DEFAULT_MAX_FIELD_BYTES,
+    }
+}
+
+pub struct CsvTable {
+    pub raw: str
+    pub field_starts: Vec<u64> // high bit set => index into escaped_fields
+    pub field_ends: Vec<u64>
+    pub escaped_fields: Vec<str>
+    pub row_offsets: Vec<u64>
+    pub row_lens: Vec<u64>
+    pub headers: Vec<str>
+    pub header_map: Map<str, u64>
+    pub data_start_row: u64
+}
+
+pub fn table_total_rows(t: CsvTable) -> u64 {
+    t.row_lens.len()
+}
+
+pub fn table_data_rows(t: CsvTable) -> u64 {
+    if t.row_lens.len() <= t.data_start_row {
+        0u64
+    } else {
+        t.row_lens.len() - t.data_start_row
+    }
+}
+
+pub fn table_row_len(t: CsvTable, row: u64) -> u64 {
+    t.row_lens[row]
+}
+
+priv fn raw_field_at(raw: str, field_starts: [u64], field_ends: [u64], escaped: [str], idx: u64) -> str from {} {
+    let s = field_starts[idx]
+    if (s & ESCAPED_TAG) != 0u64 {
+        return escaped[s & (ESCAPED_TAG - 1u64)].clone()
+    }
+    raw[s..field_ends[idx]].clone()
+}
+
+pub fn table_field(t: CsvTable, row: u64, col: u64) -> str {
+    let idx = t.row_offsets[row] + col
+    raw_field_at(t.raw, t.field_starts.view_of(), t.field_ends.view_of(), t.escaped_fields.view_of(), idx)
+}
+
+pub fn table_data_field(t: CsvTable, data_row: u64, col: u64) -> str {
+    table_field(t, t.data_start_row + data_row, col)
+}
+
+pub fn get_by_header(t: CsvTable, data_row: u64, name: str) -> Option<str> {
+    let row = t.data_start_row + data_row
+    if row >= t.row_lens.len() { return .None }
+    let .Some(col) = t.header_map.lookup(name) else { return .None }
+    if col >= t.row_lens[row] { return .None }
+    .Some(table_field(t, row, col))
+}
+
+priv fn unescape_quoted(src: str, start: u64, end: u64) -> str from {} {
+    let out = ""
+    let i = start
+    let run = start
+    while i < end {
+        if src.byte(i) == 34u8 && i + 1u64 < end && src.byte(i + 1u64) == 34u8 {
+            if i > run { out.push(src[run..i]) }
+            out.push("\"")
+            i += 2u64
+            run = i
+        } else {
+            i += 1u64
+        }
+    }
+    if run < end { out.push(src[run..end]) }
+    out
+}
+
+pub fn parse_csv_indexed(src: str, opts: CsvOptions) -> CsvTable fails { CsvError } {
+    let n = src.len()
+    if n > opts.max_bytes {
+        fail .InputTooLarge
+    }
+    let delim = opts.delim
+    let pos: u64 = 0u64
+    // Strip UTF-8 BOM (0xEF 0xBB 0xBF) if present.
+    if n >= 3u64 && src.byte(0u64) == 0xefu8 && src.byte(1u64) == 0xbbu8 && src.byte(2u64) == 0xbfu8 {
+        pos = 3u64
+    }
+
+    let fstarts: Vec<u64> = []
+    let fends: Vec<u64> = []
+    let escaped: Vec<str> = []
+    let row_offsets: Vec<u64> = []
+    let row_lens: Vec<u64> = []
+    let expected_cols: Option<u64> = .None
+
+    while pos < n {
+        if opts.skip_empty_lines {
+            let b0 = src.byte(pos)
+            if b0 == 10u8 {
+                pos += 1u64
+                continue
+            }
+            if b0 == 13u8 {
+                pos += if pos + 1u64 < n && src.byte(pos + 1u64) == 10u8 { 2u64 } else { 1u64 }
+                continue
+            }
+        }
+        if row_lens.len() >= opts.max_rows {
+            fail .TooManyRows
+        }
+        let row_start = fstarts.len()
+        let cols: u64 = 0u64
+        let row_done = false
+
+        while !row_done {
+            if cols >= opts.max_cols {
+                fail .TooManyCols
+            }
+            cols += 1u64
+            if pos < n && src.byte(pos) == 34u8 {
+                // Quoted field (RFC 4180 §2.5-2.7)
+                pos += 1u64
+                let qstart = pos
+                let has_escaped = false
+                let closed = false
+                let qend = pos
+                while pos < n {
+                    let b = src.byte(pos)
+                    if b == 34u8 {
+                        if pos + 1u64 < n && src.byte(pos + 1u64) == 34u8 {
+                            has_escaped = true
+                            pos += 2u64
+                            continue
+                        }
+                        qend = pos
+                        pos += 1u64
+                        closed = true
+                        break
+                    }
+                    pos += 1u64
+                }
+                if !closed {
+                    fail .UnterminatedQuote
+                }
+                if qend - qstart > opts.max_field_bytes {
+                    fail .FieldTooLarge
+                }
+                if has_escaped {
+                    let eidx = escaped.len()
+                    escaped.push(unescape_quoted(src, qstart, qend))
+                    fstarts.push(ESCAPED_TAG | eidx)
+                    fends.push(0u64)
+                } else {
+                    fstarts.push(qstart)
+                    fends.push(qend)
+                }
+                if pos >= n {
+                    row_done = true
+                } else {
+                    let nb = src.byte(pos)
+                    if nb == delim {
+                        pos += 1u64
+                        // Trailing delimiter creates an empty trailing field!
+                        if pos >= n {
+                            if cols >= opts.max_cols { fail .TooManyCols }
+                            cols += 1u64
+                            fstarts.push(pos)
+                            fends.push(pos)
+                            row_done = true
+                        }
+                    } else if nb == 10u8 {
+                        pos += 1u64
+                        row_done = true
+                    } else if nb == 13u8 {
+                        pos += if pos + 1u64 < n && src.byte(pos + 1u64) == 10u8 { 2u64 } else { 1u64 }
+                        row_done = true
+                    } else {
+                        fail .InvalidQuote
+                    }
+                }
+            } else {
+                // Unquoted field: tight byte-scan loop (zero alloc!)
+                let fstart = pos
+                while pos < n {
+                    let b = src.byte(pos)
+                    if b == delim || b == 10u8 || b == 13u8 {
+                        break
+                    }
+                    if opts.strict_quotes && b == 34u8 {
+                        fail .InvalidQuote
+                    }
+                    pos += 1u64
+                }
+                if pos - fstart > opts.max_field_bytes {
+                    fail .FieldTooLarge
+                }
+                fstarts.push(fstart)
+                fends.push(pos)
+                if pos >= n {
+                    row_done = true
+                } else {
+                    let nb = src.byte(pos)
+                    if nb == delim {
+                        pos += 1u64
+                        if pos >= n {
+                            if cols >= opts.max_cols { fail .TooManyCols }
+                            cols += 1u64
+                            fstarts.push(pos)
+                            fends.push(pos)
+                            row_done = true
+                        }
+                    } else if nb == 10u8 {
+                        pos += 1u64
+                        row_done = true
+                    } else {
+                        // nb == '\r'
+                        pos += if pos + 1u64 < n && src.byte(pos + 1u64) == 10u8 { 2u64 } else { 1u64 }
+                        row_done = true
+                    }
+                }
+            }
+        }
+
+        if opts.strict_cols {
+            match expected_cols {
+                .None => { expected_cols = .Some(cols) },
+                .Some(ec) => {
+                    if cols != ec {
+                        fail .ColumnCountMismatch
+                    }
+                },
+            }
+        }
+        row_offsets.push(row_start)
+        row_lens.push(cols)
+    }
+
+    let headers: Vec<str> = []
+    let hmap: Map<str, u64> = Map.new()
+    let data_start: u64 = 0u64
+    if opts.has_header && !row_lens.is_empty() {
+        let hlen = row_lens[0u64]
+        let hoff = row_offsets[0u64]
+        for c in 0u64..hlen {
+            let hname = raw_field_at(src, fstarts.view_of(), fends.view_of(), escaped.view_of(), hoff + c)
+            if !hmap.contains(hname) {
+                hmap.insert(hname.clone(), c)
+            }
+            headers.push(hname)
+        }
+        data_start = 1u64
+    }
+
+    CsvTable {
+        raw: src.clone(),
+        field_starts: fstarts,
+        field_ends: fends,
+        escaped_fields: escaped,
+        row_offsets: row_offsets,
+        row_lens: row_lens,
+        headers: headers,
+        header_map: hmap,
+        data_start_row: data_start,
+    }
+}
+
+pub fn parse_csv(src: str, opts: CsvOptions) -> Vec<Vec<str>> fails { CsvError } {
+    let t = parse_csv_indexed(src, opts)?
+    let out: Vec<Vec<str>> = []
+    for r in 0u64..t.row_lens.len() {
+        let row: Vec<str> = []
+        let off = t.row_offsets[r]
+        let rlen = t.row_lens[r]
+        for c in 0u64..rlen {
+            row.push(raw_field_at(t.raw, t.field_starts.view_of(), t.field_ends.view_of(), t.escaped_fields.view_of(), off + c))
+        }
+        out.push(row)
+    }
+    out
+}
+
+pub fn parse_csv_strict(src: str) -> Vec<Vec<str>> fails { CsvError } {
+    parse_csv(src, default_csv_options())?
+}
+
+pub fn parse_tsv(src: str) -> Vec<Vec<str>> fails { CsvError } {
+    parse_csv(src, default_tsv_options())?
+}
+
+// OWASP CSV formula injection defense: prefixes spreadsheet formula triggers with `'`.
+pub fn sanitize_csv_formula(field: str) -> str {
+    if field.is_empty() { return "" }
+    let b0 = field.byte(0u64)
+    if b0 == 61u8 || b0 == 43u8 || b0 == 45u8 || b0 == 64u8 || b0 == 9u8 || b0 == 13u8 {
+        let out = "'"
+        out.push(field)
+        return out
+    }
+    field.clone()
+}
+
+priv fn push_csv_field(mut out: str, raw_field: str, delim: u8, sanitize_formulas: bool) {
+    let field = if sanitize_formulas { sanitize_csv_formula(raw_field) } else { raw_field.clone() }
+    let needs_quote = for i in 0u64..field.len() {
+        let b = field.byte(i)
+        if b == delim || b == 34u8 || b == 10u8 || b == 13u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_quote {
+        out.push(field)
+        return
+    }
+    out.push("\"")
+    let i: u64 = 0u64
+    let run: u64 = 0u64
+    let n = field.len()
+    while i < n {
+        if field.byte(i) == 34u8 {
+            if i > run { out.push(field[run..i]) }
+            out.push("\"\"")
+            run = i + 1u64
+        }
+        i += 1u64
+    }
+    if run < n { out.push(field[run..n]) }
+    out.push("\"")
+}
+
+pub fn write_csv(rows: [Vec<str>], delim: u8, sanitize_formulas: bool) -> str {
+    let out = ""
+    let dstr = std.text.from_utf8_slice([delim]) catch { std.Malformed { .. } => "," }
+    for r in 0u64..rows.len() {
+        let row = rows[r].view_of()
+        for c in 0u64..row.len() {
+            if c > 0u64 { out.push(dstr) }
+            push_csv_field(mut out, row[c], delim, sanitize_formulas)
+        }
+        out.push("\r\n")
+    }
+    out
+}
