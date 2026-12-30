@@ -1,0 +1,854 @@
+// Pure-Blood port of `similar` (`engine/third_party/rust/similar/`):
+// iterative linear-space Myers O(ND) middle-snake diff, Patience unique-anchor
+// LIS diff with Myers gap fallback, LCS DP diff, TextDiff (lines/words/chars),
+// grouped_ops hunk clustering, unified_diff formatter, similarity ratio, and
+// roundtrip reconstructor. Zero unsafe.
+
+@derive(Copy, Eq)
+pub enum Algorithm {
+    Myers,
+    Patience,
+    Lcs,
+}
+
+@derive(Copy, Eq)
+pub enum SimilarOp {
+    Equal { old_index: u64, new_index: u64, len: u64 },
+    Delete { old_index: u64, old_len: u64, new_index: u64 },
+    Insert { old_index: u64, new_index: u64, new_len: u64 },
+    Replace { old_index: u64, old_len: u64, new_index: u64, new_len: u64 },
+}
+
+pub struct UnifiedHeader {
+    pub old_name: str,
+    pub new_name: str,
+}
+
+pub struct TextDiff {
+    pub old_tokens: Vec<str>,
+    pub new_tokens: Vec<str>,
+    pub ops: Vec<SimilarOp>,
+    pub algorithm: Algorithm,
+}
+
+@derive(Copy)
+struct SimEqRun {
+    old_start: u64,
+    new_start: u64,
+    len: u64,
+}
+
+@derive(Copy)
+struct SimSpan {
+    o0: u64,
+    o1: u64,
+    n0: u64,
+    n1: u64,
+}
+
+@derive(Copy)
+struct SimSnake {
+    x_mid: u64,
+    y_mid: u64,
+    x_end: u64,
+    y_end: u64,
+}
+
+fn sim_vec_i64_filled(n: u64, val: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec.with_capacity(n);
+    if n > 0u64 {
+        v.reserve(n);
+        let i: u64 = 0u64;
+        while i < n {
+            v.push(val);
+            i = i + 1u64;
+        }
+    }
+    v
+}
+
+fn sim_vec_u64_filled(n: u64, val: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity(n);
+    if n > 0u64 {
+        v.reserve(n);
+        let i: u64 = 0u64;
+        while i < n {
+            v.push(val);
+            i = i + 1u64;
+        }
+    }
+    v
+}
+
+fn sim_push_eq_run(mut runs: Vec<SimEqRun>, o: u64, n: u64, len: u64) {
+    if len == 0u64 {
+        return;
+    }
+    if runs.len() > 0u64 {
+        let last = runs[runs.len() - 1u64];
+        if last.old_start + last.len == o && last.new_start + last.len == n {
+            runs[runs.len() - 1u64] = SimEqRun {
+                old_start: last.old_start,
+                new_start: last.new_start,
+                len: last.len + len,
+            };
+            return;
+        }
+    }
+    runs.push(SimEqRun { old_start: o, new_start: n, len });
+}
+
+fn sim_ops_from_runs(runs: [SimEqRun], old_len: u64, new_len: u64) -> Vec<SimilarOp> {
+    let ops: Vec<SimilarOp> = Vec.with_capacity(runs.len() * 2u64 + 1u64);
+    let oi: u64 = 0u64;
+    let ni: u64 = 0u64;
+    let ri: u64 = 0u64;
+    while ri < runs.len() {
+        let r = runs[ri];
+        let del_len = r.old_start - oi;
+        let ins_len = r.new_start - ni;
+        if del_len > 0u64 && ins_len > 0u64 {
+            ops.push(.Replace { old_index: oi, old_len: del_len, new_index: ni, new_len: ins_len });
+        } else if del_len > 0u64 {
+            ops.push(.Delete { old_index: oi, old_len: del_len, new_index: ni });
+        } else if ins_len > 0u64 {
+            ops.push(.Insert { old_index: oi, new_index: ni, new_len: ins_len });
+        }
+        if r.len > 0u64 {
+            ops.push(.Equal { old_index: r.old_start, new_index: r.new_start, len: r.len });
+        }
+        oi = r.old_start + r.len;
+        ni = r.new_start + r.len;
+        ri = ri + 1u64;
+    }
+    let tail_del = old_len - oi;
+    let tail_ins = new_len - ni;
+    if tail_del > 0u64 && tail_ins > 0u64 {
+        ops.push(.Replace { old_index: oi, old_len: tail_del, new_index: ni, new_len: tail_ins });
+    } else if tail_del > 0u64 {
+        ops.push(.Delete { old_index: oi, old_len: tail_del, new_index: ni });
+    } else if tail_ins > 0u64 {
+        ops.push(.Insert { old_index: oi, new_index: ni, new_len: tail_ins });
+    }
+    ops
+}
+
+// ---- Token-ID interning (maps str tokens to dense u64 IDs for fast O(1) compare) ----
+
+fn sim_intern_pair(old: [str], new: [str]) -> (Vec<u64>, Vec<u64>) {
+    let table: Map<str, u64> = Map.new();
+    let next_id: u64 = 0u64;
+    let oi: Vec<u64> = Vec.with_capacity(old.len());
+    let i: u64 = 0u64;
+    while i < old.len() {
+        let tok = old[i];
+        let id = match table.lookup(tok) {
+            .Some(v) => v,
+            .None => {
+                let nid = next_id;
+                table.insert(tok.clone(), nid);
+                next_id = next_id + 1u64;
+                nid
+            }
+        };
+        oi.push(id);
+        i = i + 1u64;
+    }
+    let ni: Vec<u64> = Vec.with_capacity(new.len());
+    let j: u64 = 0u64;
+    while j < new.len() {
+        let tok = new[j];
+        let id = match table.lookup(tok) {
+            .Some(v) => v,
+            .None => {
+                let nid = next_id;
+                table.insert(tok.clone(), nid);
+                next_id = next_id + 1u64;
+                nid
+            }
+        };
+        ni.push(id);
+        j = j + 1u64;
+    }
+    (oi, ni)
+}
+
+// ---- Iterative linear-space Myers O(ND) middle-snake diff on u64 IDs ----
+
+fn sim_myers_middle_snake(old: [u64], new: [u64], sp: SimSpan) -> SimSnake {
+    let n = (sp.o1 - sp.o0).to_i64();
+    let m = (sp.n1 - sp.n0).to_i64();
+    let delta = n - m;
+    let odd = (delta & 1i64) != 0i64;
+    let max_d = (n + m + 1i64) / 2i64;
+    let offset = max_d + 2i64;
+    let size = (offset * 2i64 + 1i64).to_u64();
+    let vf = sim_vec_i64_filled(size, 0i64);
+    let vb = sim_vec_i64_filled(size, 0i64);
+    vf[(offset + 1i64).to_u64()] = 0i64;
+    vb[(offset + 1i64).to_u64()] = 0i64;
+
+    let d: i64 = 0i64;
+    while d <= max_d {
+        // Forward step.
+        let k: i64 = -d;
+        while k <= d {
+            let idx = (offset + k).to_u64();
+            let x = if k == -d || (k != d && vf[(offset + k - 1i64).to_u64()] < vf[(offset + k + 1i64).to_u64()]) {
+                vf[(offset + k + 1i64).to_u64()]
+            } else {
+                vf[(offset + k - 1i64).to_u64()] + 1i64
+            };
+            let x_start = x;
+            let y = x - k;
+            let y_start = y;
+            while x < n && y < m && old[sp.o0 + x.to_u64()] == new[sp.n0 + y.to_u64()] {
+                x = x + 1i64;
+                y = y + 1i64;
+            }
+            vf[idx] = x;
+            if odd {
+                let bk = delta - k;
+                if bk >= -(d - 1i64) && bk <= d - 1i64 {
+                    let rev_x = vb[(offset + bk).to_u64()];
+                    if x + rev_x >= n {
+                        return SimSnake {
+                            x_mid: sp.o0 + x_start.to_u64(),
+                            y_mid: sp.n0 + y_start.to_u64(),
+                            x_end: sp.o0 + x.to_u64(),
+                            y_end: sp.n0 + y.to_u64(),
+                        };
+                    }
+                }
+            }
+            k = k + 2i64;
+        }
+        // Backward step.
+        let bk: i64 = -d;
+        while bk <= d {
+            let bidx = (offset + bk).to_u64();
+            let bx = if bk == -d || (bk != d && vb[(offset + bk - 1i64).to_u64()] < vb[(offset + bk + 1i64).to_u64()]) {
+                vb[(offset + bk + 1i64).to_u64()]
+            } else {
+                vb[(offset + bk - 1i64).to_u64()] + 1i64
+            };
+            let by = bx - bk;
+            let rx_start = n - bx;
+            let ry_start = m - by;
+            while bx < n && by < m && old[sp.o1 - 1u64 - bx.to_u64()] == new[sp.n1 - 1u64 - by.to_u64()] {
+                bx = bx + 1i64;
+                by = by + 1i64;
+            }
+            vb[bidx] = bx;
+            if !odd {
+                let fk = delta - bk;
+                if fk >= -d && fk <= d {
+                    let fwd_x = vf[(offset + fk).to_u64()];
+                    if fwd_x + bx >= n {
+                        let rx_end = n - bx;
+                        let ry_end = m - by;
+                        return SimSnake {
+                            x_mid: sp.o0 + rx_end.to_u64(),
+                            y_mid: sp.n0 + ry_end.to_u64(),
+                            x_end: sp.o0 + rx_start.to_u64(),
+                            y_end: sp.n0 + ry_start.to_u64(),
+                        };
+                    }
+                }
+            }
+            bk = bk + 2i64;
+        }
+        d = d + 1i64;
+    }
+    SimSnake { x_mid: sp.o0, y_mid: sp.n0, x_end: sp.o0, y_end: sp.n0 }
+}
+
+fn sim_myers_range(old: [u64], new: [u64], start: SimSpan, mut runs: Vec<SimEqRun>) {
+    // Explicit stack pushed in reverse so output equal runs stay strictly ordered.
+    let stack: Vec<SimSpan> = Vec.with_capacity(64u64);
+    stack.push(start);
+    while stack.len() > 0u64 {
+        let sp = stack.pop() ?? start;
+        let o0 = sp.o0;
+        let o1 = sp.o1;
+        let n0 = sp.n0;
+        let n1 = sp.n1;
+        // Common prefix.
+        let p0 = o0;
+        let q0 = n0;
+        while o0 < o1 && n0 < n1 && old[o0] == new[n0] {
+            o0 = o0 + 1u64;
+            n0 = n0 + 1u64;
+        }
+        if o0 > p0 {
+            sim_push_eq_run(mut runs, p0, q0, o0 - p0);
+        }
+        if o0 == o1 || n0 == n1 {
+            continue;
+        }
+        // Common suffix (pushed after middle).
+        let so1 = o1;
+        let sn1 = n1;
+        while o1 > o0 && n1 > n0 && old[o1 - 1u64] == new[n1 - 1u64] {
+            o1 = o1 - 1u64;
+            n1 = n1 - 1u64;
+        }
+        if so1 > o1 {
+            stack.push(SimSpan { o0: o1, o1: so1, n0: n1, n1: sn1 });
+        }
+        if o0 == o1 || n0 == n1 {
+            continue;
+        }
+        let sn = sim_myers_middle_snake(old, new, SimSpan { o0, o1, n0, n1 });
+        let right = SimSpan { o0: sn.x_end, o1, n0: sn.y_end, n1 };
+        let mid_len = sn.x_end - sn.x_mid;
+        let left = SimSpan { o0, o1: sn.x_mid, n0, n1: sn.y_mid };
+        if right.o0 < right.o1 || right.n0 < right.n1 {
+            stack.push(right);
+        }
+        if mid_len > 0u64 {
+            stack.push(SimSpan { o0: sn.x_mid, o1: sn.x_end, n0: sn.y_mid, n1: sn.y_end });
+        }
+        if left.o0 < left.o1 || left.n0 < left.n1 {
+            // Avoid infinite loop if a degenerate snake ever made zero progress.
+            if left.o0 == o0 && left.o1 == o1 && left.n0 == n0 && left.n1 == n1 {
+                continue;
+            }
+            stack.push(left);
+        }
+    }
+}
+
+// ---- Patience diff (unique-element anchors + O(K log K) LIS + Myers gaps) ----
+
+@derive(Copy)
+struct SimAnchor {
+    old_idx: u64,
+    new_idx: u64,
+}
+
+fn sim_unique_map(tokens: [u64], start: u64, end: u64) -> Map<u64, u64> {
+    let counts: Map<u64, u64> = Map.new();
+    let pos: Map<u64, u64> = Map.new();
+    let i = start;
+    while i < end {
+        let tok = tokens[i];
+        let c = (counts.lookup(tok) ?? 0u64) + 1u64;
+        counts.insert(tok, c);
+        if c == 1u64 {
+            pos.insert(tok, i);
+        }
+        i = i + 1u64;
+    }
+    let unique: Map<u64, u64> = Map.new();
+    let j = start;
+    while j < end {
+        let tok = tokens[j];
+        if (counts.lookup(tok) ?? 0u64) == 1u64 {
+            if pos.lookup(tok) is .Some(p) {
+                unique.insert(tok, p);
+            }
+        }
+        j = j + 1u64;
+    }
+    unique
+}
+
+fn sim_patience_lis(anchors: [SimAnchor]) -> Vec<SimAnchor> {
+    let n = anchors.len();
+    if n == 0u64 {
+        return Vec.new();
+    }
+    // tails[k] = index in `anchors` of smallest tail new_idx for length k+1.
+    let tails: Vec<u64> = Vec.with_capacity(n);
+    let prev = sim_vec_u64_filled(n, n);
+    let i: u64 = 0u64;
+    while i < n {
+        let val = anchors[i].new_idx;
+        let lo: u64 = 0u64;
+        let hi: u64 = tails.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64;
+            if anchors[tails[mid]].new_idx < val {
+                lo = mid + 1u64;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo > 0u64 {
+            prev[i] = tails[lo - 1u64];
+        }
+        if lo == tails.len() {
+            tails.push(i);
+        } else {
+            tails[lo] = i;
+        }
+        i = i + 1u64;
+    }
+    let rev: Vec<SimAnchor> = Vec.with_capacity(tails.len());
+    let cur = tails[tails.len() - 1u64];
+    while cur < n {
+        rev.push(anchors[cur]);
+        cur = prev[cur];
+    }
+    let out: Vec<SimAnchor> = Vec.with_capacity(rev.len());
+    let ri = rev.len();
+    while ri > 0u64 {
+        ri = ri - 1u64;
+        out.push(rev[ri]);
+    }
+    out
+}
+
+fn sim_patience_range(old: [u64], new: [u64], sp: SimSpan, mut runs: Vec<SimEqRun>) {
+    let o0 = sp.o0;
+    let o1 = sp.o1;
+    let n0 = sp.n0;
+    let n1 = sp.n1;
+    // Fast common prefix trim.
+    let p0 = o0;
+    let q0 = n0;
+    while o0 < o1 && n0 < n1 && old[o0] == new[n0] {
+        o0 = o0 + 1u64;
+        n0 = n0 + 1u64;
+    }
+    if o0 > p0 {
+        sim_push_eq_run(mut runs, p0, q0, o0 - p0);
+    }
+    if o0 == o1 || n0 == n1 {
+        return;
+    }
+    // Trim common suffix and emit it after middle.
+    let so1 = o1;
+    while o1 > o0 && n1 > n0 && old[o1 - 1u64] == new[n1 - 1u64] {
+        o1 = o1 - 1u64;
+        n1 = n1 - 1u64;
+    }
+    let old_uniq = sim_unique_map(old, o0, o1);
+    let new_uniq = sim_unique_map(new, n0, n1);
+    let candidates: Vec<SimAnchor> = Vec.with_capacity(old_uniq.len());
+    let i = o0;
+    while i < o1 {
+        let tok = old[i];
+        if old_uniq.lookup(tok) is .Some(oi) {
+            if new_uniq.lookup(tok) is .Some(ni) {
+                candidates.push(SimAnchor { old_idx: oi, new_idx: ni });
+            }
+        }
+        i = i + 1u64;
+    }
+    let lis = sim_patience_lis(candidates.view_of());
+    if lis.len() == 0u64 {
+        sim_myers_range(old, new, SimSpan { o0, o1, n0, n1 }, mut runs);
+    } else {
+        let cur_o = o0;
+        let cur_n = n0;
+        let ai: u64 = 0u64;
+        while ai < lis.len() {
+            let a = lis[ai];
+            if cur_o < a.old_idx && cur_n < a.new_idx {
+                sim_myers_range(old, new, SimSpan { o0: cur_o, o1: a.old_idx, n0: cur_n, n1: a.new_idx }, mut runs);
+            }
+            sim_push_eq_run(mut runs, a.old_idx, a.new_idx, 1u64);
+            cur_o = a.old_idx + 1u64;
+            cur_n = a.new_idx + 1u64;
+            ai = ai + 1u64;
+        }
+        if cur_o < o1 && cur_n < n1 {
+            sim_myers_range(old, new, SimSpan { o0: cur_o, o1, n0: cur_n, n1 }, mut runs);
+        }
+    }
+    if so1 > o1 {
+        sim_push_eq_run(mut runs, o1, n1, so1 - o1);
+    }
+}
+
+// ---- LCS DP diff (exact table for n*m <= 262144, Myers SES fallback otherwise) ----
+
+fn sim_lcs_range(old: [u64], new: [u64], mut runs: Vec<SimEqRun>) {
+    let n = old.len();
+    let m = new.len();
+    if n == 0u64 || m == 0u64 {
+        return;
+    }
+    if n > 512u64 || m > 512u64 {
+        sim_myers_range(old, new, SimSpan { o0: 0u64, o1: n, n0: 0u64, n1: m }, mut runs);
+        return;
+    }
+    let cols = m + 1u64;
+    let dp = sim_vec_u64_filled((n + 1u64) * cols, 0u64);
+    let i = n;
+    while i > 0u64 {
+        i = i - 1u64;
+        let j = m;
+        while j > 0u64 {
+            j = j - 1u64;
+            let idx = i * cols + j;
+            if old[i] == new[j] {
+                dp[idx] = dp[(i + 1u64) * cols + (j + 1u64)] + 1u64;
+            } else {
+                let down = dp[(i + 1u64) * cols + j];
+                let right = dp[i * cols + (j + 1u64)];
+                dp[idx] = if down >= right { down } else { right };
+            }
+        }
+    }
+    let oi: u64 = 0u64;
+    let ni: u64 = 0u64;
+    while oi < n && ni < m {
+        if old[oi] == new[ni] {
+            sim_push_eq_run(mut runs, oi, ni, 1u64);
+            oi = oi + 1u64;
+            ni = ni + 1u64;
+        } else if dp[(oi + 1u64) * cols + ni] >= dp[oi * cols + (ni + 1u64)] {
+            oi = oi + 1u64;
+        } else {
+            ni = ni + 1u64;
+        }
+    }
+}
+
+// ---- Public diff entrypoints ----
+
+pub fn capture_diff_u64(alg: Algorithm, old: [u64], new: [u64]) -> Vec<SimilarOp> {
+    let runs: Vec<SimEqRun> = Vec.with_capacity(16u64);
+    match alg {
+        .Myers => sim_myers_range(old, new, SimSpan { o0: 0u64, o1: old.len(), n0: 0u64, n1: new.len() }, mut runs),
+        .Patience => sim_patience_range(old, new, SimSpan { o0: 0u64, o1: old.len(), n0: 0u64, n1: new.len() }, mut runs),
+        .Lcs => sim_lcs_range(old, new, mut runs),
+    }
+    sim_ops_from_runs(runs.view_of(), old.len(), new.len())
+}
+
+pub fn capture_diff_tokens(alg: Algorithm, old: [str], new: [str]) -> Vec<SimilarOp> {
+    let (oi, ni) = sim_intern_pair(old, new);
+    capture_diff_u64(alg, oi.view_of(), ni.view_of())
+}
+
+// ---- Lossless tokenizers (lines, words, UTF-8 chars) ----
+
+fn sim_split_lines_lossless(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new();
+    let n = text.len();
+    if n == 0u64 {
+        return out;
+    }
+    let start: u64 = 0u64;
+    let i: u64 = 0u64;
+    while i < n {
+        if text.byte(i) == 10u8 {
+            out.push(text[start..i + 1u64].clone());
+            start = i + 1u64;
+        }
+        i = i + 1u64;
+    }
+    if start < n {
+        out.push(text[start..n].clone());
+    }
+    out
+}
+
+fn sim_is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+fn sim_split_words_lossless(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new();
+    let n = text.len();
+    let i: u64 = 0u64;
+    while i < n {
+        let start = i;
+        let ws = sim_is_ws_byte(text.byte(i));
+        i = i + 1u64;
+        while i < n && sim_is_ws_byte(text.byte(i)) == ws {
+            i = i + 1u64;
+        }
+        out.push(text[start..i].clone());
+    }
+    out
+}
+
+fn sim_split_chars_lossless(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(text.len());
+    let n = text.len();
+    let i: u64 = 0u64;
+    while i < n {
+        let d = std.text.decode_char(text, i);
+        let next_i = if d.len > 0u64 && i + d.len <= n { i + d.len } else { i + 1u64 };
+        out.push(text[i..next_i].clone());
+        i = next_i;
+    }
+    out
+}
+
+pub fn text_diff_from_lines(alg: Algorithm, old: str, new: str) -> TextDiff {
+    let old_tokens = sim_split_lines_lossless(old);
+    let new_tokens = sim_split_lines_lossless(new);
+    let ops = capture_diff_tokens(alg, old_tokens.view_of(), new_tokens.view_of());
+    TextDiff { old_tokens, new_tokens, ops, algorithm: alg }
+}
+
+pub fn text_diff_from_words(alg: Algorithm, old: str, new: str) -> TextDiff {
+    let old_tokens = sim_split_words_lossless(old);
+    let new_tokens = sim_split_words_lossless(new);
+    let ops = capture_diff_tokens(alg, old_tokens.view_of(), new_tokens.view_of());
+    TextDiff { old_tokens, new_tokens, ops, algorithm: alg }
+}
+
+pub fn text_diff_from_chars(alg: Algorithm, old: str, new: str) -> TextDiff {
+    let old_tokens = sim_split_chars_lossless(old);
+    let new_tokens = sim_split_chars_lossless(new);
+    let ops = capture_diff_tokens(alg, old_tokens.view_of(), new_tokens.view_of());
+    TextDiff { old_tokens, new_tokens, ops, algorithm: alg }
+}
+
+// ---- Similarity ratio, hunk grouping, unified diff & roundtrip apply ----
+
+pub fn diff_ratio(ops: [SimilarOp], old_len: u64, new_len: u64) -> f64 {
+    let total = old_len + new_len;
+    if total == 0u64 {
+        return 1.0;
+    }
+    let matched: u64 = 0u64;
+    let i: u64 = 0u64;
+    while i < ops.len() {
+        if ops[i] is .Equal { len, .. } {
+            matched = matched + len;
+        }
+        i = i + 1u64;
+    }
+    (2.0 * matched.to_f64()) / total.to_f64()
+}
+
+pub fn grouped_ops(ops: [SimilarOp], context_radius: u64) -> Vec<Vec<SimilarOp>> {
+    let groups: Vec<Vec<SimilarOp>> = Vec.new();
+    let n = ops.len();
+    if n == 0u64 {
+        return groups;
+    }
+    let work: Vec<SimilarOp> = Vec.with_capacity(n);
+    let wi: u64 = 0u64;
+    while wi < n {
+        work.push(ops[wi]);
+        wi = wi + 1u64;
+    }
+    if work[0u64] is .Equal { old_index, new_index, len } {
+        let offset = if len > context_radius { len - context_radius } else { 0u64 };
+        work[0u64] = .Equal {
+            old_index: old_index + offset,
+            new_index: new_index + offset,
+            len: len - offset,
+        };
+    }
+    let last_idx = work.len() - 1u64;
+    if work[last_idx] is .Equal { old_index, new_index, len } {
+        let trim = if len > context_radius { len - context_radius } else { 0u64 };
+        work[last_idx] = .Equal { old_index, new_index, len: len - trim };
+    }
+
+    let pending: Vec<SimilarOp> = Vec.new();
+    let i: u64 = 0u64;
+    while i < work.len() {
+        let op = work[i];
+        match op {
+            .Equal { old_index, new_index, len } => {
+                if len > context_radius * 2u64 {
+                    pending.push(.Equal { old_index, new_index, len: context_radius });
+                    groups.push(pending);
+                    pending = Vec.new();
+                    let offset = len - context_radius;
+                    pending.push(.Equal {
+                        old_index: old_index + offset,
+                        new_index: new_index + offset,
+                        len: len - offset,
+                    });
+                } else {
+                    pending.push(op);
+                }
+            }
+            _ => pending.push(op),
+        }
+        i = i + 1u64;
+    }
+    let keep = if pending.len() == 0u64 {
+        false
+    } else if pending.len() == 1u64 {
+        !(pending[0u64] is .Equal { .. })
+    } else {
+        true
+    };
+    if keep {
+        groups.push(pending);
+    }
+    groups
+}
+
+fn sim_op_old_start(op: SimilarOp) -> u64 {
+    match op {
+        .Equal { old_index, .. } => old_index,
+        .Delete { old_index, .. } => old_index,
+        .Insert { old_index, .. } => old_index,
+        .Replace { old_index, .. } => old_index,
+    }
+}
+
+fn sim_op_old_end(op: SimilarOp) -> u64 {
+    match op {
+        .Equal { old_index, len, .. } => old_index + len,
+        .Delete { old_index, old_len, .. } => old_index + old_len,
+        .Insert { old_index, .. } => old_index,
+        .Replace { old_index, old_len, .. } => old_index + old_len,
+    }
+}
+
+fn sim_op_new_start(op: SimilarOp) -> u64 {
+    match op {
+        .Equal { new_index, .. } => new_index,
+        .Delete { new_index, .. } => new_index,
+        .Insert { new_index, .. } => new_index,
+        .Replace { new_index, .. } => new_index,
+    }
+}
+
+fn sim_op_new_end(op: SimilarOp) -> u64 {
+    match op {
+        .Equal { new_index, len, .. } => new_index + len,
+        .Delete { new_index, .. } => new_index,
+        .Insert { new_index, new_len, .. } => new_index + new_len,
+        .Replace { new_index, new_len, .. } => new_index + new_len,
+    }
+}
+
+fn sim_push_hunk_range(mut out: str, start: u64, end: u64) {
+    let beginning = start + 1u64;
+    let len = end - start;
+    if len == 1u64 {
+        std.text.push_u64(mut out, beginning);
+    } else if len == 0u64 {
+        std.text.push_u64(mut out, beginning - 1u64);
+        out.push(",0");
+    } else {
+        std.text.push_u64(mut out, beginning);
+        out.push(",");
+        std.text.push_u64(mut out, len);
+    }
+}
+
+fn sim_push_patch_line(mut out: str, prefix: str, line: str) {
+    out.push(prefix);
+    out.push(line);
+    if !line.ends_with("\n") {
+        out.push("\n\\ No newline at end of file\n");
+    }
+}
+
+pub fn unified_diff(td: TextDiff, header: UnifiedHeader, context_radius: u64) -> str {
+    let groups = grouped_ops(td.ops.view_of(), context_radius);
+    let out = "";
+    if groups.len() == 0u64 {
+        return out;
+    }
+    out.push("--- ");
+    out.push(header.old_name);
+    out.push("\n+++ ");
+    out.push(header.new_name);
+    out.push("\n");
+
+    let gi: u64 = 0u64;
+    while gi < groups.len() {
+        let g = groups[gi].view_of();
+        let first = g[0u64];
+        let last = g[g.len() - 1u64];
+        out.push("@@ -");
+        sim_push_hunk_range(mut out, sim_op_old_start(first), sim_op_old_end(last));
+        out.push(" +");
+        sim_push_hunk_range(mut out, sim_op_new_start(first), sim_op_new_end(last));
+        out.push(" @@\n");
+
+        let oi: u64 = 0u64;
+        while oi < g.len() {
+            match g[oi] {
+                .Equal { old_index, len, .. } => {
+                    let k: u64 = 0u64;
+                    while k < len {
+                        sim_push_patch_line(mut out, " ", td.old_tokens[old_index + k]);
+                        k = k + 1u64;
+                    }
+                }
+                .Delete { old_index, old_len, .. } => {
+                    let k: u64 = 0u64;
+                    while k < old_len {
+                        sim_push_patch_line(mut out, "-", td.old_tokens[old_index + k]);
+                        k = k + 1u64;
+                    }
+                }
+                .Insert { new_index, new_len, .. } => {
+                    let k: u64 = 0u64;
+                    while k < new_len {
+                        sim_push_patch_line(mut out, "+", td.new_tokens[new_index + k]);
+                        k = k + 1u64;
+                    }
+                }
+                .Replace { old_index, old_len, new_index, new_len } => {
+                    let k: u64 = 0u64;
+                    while k < old_len {
+                        sim_push_patch_line(mut out, "-", td.old_tokens[old_index + k]);
+                        k = k + 1u64;
+                    }
+                    let m: u64 = 0u64;
+                    while m < new_len {
+                        sim_push_patch_line(mut out, "+", td.new_tokens[new_index + m]);
+                        m = m + 1u64;
+                    }
+                }
+            }
+            oi = oi + 1u64;
+        }
+        gi = gi + 1u64;
+    }
+    out
+}
+
+pub fn apply_diff_ops(old_tokens: [str], new_tokens: [str], ops: [SimilarOp]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(new_tokens.len());
+    let i: u64 = 0u64;
+    while i < ops.len() {
+        match ops[i] {
+            .Equal { old_index, len, .. } => {
+                let k: u64 = 0u64;
+                while k < len {
+                    out.push(old_tokens[old_index + k].clone());
+                    k = k + 1u64;
+                }
+            }
+            .Delete { .. } => {}
+            .Insert { new_index, new_len, .. } => {
+                let k: u64 = 0u64;
+                while k < new_len {
+                    out.push(new_tokens[new_index + k].clone());
+                    k = k + 1u64;
+                }
+            }
+            .Replace { new_index, new_len, .. } => {
+                let k: u64 = 0u64;
+                while k < new_len {
+                    out.push(new_tokens[new_index + k].clone());
+                    k = k + 1u64;
+                }
+            }
+        }
+        i = i + 1u64;
+    }
+    out
+}
+
+pub fn apply_text_diff(td: TextDiff) -> str {
+    let toks = apply_diff_ops(td.old_tokens.view_of(), td.new_tokens.view_of(), td.ops.view_of());
+    let out = "";
+    let i: u64 = 0u64;
+    while i < toks.len() {
+        out.push(toks[i]);
+        i = i + 1u64;
+    }
+    out
+}
