@@ -73,6 +73,8 @@ pub enum NativeFnKind {
     Float16ArrayCtor
     CompressionStreamCtor
     DecompressionStreamCtor
+    ProxyCtor
+    ReflectObj
     UrlPatternCtor
     SanitizerCtor
     DomExceptionCtor
@@ -650,6 +652,8 @@ priv fn lookup_global(vm: JsVm, env_id: u32, name: str) -> JsVal {
         "Float16Array" => .NativeFn(.Float16ArrayCtor),
         "CompressionStream" => .NativeFn(.CompressionStreamCtor),
         "DecompressionStream" => .NativeFn(.DecompressionStreamCtor),
+        "Proxy" => .NativeFn(.ProxyCtor),
+        "Reflect" => .NativeFn(.ReflectObj),
         "undefined" => .Undefined,
         "NaN" => .Num(0.0 / 0.0),
         "Infinity" => .Num(1.0 / 0.0),
@@ -758,6 +762,9 @@ priv fn get_prop_val(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, 
             }
         }
         .Obj(oid) => {
+            if obj_get_own(vm, oid, "__is_proxy").is_some() {
+                return proxy_get_trap(mut vm, mut doc, oid, prop, .Obj(oid))
+            }
             if prop == "size" {
                 if obj_get_own(vm, oid, "__map_keys") is .Some(.Arr(kaid)) {
                     let len = if kaid.to_u64() < vm.arrs.len() { vm.arrs[kaid.to_u64()].items.len() } else { 0u64 }
@@ -4389,6 +4396,16 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
         .NativeFn(.IteratorCtor) => {
             iter_static_method(mut vm, method, args)
         }
+        .NativeFn(.ReflectObj) => {
+            reflect_call_method(mut vm, mut doc, method, args)
+        }
+        .NativeFn(.ProxyCtor) => {
+            if method == "revocable" {
+                proxy_revocable(mut vm, args)
+            } else {
+                .Ok(.Undefined)
+            }
+        }
         .NativeFn(.UrlCtor) => {
             let raw = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
             let base_opt: Option<str> = if args.len() > 1u64 && !(args[1u64] is .Undefined) {
@@ -4751,6 +4768,12 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
             if obj_get_own(vm, oid, "__is_url_pattern").is_some() {
                 return .Ok(url_pattern_call_method(mut vm, oid, method, args))
             }
+            if method == "revoke" {
+                if obj_get_own(vm, oid, "revoke") is .Some(.Obj(roid)) && obj_get_own(vm, roid, "__is_proxy_revoke").is_some() {
+                    proxy_do_revoke(mut vm, roid)
+                    return .Ok(.Undefined)
+                }
+            }
             if obj_get_own(vm, oid, "__is_text_decoder").is_some() {
                 return .Ok(text_decoder_call_method(vm, oid, method, args))
             }
@@ -4948,6 +4971,13 @@ priv fn vm_construct(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, 
             }
         }
         .DateObj => .DateObj,
+        .ArrayCtor => {
+            let items: Vec<JsVal> = []
+            for i in 0u64..args.len() {
+                items.push(args[i].clone())
+            }
+            .Arr(alloc_arr(mut vm, move items))
+        },
         .RegExpCtor => {
             let pat = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
             let flags = if args.len() > 1u64 { js_val_to_str(args[1u64].clone()) } else { "" }
@@ -5051,6 +5081,19 @@ priv fn vm_invoke_callee(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocume
         }
         .BoundFunc(bid) => {
             if !vm_push_bound_call(mut vm, bid, args, false) {
+                vm.stack.push(.Undefined)
+            }
+        }
+        .Obj(poid) => {
+            if obj_get_own(vm, poid, "__is_proxy").is_some() {
+                match proxy_apply_trap(mut vm, mut doc, poid, .Undefined, args) {
+                    .Ok(rv) => vm.stack.push(move rv)
+                    .Err(msg) => { let _ = vm_throw_val(mut vm, .Str(move msg)) }
+                }
+            } else if obj_get_own(vm, poid, "__is_proxy_revoke").is_some() {
+                proxy_do_revoke(mut vm, poid)
+                vm.stack.push(.Undefined)
+            } else {
                 vm.stack.push(.Undefined)
             }
         }
@@ -5171,19 +5214,37 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                 let prop = if is_top { vm.top_chunk.names[ni.to_u64()].clone() } else { vm.funcs[fid].chunk.names[ni.to_u64()].clone() }
                 let val = pop_val(mut vm)
                 let recv = pop_val(mut vm)
-                set_prop_val(mut vm, mut doc, recv, prop, val.clone())
-                vm.stack.push(move val)
+                if recv is .Obj(poid) && obj_get_own(vm, poid, "__is_proxy").is_some() {
+                    match proxy_set_trap(mut vm, mut doc, poid, prop, val, .Obj(poid)) {
+                        .Ok(_) => vm.stack.push(move val)
+                        .Err(msg) => {
+                            if !vm_throw_val(mut vm, .Str(move msg)) { return false }
+                        }
+                    }
+                } else {
+                    set_prop_val(mut vm, mut doc, recv, prop, val.clone())
+                    vm.stack.push(move val)
+                }
             }
             .DeleteProp(ni) => {
                 let prop = if is_top { vm.top_chunk.names[ni.to_u64()].clone() } else { vm.funcs[fid].chunk.names[ni.to_u64()].clone() }
                 let recv = pop_val(mut vm)
+                let del_ok = true
                 match recv {
                     .Dataset(nid) => {
                         dom_remove_attr(mut doc, nid, "data-${dom_camel_to_kebab(prop)}")
                         vm.dom_mutations += 1u32
                     }
                     .Obj(oid) => {
-                        if oid.to_u64() < vm.objs.len() {
+                        if obj_get_own(vm, oid, "__is_proxy").is_some() {
+                            match proxy_delete_trap(mut vm, mut doc, oid, prop) {
+                                .Ok(ok) => { del_ok = ok }
+                                .Err(msg) => {
+                                    if !vm_throw_val(mut vm, .Str(move msg)) { return false }
+                                    continue
+                                }
+                            }
+                        } else if oid.to_u64() < vm.objs.len() {
                             let nk: Vec<str> = []
                             let nv: Vec<JsVal> = []
                             for i in 0u64..vm.objs[oid.to_u64()].keys.len() {
@@ -5198,7 +5259,7 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                     }
                     _ => {}
                 }
-                vm.stack.push(.Bool(true))
+                vm.stack.push(.Bool(del_ok))
             }
             .GetIndex => {
                 let key = pop_val(mut vm)
@@ -5646,6 +5707,13 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                             if !vm_throw_val(mut vm, .Str(move msg)) { return false }
                         }
                     }
+                } else if callee is .NativeFn(.ProxyCtor) {
+                    match proxy_construct(mut vm, args.view_of()) {
+                        .Ok(poid) => vm.stack.push(.Obj(poid))
+                        .Err(msg) => {
+                            if !vm_throw_val(mut vm, .Str(move msg)) { return false }
+                        }
+                    }
                 } else {
                     let res = vm_construct(mut vm, mut doc, callee, args.view_of())
                     vm.stack.push(move res)
@@ -5710,6 +5778,13 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                             if !vm_throw_val(mut vm, .Str(move msg)) { return false }
                         }
                     }
+                } else if callee is .NativeFn(.ProxyCtor) {
+                    match proxy_construct(mut vm, args.view_of()) {
+                        .Ok(poid) => vm.stack.push(.Obj(poid))
+                        .Err(msg) => {
+                            if !vm_throw_val(mut vm, .Str(move msg)) { return false }
+                        }
+                    }
                 } else {
                     let res = vm_construct(mut vm, mut doc, callee, args.view_of())
                     vm.stack.push(move res)
@@ -5756,7 +5831,16 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                 if bop == .Instanceof {
                     vm.stack.push(.Bool(vm_instanceof_check(vm, lhs, rhs)))
                 } else if bop == .In {
-                    vm.stack.push(.Bool(vm_in_check(vm, doc, lhs, rhs)))
+                    if rhs is .Obj(poid) && obj_get_own(vm, poid, "__is_proxy").is_some() {
+                        match proxy_has_trap(mut vm, mut doc, poid, js_val_to_str(lhs)) {
+                            .Ok(ok) => vm.stack.push(.Bool(ok))
+                            .Err(msg) => {
+                                if !vm_throw_val(mut vm, .Str(move msg)) { return false }
+                            }
+                        }
+                    } else {
+                        vm.stack.push(.Bool(vm_in_check(vm, doc, lhs, rhs)))
+                    }
                 } else {
                     vm.stack.push(vm_eval_binop(bop, lhs, rhs))
                 }
@@ -5770,7 +5854,13 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                     .BitNot => { vm.stack.push(.Num(u32_to_js_i32(js_to_u32(val) ^ 0xFFFF_FFFFu32))) }
                     .Typeof => {
                         let ts = if val is .Obj(oid) {
-                            if obj_get_own(vm, oid, "__ctor").is_some() { "function" } else { "object" }
+                            if obj_get_own(vm, oid, "__is_proxy").is_some() && proxy_is_func_target(vm, oid) {
+                                "function"
+                            } else if obj_get_own(vm, oid, "__is_proxy_revoke").is_some() || obj_get_own(vm, oid, "__ctor").is_some() {
+                                "function"
+                            } else {
+                                "object"
+                            }
                         } else {
                             js_val_typeof(val)
                         }
