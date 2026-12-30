@@ -216,6 +216,138 @@ pub fn discover_ttf_via_fc_match(pattern: str) -> str needs { std.sys.Fs, std.sy
     p
 }
 
+/// Discovers candidate font files covering `:charset=<hex_cp>` via `fc-list`,
+/// preferring `.ttf` over `.otf` over `.ttc` and capping results to avoid slow scans.
+pub fn fc_list_font_files_for_charset(hex_cp: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command("fc-list")
+    cmd.args.push(":charset=$hex_cp")
+    cmd.args.push("file")
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return []
+        std.sys.Nonzero { .. } => return []
+    }
+    let ttfs: Vec<str> = []
+    let otfs: Vec<str> = []
+    let ttcs: Vec<str> = []
+    let lines = out.stdout.split("\n")
+    for i in 0..lines.len() {
+        let raw = lines[i].trim()
+        if (raw.is_empty()) {
+            continue
+        }
+        let colon = raw.find(":") catch { NotFound { .. } => raw.len() }
+        let p = raw[0..colon].trim()
+        if (p.is_empty()) {
+            continue
+        }
+        let lp = ascii_lower_cmd(p)
+        if (lp.ends_with(".ttf")) {
+            if (ttfs.len() < 8u64) { ttfs.push(p) }
+        } else if (lp.ends_with(".otf")) {
+            if (otfs.len() < 8u64) { otfs.push(p) }
+        } else if (lp.ends_with(".ttc")) {
+            if (ttcs.len() < 4u64) { ttcs.push(p) }
+        }
+    }
+    let res: Vec<str> = []
+    for i in 0..ttfs.len() { res.push(ttfs[i].clone()) }
+    for i in 0..otfs.len() { res.push(otfs[i].clone()) }
+    for i in 0..ttcs.len() { res.push(ttcs[i].clone()) }
+    res
+}
+
+priv fn script_list_contains(xs: [str], target: str) -> bool {
+    for i in 0..xs.len() {
+        if (xs[i] == target) {
+            return true
+        }
+    }
+    false
+}
+
+/// Lazily probes and attaches script-aware fallback fonts (CJK, Hangul, Thai, Arabic,
+/// Devanagari, Symbols) only when `html` actually contains codepoints from those scripts
+/// that the loaded primary font does not already cover.
+pub fn attach_lazy_script_fallbacks(
+    font_idx: fireblood_gecko_render.SystemFontIndex,
+    mut fonts: fireblood_gecko_render.RenderFonts,
+    html: str,
+    primary_path: str,
+) needs { std.sys.Fs, std.sys.Process } {
+    if (!fonts.has_regular || fonts.regular.is_empty()) {
+        return
+    }
+    let script_mask = fireblood_gecko_render.detect_needed_scripts_utf8(html)
+    if (script_mask == 0u32) {
+        return
+    }
+    let loaded_paths: Vec<str> = []
+    if (!primary_path.is_empty()) {
+        loaded_paths.push(primary_path.clone())
+    }
+    // Pass 1: pure-Blood system font index lookup (zero subprocesses).
+    let idx_cands = fireblood_gecko_render.resolve_script_fallback_entries(font_idx, script_mask)
+    for i in 0..idx_cands.len() {
+        let cp = idx_cands[i].path
+        if (cp.is_empty() || script_list_contains(loaded_paths.view_of(), cp)) {
+            continue
+        }
+        let fbytes = read_font_face_bytes_quiet(cp, idx_cands[i].face_index)
+        if (!fbytes.is_empty()) {
+            if (fireblood_gecko_render.render_fonts_attach_fallback_append(mut fonts, fbytes.view_of())) {
+                loaded_paths.push(cp.clone())
+            }
+        }
+    }
+    // Pass 2: for any script bit still lacking cmap coverage (e.g. Nix store fonts not
+    // symlinked under X11/fonts), probe `fc-list :charset=<hex>` and attach the first
+    // parseable `.ttf`/`.otf`/`.ttc` face that actually covers the probe codepoint.
+    let bits: Vec<u32> = [
+        fireblood_gecko_render.SCRIPT_JAPANESE,
+        fireblood_gecko_render.SCRIPT_CJK_HAN,
+        fireblood_gecko_render.SCRIPT_HANGUL,
+        fireblood_gecko_render.SCRIPT_THAI,
+        fireblood_gecko_render.SCRIPT_ARABIC,
+        fireblood_gecko_render.SCRIPT_DEVANAGARI,
+        fireblood_gecko_render.SCRIPT_SYMBOLS,
+    ]
+    for bi in 0..bits.len() {
+        let bit = bits[bi]
+        if ((script_mask & bit) == 0u32) {
+            continue
+        }
+        let probe_cp = fireblood_gecko_render.script_probe_codepoint(bit)
+        if (probe_cp == 0u32 || fireblood_gecko_render.ttf_has_glyph(fonts.regular[0], probe_cp)) {
+            continue
+        }
+        let hex_cp = fireblood_gecko_render.script_probe_hex(bit)
+        if (hex_cp.is_empty()) {
+            continue
+        }
+        let cands = fc_list_font_files_for_charset(hex_cp)
+        for ci in 0..cands.len() {
+            let p = cands[ci]
+            if (script_list_contains(loaded_paths.view_of(), p)) {
+                continue
+            }
+            let fbytes = read_font_bytes_quiet(p)
+            if (fbytes.is_empty()) {
+                continue
+            }
+            let .Some(probe_font) = fireblood_gecko_render.ttf_parse_face(fbytes.view_of(), 0u32) else {
+                continue
+            }
+            if (!fireblood_gecko_render.ttf_has_glyph(probe_font, probe_cp)) {
+                continue
+            }
+            if (fireblood_gecko_render.render_fonts_attach_fallback_append(mut fonts, fbytes.view_of())) {
+                loaded_paths.push(p.clone())
+                break
+            }
+        }
+    }
+}
+
 pub fn read_font_bytes_quiet(path: str) -> Vec<u8> needs { std.sys.Fs } {
     read_font_face_bytes_quiet(path, 0u32)
 }
@@ -827,6 +959,9 @@ pub fn run_render_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, st
                 }
             }
         }
+    }
+    if (opts.font_path.is_empty()) {
+        attach_lazy_script_fallbacks(font_idx, mut fonts, html, reg_path)
     }
     let canvas = if (js_canvases.is_empty()) {
         fireblood_gecko_render.render_document_full_mode_to_canvas(
