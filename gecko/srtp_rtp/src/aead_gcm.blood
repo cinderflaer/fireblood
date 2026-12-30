@@ -1,0 +1,190 @@
+namespace fireblood_gecko_srtp_rtp
+
+// RFC 7714 AEAD_AES_128_GCM & AEAD_AES_256_GCM SRTP / SRTCP seal & open,
+// composing Blood's hardware-accelerated std.crypto.AesGcmKey.
+
+pub const GCM_TAG_LEN: u64 = 16u64
+pub const GCM_SALT_LEN: u64 = 12u64
+pub const SRTCP_INDEX_LEN: u64 = 4u64
+pub const SRTCP_E_BIT: u32 = 0x80000000u32
+
+/// RFC 7714 §8.1 SRTP 12-byte IV = (0x0000 || SSRC || ROC || SEQ) XOR salt_12.
+pub fn build_srtp_gcm_iv(salt: [u8], ssrc: u32, roc: u32, seq: u16) -> Vec<u8> {
+    let iv: Vec<u8> = Vec.filled(12u64, 0u8)
+    iv[2u64]  = ((ssrc >> 24) & 0xFFu32).to_u8()
+    iv[3u64]  = ((ssrc >> 16) & 0xFFu32).to_u8()
+    iv[4u64]  = ((ssrc >> 8) & 0xFFu32).to_u8()
+    iv[5u64]  = (ssrc & 0xFFu32).to_u8()
+    iv[6u64]  = ((roc >> 24) & 0xFFu32).to_u8()
+    iv[7u64]  = ((roc >> 16) & 0xFFu32).to_u8()
+    iv[8u64]  = ((roc >> 8) & 0xFFu32).to_u8()
+    iv[9u64]  = (roc & 0xFFu32).to_u8()
+    iv[10u64] = ((seq >> 8) & 0xFFu16).to_u8()
+    iv[11u64] = (seq & 0xFFu16).to_u8()
+    for i in 0u64..12u64 {
+        iv[i] = iv[i] ^ salt[i]
+    }
+    iv
+}
+
+/// RFC 7714 §9.1 SRTCP 12-byte IV = (0x0000 || SSRC || 0x0000 || index_31bit) XOR salt_12.
+pub fn build_srtcp_gcm_iv(salt: [u8], ssrc: u32, srtcp_index: u32) -> Vec<u8> {
+    let idx = srtcp_index & 0x7FFFFFFFu32
+    let iv: Vec<u8> = Vec.filled(12u64, 0u8)
+    iv[2u64]  = ((ssrc >> 24) & 0xFFu32).to_u8()
+    iv[3u64]  = ((ssrc >> 16) & 0xFFu32).to_u8()
+    iv[4u64]  = ((ssrc >> 8) & 0xFFu32).to_u8()
+    iv[5u64]  = (ssrc & 0xFFu32).to_u8()
+    iv[8u64]  = ((idx >> 24) & 0xFFu32).to_u8()
+    iv[9u64]  = ((idx >> 16) & 0xFFu32).to_u8()
+    iv[10u64] = ((idx >> 8) & 0xFFu32).to_u8()
+    iv[11u64] = (idx & 0xFFu32).to_u8()
+    for i in 0u64..12u64 {
+        iv[i] = iv[i] ^ salt[i]
+    }
+    iv
+}
+
+/// Seals an RTP packet using RFC 7714 AEAD_AES_{128,256}_GCM (with caller-supplied `roc`).
+pub fn srtp_gcm_protect(key: [u8], salt: [u8], rtp: [u8], roc: u32) -> Result<Vec<u8>, SrtpError> {
+    if key.len() != 16u64 && key.len() != 32u64 { return .Err(.BadKeyLen) }
+    if salt.len() != GCM_SALT_LEN { return .Err(.BadSaltLen) }
+    let hdr = parse_rtp_header(rtp)?
+    let iv = build_srtp_gcm_iv(salt, hdr.ssrc, roc, hdr.seq)
+    let aad = rtp[0..hdr.header_len]
+    let pt = rtp[hdr.header_len..rtp.len()]
+
+    let out = std.bytes.Bytes.with_capacity(rtp.len() + GCM_TAG_LEN)
+    out.push_bytes(aad)
+    let ct = std.bytes.Bytes.with_capacity(pt.len() + GCM_TAG_LEN)
+    std.crypto.aes_gcm_seal(key, iv.view_of(), aad, pt, mut ct) catch { _ => return .Err(.CryptoError) }
+    out.push_bytes(ct.view_of())
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Opens and authenticates an RFC 7714 AEAD_AES_{128,256}_GCM SRTP packet.
+pub fn srtp_gcm_unprotect(key: [u8], salt: [u8], srtp: [u8], roc: u32) -> Result<Vec<u8>, SrtpError> {
+    if key.len() != 16u64 && key.len() != 32u64 { return .Err(.BadKeyLen) }
+    if salt.len() != GCM_SALT_LEN { return .Err(.BadSaltLen) }
+    if srtp.len() < 12u64 + GCM_TAG_LEN { return .Err(.Truncated) }
+    let hdr = parse_rtp_header(srtp)?
+    if srtp.len() < hdr.header_len + GCM_TAG_LEN { return .Err(.Truncated) }
+
+    let iv = build_srtp_gcm_iv(salt, hdr.ssrc, roc, hdr.seq)
+    let aad = srtp[0..hdr.header_len]
+    let sealed = srtp[hdr.header_len..srtp.len()]
+
+    let out = std.bytes.Bytes.with_capacity(srtp.len() - GCM_TAG_LEN)
+    out.push_bytes(aad)
+    let pt = std.bytes.Bytes.with_capacity(sealed.len() - GCM_TAG_LEN)
+    std.crypto.aes_gcm_open(key, iv.view_of(), aad, sealed, mut pt) catch { _ => return .Err(.BadTag) }
+    out.push_bytes(pt.view_of())
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Seals an RTCP packet using RFC 7714 §9.1 AEAD_AES_{128,256}_GCM.
+/// Returns: `rtcp_hdr[0..8] || encrypted_body (or plaintext if !encrypt) || tag[16] || (E|index)[4]`.
+pub fn srtcp_gcm_protect(
+    key: [u8],
+    salt: [u8],
+    rtcp: [u8],
+    srtcp_index: u32,
+    encrypt: bool,
+) -> Result<Vec<u8>, SrtpError> {
+    if key.len() != 16u64 && key.len() != 32u64 { return .Err(.BadKeyLen) }
+    if salt.len() != GCM_SALT_LEN { return .Err(.BadSaltLen) }
+    if rtcp.len() < 8u64 { return .Err(.Truncated) }
+    if (rtcp[0u64] >> 6) != 2u8 { return .Err(.BadVersion) }
+
+    let ssrc = read_u32_be(rtcp, 4u64)
+    let idx_only = srtcp_index & 0x7FFFFFFFu32
+    let idx_word = if encrypt { idx_only | SRTCP_E_BIT } else { idx_only }
+    let iv = build_srtcp_gcm_iv(salt, ssrc, idx_only)
+
+    let out = std.bytes.Bytes.with_capacity(rtcp.len() + GCM_TAG_LEN + SRTCP_INDEX_LEN)
+    if encrypt {
+        let aad = std.bytes.Bytes.with_capacity(12u64)
+        aad.push_bytes(rtcp[0..8u64])
+        write_u32_be(mut aad, idx_word)
+        let ct = std.bytes.Bytes.with_capacity(rtcp.len() - 8u64 + GCM_TAG_LEN)
+        std.crypto.aes_gcm_seal(key, iv.view_of(), aad.view_of(), rtcp[8..rtcp.len()], mut ct) catch { _ => return .Err(.CryptoError) }
+        out.push_bytes(rtcp[0..8u64])
+        out.push_bytes(ct.view_of())
+        write_u32_be(mut out, idx_word)
+    } else {
+        // E=0: entire RTCP packet is AAD, followed by index word as AAD, empty plaintext.
+        let aad = std.bytes.Bytes.with_capacity(rtcp.len() + 4u64)
+        aad.push_bytes(rtcp)
+        write_u32_be(mut aad, idx_word)
+        let tag = std.bytes.Bytes.with_capacity(GCM_TAG_LEN)
+        std.crypto.aes_gcm_seal(key, iv.view_of(), aad.view_of(), [], mut tag) catch { _ => return .Err(.CryptoError) }
+        out.push_bytes(rtcp)
+        out.push_bytes(tag.view_of())
+        write_u32_be(mut out, idx_word)
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Opens and authenticates an RFC 7714 §9.2 SRTCP AEAD_AES_{128,256}_GCM packet.
+pub fn srtcp_gcm_unprotect(key: [u8], salt: [u8], srtcp: [u8]) -> Result<(Vec<u8>, u32), SrtpError> {
+    if key.len() != 16u64 && key.len() != 32u64 { return .Err(.BadKeyLen) }
+    if salt.len() != GCM_SALT_LEN { return .Err(.BadSaltLen) }
+    if srtcp.len() < 8u64 + GCM_TAG_LEN + SRTCP_INDEX_LEN { return .Err(.Truncated) }
+    if (srtcp[0u64] >> 6) != 2u8 { return .Err(.BadVersion) }
+
+    let n = srtcp.len()
+    let idx_word = read_u32_be(srtcp, n - 4u64)
+    let encrypted = (idx_word & SRTCP_E_BIT) != 0u32
+    let idx_only = idx_word & 0x7FFFFFFFu32
+    let ssrc = read_u32_be(srtcp, 4u64)
+    let iv = build_srtcp_gcm_iv(salt, ssrc, idx_only)
+
+    if encrypted {
+        let aad = std.bytes.Bytes.with_capacity(12u64)
+        aad.push_bytes(srtcp[0..8u64])
+        write_u32_be(mut aad, idx_word)
+        let sealed = srtcp[8..(n - 4u64)]
+        let pt = std.bytes.Bytes.with_capacity(sealed.len() - GCM_TAG_LEN)
+        std.crypto.aes_gcm_open(key, iv.view_of(), aad.view_of(), sealed, mut pt) catch { _ => return .Err(.BadTag) }
+        let out = std.bytes.Bytes.with_capacity(8u64 + pt.len())
+        out.push_bytes(srtcp[0..8u64])
+        out.push_bytes(pt.view_of())
+        .Ok((std.bytes.Bytes.into_vec(move out), idx_only))
+    } else {
+        let body_end = n - GCM_TAG_LEN - SRTCP_INDEX_LEN
+        let aad = std.bytes.Bytes.with_capacity(body_end + 4u64)
+        aad.push_bytes(srtcp[0..body_end])
+        write_u32_be(mut aad, idx_word)
+        let tag = srtcp[body_end..(n - 4u64)]
+        let empty = std.bytes.Bytes.new()
+        std.crypto.aes_gcm_open(key, iv.view_of(), aad.view_of(), tag, mut empty) catch { _ => return .Err(.BadTag) }
+        .Ok((srtcp[0..body_end].to_vec(), idx_only))
+    }
+}
+
+/// Stateful SRTP/SRTCP AEAD-AES-GCM receiver session combining key, salt & 64-bit replay window.
+pub struct SrtpReceiver {
+    pub key: Vec<u8>
+    pub salt: Vec<u8>
+    pub replay: ReplayWindow
+}
+
+pub fn SrtpReceiver.new(key: [u8], salt: [u8]) -> Result<SrtpReceiver, SrtpError> {
+    if key.len() != 16u64 && key.len() != 32u64 { return .Err(.BadKeyLen) }
+    if salt.len() != GCM_SALT_LEN { return .Err(.BadSaltLen) }
+    .Ok(SrtpReceiver {
+        key: key.to_vec(),
+        salt: salt.to_vec(),
+        replay: ReplayWindow.new(),
+    })
+}
+
+pub fn SrtpReceiver.unprotect_rtp(mut r: SrtpReceiver, srtp: [u8]) -> Result<Vec<u8>, SrtpError> {
+    let hdr = parse_rtp_header(srtp)?
+    let (est_roc, est_idx) = r.replay.estimate(hdr.seq)
+    r.replay.check(est_idx)?
+    let plain = srtp_gcm_unprotect(r.key.view_of(), r.salt.view_of(), srtp, est_roc)?
+    // Update replay window ONLY AFTER authentication succeeds (RFC 3711 §3.3.2).
+    r.replay.update(est_idx)
+    .Ok(plain)
+}
