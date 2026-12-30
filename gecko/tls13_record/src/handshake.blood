@@ -1,0 +1,388 @@
+namespace fireblood_gecko_tls13_record
+
+// RFC 8446 §4 TLS 1.3 handshake message parsers and encoders.
+
+/// Constant-time check for RFC 8446 §4.1.3 HelloRetryRequest sentinel random.
+pub fn is_hrr_random(random: [u8]) -> bool {
+    let hrr: [u8; 32] = [
+        0xCFu8, 0x21u8, 0xADu8, 0x74u8, 0xE5u8, 0x9Au8, 0x61u8, 0x11u8,
+        0xBEu8, 0x1Du8, 0x8Cu8, 0x02u8, 0x1Eu8, 0x65u8, 0xB8u8, 0x91u8,
+        0xC2u8, 0xA2u8, 0x11u8, 0x16u8, 0x7Au8, 0xBBu8, 0x8Cu8, 0x5Eu8,
+        0x07u8, 0x9Eu8, 0x09u8, 0xE2u8, 0xC8u8, 0xA8u8, 0x33u8, 0x9Cu8,
+    ]
+    if random.len() != 32 { return false }
+    std.crypto.ct_eq(random, hrr)
+}
+
+/// Detect RFC 8446 §4.1.3 downgrade protection sentinels in the last 8 bytes of ServerHello.random.
+pub fn has_downgrade_sentinel(random: [u8]) -> bool {
+    if random.len() != 32 { return false }
+    let d12: [u8; 8] = [0x44u8, 0x4Fu8, 0x57u8, 0x4Eu8, 0x47u8, 0x52u8, 0x44u8, 0x01u8]
+    let d11: [u8; 8] = [0x44u8, 0x4Fu8, 0x57u8, 0x4Eu8, 0x47u8, 0x52u8, 0x44u8, 0x00u8]
+    let tail = random[24..32]
+    std.crypto.ct_eq(tail, d12) || std.crypto.ct_eq(tail, d11)
+}
+
+/// Parse a generic handshake message header `(HandshakeType, body_slice, total_len)`.
+pub fn parse_handshake_header(data: [u8], off: u64) -> (HandshakeType, u64, u64) fails { Tls13Error } {
+    if off + 4 > data.len() {
+        fail Tls13Error.Truncated
+    }
+    let ht = handshake_type_from_byte(data[off])?
+    let body_len = read_u24_be(data, off + 1)?.to_u64()
+    if off + 4 + body_len > data.len() {
+        fail Tls13Error.Truncated
+    }
+    (ht, off + 4, 4 + body_len)
+}
+
+priv fn parse_extensions(data: [u8], off: u64, end: u64) -> Vec<TlsExtension> fails { Tls13Error } {
+    let out: Vec<TlsExtension> = []
+    let pos = off
+    while pos < end {
+        if pos + 4 > end { fail Tls13Error.InvalidExtension }
+        let etype = read_u16_be(data, pos)?
+        let elen = read_u16_be(data, pos + 2)?.to_u64()
+        if pos + 4 + elen > end { fail Tls13Error.InvalidExtension }
+        let edata = clone_bytes(data[pos + 4..pos + 4 + elen])
+        out.push(TlsExtension { ext_type: etype, data: edata })
+        pos += 4 + elen
+    }
+    out
+}
+
+priv fn parse_sni(data: [u8]) -> Option<str> fails { Tls13Error } {
+    if data.len() < 2 { fail Tls13Error.InvalidExtension }
+    let list_len = read_u16_be(data, 0)?.to_u64()
+    if 2 + list_len != data.len() { fail Tls13Error.InvalidExtension }
+    let pos: u64 = 2
+    while pos < data.len() {
+        if pos + 3 > data.len() { fail Tls13Error.InvalidExtension }
+        let name_type = data[pos]
+        let nlen = read_u16_be(data, pos + 1)?.to_u64()
+        if pos + 3 + nlen > data.len() { fail Tls13Error.InvalidExtension }
+        if name_type == 0u8 {
+            let s = std.text.from_utf8_slice(data[pos + 3..pos + 3 + nlen]) catch { _ => fail Tls13Error.InvalidExtension }
+            return .Some(s)
+        }
+        pos += 3 + nlen
+    }
+    .None
+}
+
+priv fn parse_alpn(data: [u8]) -> Vec<str> fails { Tls13Error } {
+    if data.len() < 2 { fail Tls13Error.InvalidExtension }
+    let list_len = read_u16_be(data, 0)?.to_u64()
+    if 2 + list_len != data.len() { fail Tls13Error.InvalidExtension }
+    let out: Vec<str> = []
+    let pos: u64 = 2
+    while pos < data.len() {
+        let plen = data[pos].to_u64()
+        if plen == 0 || pos + 1 + plen > data.len() { fail Tls13Error.InvalidExtension }
+        let s = std.text.from_utf8_slice(data[pos + 1..pos + 1 + plen]) catch { _ => fail Tls13Error.InvalidExtension }
+        out.push(s)
+        pos += 1 + plen
+    }
+    out
+}
+
+/// Parse an RFC 8446 §4.1.2 ClientHello handshake message (including 4-byte handshake header).
+pub fn parse_client_hello(msg: [u8]) -> ClientHello fails { Tls13Error } {
+    let (ht, body_off, total_len) = parse_handshake_header(msg, 0)?
+    if ht != HandshakeType.ClientHello || total_len != msg.len() {
+        fail Tls13Error.InvalidHandshake
+    }
+    let pos = body_off
+    let end = msg.len()
+    let ver = read_u16_be(msg, pos)?
+    pos += 2
+    if pos + 32 > end { fail Tls13Error.Truncated }
+    let random = clone_bytes(msg[pos..pos + 32])
+    pos += 32
+    if pos >= end { fail Tls13Error.Truncated }
+    let sid_len = msg[pos].to_u64()
+    pos += 1
+    if sid_len > 32 || pos + sid_len > end { fail Tls13Error.InvalidHandshake }
+    let sid = clone_bytes(msg[pos..pos + sid_len])
+    pos += sid_len
+    let cs_bytes = read_u16_be(msg, pos)?.to_u64()
+    pos += 2
+    if cs_bytes == 0 || (cs_bytes & 1) != 0 || pos + cs_bytes > end {
+        fail Tls13Error.InvalidHandshake
+    }
+    let suites: Vec<u16> = Vec.with_capacity(cs_bytes / 2)
+    let ci: u64 = 0
+    while ci < cs_bytes {
+        suites.push(read_u16_be(msg, pos + ci)?)
+        ci += 2
+    }
+    pos += cs_bytes
+    if pos >= end { fail Tls13Error.Truncated }
+    let comp_len = msg[pos].to_u64()
+    pos += 1
+    if comp_len == 0 || pos + comp_len > end { fail Tls13Error.InvalidHandshake }
+    let comps = clone_bytes(msg[pos..pos + comp_len])
+    pos += comp_len
+
+    let exts: Vec<TlsExtension> = []
+    if pos < end {
+        let ext_len = read_u16_be(msg, pos)?.to_u64()
+        pos += 2
+        if pos + ext_len != end { fail Tls13Error.InvalidExtension }
+        exts = parse_extensions(msg, pos, end)?
+    }
+
+    let sni: Option<str> = .None
+    let alpn: Vec<str> = []
+    let sup_vers: Vec<u16> = []
+    let key_shares: Vec<KeyShareEntry> = []
+    let sig_algs: Vec<u16> = []
+    for i in 0..exts.len() {
+        let ext = exts[i]
+        if ext.ext_type == TLS_EXT_SERVER_NAME {
+            sni = parse_sni(ext.data)?
+        } else if ext.ext_type == TLS_EXT_ALPN {
+            alpn = parse_alpn(ext.data)?
+        } else if ext.ext_type == TLS_EXT_SUPPORTED_VERSIONS {
+            if ext.data.len() < 3 { fail Tls13Error.InvalidExtension }
+            let vlen = ext.data[0].to_u64()
+            if 1 + vlen != ext.data.len() || (vlen & 1) != 0 { fail Tls13Error.InvalidExtension }
+            let vi: u64 = 1
+            while vi < ext.data.len() {
+                sup_vers.push(read_u16_be(ext.data, vi)?)
+                vi += 2
+            }
+        } else if ext.ext_type == TLS_EXT_SIGNATURE_ALGORITHMS {
+            if ext.data.len() < 4 { fail Tls13Error.InvalidExtension }
+            let slen = read_u16_be(ext.data, 0)?.to_u64()
+            if 2 + slen != ext.data.len() || (slen & 1) != 0 { fail Tls13Error.InvalidExtension }
+            let si: u64 = 2
+            while si < ext.data.len() {
+                sig_algs.push(read_u16_be(ext.data, si)?)
+                si += 2
+            }
+        } else if ext.ext_type == TLS_EXT_KEY_SHARE {
+            if ext.data.len() < 2 { fail Tls13Error.InvalidExtension }
+            let klen = read_u16_be(ext.data, 0)?.to_u64()
+            if 2 + klen != ext.data.len() { fail Tls13Error.InvalidExtension }
+            let kp: u64 = 2
+            while kp < ext.data.len() {
+                if kp + 4 > ext.data.len() { fail Tls13Error.InvalidExtension }
+                let grp = read_u16_be(ext.data, kp)?
+                let ke_len = read_u16_be(ext.data, kp + 2)?.to_u64()
+                if kp + 4 + ke_len > ext.data.len() { fail Tls13Error.InvalidExtension }
+                key_shares.push(KeyShareEntry { group: grp, key_exchange: clone_bytes(ext.data[kp + 4..kp + 4 + ke_len]) })
+                kp += 4 + ke_len
+            }
+        }
+    }
+
+    ClientHello {
+        legacy_version: ver,
+        random: random,
+        session_id: sid,
+        cipher_suites: suites,
+        compression_methods: comps,
+        extensions: exts,
+        server_name: sni,
+        alpn_protocols: alpn,
+        supported_versions: sup_vers,
+        key_shares: key_shares,
+        signature_algorithms: sig_algs,
+    }
+}
+
+/// Parse an RFC 8446 §4.1.3 ServerHello handshake message (checks HRR & downgrade sentinels).
+pub fn parse_server_hello(msg: [u8]) -> ServerHello fails { Tls13Error } {
+    let (ht, body_off, total_len) = parse_handshake_header(msg, 0)?
+    if ht != HandshakeType.ServerHello || total_len != msg.len() {
+        fail Tls13Error.InvalidHandshake
+    }
+    let pos = body_off
+    let end = msg.len()
+    let ver = read_u16_be(msg, pos)?
+    pos += 2
+    if pos + 32 > end { fail Tls13Error.Truncated }
+    let random = clone_bytes(msg[pos..pos + 32])
+    pos += 32
+    let is_hrr = is_hrr_random(random)
+    if !is_hrr && has_downgrade_sentinel(random) {
+        fail Tls13Error.DowngradeDetected
+    }
+    if pos >= end { fail Tls13Error.Truncated }
+    let sid_len = msg[pos].to_u64()
+    pos += 1
+    if sid_len > 32 || pos + sid_len > end { fail Tls13Error.InvalidHandshake }
+    let sid = clone_bytes(msg[pos..pos + sid_len])
+    pos += sid_len
+    let cs = read_u16_be(msg, pos)?
+    pos += 2
+    if pos >= end { fail Tls13Error.Truncated }
+    let comp = msg[pos]
+    pos += 1
+    if comp != 0u8 { fail Tls13Error.InvalidHandshake }
+
+    let exts: Vec<TlsExtension> = []
+    if pos < end {
+        let ext_len = read_u16_be(msg, pos)?.to_u64()
+        pos += 2
+        if pos + ext_len != end { fail Tls13Error.InvalidExtension }
+        exts = parse_extensions(msg, pos, end)?
+    }
+
+    let sel_ver: Option<u16> = .None
+    let ks: Option<KeyShareEntry> = .None
+    for i in 0..exts.len() {
+        let ext = exts[i]
+        if ext.ext_type == TLS_EXT_SUPPORTED_VERSIONS {
+            if ext.data.len() != 2 { fail Tls13Error.InvalidExtension }
+            sel_ver = .Some(read_u16_be(ext.data, 0)?)
+        } else if ext.ext_type == TLS_EXT_KEY_SHARE {
+            if ext.data.len() == 2 {
+                ks = .Some(KeyShareEntry { group: read_u16_be(ext.data, 0)?, key_exchange: [] })
+            } else {
+                if ext.data.len() < 4 { fail Tls13Error.InvalidExtension }
+                let grp = read_u16_be(ext.data, 0)?
+                let ke_len = read_u16_be(ext.data, 2)?.to_u64()
+                if 4 + ke_len != ext.data.len() { fail Tls13Error.InvalidExtension }
+                ks = .Some(KeyShareEntry { group: grp, key_exchange: clone_bytes(ext.data[4..4 + ke_len]) })
+            }
+        }
+    }
+
+    ServerHello {
+        legacy_version: ver,
+        random: random,
+        session_id_echo: sid,
+        cipher_suite: cs,
+        compression_method: comp,
+        extensions: exts,
+        selected_version: sel_ver,
+        key_share: ks,
+        is_hello_retry_request: is_hrr,
+    }
+}
+
+/// Parse an RFC 8446 §4.3.1 EncryptedExtensions message.
+pub fn parse_encrypted_extensions(msg: [u8]) -> Vec<TlsExtension> fails { Tls13Error } {
+    let (ht, body_off, total_len) = parse_handshake_header(msg, 0)?
+    if ht != HandshakeType.EncryptedExtensions || total_len != msg.len() {
+        fail Tls13Error.InvalidHandshake
+    }
+    let ext_len = read_u16_be(msg, body_off)?.to_u64()
+    if body_off + 2 + ext_len != msg.len() {
+        fail Tls13Error.InvalidExtension
+    }
+    parse_extensions(msg, body_off + 2, msg.len())?
+}
+
+/// Parse an RFC 8446 §4.4.2 Certificate message.
+pub fn parse_certificate(msg: [u8]) -> CertificateMsg fails { Tls13Error } {
+    let (ht, body_off, total_len) = parse_handshake_header(msg, 0)?
+    if ht != HandshakeType.Certificate || total_len != msg.len() {
+        fail Tls13Error.InvalidHandshake
+    }
+    let pos = body_off
+    let ctx_len = msg[pos].to_u64()
+    pos += 1
+    if pos + ctx_len + 3 > msg.len() { fail Tls13Error.Truncated }
+    let ctx = clone_bytes(msg[pos..pos + ctx_len])
+    pos += ctx_len
+    let list_len = read_u24_be(msg, pos)?.to_u64()
+    pos += 3
+    if pos + list_len != msg.len() { fail Tls13Error.InvalidHandshake }
+    let list_end = pos + list_len
+    let entries: Vec<CertificateEntry> = []
+    while pos < list_end {
+        let cert_len = read_u24_be(msg, pos)?.to_u64()
+        pos += 3
+        if pos + cert_len + 2 > list_end { fail Tls13Error.Truncated }
+        let cert_data = clone_bytes(msg[pos..pos + cert_len])
+        pos += cert_len
+        let ext_len = read_u16_be(msg, pos)?.to_u64()
+        pos += 2
+        if pos + ext_len > list_end { fail Tls13Error.InvalidExtension }
+        let exts = parse_extensions(msg, pos, pos + ext_len)?
+        pos += ext_len
+        entries.push(CertificateEntry { cert_data: cert_data, extensions: exts })
+    }
+    CertificateMsg { request_context: ctx, entries: entries }
+}
+
+/// Parse an RFC 8446 §4.4.3 CertificateVerify message.
+pub fn parse_certificate_verify(msg: [u8]) -> CertificateVerifyMsg fails { Tls13Error } {
+    let (ht, body_off, total_len) = parse_handshake_header(msg, 0)?
+    if ht != HandshakeType.CertificateVerify || total_len != msg.len() {
+        fail Tls13Error.InvalidHandshake
+    }
+    let alg = read_u16_be(msg, body_off)?
+    let slen = read_u16_be(msg, body_off + 2)?.to_u64()
+    if body_off + 4 + slen != msg.len() {
+        fail Tls13Error.InvalidHandshake
+    }
+    CertificateVerifyMsg { algorithm: alg, signature: clone_bytes(msg[body_off + 4..body_off + 4 + slen]) }
+}
+
+/// Parse an RFC 8446 §4.4.4 Finished message and return its `verify_data`.
+pub fn parse_finished(msg: [u8]) -> Vec<u8> fails { Tls13Error } {
+    let (ht, body_off, total_len) = parse_handshake_header(msg, 0)?
+    if ht != HandshakeType.Finished || total_len != msg.len() {
+        fail Tls13Error.InvalidHandshake
+    }
+    clone_bytes(msg[body_off..msg.len()])
+}
+
+/// Encode an RFC 8446 §4.4.4 Finished handshake message.
+pub fn encode_finished(verify_data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4 + verify_data.len())
+    out.push(handshake_type_byte(HandshakeType.Finished))
+    push_u24_be(mut out, verify_data.len().to_u32())
+    for i in 0..verify_data.len() { out.push(verify_data[i]) }
+    out
+}
+
+/// Constant-time verification of a Finished `verify_data` field.
+pub fn verify_finished(expected: [u8], actual: [u8]) -> bool {
+    std.crypto.ct_eq(expected, actual)
+}
+
+/// Parse an RFC 8446 §4.6.1 NewSessionTicket message.
+pub fn parse_new_session_ticket(msg: [u8]) -> NewSessionTicketMsg fails { Tls13Error } {
+    let (ht, body_off, total_len) = parse_handshake_header(msg, 0)?
+    if ht != HandshakeType.NewSessionTicket || total_len != msg.len() {
+        fail Tls13Error.InvalidHandshake
+    }
+    let pos = body_off
+    let lifetime = read_u32_be(msg, pos)?
+    let age_add = read_u32_be(msg, pos + 4)?
+    pos += 8
+    if pos >= msg.len() { fail Tls13Error.Truncated }
+    let nlen = msg[pos].to_u64()
+    pos += 1
+    if pos + nlen + 2 > msg.len() { fail Tls13Error.Truncated }
+    let nonce = clone_bytes(msg[pos..pos + nlen])
+    pos += nlen
+    let tlen = read_u16_be(msg, pos)?.to_u64()
+    pos += 2
+    if pos + tlen + 2 > msg.len() { fail Tls13Error.Truncated }
+    let ticket = clone_bytes(msg[pos..pos + tlen])
+    pos += tlen
+    let elen = read_u16_be(msg, pos)?.to_u64()
+    pos += 2
+    if pos + elen != msg.len() { fail Tls13Error.InvalidExtension }
+    let exts = parse_extensions(msg, pos, msg.len())?
+    NewSessionTicketMsg { lifetime: lifetime, age_add: age_add, nonce: nonce, ticket: ticket, extensions: exts }
+}
+
+/// Parse a 2-byte TLS Alert message.
+pub fn parse_alert(body: [u8]) -> AlertMsg fails { Tls13Error } {
+    if body.len() != 2 {
+        fail Tls13Error.InvalidRecord
+    }
+    AlertMsg { level: body[0], description: body[1] }
+}
+
+/// Encode a 2-byte TLS Alert message.
+pub fn encode_alert(a: AlertMsg) -> Vec<u8> {
+    [a.level, a.description]
+}
