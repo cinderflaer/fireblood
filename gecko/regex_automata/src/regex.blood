@@ -1,0 +1,191 @@
+namespace fireblood_gecko_regex_automata
+
+// Top-level Meta `Regex` orchestrator unifying:
+// 1. `fireblood_gecko_aho_corasick` literal prefilter / exact multi-literal fast path
+// 2. Lazy `HybridDfa` (O(1)/byte scan for non-look-around patterns)
+// 3. `BoundedBacktracker` (O(N*M) stack-safe capture extraction on bounded inputs)
+// 4. `PikeVM` (guaranteed O(N*M) universal fallback for all Unicode & look-around!)
+// Mirrors `regex-automata/src/meta/regex.rs`.
+
+pub struct Regex {
+    pub nfa: Nfa
+    pub dfa: HybridDfa
+    pub prefilter: Option<fireblood_gecko_aho_corasick.AhoCorasick>
+}
+
+pub fn regex_new_with_kind(pattern: str, match_kind: MatchKind) -> Result<Regex, BuildError> {
+    regex_new_many_with_kind([pattern.clone()], match_kind)
+}
+
+pub fn regex_new(pattern: str) -> Result<Regex, BuildError> {
+    regex_new_with_kind(pattern, .LeftmostFirst)
+}
+
+pub fn regex_new_many_with_kind(patterns: [str], match_kind: MatchKind) -> Result<Regex, BuildError> {
+    let nfa = nfa_compile_many(patterns, match_kind)?
+    let dfa = hybrid_dfa_new(nfa, 2048u64)
+    let pre: Option<fireblood_gecko_aho_corasick.AhoCorasick> = if !nfa.literal_prefixes.is_empty() {
+        let ac_builder = fireblood_gecko_aho_corasick.AhoCorasickBuilder.new()
+            .match_kind(fireblood_gecko_aho_corasick.MatchKind.LeftmostFirst)
+        match ac_builder.build_bytes(nfa.literal_prefixes.view_of()) {
+            .Ok(ac) => .Some(ac)
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+    .Ok(Regex { nfa, dfa, prefilter: pre })
+}
+
+pub fn regex_new_many(patterns: [str]) -> Result<Regex, BuildError> {
+    regex_new_many_with_kind(patterns, .LeftmostFirst)
+}
+
+pub fn regex_is_match_bytes(mut re: Regex, haystack: [u8]) -> bool {
+    if re.prefilter is .Some(ac) {
+        if re.nfa.prefix_is_exact && !re.nfa.is_always_start_anchored {
+            return ac.is_match_bytes(haystack)
+        }
+        if !ac.is_match_bytes(haystack) {
+            return false
+        }
+    }
+    let inp = input_new(haystack.len())
+    if hybrid_is_match(mut re.dfa, re.nfa, haystack, inp) is .Ok(hit) {
+        return hit
+    }
+    pikevm_find(re.nfa, haystack, inp).is_some()
+}
+
+pub fn regex_is_match(mut re: Regex, haystack: str) -> bool {
+    regex_is_match_bytes(mut re, std.bytes.of_str(haystack).view_of())
+}
+
+pub fn regex_find_at_bytes(mut re: Regex, haystack: [u8], start: u64) -> Option<RegexMatch> {
+    if start > haystack.len() {
+        return .None
+    }
+    // Literal exact fast path via Aho-Corasick!
+    if re.prefilter is .Some(ac) {
+        if re.nfa.prefix_is_exact && !re.nfa.is_always_start_anchored {
+            let ac_inp = fireblood_gecko_aho_corasick.Input { start, end: haystack.len(), anchored: .No, earliest: false }
+            return match ac.try_find_bytes(haystack, ac_inp) {
+                .Ok(.Some(m)) => {
+                    let pid = if re.nfa.pattern_count == 1u64 { 0u64 } else { m.pattern }
+                    .Some(RegexMatch { pattern: pid, start: m.start, end: m.end })
+                }
+                _ => .None
+            }
+        }
+        let ac_inp = fireblood_gecko_aho_corasick.Input { start, end: haystack.len(), anchored: .No, earliest: false }
+        match ac.try_find_bytes(haystack, ac_inp) {
+            .Ok(.None) => return .None
+            .Ok(.Some(cand)) => {
+                // Verify starting at candidate prefix first for instant hit!
+                let cand_inp = input_span(cand.start, haystack.len(), .Yes)
+                if pikevm_find(re.nfa, haystack, cand_inp) is .Some(m) {
+                    return .Some(m)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    let inp = input_span(start, haystack.len(), .No)
+    if re.dfa.can_run {
+        match hybrid_find_end(mut re.dfa, re.nfa, haystack, inp) {
+            .Ok(.None) => return .None
+            .Ok(.Some(_)) => {}
+            .Err(_) => {}
+        }
+    }
+    pikevm_find(re.nfa, haystack, inp)
+}
+
+pub fn regex_find(mut re: Regex, haystack: str) -> Option<RegexMatch> {
+    regex_find_at_bytes(mut re, std.bytes.of_str(haystack).view_of(), 0u64)
+}
+
+pub fn regex_find_iter_bytes(mut re: Regex, haystack: [u8]) -> Vec<RegexMatch> {
+    let matches: Vec<RegexMatch> = []
+    let pos: u64 = 0u64
+    let last_end: Option<u64> = .None
+    while pos <= haystack.len() {
+        let found = regex_find_at_bytes(mut re, haystack, pos)
+        let .Some(m) = found else { break }
+        if m.start == m.end {
+            if last_end == .Some(m.end) {
+                pos += 1u64
+                continue
+            }
+            matches.push(m)
+            last_end = .Some(m.end)
+            pos = m.end + 1u64
+        } else {
+            matches.push(m)
+            last_end = .Some(m.end)
+            pos = m.end
+        }
+    }
+    matches
+}
+
+pub fn regex_find_iter(mut re: Regex, haystack: str) -> Vec<RegexMatch> {
+    regex_find_iter_bytes(mut re, std.bytes.of_str(haystack).view_of())
+}
+
+pub fn regex_captures_at_bytes(mut re: Regex, haystack: [u8], start: u64) -> Option<Captures> {
+    if start > haystack.len() {
+        return .None
+    }
+    let inp = input_span(start, haystack.len(), .No)
+    if re.prefilter is .Some(ac) {
+        let ac_inp = fireblood_gecko_aho_corasick.Input { start, end: haystack.len(), anchored: .No, earliest: false }
+        if ac.try_find_bytes(haystack, ac_inp) is .Ok(.None) {
+            return .None
+        }
+    }
+    if backtrack_can_run(re.nfa, haystack.len()) {
+        if backtrack_search(re.nfa, haystack, inp) is .Ok(res) {
+            return res
+        }
+    }
+    pikevm_search(re.nfa, haystack, inp)
+}
+
+pub fn regex_captures(mut re: Regex, haystack: str) -> Option<Captures> {
+    regex_captures_at_bytes(mut re, std.bytes.of_str(haystack).view_of(), 0u64)
+}
+
+pub fn regex_replace_all(mut re: Regex, haystack: str, replacement: str) -> str {
+    let hbytes = std.bytes.of_str(haystack)
+    let matches = regex_find_iter_bytes(mut re, hbytes.view_of())
+    if matches.is_empty() {
+        return haystack.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    for m in matches {
+        if m.start > pos {
+            out.push_bytes(hbytes[pos..m.start])
+        }
+        out.push_str(replacement)
+        pos = m.end
+    }
+    if pos < hbytes.len() {
+        out.push_bytes(hbytes[pos..hbytes.len()])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => haystack.clone() }
+}
+
+pub fn regex_split(mut re: Regex, haystack: str) -> Vec<str> {
+    let hbytes = std.bytes.of_str(haystack)
+    let matches = regex_find_iter_bytes(mut re, hbytes.view_of())
+    let parts: Vec<str> = []
+    let pos: u64 = 0u64
+    for m in matches {
+        parts.push(haystack[pos..m.start].clone())
+        pos = m.end
+    }
+    parts.push(haystack[pos..hbytes.len()].clone())
+    parts
+}

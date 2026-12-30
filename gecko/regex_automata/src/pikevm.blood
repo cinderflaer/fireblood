@@ -1,0 +1,233 @@
+namespace fireblood_gecko_regex_automata
+
+// Thompson PikeVM execution engine (guaranteed O(N*M) time, zero exponential
+// backtracking, full capture group extraction & Unicode look-around support).
+// Mirrors `regex-automata/src/nfa/thompson/pikevm.rs`.
+
+priv struct PikeSlots {
+    stride: u64
+    data: Vec<Option<u64>>
+}
+
+priv fn pike_slots_new(state_count: u64, stride: u64) -> PikeSlots {
+    PikeSlots {
+        stride
+        data: Vec.filled(state_count * stride, .None)
+    }
+}
+
+priv fn pike_slots_copy(mut dst: PikeSlots, dst_sid: u64, src: PikeSlots, src_sid: u64) {
+    let d_off = dst_sid * dst.stride
+    let s_off = src_sid * src.stride
+    for i in 0..dst.stride {
+        dst.data[d_off + i] = src.data[s_off + i]
+    }
+}
+
+priv fn pike_slots_copy_from_vec(mut dst: PikeSlots, dst_sid: u64, src: [Option<u64>]) {
+    let d_off = dst_sid * dst.stride
+    for i in 0..dst.stride {
+        dst.data[d_off + i] = src[i]
+    }
+}
+
+priv fn pike_slots_set(mut s: PikeSlots, sid: u64, slot: u64, pos: u64) {
+    if slot < s.stride {
+        s.data[sid * s.stride + slot] = .Some(pos)
+    }
+}
+
+priv fn pike_slots_extract(s: PikeSlots, sid: u64, mut out: Vec<Option<u64>>) {
+    let off = sid * s.stride
+    for i in 0..s.stride {
+        out[i] = s.data[off + i]
+    }
+}
+
+@derive(Copy, Eq)
+priv struct PikeFrame {
+    sid: u64
+    slot_idx: Option<(u64, Option<u64>)>
+}
+
+// Epsilon closure preserving leftmost-first priority order via explicit stack.
+priv fn pike_epsilon_closure(
+    nfa: Nfa
+    haystack: [u8]
+    at: u64
+    start_sid: u64
+    seed_slots: [Option<u64>]
+    mut next_set: SparseSet
+    mut next_slots: PikeSlots
+) {
+    let cur_slots: Vec<Option<u64>> = []
+    for sv in seed_slots {
+        cur_slots.push(sv)
+    }
+    let stack: Vec<PikeFrame> = [PikeFrame { sid: start_sid, slot_idx: .None }]
+    while !stack.is_empty() {
+        let frame = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        if frame.slot_idx is .Some((slot, old_val)) {
+            cur_slots[slot] = old_val
+            continue
+        }
+        let sid = frame.sid
+        if sid == std.u64.MAX || sparse_set_contains(next_set, sid) {
+            continue
+        }
+        match nfa.states[sid] {
+            .Fail => {}
+            .ByteRange { .. } | .Sparse { .. } | .Match { .. } => {
+                sparse_set_insert(mut next_set, sid)
+                pike_slots_copy_from_vec(mut next_slots, sid, cur_slots.view_of())
+            }
+            .Look { look, next } => {
+                if look_matches(look, haystack, at) {
+                    stack.push(PikeFrame { sid: next, slot_idx: .None })
+                }
+            }
+            .Capture { next, slot } => {
+                let old_val: Option<u64> = if slot < cur_slots.len() { cur_slots[slot] } else { .None }
+                if slot < cur_slots.len() {
+                    cur_slots[slot] = .Some(at)
+                }
+                stack.push(PikeFrame { sid: 0u64, slot_idx: .Some((slot, old_val)) })
+                stack.push(PikeFrame { sid: next, slot_idx: .None })
+            }
+            .BinaryUnion { alt1, alt2 } => {
+                // Push lower-priority branch first so higher-priority pops first.
+                stack.push(PikeFrame { sid: alt2, slot_idx: .None })
+                stack.push(PikeFrame { sid: alt1, slot_idx: .None })
+            }
+            .Union { alternates } => {
+                let k = alternates.len()
+                while k > 0u64 {
+                    k -= 1u64
+                    stack.push(PikeFrame { sid: alternates[k], slot_idx: .None })
+                }
+            }
+        }
+    }
+}
+
+priv fn step_state(nfa: Nfa, sid: u64, byte: u8) -> Option<u64> {
+    match nfa.states[sid] {
+        .ByteRange { trans } => {
+            if byte >= trans.start && byte <= trans.end {
+                .Some(trans.next)
+            } else {
+                .None
+            }
+        }
+        .Sparse { transitions } => {
+            for t in transitions {
+                if byte >= t.start && byte <= t.end {
+                    return .Some(t.next)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+// Core PikeVM search returning `(Option<pattern_id>, slots)`.
+pub fn pikevm_search(
+    nfa: Nfa
+    haystack: [u8]
+    input: Input
+) -> Option<Captures> {
+    let scount = nfa.states.len()
+    let stride = nfa_slots_total(nfa)
+    let cur_set = sparse_set_new(scount)
+    let next_set = sparse_set_new(scount)
+    let cur_slots = pike_slots_new(scount, stride)
+    let next_slots = pike_slots_new(scount, stride)
+    let empty_seed: Vec<Option<u64>> = Vec.filled(stride, .None)
+    let best_slots: Vec<Option<u64>> = Vec.filled(stride, .None)
+    let best_pat: Option<u64> = .None
+    let tmp_slots: Vec<Option<u64>> = Vec.filled(stride, .None)
+
+    let end = if input.end < haystack.len() { input.end } else { haystack.len() }
+    let start_id = if input.anchored == .Yes || nfa.is_always_start_anchored {
+        nfa.start_anchored
+    } else {
+        nfa.start_unanchored
+    }
+
+    let at = input.start
+    while at <= end {
+        if sparse_set_is_empty(cur_set) {
+            if best_pat.is_some() {
+                break
+            }
+            if at == input.start || (input.anchored == .No && !nfa.is_always_start_anchored) {
+                pike_epsilon_closure(nfa, haystack, at, start_id, empty_seed.view_of(), mut cur_set, mut cur_slots)
+            }
+        }
+
+        // Check match states in priority order; for LeftmostFirst, truncate
+        // lower-priority threads at/after a match!
+        let matched_here = false
+        let num_cur = sparse_set_len(cur_set)
+        for i in 0..num_cur {
+            let sid = cur_set.dense[i]
+            match nfa.states[sid] {
+                .Match { pattern_id } => {
+                    best_pat = .Some(pattern_id)
+                    pike_slots_extract(cur_slots, sid, mut best_slots)
+                    matched_here = true
+                    if nfa.match_kind == .LeftmostFirst {
+                        cur_set.len = i
+                        break
+                    }
+                }
+                _ => {}
+            }
+        }
+        if at == end {
+            break
+        }
+        // Step all surviving active states on `haystack[at]`.
+        let b = haystack[at]
+        sparse_set_clear(mut next_set)
+        let active_n = sparse_set_len(cur_set)
+        for i in 0..active_n {
+            let sid = cur_set.dense[i]
+            if step_state(nfa, sid, b) is .Some(next_sid) {
+                if next_sid != std.u64.MAX {
+                    pike_slots_extract(cur_slots, sid, mut tmp_slots)
+                    pike_epsilon_closure(nfa, haystack, at + 1u64, next_sid, tmp_slots.view_of(), mut next_set, mut next_slots)
+                }
+            }
+        }
+        // Also seed a fresh start thread for unanchored leftmost search if no match yet.
+        if !matched_here && best_pat.is_none() && input.anchored == .No && !nfa.is_always_start_anchored {
+            pike_epsilon_closure(nfa, haystack, at + 1u64, nfa.start_anchored, empty_seed.view_of(), mut next_set, mut next_slots)
+        }
+        let swap_s = cur_set
+        cur_set = next_set
+        next_set = swap_s
+        let swap_sl = cur_slots
+        cur_slots = next_slots
+        next_slots = swap_sl
+        at += 1u64
+    }
+
+    match best_pat {
+        .Some(pid) => .Some(Captures { pattern: pid, slots: best_slots })
+        .None => .None
+    }
+}
+
+pub fn pikevm_find(nfa: Nfa, haystack: [u8], input: Input) -> Option<RegexMatch> {
+    match pikevm_search(nfa, haystack, input) {
+        .Some(caps) => {
+            match captures_get(caps, 0u64) {
+                .Some(sp) => .Some(RegexMatch { pattern: caps.pattern, start: sp.start, end: sp.end })
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+}

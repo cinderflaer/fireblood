@@ -1,0 +1,264 @@
+namespace fireblood_gecko_regex_automata
+
+// Hybrid lazy DFA (on-demand subset construction with bounded state cache).
+// Handles arbitrary byte transitions at O(1) per byte with zero backtracking!
+// Falls back cleanly to `PikeVM` if cache fills or pattern requires general
+// look-around assertions.
+// Mirrors `regex-automata/src/hybrid/dfa.rs`.
+
+pub const DFA_UNSET: u32 = 0xffffffffu32
+pub const DFA_DEAD: u32 = 0xfffffffeu32
+
+pub struct DfaState {
+    pub trans: Vec<u32>
+    pub is_match: bool
+    pub pattern_id: u64
+    pub nfa_ids: Vec<u64>
+}
+
+pub struct HybridDfa {
+    pub states: Vec<DfaState>
+    pub start_anchored: u32
+    pub start_unanchored: u32
+    pub max_states: u64
+    pub can_run: bool
+    pub cache_hits: u64
+    pub cache_misses: u64
+}
+
+pub fn hybrid_dfa_new(nfa: Nfa, max_states: u64) -> HybridDfa {
+    // Lazy DFA directly accelerates patterns without general look-around assertions
+    // (look-around patterns seamlessly run on PikeVM/BoundedBacktracker!).
+    HybridDfa {
+        states: []
+        start_anchored: DFA_UNSET
+        start_unanchored: DFA_UNSET
+        max_states
+        can_run: !nfa.has_look && nfa.states.len() > 0u64
+        cache_hits: 0u64
+        cache_misses: 0u64
+    }
+}
+
+priv fn sort_u64_dedup(mut xs: Vec<u64>) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    for i in 1..n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+    }
+    let w: u64 = 1u64
+    for r in 1..n {
+        if xs[r] != xs[w - 1u64] {
+            xs[w] = xs[r]
+            w += 1u64
+        }
+    }
+    xs.truncate(w)
+}
+
+priv fn vec_u64_eq(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn dfa_closure(nfa: Nfa, seeds: [u64]) -> (Vec<u64>, bool, u64) {
+    let seen = sparse_set_new(nfa.states.len())
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = []
+    let k = seeds.len()
+    while k > 0u64 {
+        k -= 1u64
+        stack.push(seeds[k])
+    }
+    let is_match = false
+    let match_pid: u64 = 0u64
+    while !stack.is_empty() {
+        let sid = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        if sid == std.u64.MAX || sparse_set_contains(seen, sid) {
+            continue
+        }
+        sparse_set_insert(mut seen, sid)
+        match nfa.states[sid] {
+            .Fail => {}
+            .ByteRange { .. } | .Sparse { .. } => {
+                out.push(sid)
+            }
+            .Match { pattern_id } => {
+                if !is_match {
+                    is_match = true
+                    match_pid = pattern_id
+                }
+            }
+            .Capture { next, .. } => {
+                stack.push(next)
+            }
+            .BinaryUnion { alt1, alt2 } => {
+                stack.push(alt2)
+                stack.push(alt1)
+            }
+            .Union { alternates } => {
+                let m = alternates.len()
+                while m > 0u64 {
+                    m -= 1u64
+                    stack.push(alternates[m])
+                }
+            }
+            .Look { .. } => {}
+        }
+    }
+    sort_u64_dedup(mut out)
+    (out, is_match, match_pid)
+}
+
+priv fn dfa_intern_state(
+    mut dfa: HybridDfa
+    nfa_ids: [u64]
+    is_match: bool
+    pattern_id: u64
+) -> Result<u32, MatchError> {
+    if nfa_ids.is_empty() && !is_match {
+        return .Ok(DFA_DEAD)
+    }
+    for i in 0..dfa.states.len() {
+        if dfa.states[i].is_match == is_match
+            && dfa.states[i].pattern_id == pattern_id
+            && vec_u64_eq(dfa.states[i].nfa_ids.view_of(), nfa_ids) {
+            return .Ok(i.to_u32())
+        }
+    }
+    if dfa.states.len() >= dfa.max_states {
+        return .Err(.GaveUp)
+    }
+    let id = dfa.states.len().to_u32()
+    let ids_owned: Vec<u64> = []
+    for x in nfa_ids {
+        ids_owned.push(x)
+    }
+    dfa.states.push(DfaState {
+        trans: Vec.filled(256u64, DFA_UNSET)
+        is_match
+        pattern_id
+        nfa_ids: ids_owned
+    })
+    .Ok(id)
+}
+
+priv fn dfa_next_state(mut dfa: HybridDfa, nfa: Nfa, sid_u32: u32, byte: u8) -> Result<u32, MatchError> {
+    let sid = sid_u32.to_u64()
+    let b_idx = byte.to_u64()
+    let cached = dfa.states[sid].trans[b_idx]
+    if cached != DFA_UNSET {
+        dfa.cache_hits += 1u64
+        return .Ok(cached)
+    }
+    dfa.cache_misses += 1u64
+    let seeds: Vec<u64> = []
+    for nfa_sid in dfa.states[sid].nfa_ids {
+        match nfa.states[nfa_sid] {
+            .ByteRange { trans } => {
+                if byte >= trans.start && byte <= trans.end && trans.next != std.u64.MAX {
+                    seeds.push(trans.next)
+                }
+            }
+            .Sparse { transitions } => {
+                for t in transitions {
+                    if byte >= t.start && byte <= t.end && t.next != std.u64.MAX {
+                        seeds.push(t.next)
+                        break
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let (closed, is_m, pid) = dfa_closure(nfa, seeds.view_of())
+    let target = dfa_intern_state(mut dfa, closed.view_of(), is_m, pid)?
+    dfa.states[sid].trans[b_idx] = target
+    .Ok(target)
+}
+
+priv fn dfa_ensure_start(mut dfa: HybridDfa, nfa: Nfa, anchored: Anchored) -> Result<u32, MatchError> {
+    if anchored == .Yes || nfa.is_always_start_anchored {
+        if dfa.start_anchored == DFA_UNSET {
+            let (closed, is_m, pid) = dfa_closure(nfa, [nfa.start_anchored])
+            dfa.start_anchored = dfa_intern_state(mut dfa, closed.view_of(), is_m, pid)?
+        }
+        .Ok(dfa.start_anchored)
+    } else {
+        if dfa.start_unanchored == DFA_UNSET {
+            let (closed, is_m, pid) = dfa_closure(nfa, [nfa.start_unanchored])
+            dfa.start_unanchored = dfa_intern_state(mut dfa, closed.view_of(), is_m, pid)?
+        }
+        .Ok(dfa.start_unanchored)
+    }
+}
+
+// Fast O(N) lazy-DFA match existence check.
+pub fn hybrid_is_match(mut dfa: HybridDfa, nfa: Nfa, haystack: [u8], input: Input) -> Result<bool, MatchError> {
+    if !dfa.can_run {
+        return .Err(.Quit)
+    }
+    let end = if input.end < haystack.len() { input.end } else { haystack.len() }
+    let sid = dfa_ensure_start(mut dfa, nfa, input.anchored)?
+    if sid == DFA_DEAD {
+        return .Ok(false)
+    }
+    if dfa.states[sid.to_u64()].is_match {
+        return .Ok(true)
+    }
+    let at = input.start
+    while at < end {
+        sid = dfa_next_state(mut dfa, nfa, sid, haystack[at])?
+        if sid == DFA_DEAD {
+            return .Ok(false)
+        }
+        if dfa.states[sid.to_u64()].is_match {
+            return .Ok(true)
+        }
+        at += 1u64
+    }
+    .Ok(false)
+}
+
+// Returns `(pattern_id, match_end)` using lazy DFA (falls back to PikeVM for exact start).
+pub fn hybrid_find_end(
+    mut dfa: HybridDfa
+    nfa: Nfa
+    haystack: [u8]
+    input: Input
+) -> Result<Option<(u64, u64)>, MatchError> {
+    if !dfa.can_run {
+        return .Err(.Quit)
+    }
+    let end = if input.end < haystack.len() { input.end } else { haystack.len() }
+    let sid = dfa_ensure_start(mut dfa, nfa, input.anchored)?
+    if sid == DFA_DEAD {
+        return .Ok(.None)
+    }
+    let last_match: Option<(u64, u64)> = if dfa.states[sid.to_u64()].is_match {
+        .Some((dfa.states[sid.to_u64()].pattern_id, input.start))
+    } else {
+        .None
+    }
+    let at = input.start
+    while at < end {
+        sid = dfa_next_state(mut dfa, nfa, sid, haystack[at])?
+        if sid == DFA_DEAD {
+            break
+        }
+        at += 1u64
+        if dfa.states[sid.to_u64()].is_match {
+            last_match = .Some((dfa.states[sid.to_u64()].pattern_id, at))
+        }
+    }
+    .Ok(last_match)
+}

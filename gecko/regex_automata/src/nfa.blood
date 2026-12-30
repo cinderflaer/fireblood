@@ -1,0 +1,537 @@
+namespace fireblood_gecko_regex_automata
+
+// Thompson NFA representation and HIR -> NFA compiler.
+// Directly reuses `fireblood_gecko_regex_syntax` (`parse_hir` + `utf8_sequences`)
+// and extracts exact prefix literals for `fireblood_gecko_aho_corasick`.
+
+@derive(Copy, Eq)
+pub struct Trans {
+    pub start: u8
+    pub end: u8
+    pub next: u64
+}
+
+pub enum NfaState {
+    ByteRange { trans: Trans }
+    Sparse { transitions: Vec<Trans> }
+    Look { look: fireblood_gecko_regex_syntax.Look, next: u64 }
+    Union { alternates: Vec<u64> }
+    BinaryUnion { alt1: u64, alt2: u64 }
+    Capture { next: u64, slot: u64 }
+    Fail
+    Match { pattern_id: u64 }
+}
+
+pub struct Nfa {
+    pub states: Vec<NfaState>
+    pub start_anchored: u64
+    pub start_unanchored: u64
+    pub pattern_count: u64
+    pub group_count: u64
+    pub slots_per_pattern: u64
+    pub has_look: bool
+    pub is_always_start_anchored: bool
+    pub literal_prefixes: Vec<Vec<u8>>
+    pub prefix_is_exact: bool
+    pub match_kind: MatchKind
+}
+
+pub fn nfa_state_count(nfa: Nfa) -> u64 {
+    nfa.states.len()
+}
+
+pub fn nfa_slots_total(nfa: Nfa) -> u64 {
+    nfa.group_count * 2u64
+}
+
+priv struct Frag {
+    start: u64
+    end_patches: Vec<u64>
+}
+
+priv struct Compiler {
+    states: Vec<NfaState>
+    max_states: u64
+    has_look: bool
+    max_group: u32
+}
+
+priv fn compiler_add(mut c: Compiler, move state: NfaState) -> Result<u64, BuildError> {
+    if c.states.len() >= c.max_states {
+        return .Err(.TooManyStates)
+    }
+    let id = c.states.len()
+    c.states.push(move state)
+    .Ok(id)
+}
+
+priv fn compiler_patch(mut c: Compiler, state_id: u64, target: u64) {
+    match c.states[state_id] {
+        .ByteRange { trans } => {
+            c.states[state_id] = .ByteRange { trans: Trans { start: trans.start, end: trans.end, next: target } }
+        }
+        .Look { look, .. } => {
+            c.states[state_id] = .Look { look, next: target }
+        }
+        .Capture { slot, .. } => {
+            c.states[state_id] = .Capture { next: target, slot }
+        }
+        .BinaryUnion { alt1, alt2 } => {
+            // Sentinel `std.u64.MAX` marks the unpatched branch.
+            let n1 = if alt1 == std.u64.MAX { target } else { alt1 }
+            let n2 = if alt2 == std.u64.MAX { target } else { alt2 }
+            c.states[state_id] = .BinaryUnion { alt1: n1, alt2: n2 }
+        }
+        .Sparse { transitions } => {
+            let updated: Vec<Trans> = []
+            for t in transitions {
+                updated.push(Trans { start: t.start, end: t.end, next: target })
+            }
+            c.states[state_id] = .Sparse { transitions: updated }
+        }
+        .Union { alternates } => {
+            let updated: Vec<u64> = []
+            for a in alternates {
+                updated.push(if a == std.u64.MAX { target } else { a })
+            }
+            c.states[state_id] = .Union { alternates: updated }
+        }
+        .Fail | .Match { .. } => {}
+    }
+}
+
+priv fn compiler_patch_all(mut c: Compiler, patches: [u64], target: u64) {
+    for p in patches {
+        compiler_patch(mut c, p, target)
+    }
+}
+
+priv fn compile_empty(mut c: Compiler) -> Result<Frag, BuildError> {
+    let s = compiler_add(mut c, .BinaryUnion { alt1: std.u64.MAX, alt2: std.u64.MAX })?
+    // Wait: use Capture or Look? No, patch single branch directly by adding a simple
+    // 0-cost transition via single-alternate Union.
+    c.states[s] = .Union { alternates: [std.u64.MAX] }
+    .Ok(Frag { start: s, end_patches: [s] })
+}
+
+priv fn compile_byte_seq(mut c: Compiler, bytes: [u8]) -> Result<Frag, BuildError> {
+    if bytes.is_empty() {
+        return compile_empty(mut c)
+    }
+    let first_id = compiler_add(mut c, .ByteRange { trans: Trans { start: bytes[0], end: bytes[0], next: std.u64.MAX } })?
+    let prev = first_id
+    for i in 1..bytes.len() {
+        let sid = compiler_add(mut c, .ByteRange { trans: Trans { start: bytes[i], end: bytes[i], next: std.u64.MAX } })?
+        compiler_patch(mut c, prev, sid)
+        prev = sid
+    }
+    .Ok(Frag { start: first_id, end_patches: [prev] })
+}
+
+priv fn compile_utf8_seq(mut c: Compiler, seq: fireblood_gecko_regex_syntax.Utf8Sequence) -> Result<Frag, BuildError> {
+    match seq {
+        .One(r0) => {
+            let s0 = compiler_add(mut c, .ByteRange { trans: Trans { start: r0.start, end: r0.end, next: std.u64.MAX } })?
+            .Ok(Frag { start: s0, end_patches: [s0] })
+        }
+        .Two { r0, r1 } => {
+            let s0 = compiler_add(mut c, .ByteRange { trans: Trans { start: r0.start, end: r0.end, next: std.u64.MAX } })?
+            let s1 = compiler_add(mut c, .ByteRange { trans: Trans { start: r1.start, end: r1.end, next: std.u64.MAX } })?
+            compiler_patch(mut c, s0, s1)
+            .Ok(Frag { start: s0, end_patches: [s1] })
+        }
+        .Three { r0, r1, r2 } => {
+            let s0 = compiler_add(mut c, .ByteRange { trans: Trans { start: r0.start, end: r0.end, next: std.u64.MAX } })?
+            let s1 = compiler_add(mut c, .ByteRange { trans: Trans { start: r1.start, end: r1.end, next: std.u64.MAX } })?
+            let s2 = compiler_add(mut c, .ByteRange { trans: Trans { start: r2.start, end: r2.end, next: std.u64.MAX } })?
+            compiler_patch(mut c, s0, s1)
+            compiler_patch(mut c, s1, s2)
+            .Ok(Frag { start: s0, end_patches: [s2] })
+        }
+        .Four { r0, r1, r2, r3 } => {
+            let s0 = compiler_add(mut c, .ByteRange { trans: Trans { start: r0.start, end: r0.end, next: std.u64.MAX } })?
+            let s1 = compiler_add(mut c, .ByteRange { trans: Trans { start: r1.start, end: r1.end, next: std.u64.MAX } })?
+            let s2 = compiler_add(mut c, .ByteRange { trans: Trans { start: r2.start, end: r2.end, next: std.u64.MAX } })?
+            let s3 = compiler_add(mut c, .ByteRange { trans: Trans { start: r3.start, end: r3.end, next: std.u64.MAX } })?
+            compiler_patch(mut c, s0, s1)
+            compiler_patch(mut c, s1, s2)
+            compiler_patch(mut c, s2, s3)
+            .Ok(Frag { start: s0, end_patches: [s3] })
+        }
+    }
+}
+
+priv fn compile_class_unicode(mut c: Compiler, ranges: [(u32, u32)]) -> Result<Frag, BuildError> {
+    if ranges.is_empty() {
+        let f = compiler_add(mut c, .Fail)?
+        return .Ok(Frag { start: f, end_patches: [] })
+    }
+    let single_byte: Vec<Trans> = []
+    let multi_starts: Vec<u64> = []
+    let end_patches: Vec<u64> = []
+
+    for rng in ranges {
+        let seqs = fireblood_gecko_regex_syntax.utf8_sequences(rng.0, rng.1)
+        for seq in seqs {
+            match seq {
+                .One(r0) => {
+                    single_byte.push(Trans { start: r0.start, end: r0.end, next: std.u64.MAX })
+                }
+                _ => {
+                    let f = compile_utf8_seq(mut c, seq)?
+                    multi_starts.push(f.start)
+                    for ep in f.end_patches {
+                        end_patches.push(ep)
+                    }
+                }
+            }
+        }
+    }
+
+    if !single_byte.is_empty() {
+        let sb_id = if single_byte.len() == 1u64 {
+            compiler_add(mut c, .ByteRange { trans: single_byte[0] })?
+        } else {
+            compiler_add(mut c, .Sparse { transitions: single_byte })?
+        }
+        if multi_starts.is_empty() {
+            return .Ok(Frag { start: sb_id, end_patches: [sb_id] })
+        }
+        let alts: Vec<u64> = [sb_id]
+        for ms in multi_starts {
+            alts.push(ms)
+        }
+        let u_id = compiler_add(mut c, .Union { alternates: alts })?
+        end_patches.push(sb_id)
+        return .Ok(Frag { start: u_id, end_patches })
+    }
+
+    if multi_starts.len() == 1u64 {
+        return .Ok(Frag { start: multi_starts[0], end_patches })
+    }
+    let u_id = compiler_add(mut c, .Union { alternates: multi_starts })?
+    .Ok(Frag { start: u_id, end_patches })
+}
+
+priv fn compile_concat(mut c: Compiler, subs: [fireblood_gecko_regex_syntax.Hir]) -> Result<Frag, BuildError> {
+    if subs.is_empty() {
+        return compile_empty(mut c)
+    }
+    let first = compile_hir(mut c, subs[0])?
+    let start = first.start
+    let patches = first.end_patches
+    for i in 1..subs.len() {
+        let next_f = compile_hir(mut c, subs[i])?
+        compiler_patch_all(mut c, patches.view_of(), next_f.start)
+        patches = next_f.end_patches
+    }
+    .Ok(Frag { start, end_patches: patches })
+}
+
+priv fn compile_alternation(mut c: Compiler, subs: [fireblood_gecko_regex_syntax.Hir]) -> Result<Frag, BuildError> {
+    if subs.is_empty() {
+        let f = compiler_add(mut c, .Fail)?
+        return .Ok(Frag { start: f, end_patches: [] })
+    }
+    if subs.len() == 1u64 {
+        return compile_hir(mut c, subs[0])
+    }
+    let alts: Vec<u64> = []
+    let patches: Vec<u64> = []
+    for i in 0..subs.len() {
+        let f = compile_hir(mut c, subs[i])?
+        alts.push(f.start)
+        for p in f.end_patches {
+            patches.push(p)
+        }
+    }
+    let u_id = if alts.len() == 2u64 {
+        compiler_add(mut c, .BinaryUnion { alt1: alts[0], alt2: alts[1] })?
+    } else {
+        compiler_add(mut c, .Union { alternates: alts })?
+    }
+    .Ok(Frag { start: u_id, end_patches: patches })
+}
+
+priv fn compile_rep_zero_or_one(
+    mut c: Compiler
+    sub: fireblood_gecko_regex_syntax.Hir
+    greedy: bool
+) -> Result<Frag, BuildError> {
+    let f = compile_hir(mut c, sub)?
+    let split = if greedy {
+        compiler_add(mut c, .BinaryUnion { alt1: f.start, alt2: std.u64.MAX })?
+    } else {
+        compiler_add(mut c, .BinaryUnion { alt1: std.u64.MAX, alt2: f.start })?
+    }
+    let patches = f.end_patches
+    patches.push(split)
+    .Ok(Frag { start: split, end_patches: patches })
+}
+
+priv fn compile_rep_zero_or_more(
+    mut c: Compiler
+    sub: fireblood_gecko_regex_syntax.Hir
+    greedy: bool
+) -> Result<Frag, BuildError> {
+    let f = compile_hir(mut c, sub)?
+    let split = if greedy {
+        compiler_add(mut c, .BinaryUnion { alt1: f.start, alt2: std.u64.MAX })?
+    } else {
+        compiler_add(mut c, .BinaryUnion { alt1: std.u64.MAX, alt2: f.start })?
+    }
+    compiler_patch_all(mut c, f.end_patches.view_of(), split)
+    .Ok(Frag { start: split, end_patches: [split] })
+}
+
+priv fn compile_rep_one_or_more(
+    mut c: Compiler
+    sub: fireblood_gecko_regex_syntax.Hir
+    greedy: bool
+) -> Result<Frag, BuildError> {
+    let f = compile_hir(mut c, sub)?
+    let split = if greedy {
+        compiler_add(mut c, .BinaryUnion { alt1: f.start, alt2: std.u64.MAX })?
+    } else {
+        compiler_add(mut c, .BinaryUnion { alt1: std.u64.MAX, alt2: f.start })?
+    }
+    compiler_patch_all(mut c, f.end_patches.view_of(), split)
+    .Ok(Frag { start: f.start, end_patches: [split] })
+}
+
+priv fn compile_repetition(
+    mut c: Compiler
+    min: u32
+    max_opt: Option<u32>
+    greedy: bool
+    sub: fireblood_gecko_regex_syntax.Hir
+) -> Result<Frag, BuildError> {
+    if min == 0u32 && max_opt == .Some(0u32) {
+        return compile_empty(mut c)
+    }
+    if min == 0u32 && max_opt == .Some(1u32) {
+        return compile_rep_zero_or_one(mut c, sub, greedy)
+    }
+    if min == 0u32 && max_opt.is_none() {
+        return compile_rep_zero_or_more(mut c, sub, greedy)
+    }
+    if min == 1u32 && max_opt.is_none() {
+        return compile_rep_one_or_more(mut c, sub, greedy)
+    }
+    let has_start = false
+    let start: u64 = 0u64
+    let patches: Vec<u64> = []
+    for _ in 0..min {
+        let f = compile_hir(mut c, sub)?
+        if !has_start {
+            start = f.start
+            has_start = true
+        } else {
+            compiler_patch_all(mut c, patches.view_of(), f.start)
+        }
+        patches = f.end_patches
+    }
+    match max_opt {
+        .None => {
+            let tail = compile_rep_zero_or_more(mut c, sub, greedy)?
+            if !has_start {
+                return .Ok(tail)
+            }
+            compiler_patch_all(mut c, patches.view_of(), tail.start)
+            .Ok(Frag { start, end_patches: tail.end_patches })
+        }
+        .Some(max_n) => {
+            if max_n < min {
+                let fail_id = compiler_add(mut c, .Fail)?
+                return .Ok(Frag { start: fail_id, end_patches: [] })
+            }
+            let extra = max_n - min
+            for _ in 0..extra {
+                let opt = compile_rep_zero_or_one(mut c, sub, greedy)?
+                if !has_start {
+                    start = opt.start
+                    has_start = true
+                } else {
+                    compiler_patch_all(mut c, patches.view_of(), opt.start)
+                }
+                patches = opt.end_patches
+            }
+            if !has_start {
+                return compile_empty(mut c)
+            }
+            .Ok(Frag { start, end_patches: patches })
+        }
+    }
+}
+
+priv fn compile_hir(mut c: Compiler, hir: fireblood_gecko_regex_syntax.Hir) -> Result<Frag, BuildError> {
+    match hir.kind {
+        .Empty => compile_empty(mut c)
+        .Literal(bytes) => compile_byte_seq(mut c, bytes.view_of())
+        .ClassUnicode(ranges) => compile_class_unicode(mut c, ranges.view_of())
+        .Look(look) => {
+            c.has_look = true
+            let s = compiler_add(mut c, .Look { look, next: std.u64.MAX })?
+            .Ok(Frag { start: s, end_patches: [s] })
+        }
+        .Repetition { min, max, greedy, sub } => {
+            compile_repetition(mut c, min, max, greedy, sub.view())
+        }
+        .Capture { index, sub, .. } => {
+            if index > c.max_group {
+                c.max_group = index
+            }
+            let open_slot = index.to_u64() * 2u64
+            let close_slot = open_slot + 1u64
+            let s_open = compiler_add(mut c, .Capture { next: std.u64.MAX, slot: open_slot })?
+            let inner = compile_hir(mut c, sub.view())?
+            let s_close = compiler_add(mut c, .Capture { next: std.u64.MAX, slot: close_slot })?
+            compiler_patch(mut c, s_open, inner.start)
+            compiler_patch_all(mut c, inner.end_patches.view_of(), s_close)
+            .Ok(Frag { start: s_open, end_patches: [s_close] })
+        }
+        .Concat(subs) => compile_concat(mut c, subs.view_of())
+        .Alternation(subs) => compile_alternation(mut c, subs.view_of())
+    }
+}
+
+// Extracts exact leading literal prefix(es) for Aho-Corasick prefiltering.
+// Returns `(literals, is_exact_full_match)`.
+priv fn extract_prefix_literals(hir: fireblood_gecko_regex_syntax.Hir) -> (Vec<Vec<u8>>, bool) {
+    match hir.kind {
+        .Literal(bytes) => {
+            if bytes.is_empty() {
+                return ([], false)
+            }
+            ([bytes.clone()], true)
+        }
+        .Concat(subs) => {
+            let acc: Vec<u8> = []
+            let exact: bool = for sub in subs {
+                match sub.kind {
+                    .Literal(bs) => {
+                        for b in bs {
+                            acc.push(b)
+                        }
+                    }
+                    _ => break false
+                }
+            } else {
+                true
+            }
+            if acc.is_empty() {
+                ([], false)
+            } else {
+                ([acc], exact)
+            }
+        }
+        .Alternation(subs) => {
+            let lits: Vec<Vec<u8>> = []
+            let all_exact = true
+            for sub in subs {
+                let (sub_lits, sub_exact) = extract_prefix_literals(sub)
+                if sub_lits.is_empty() {
+                    return ([], false)
+                }
+                if !sub_exact {
+                    all_exact = false
+                }
+                for l in sub_lits {
+                    lits.push(l.clone())
+                }
+                if lits.len() > 32u64 {
+                    return ([], false)
+                }
+            }
+            (lits, all_exact)
+        }
+        _ => ([], false)
+    }
+}
+
+priv fn is_anchored_start(hir: fireblood_gecko_regex_syntax.Hir) -> bool {
+    match hir.kind {
+        .Look(.Start) => true
+        .Concat(subs) => !subs.is_empty() && is_anchored_start(subs[0])
+        .Capture { sub, .. } => is_anchored_start(sub.view())
+        _ => false
+    }
+}
+
+pub fn nfa_compile_many(patterns: [str], match_kind: MatchKind) -> Result<Nfa, BuildError> {
+    let c = Compiler {
+        states: []
+        max_states: 131072u64
+        has_look: false
+        max_group: 0u32
+    }
+    let pat_starts: Vec<u64> = []
+    let all_lits: Vec<Vec<u8>> = []
+    let lits_ok = true
+    let all_exact = patterns.len() == 1u64
+    let all_anchored = !patterns.is_empty()
+
+    for pid in 0..patterns.len() {
+        let hir = match fireblood_gecko_regex_syntax.parse_hir(patterns[pid]) {
+            .Ok(h) => h
+            .Err(_) => return .Err(.SyntaxError)
+        }
+        if !is_anchored_start(hir) {
+            all_anchored = false
+        }
+        let (p_lits, p_exact) = extract_prefix_literals(hir)
+        if p_lits.is_empty() {
+            lits_ok = false
+        } else if lits_ok {
+            if !p_exact {
+                all_exact = false
+            }
+            for l in p_lits {
+                all_lits.push(l.clone())
+            }
+        }
+        let open0 = compiler_add(mut c, .Capture { next: std.u64.MAX, slot: 0u64 })?
+        let body = compile_hir(mut c, hir)?
+        let close0 = compiler_add(mut c, .Capture { next: std.u64.MAX, slot: 1u64 })?
+        let m_state = compiler_add(mut c, .Match { pattern_id: pid })?
+        compiler_patch(mut c, open0, body.start)
+        compiler_patch_all(mut c, body.end_patches.view_of(), close0)
+        compiler_patch(mut c, close0, m_state)
+        pat_starts.push(open0)
+    }
+
+    let start_anchored = if pat_starts.is_empty() {
+        compiler_add(mut c, .Fail)?
+    } else if pat_starts.len() == 1u64 {
+        pat_starts[0]
+    } else {
+        compiler_add(mut c, .Union { alternates: pat_starts })?
+    }
+
+    // Unanchored start: `(?s:.)*?` loop feeding into `start_anchored`
+    // (lazy so earliest match start wins!).
+    let any_byte = compiler_add(mut c, .ByteRange { trans: Trans { start: 0u8, end: 255u8, next: std.u64.MAX } })?
+    let start_unanchored = compiler_add(mut c, .BinaryUnion { alt1: start_anchored, alt2: any_byte })?
+    compiler_patch(mut c, any_byte, start_unanchored)
+
+    let prefix_lits = if lits_ok && !all_lits.is_empty() { all_lits } else { [] }
+    let prefix_exact = lits_ok && all_exact && patterns.len() == 1u64
+
+    .Ok(Nfa {
+        states: c.states
+        start_anchored
+        start_unanchored
+        pattern_count: patterns.len()
+        group_count: c.max_group.to_u64() + 1u64
+        slots_per_pattern: (c.max_group.to_u64() + 1u64) * 2u64
+        has_look: c.has_look
+        is_always_start_anchored: all_anchored
+        literal_prefixes: prefix_lits
+        prefix_is_exact: prefix_exact
+        match_kind
+    })
+}
+
+pub fn nfa_compile(pattern: str, match_kind: MatchKind) -> Result<Nfa, BuildError> {
+    nfa_compile_many([pattern.clone()], match_kind)
+}
