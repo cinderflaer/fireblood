@@ -5,6 +5,8 @@ namespace fireblood_daemon
 
 pub const SUBRES_CACHE_MAX_BYTES: u64 = 50_331_648u64
 pub const SUBRES_CACHE_MAX_ENTRIES: u64 = 512u64
+pub const SUBRES_DEFAULT_FRESH_MS: i64 = 60_000i64
+pub const SUBRES_IMMUTABLE_FRESH_MS: i64 = 31_536_000_000i64
 
 /// Kind of cached subresource payload.
 @derive(Copy, Eq)
@@ -15,13 +17,29 @@ pub enum SubresKind {
     Other
 }
 
-/// Cached subresource entry stored by canonical URL.
+/// RFC 9111 lookup status for a cached subresource.
+@derive(Copy, Eq)
+pub enum SubresLookupStatus {
+    HitFresh
+    HitStaleWhileRevalidate
+    HitStaleRevalidate
+    Miss
+}
+
+/// Cached subresource entry stored by canonical URL with RFC 9111 validators.
 pub struct SubresEntry {
     pub canon_url: str
     pub origin: str
     pub kind: SubresKind
     pub mime: str
     pub data: Vec<u8>
+    pub etag: str
+    pub last_modified: str
+    pub stored_at_ms: i64
+    pub fresh_until_ms: i64
+    pub swr_until_ms: i64
+    pub immutable: bool
+    pub must_revalidate: bool
     pub last_use: u64
 }
 
@@ -31,6 +49,27 @@ pub struct SubresHit {
     pub kind: SubresKind
     pub mime: str
     pub data: Vec<u8>
+    pub etag: str
+    pub last_modified: str
+    pub stored_at_ms: i64
+    pub fresh_until_ms: i64
+    pub immutable: bool
+}
+
+/// RFC 9111 response metadata supplied when caching or revalidating a subresource.
+pub struct SubresCacheMeta {
+    pub cache_control: str
+    pub etag: str
+    pub last_modified: str
+    pub now_ms: i64
+}
+
+/// Outcome of an RFC 9111 subresource cache lookup.
+pub struct SubresLookupResult {
+    pub status: SubresLookupStatus
+    pub hit: Option<SubresHit>
+    pub if_none_match: str
+    pub if_modified_since: str
 }
 
 /// Bounded LRU subresource cache with hit/miss/eviction telemetry.
@@ -255,40 +294,159 @@ pub fn canonicalize_subres_url(raw: str) -> (str, str) {
     (canon, origin)
 }
 
-pub fn subres_cache_get(mut cache: SubresourceCache, raw_url: str) -> Option<SubresHit> {
+priv fn subres_clamp_add_ms(base_ms: i64, delta_s: i64) -> i64 {
+    let max_s: i64 = 3_153_600_000i64 // 100 years
+    let clamped_s = if (delta_s < 0i64) { 0i64 } else if (delta_s > max_s) { max_s } else { delta_s }
+    let delta_ms = clamped_s * 1000i64
+    if (base_ms > 0i64 && delta_ms > 0x7FFF_FFFF_FFFF_FFFFi64 - base_ms) {
+        0x7FFF_FFFF_FFFF_FFFFi64
+    } else {
+        base_ms + delta_ms
+    }
+}
+
+priv fn subres_compute_freshness(
+    cache_control: str,
+    now_ms: i64,
+) -> (bool, i64, i64, bool, bool) {
+    let cc = fireblood_gecko_http_cache.parse_cache_control(cache_control)
+    if (cc.no_store) {
+        return (false, 0i64, 0i64, false, false)
+    }
+    let immutable = cc.immutable
+    let must_reval = cc.no_cache
+    let fresh_until: i64 = if (must_reval) {
+        now_ms
+    } else if (cc.max_age is .Some(ma)) {
+        subres_clamp_add_ms(now_ms, ma)
+    } else if (immutable) {
+        subres_clamp_add_ms(now_ms, 31_536_000i64)
+    } else {
+        subres_clamp_add_ms(now_ms, SUBRES_DEFAULT_FRESH_MS / 1000i64)
+    }
+    if (immutable && !must_reval) {
+        let imm_min = subres_clamp_add_ms(now_ms, 31_536_000i64)
+        if (fresh_until < imm_min) {
+            fresh_until = imm_min
+        }
+    }
+    let swr_until: i64 = if (!must_reval && cc.stale_while_revalidate is .Some(swr)) {
+        subres_clamp_add_ms(fresh_until, swr)
+    } else {
+        fresh_until
+    }
+    (true, fresh_until, swr_until, immutable, must_reval)
+}
+
+/// RFC 9111 conditional lookup honoring `max-age`, `immutable`, `no-cache`, `stale-while-revalidate`,
+/// and `bypass_cache` (`Ctrl+R`).
+pub fn subres_cache_lookup_http(
+    mut cache: SubresourceCache,
+    raw_url: str,
+    now_ms: i64,
+    bypass_cache: bool,
+) -> SubresLookupResult {
     let (canon, _) = canonicalize_subres_url(raw_url)
     cache.tick += 1u64
     for i in 0u64..cache.entries.len() {
         if (cache.entries[i].canon_url == canon) {
+            if (bypass_cache) {
+                let inm = cache.entries[i].etag.clone()
+                let ims = cache.entries[i].last_modified.clone()
+                cache.misses += 1u64
+                return SubresLookupResult {
+                    status: .Miss,
+                    hit: .None,
+                    if_none_match: inm,
+                    if_modified_since: ims,
+                }
+            }
             cache.entries[i].last_use = cache.tick
-            cache.hits += 1u64
             let e = cache.entries[i]
-            return .Some(SubresHit {
+            let inm = e.etag.clone()
+            let ims = e.last_modified.clone()
+            let is_imm = e.immutable
+            let must_reval = e.must_revalidate
+            let fresh_until = e.fresh_until_ms
+            let swr_until = e.swr_until_ms
+            let snap = SubresHit {
                 canon_url: e.canon_url.clone(),
                 kind: e.kind,
                 mime: e.mime.clone(),
                 data: copy_bytes(e.data.view_of()),
-            })
+                etag: e.etag.clone(),
+                last_modified: e.last_modified.clone(),
+                stored_at_ms: e.stored_at_ms,
+                fresh_until_ms: e.fresh_until_ms,
+                immutable: e.immutable,
+            }
+            if (is_imm && !must_reval) {
+                cache.hits += 1u64
+                return SubresLookupResult {
+                    status: .HitFresh,
+                    hit: .Some(move snap),
+                    if_none_match: inm,
+                    if_modified_since: ims,
+                }
+            }
+            if (!must_reval && now_ms < fresh_until) {
+                cache.hits += 1u64
+                return SubresLookupResult {
+                    status: .HitFresh,
+                    hit: .Some(move snap),
+                    if_none_match: inm,
+                    if_modified_since: ims,
+                }
+            }
+            if (!must_reval && now_ms < swr_until) {
+                cache.hits += 1u64
+                return SubresLookupResult {
+                    status: .HitStaleWhileRevalidate,
+                    hit: .Some(move snap),
+                    if_none_match: inm,
+                    if_modified_since: ims,
+                }
+            }
+            cache.misses += 1u64
+            return SubresLookupResult {
+                status: .HitStaleRevalidate,
+                hit: .Some(move snap),
+                if_none_match: inm,
+                if_modified_since: ims,
+            }
         }
     }
     cache.misses += 1u64
-    .None
+    SubresLookupResult {
+        status: .Miss,
+        hit: .None,
+        if_none_match: "",
+        if_modified_since: "",
+    }
 }
 
-pub fn subres_cache_put(
+/// Store a subresource under RFC 9111 `Cache-Control`, `ETag`, and `Last-Modified`.
+/// Returns `false` and evicts any prior entry when `Cache-Control: no-store` forbids caching.
+pub fn subres_cache_put_http(
     mut cache: SubresourceCache,
     raw_url: str,
     kind: SubresKind,
     mime: str,
     move data: Vec<u8>,
-) {
+    meta: SubresCacheMeta,
+) -> bool {
+    let (storable, fresh_until, swr_until, immutable, must_reval) = subres_compute_freshness(meta.cache_control, meta.now_ms)
+    if (!storable) {
+        subres_cache_invalidate_url(mut cache, raw_url)
+        return false
+    }
     let cost = data.len()
     if (cost == 0u64 || cost > cache.max_bytes || cache.max_entries == 0u64) {
-        return
+        return false
     }
     let (canon, origin) = canonicalize_subres_url(raw_url)
     if (canon.is_empty()) {
-        return
+        return false
     }
     cache.tick += 1u64
     for i in 0u64..cache.entries.len() {
@@ -298,9 +456,16 @@ pub fn subres_cache_put(
             cache.entries[i].kind = kind
             cache.entries[i].mime = mime.clone()
             cache.entries[i].data = move data
+            cache.entries[i].etag = meta.etag.clone()
+            cache.entries[i].last_modified = meta.last_modified.clone()
+            cache.entries[i].stored_at_ms = meta.now_ms
+            cache.entries[i].fresh_until_ms = fresh_until
+            cache.entries[i].swr_until_ms = swr_until
+            cache.entries[i].immutable = immutable
+            cache.entries[i].must_revalidate = must_reval
             cache.entries[i].last_use = cache.tick
             cache.total_bytes += cost
-            return
+            return true
         }
     }
     while (!cache.entries.is_empty() && (cache.total_bytes + cost > cache.max_bytes || cache.entries.len() >= cache.max_entries)) {
@@ -330,9 +495,56 @@ pub fn subres_cache_put(
         kind: kind,
         mime: mime.clone(),
         data: move data,
+        etag: meta.etag.clone(),
+        last_modified: meta.last_modified.clone(),
+        stored_at_ms: meta.now_ms,
+        fresh_until_ms: fresh_until,
+        swr_until_ms: swr_until,
+        immutable: immutable,
+        must_revalidate: must_reval,
         last_use: stamp,
     })
     cache.total_bytes += cost
+    true
+}
+
+/// Extend freshness on a `304 Not Modified` response without re-copying the cached body.
+/// Returns `false` if absent or if the new `Cache-Control` contains `no-store` (evicting it).
+pub fn subres_cache_revalidate_304(
+    mut cache: SubresourceCache,
+    raw_url: str,
+    meta: SubresCacheMeta,
+) -> bool {
+    let (storable, fresh_until, swr_until, immutable, must_reval) = subres_compute_freshness(meta.cache_control, meta.now_ms)
+    if (!storable) {
+        subres_cache_invalidate_url(mut cache, raw_url)
+        return false
+    }
+    let (canon, _) = canonicalize_subres_url(raw_url)
+    cache.tick += 1u64
+    for i in 0u64..cache.entries.len() {
+        if (cache.entries[i].canon_url == canon) {
+            cache.entries[i].stored_at_ms = meta.now_ms
+            cache.entries[i].fresh_until_ms = fresh_until
+            cache.entries[i].swr_until_ms = swr_until
+            cache.entries[i].immutable = immutable
+            cache.entries[i].must_revalidate = must_reval
+            if (!meta.etag.is_empty()) {
+                cache.entries[i].etag = meta.etag.clone()
+            }
+            if (!meta.last_modified.is_empty()) {
+                cache.entries[i].last_modified = meta.last_modified.clone()
+            }
+            cache.entries[i].last_use = cache.tick
+            return true
+        }
+    }
+    false
+}
+
+/// Return true if a stored `ETag` matches an `If-None-Match` header per RFC 9110 §13.1.2.
+pub fn subres_cache_matches_etag(stored_etag: str, if_none_match: str) -> bool {
+    fireblood_gecko_http_cache.if_none_match_matches(if_none_match, stored_etag)
 }
 
 pub fn subres_cache_invalidate_url(mut cache: SubresourceCache, raw_url: str) {

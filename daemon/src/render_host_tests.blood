@@ -228,22 +228,23 @@ test "subresource_cache canonical URL dedup, LRU eviction, origin invalidation" 
     let (c2, o2) = canonicalize_subres_url("https://cdn.example.com/app.css?v=1")
     assert(c1 == "https://cdn.example.com/app.css?v=1" && c1 == c2 && o1 == "https://cdn.example.com" && o1 == o2)
 
+    let def_meta = SubresCacheMeta { cache_control: "", etag: "", last_modified: "", now_ms: 0i64 }
     let sc = subres_cache_new(32u64, 2u64)
-    subres_cache_put(mut sc, "https://cdn.example.com:443/style.css#x", subres_kind_from_mime("text/css"), "text/css", Vec.filled(12u64, 1u8))
-    subres_cache_put(mut sc, "https://cdn.example.com/font.woff2", subres_kind_from_mime("font/woff2"), "font/woff2", Vec.filled(12u64, 2u8))
-    let .Some(hit_css) = subres_cache_get(mut sc, "https://cdn.example.com/style.css") else { assert(false); return }
+    let _ = subres_cache_put_http(mut sc, "https://cdn.example.com:443/style.css#x", subres_kind_from_mime("text/css"), "text/css", Vec.filled(12u64, 1u8), def_meta)
+    let _ = subres_cache_put_http(mut sc, "https://cdn.example.com/font.woff2", subres_kind_from_mime("font/woff2"), "font/woff2", Vec.filled(12u64, 2u8), def_meta)
+    let .Some(hit_css) = subres_cache_lookup_http(mut sc, "https://cdn.example.com/style.css", 0i64, false).hit else { assert(false); return }
     assert(hit_css.kind == .Css && hit_css.data[0u64] == 1u8 && sc.hits == 1u64)
 
     // Inserting 3rd entry evicts font.woff2 (LRU victim).
-    subres_cache_put(mut sc, "https://other.org/logo.webp", subres_kind_from_mime("image/webp"), "image/webp", Vec.filled(12u64, 3u8))
+    let _ = subres_cache_put_http(mut sc, "https://other.org/logo.webp", subres_kind_from_mime("image/webp"), "image/webp", Vec.filled(12u64, 3u8), def_meta)
     assert(sc.evictions == 1u64)
-    assert(subres_cache_get(mut sc, "https://cdn.example.com/font.woff2").is_none())
-    assert(subres_cache_get(mut sc, "https://other.org/logo.webp").is_some())
+    assert(subres_cache_lookup_http(mut sc, "https://cdn.example.com/font.woff2", 0i64, false).hit.is_none())
+    assert(subres_cache_lookup_http(mut sc, "https://other.org/logo.webp", 0i64, false).hit.is_some())
 
     // Origin invalidation clears cdn.example.com without touching other.org.
     subres_cache_invalidate_origin(mut sc, "https://cdn.example.com/page")
     assert(sc.entries.len() == 1u64)
-    assert(subres_cache_get(mut sc, "https://other.org/logo.webp").is_some())
+    assert(subres_cache_lookup_http(mut sc, "https://other.org/logo.webp", 0i64, false).hit.is_some())
     subres_cache_clear(mut sc)
     assert(sc.entries.len() == 0u64 && sc.total_bytes == 0u64)
 }
@@ -290,4 +291,58 @@ test "select_best_subres_srcset picks HiDPI 2x/w candidates and preserves data U
     let du = "data:image/png;base64,iVBORw0KGgo= 1x, hero-2x.png 2x"
     assert(select_best_subres_srcset(du, "fb.png", 10000, 800u32) == "data:image/png;base64,iVBORw0KGgo=")
     assert(select_best_subres_srcset("", "fb.png", 20000, 800u32) == "fb.png")
+}
+
+test "subresource_cache RFC 9111 no-store, immutable, SWR, no-cache, 304 refresh & ETag mismatch" {
+    let sc = subres_cache_new(1024u64, 4u64)
+
+    // 1. no-store is never cached.
+    let m_ns = SubresCacheMeta { cache_control: "no-store", etag: "\"s1\"", last_modified: "", now_ms: 1000i64 }
+    let stored_ns = subres_cache_put_http(mut sc, "https://app.example/secret.json", .Other, "application/json", Vec.filled(8u64, 9u8), m_ns)
+    assert(!stored_ns && sc.entries.len() == 0u64)
+
+    // 2. immutable hits fresh even far in the future without revalidation.
+    let m_imm = SubresCacheMeta { cache_control: "public, max-age=60, immutable", etag: "\"v1\"", last_modified: "Wed, 01 Jan 2025 00:00:00 GMT", now_ms: 1000i64 }
+    assert(subres_cache_put_http(mut sc, "https://cdn.example/app.abc123.css", .Css, "text/css", Vec.filled(10u64, 1u8), m_imm))
+    let imm = subres_cache_lookup_http(mut sc, "https://cdn.example/app.abc123.css", 1000i64 + 8_640_000_000i64, false)
+    assert(imm.status == .HitFresh && imm.hit.is_some())
+
+    // 3. Ctrl+R bypass_cache skips fresh hit and exposes conditional validators.
+    let byp = subres_cache_lookup_http(mut sc, "https://cdn.example/app.abc123.css", 2000i64, true)
+    assert(byp.status == .Miss && byp.if_none_match == "\"v1\"" && byp.if_modified_since == "Wed, 01 Jan 2025 00:00:00 GMT")
+
+    // 4. max-age=10, stale-while-revalidate=30 -> fresh at +5s, SWR at +20s, stale at +45s.
+    let m_swr = SubresCacheMeta { cache_control: "max-age=10, stale-while-revalidate=30", etag: "\"h1\"", last_modified: "Thu, 02 Jan 2025 00:00:00 GMT", now_ms: 1000i64 }
+    assert(subres_cache_put_http(mut sc, "https://cdn.example/hero.webp", .Image, "image/webp", Vec.filled(12u64, 2u8), m_swr))
+    assert(subres_cache_lookup_http(mut sc, "https://cdn.example/hero.webp", 6_000i64, false).status == .HitFresh)
+    let swr = subres_cache_lookup_http(mut sc, "https://cdn.example/hero.webp", 21_000i64, false)
+    assert(swr.status == .HitStaleWhileRevalidate && swr.if_none_match == "\"h1\"")
+    let stale = subres_cache_lookup_http(mut sc, "https://cdn.example/hero.webp", 46_000i64, false)
+    assert(stale.status == .HitStaleRevalidate && stale.if_none_match == "\"h1\"")
+
+    // 5. 304 Not Modified refreshes freshness WITHOUT replacing cached bytes.
+    let m_304 = SubresCacheMeta { cache_control: "max-age=60", etag: "\"h1\"", last_modified: "", now_ms: 46_000i64 }
+    assert(subres_cache_revalidate_304(mut sc, "https://cdn.example/hero.webp", m_304))
+    let ref_hit = subres_cache_lookup_http(mut sc, "https://cdn.example/hero.webp", 90_000i64, false)
+    assert(ref_hit.status == .HitFresh)
+    let .Some(ref_body) = ref_hit.hit else { assert(false); return }
+    assert(ref_body.data.len() == 12u64 && ref_body.data[0u64] == 2u8)
+
+    // 6. no-cache requires revalidation immediately; ETag mismatch check & replacement.
+    let m_nc = SubresCacheMeta { cache_control: "no-cache", etag: "\"j1\"", last_modified: "", now_ms: 1000i64 }
+    assert(subres_cache_put_http(mut sc, "https://cdn.example/live.js", .Other, "text/javascript", Vec.filled(6u64, 3u8), m_nc))
+    assert(subres_cache_lookup_http(mut sc, "https://cdn.example/live.js", 1000i64, false).status == .HitStaleRevalidate)
+    assert(subres_cache_matches_etag("\"j1\"", "\"j1\""))
+    assert(!subres_cache_matches_etag("\"j2\"", "\"j1\""))
+    let m_rep = SubresCacheMeta { cache_control: "max-age=120", etag: "\"j2\"", last_modified: "", now_ms: 2000i64 }
+    assert(subres_cache_put_http(mut sc, "https://cdn.example/live.js", .Other, "text/javascript", Vec.filled(7u64, 4u8), m_rep))
+    let rep = subres_cache_lookup_http(mut sc, "https://cdn.example/live.js", 5000i64, false)
+    assert(rep.status == .HitFresh && rep.if_none_match == "\"j2\"")
+    let .Some(rep_body) = rep.hit else { assert(false); return }
+    assert(rep_body.data.len() == 7u64 && rep_body.data[0u64] == 4u8)
+
+    // 7. no-store on an existing URL evicts the prior entry cleanly.
+    let m_evict = SubresCacheMeta { cache_control: "no-store", etag: "", last_modified: "", now_ms: 6000i64 }
+    assert(!subres_cache_put_http(mut sc, "https://cdn.example/live.js", .Other, "text/javascript", Vec.filled(5u64, 5u8), m_evict))
+    assert(subres_cache_lookup_http(mut sc, "https://cdn.example/live.js", 6000i64, false).status == .Miss)
 }
