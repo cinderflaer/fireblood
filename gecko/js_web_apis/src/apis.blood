@@ -1,0 +1,588 @@
+namespace fireblood_gecko_js_web_apis
+
+// Host native IDs >= 2000 (disjoint from js_dom_bridge's 1000..1999).
+const API_JSON_PARSE: u32 = 2001
+const API_JSON_STRINGIFY: u32 = 2002
+const API_ATOB: u32 = 2003
+const API_BTOA: u32 = 2004
+const API_ENCODE_URI_COMP: u32 = 2005
+const API_DECODE_URI_COMP: u32 = 2006
+const API_URL_CTOR: u32 = 2010
+const API_USP_CTOR: u32 = 2011
+const API_USP_GET: u32 = 2012
+const API_USP_SET: u32 = 2013
+const API_USP_APPEND: u32 = 2014
+const API_USP_DELETE: u32 = 2015
+const API_USP_HAS: u32 = 2016
+const API_USP_TO_STRING: u32 = 2017
+
+const API_STORAGE_GET: u32 = 2020
+const API_STORAGE_SET: u32 = 2021
+const API_STORAGE_REMOVE: u32 = 2022
+const API_STORAGE_CLEAR: u32 = 2023
+
+const API_CRYPTO_RANDOM_UUID: u32 = 2030
+
+const API_QUEUE_MICROTASK: u32 = 2040
+const API_SET_TIMEOUT: u32 = 2041
+const API_CLEAR_TIMEOUT: u32 = 2042
+
+priv fn json_to_js(mut vm: fireblood_gecko_js_eval_vm.JsVm, v: fireblood_gecko_serde_json.Value) -> fireblood_gecko_js_eval_vm.JsVal {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Num(n) => .Num(n.as_f64()),
+        .Str(s) => .Str(s.clone()),
+        .Array(items) => {
+            let out: Vec<fireblood_gecko_js_eval_vm.JsVal> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(json_to_js(mut vm, items[i]))
+            }
+            .Array(fireblood_gecko_js_eval_vm.alloc_array(mut vm, move out))
+        },
+        .Object(entries) => {
+            let oid = fireblood_gecko_js_eval_vm.alloc_object(mut vm)
+            for i in 0..entries.len() {
+                let k = entries[i].key.clone()
+                let jv = json_to_js(mut vm, entries[i].value)
+                fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, oid, move k, move jv)
+            }
+            .Object(oid)
+        },
+    }
+}
+
+priv fn id_in_vec(xs: [u64], id: u64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == id { return true }
+    }
+    false
+}
+
+priv fn js_to_json(
+    vm: fireblood_gecko_js_eval_vm.JsVm,
+    v: fireblood_gecko_js_eval_vm.JsVal,
+    mut seen_arrs: Vec<u64>,
+    mut seen_objs: Vec<u64>,
+) -> fireblood_gecko_serde_json.Value fails { fireblood_gecko_js_eval_vm.JsEvalError } {
+    match v {
+        .Null => .Null,
+        .Undefined => .Null,
+        .Bool(b) => .Bool(b),
+        .Num(n) => {
+            if std.f64.is_finite(n) && n >= -9007199254740992.0f64 && n <= 9007199254740992.0f64 {
+                let iv = n.to_i64()
+                if iv.to_f64() == n {
+                    return .Num(fireblood_gecko_serde_json.number_from_i64(iv))
+                }
+            }
+            match fireblood_gecko_serde_json.number_from_f64(n) {
+                .Some(num) => .Num(num),
+                .None => .Null,
+            }
+        },
+        .Str(s) => .Str(s.clone()),
+        .Array(aid) => {
+            if id_in_vec(seen_arrs, aid) {
+                fail .TypeError
+            }
+            seen_arrs.push(aid)
+            let out: Vec<fireblood_gecko_serde_json.Value> = Vec.with_capacity(vm.arrays[aid].len())
+            for i in 0..vm.arrays[aid].len() {
+                out.push(js_to_json(vm, vm.arrays[aid][i], mut seen_arrs, mut seen_objs)?)
+            }
+            let _ = seen_arrs.pop() catch { NotFound { .. } => 0u64 }
+            .Array(out)
+        },
+        .Object(oid) => {
+            if id_in_vec(seen_objs, oid) {
+                fail .TypeError
+            }
+            seen_objs.push(oid)
+            let out: Vec<fireblood_gecko_serde_json.ObjectEntry> = []
+            let props = vm.objects[oid].props
+            for i in 0..props.len() {
+                let pv = props[i].val
+                let skip = match pv { .Undefined => true, .Closure(_) => true, .NativeFn(_) => true, _ => false }
+                if !skip {
+                    let jv = js_to_json(vm, pv, mut seen_arrs, mut seen_objs)?
+                    out.push(fireblood_gecko_serde_json.ObjectEntry { key: props[i].key.clone(), value: jv })
+                }
+            }
+            let _ = seen_objs.pop() catch { NotFound { .. } => 0u64 }
+            .Object(out)
+        },
+        _ => .Null,
+    }
+}
+
+priv fn make_url_search_params(mut vm: fireblood_gecko_js_eval_vm.JsVm, raw_query: str) -> u64 fails { fireblood_gecko_js_eval_vm.JsEvalError } {
+    let usp_oid = fireblood_gecko_js_eval_vm.alloc_object(mut vm)
+    let pairs_aid = fireblood_gecko_js_eval_vm.alloc_array(mut vm, [])
+    let q = if raw_query.starts_with("?") { raw_query[1..raw_query.len()].clone() } else { raw_query.clone() }
+    if !q.is_empty() {
+        let parts = q.split("&")
+        for i in 0..parts.len() {
+            let p = parts[i]
+            if p.is_empty() { continue }
+            let eq = p.find("=") catch { NotFound { .. } => p.len() }
+            let k = p[0..eq].clone()
+            let v = if eq < p.len() { p[(eq + 1)..p.len()].clone() } else { "" }
+            let dk = js_decode_uri_component(k) catch { fireblood_gecko_js_eval_vm.JsEvalError.TypeError => k, e => fail e }
+            let dv = js_decode_uri_component(v) catch { fireblood_gecko_js_eval_vm.JsEvalError.TypeError => v, e => fail e }
+            let pair = fireblood_gecko_js_eval_vm.alloc_array(mut vm, [.Str(dk), .Str(dv)])
+            vm.arrays[pairs_aid].push(.Array(pair))
+        }
+    }
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, usp_oid, "__usp_pairs", .Array(pairs_aid))
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, usp_oid, "get", .NativeFn(API_USP_GET))
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, usp_oid, "set", .NativeFn(API_USP_SET))
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, usp_oid, "append", .NativeFn(API_USP_APPEND))
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, usp_oid, "delete", .NativeFn(API_USP_DELETE))
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, usp_oid, "has", .NativeFn(API_USP_HAS))
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, usp_oid, "toString", .NativeFn(API_USP_TO_STRING))
+    usp_oid
+}
+
+priv fn usp_pairs_aid(vm: fireblood_gecko_js_eval_vm.JsVm, this_val: fireblood_gecko_js_eval_vm.JsVal) -> Option<u64> {
+    match this_val {
+        .Object(oid) => match fireblood_gecko_js_eval_vm.obj_get_prop(vm, oid, "__usp_pairs") {
+            .Array(aid) => .Some(aid),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn storage_store_oid(vm: fireblood_gecko_js_eval_vm.JsVm, this_val: fireblood_gecko_js_eval_vm.JsVal) -> Option<(u64, u64)> {
+    match this_val {
+        .Object(oid) => match fireblood_gecko_js_eval_vm.obj_get_prop(vm, oid, "__store") {
+            .Object(soid) => .Some((oid, soid)),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn event_loop_oid(vm: fireblood_gecko_js_eval_vm.JsVm) -> Option<u64> {
+    let bs = vm.envs[vm.global_env].bindings
+    for i in 0..bs.len() {
+        if bs[i].name == "__event_loop" {
+            return match bs[i].val { .Object(oid) => .Some(oid), _ => .None }
+        }
+    }
+    .None
+}
+
+priv fn sync_storage_len(mut vm: fireblood_gecko_js_eval_vm.JsVm, ls_oid: u64, store_oid: u64) {
+    let len = vm.objects[store_oid].props.len()
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, ls_oid, "length", .Num(len.to_f64()))
+}
+
+priv fn random_uuid_from_vm(mut vm: fireblood_gecko_js_eval_vm.JsVm, crypto_oid: u64) -> str {
+    let seed = match fireblood_gecko_js_eval_vm.obj_get_prop(vm, crypto_oid, "__rng") {
+        .Num(n) => n.to_u64(),
+        _ => 0x5EEDCAFE12345678,
+    }
+    let s1 = splitmix64_next(seed)
+    let s2 = splitmix64_next(s1)
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, crypto_oid, "__rng", .Num((s2 & 0x1FFFFFFFFFFFFF).to_f64()))
+    let b: [u8; 16] = [
+        (s1 & 0xFF).to_u8(), ((s1 >> 8) & 0xFF).to_u8(), ((s1 >> 16) & 0xFF).to_u8(), ((s1 >> 24) & 0xFF).to_u8(),
+        ((s1 >> 32) & 0xFF).to_u8(), ((s1 >> 40) & 0xFF).to_u8(), ((s1 >> 48) & 0xFF).to_u8(), ((s1 >> 56) & 0xFF).to_u8(),
+        (s2 & 0xFF).to_u8(), ((s2 >> 8) & 0xFF).to_u8(), ((s2 >> 16) & 0xFF).to_u8(), ((s2 >> 24) & 0xFF).to_u8(),
+        ((s2 >> 32) & 0xFF).to_u8(), ((s2 >> 40) & 0xFF).to_u8(), ((s2 >> 48) & 0xFF).to_u8(), ((s2 >> 56) & 0xFF).to_u8(),
+    ]
+    let u = fireblood_gecko_uuid_rfc9562.uuid_v4_from_bytes(b)
+    fireblood_gecko_uuid_rfc9562.to_hyphenated_lower(u)
+}
+
+/// Host dispatch callback implementing WHATWG Core Web APIs & Event Loop.
+pub fn web_apis_host_dispatch(
+    mut vm: fireblood_gecko_js_eval_vm.JsVm,
+    id: u32,
+    args: [fireblood_gecko_js_eval_vm.JsVal],
+    this_val: fireblood_gecko_js_eval_vm.JsVal,
+) -> Result<fireblood_gecko_js_eval_vm.JsVal, fireblood_gecko_js_eval_vm.JsEvalError> {
+    try {
+        web_apis_dispatch_inner(mut vm, id, args, this_val)?
+    }
+}
+
+priv fn web_apis_dispatch_inner(
+    mut vm: fireblood_gecko_js_eval_vm.JsVm,
+    id: u32,
+    args: [fireblood_gecko_js_eval_vm.JsVal],
+    this_val: fireblood_gecko_js_eval_vm.JsVal,
+) -> fireblood_gecko_js_eval_vm.JsVal fails { fireblood_gecko_js_eval_vm.JsEvalError } {
+    if id == API_JSON_PARSE {
+        if args.len() == 0 { fail .TypeError }
+        let s = fireblood_gecko_js_eval_vm.to_js_str(vm, args[0])
+        let parsed = fireblood_gecko_serde_json.from_str(s) catch { _ => fail .TypeError }
+        return json_to_js(mut vm, parsed)
+    }
+    if id == API_JSON_STRINGIFY {
+        if args.len() == 0 { return .Undefined }
+        let seen_a: Vec<u64> = []
+        let seen_o: Vec<u64> = []
+        let jv = js_to_json(vm, args[0], mut seen_a, mut seen_o)?
+        return .Str(fireblood_gecko_serde_json.to_string(jv))
+    }
+    if id == API_BTOA {
+        let s = if args.len() > 0 { fireblood_gecko_js_eval_vm.to_js_str(vm, args[0]) } else { "" }
+        return .Str(js_btoa(s)?)
+    }
+    if id == API_ATOB {
+        let s = if args.len() > 0 { fireblood_gecko_js_eval_vm.to_js_str(vm, args[0]) } else { "" }
+        return .Str(js_atob(s)?)
+    }
+    if id == API_ENCODE_URI_COMP {
+        let s = if args.len() > 0 { fireblood_gecko_js_eval_vm.to_js_str(vm, args[0]) } else { "" }
+        return .Str(js_encode_uri_component(s))
+    }
+    if id == API_DECODE_URI_COMP {
+        let s = if args.len() > 0 { fireblood_gecko_js_eval_vm.to_js_str(vm, args[0]) } else { "" }
+        return .Str(js_decode_uri_component(s)?)
+    }
+    if id == API_URL_CTOR {
+        if args.len() == 0 { fail .TypeError }
+        let input = fireblood_gecko_js_eval_vm.to_js_str(vm, args[0])
+        let parsed = if args.len() >= 2 {
+            let base_str = fireblood_gecko_js_eval_vm.to_js_str(vm, args[1])
+            let base = fireblood_gecko_url_whatwg.parse_url(base_str) catch { _ => fail .TypeError }
+            fireblood_gecko_url_whatwg.parse_url_with_base(input, .Some(base)) catch { _ => fail .TypeError }
+        } else {
+            fireblood_gecko_url_whatwg.parse_url(input) catch { _ => fail .TypeError }
+        }
+        let uoid = fireblood_gecko_js_eval_vm.alloc_object(mut vm)
+        let proto = "${parsed.scheme}:"
+        let port_str = if parsed.has_port { std.text.show(parsed.port) } else { "" }
+        let search = fireblood_gecko_url_whatwg.url_search(parsed)
+        let sp_oid = make_url_search_params(mut vm, search)?
+        fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, uoid, "href", .Str(fireblood_gecko_url_whatwg.url_href(parsed)))
+        fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, uoid, "origin", .Str(fireblood_gecko_url_whatwg.origin_ascii_serialization(fireblood_gecko_url_whatwg.url_origin_of(parsed))))
+        fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, uoid, "protocol", .Str(proto))
+        fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, uoid, "hostname", .Str(fireblood_gecko_url_whatwg.url_hostname(parsed)))
+        fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, uoid, "host", .Str(fireblood_gecko_url_whatwg.url_host_str(parsed)))
+        fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, uoid, "port", .Str(port_str))
+        fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, uoid, "pathname", .Str(parsed.pathname.clone()))
+        fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, uoid, "search", .Str(search))
+        fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, uoid, "hash", .Str(fireblood_gecko_url_whatwg.url_hash(parsed)))
+        fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, uoid, "searchParams", .Object(sp_oid))
+        return .Object(uoid)
+    }
+    if id == API_USP_CTOR {
+        let raw = if args.len() > 0 { fireblood_gecko_js_eval_vm.to_js_str(vm, args[0]) } else { "" }
+        return .Object(make_url_search_params(mut vm, raw)?)
+    }
+    if id == API_USP_GET {
+        let .Some(aid) = usp_pairs_aid(vm, this_val) else { return .Null }
+        let key = if args.len() > 0 { fireblood_gecko_js_eval_vm.to_js_str(vm, args[0]) } else { "" }
+        for i in 0..vm.arrays[aid].len() {
+            match vm.arrays[aid][i] {
+                .Array(pid) => {
+                    if fireblood_gecko_js_eval_vm.to_js_str(vm, vm.arrays[pid][0]) == key {
+                        return fireblood_gecko_js_eval_vm.clone_val(vm.arrays[pid][1])
+                    }
+                },
+                _ => {},
+            }
+        }
+        return .Null
+    }
+    if id == API_USP_HAS {
+        let .Some(aid) = usp_pairs_aid(vm, this_val) else { return .Bool(false) }
+        let key = if args.len() > 0 { fireblood_gecko_js_eval_vm.to_js_str(vm, args[0]) } else { "" }
+        for i in 0..vm.arrays[aid].len() {
+            match vm.arrays[aid][i] {
+                .Array(pid) => {
+                    if fireblood_gecko_js_eval_vm.to_js_str(vm, vm.arrays[pid][0]) == key { return .Bool(true) }
+                },
+                _ => {},
+            }
+        }
+        return .Bool(false)
+    }
+    if id == API_USP_APPEND {
+        let .Some(aid) = usp_pairs_aid(vm, this_val) else { return .Undefined }
+        if args.len() < 2 { return .Undefined }
+        let k = fireblood_gecko_js_eval_vm.to_js_str(vm, args[0])
+        let v = fireblood_gecko_js_eval_vm.to_js_str(vm, args[1])
+        let pid = fireblood_gecko_js_eval_vm.alloc_array(mut vm, [.Str(k), .Str(v)])
+        vm.arrays[aid].push(.Array(pid))
+        return .Undefined
+    }
+    if id == API_USP_SET {
+        let .Some(aid) = usp_pairs_aid(vm, this_val) else { return .Undefined }
+        if args.len() < 2 { return .Undefined }
+        let k = fireblood_gecko_js_eval_vm.to_js_str(vm, args[0])
+        let v = fireblood_gecko_js_eval_vm.to_js_str(vm, args[1])
+        let kept: Vec<fireblood_gecko_js_eval_vm.JsVal> = []
+        let replaced = false
+        for i in 0..vm.arrays[aid].len() {
+            match vm.arrays[aid][i] {
+                .Array(pid) => {
+                    if fireblood_gecko_js_eval_vm.to_js_str(vm, vm.arrays[pid][0]) == k {
+                        if !replaced {
+                            let np = fireblood_gecko_js_eval_vm.alloc_array(mut vm, [.Str(k.clone()), .Str(v.clone())])
+                            kept.push(.Array(np))
+                            replaced = true
+                        }
+                    } else {
+                        kept.push(.Array(pid))
+                    }
+                },
+                _ => {},
+            }
+        }
+        if !replaced {
+            let np = fireblood_gecko_js_eval_vm.alloc_array(mut vm, [.Str(k), .Str(v)])
+            kept.push(.Array(np))
+        }
+        vm.arrays[aid] = kept
+        return .Undefined
+    }
+    if id == API_USP_DELETE {
+        let .Some(aid) = usp_pairs_aid(vm, this_val) else { return .Undefined }
+        let k = if args.len() > 0 { fireblood_gecko_js_eval_vm.to_js_str(vm, args[0]) } else { "" }
+        let kept: Vec<fireblood_gecko_js_eval_vm.JsVal> = []
+        for i in 0..vm.arrays[aid].len() {
+            match vm.arrays[aid][i] {
+                .Array(pid) => {
+                    if fireblood_gecko_js_eval_vm.to_js_str(vm, vm.arrays[pid][0]) != k {
+                        kept.push(.Array(pid))
+                    }
+                },
+                _ => {},
+            }
+        }
+        vm.arrays[aid] = kept
+        return .Undefined
+    }
+    if id == API_USP_TO_STRING {
+        let .Some(aid) = usp_pairs_aid(vm, this_val) else { return .Str("") }
+        let out = ""
+        for i in 0..vm.arrays[aid].len() {
+            match vm.arrays[aid][i] {
+                .Array(pid) => {
+                    if i > 0 { out.push("&") }
+                    out.push(js_encode_uri_component(fireblood_gecko_js_eval_vm.to_js_str(vm, vm.arrays[pid][0])))
+                    out.push("=")
+                    out.push(js_encode_uri_component(fireblood_gecko_js_eval_vm.to_js_str(vm, vm.arrays[pid][1])))
+                },
+                _ => {},
+            }
+        }
+        return .Str(move out)
+    }
+    if id == API_STORAGE_GET {
+        let .Some((_, soid)) = storage_store_oid(vm, this_val) else { return .Null }
+        let k = if args.len() > 0 { fireblood_gecko_js_eval_vm.to_js_str(vm, args[0]) } else { "" }
+        return match fireblood_gecko_js_eval_vm.obj_get_prop(vm, soid, k) {
+            .Undefined => .Null,
+            v => v,
+        }
+    }
+    if id == API_STORAGE_SET {
+        let .Some((lsoid, soid)) = storage_store_oid(vm, this_val) else { return .Undefined }
+        if args.len() < 2 { return .Undefined }
+        let k = fireblood_gecko_js_eval_vm.to_js_str(vm, args[0])
+        let v = fireblood_gecko_js_eval_vm.to_js_str(vm, args[1])
+        fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, soid, move k, .Str(move v))
+        sync_storage_len(mut vm, lsoid, soid)
+        return .Undefined
+    }
+    if id == API_STORAGE_REMOVE {
+        let .Some((lsoid, soid)) = storage_store_oid(vm, this_val) else { return .Undefined }
+        let k = if args.len() > 0 { fireblood_gecko_js_eval_vm.to_js_str(vm, args[0]) } else { "" }
+        let kept: Vec<fireblood_gecko_js_eval_vm.JsProp> = []
+        let n = vm.objects[soid].props.len()
+        for i in 0..n {
+            if vm.objects[soid].props[i].key != k {
+                kept.push(fireblood_gecko_js_eval_vm.JsProp {
+                    key: vm.objects[soid].props[i].key.clone(),
+                    val: fireblood_gecko_js_eval_vm.clone_val(vm.objects[soid].props[i].val),
+                })
+            }
+        }
+        vm.objects[soid].props = kept
+        sync_storage_len(mut vm, lsoid, soid)
+        return .Undefined
+    }
+    if id == API_STORAGE_CLEAR {
+        let .Some((lsoid, soid)) = storage_store_oid(vm, this_val) else { return .Undefined }
+        vm.objects[soid].props.clear()
+        sync_storage_len(mut vm, lsoid, soid)
+        return .Undefined
+    }
+    if id == API_CRYPTO_RANDOM_UUID {
+        let coid = match this_val { .Object(o) => o, _ => return .Str("") }
+        return .Str(random_uuid_from_vm(mut vm, coid))
+    }
+    if id == API_QUEUE_MICROTASK {
+        if args.len() == 0 { return .Undefined }
+        let .Some(el_oid) = event_loop_oid(vm) else { return .Undefined }
+        match fireblood_gecko_js_eval_vm.obj_get_prop(vm, el_oid, "microtasks") {
+            .Array(mid) => vm.arrays[mid].push(fireblood_gecko_js_eval_vm.clone_val(args[0])),
+            _ => {},
+        }
+        return .Undefined
+    }
+    if id == API_SET_TIMEOUT {
+        if args.len() == 0 { return .Num(0.0f64) }
+        let delay: f64 = if args.len() > 1 { fireblood_gecko_js_eval_vm.to_num(args[1]) } else { 0.0f64 }
+        let .Some(el_oid) = event_loop_oid(vm) else { return .Num(0.0f64) }
+        let next_id = fireblood_gecko_js_eval_vm.to_num(fireblood_gecko_js_eval_vm.obj_get_prop(vm, el_oid, "next_id")) + 1.0f64
+        fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, el_oid, "next_id", .Num(next_id))
+        let tid = fireblood_gecko_js_eval_vm.alloc_array(mut vm, [
+            .Num(next_id),
+            .Num(if delay < 0.0f64 { 0.0f64 } else { delay }),
+            fireblood_gecko_js_eval_vm.clone_val(args[0]),
+            .Bool(true),
+        ])
+        match fireblood_gecko_js_eval_vm.obj_get_prop(vm, el_oid, "timers") {
+            .Array(arr_id) => vm.arrays[arr_id].push(.Array(tid)),
+            _ => {},
+        }
+        return .Num(next_id)
+    }
+    if id == API_CLEAR_TIMEOUT {
+        if args.len() == 0 { return .Undefined }
+        let target = fireblood_gecko_js_eval_vm.to_num(args[0])
+        let .Some(el_oid) = event_loop_oid(vm) else { return .Undefined }
+        match fireblood_gecko_js_eval_vm.obj_get_prop(vm, el_oid, "timers") {
+            .Array(arr_id) => {
+                for i in 0..vm.arrays[arr_id].len() {
+                    match vm.arrays[arr_id][i] {
+                        .Array(tid) => {
+                            if fireblood_gecko_js_eval_vm.to_num(vm.arrays[tid][0]) == target {
+                                vm.arrays[tid][3] = .Bool(false)
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+        return .Undefined
+    }
+    .Undefined
+}
+
+/// Installs WHATWG Core Web APIs & deterministic event loop onto `vm`.
+pub fn mount_web_apis(mut vm: fireblood_gecko_js_eval_vm.JsVm, rng_seed: u64) {
+    vm.host_fn = .Some(web_apis_host_dispatch)
+    let g = vm.global_env
+
+    let json_oid = fireblood_gecko_js_eval_vm.alloc_object(mut vm)
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, json_oid, "parse", .NativeFn(API_JSON_PARSE))
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, json_oid, "stringify", .NativeFn(API_JSON_STRINGIFY))
+    fireblood_gecko_js_eval_vm.env_define(mut vm, g, "JSON", .Object(json_oid), true)
+
+    fireblood_gecko_js_eval_vm.env_define(mut vm, g, "atob", .NativeFn(API_ATOB), true)
+    fireblood_gecko_js_eval_vm.env_define(mut vm, g, "btoa", .NativeFn(API_BTOA), true)
+    fireblood_gecko_js_eval_vm.env_define(mut vm, g, "encodeURIComponent", .NativeFn(API_ENCODE_URI_COMP), true)
+    fireblood_gecko_js_eval_vm.env_define(mut vm, g, "decodeURIComponent", .NativeFn(API_DECODE_URI_COMP), true)
+    fireblood_gecko_js_eval_vm.env_define(mut vm, g, "URL", .NativeFn(API_URL_CTOR), true)
+    fireblood_gecko_js_eval_vm.env_define(mut vm, g, "URLSearchParams", .NativeFn(API_USP_CTOR), true)
+
+    let store_oid = fireblood_gecko_js_eval_vm.alloc_object(mut vm)
+    let ls_oid = fireblood_gecko_js_eval_vm.alloc_object(mut vm)
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, ls_oid, "__store", .Object(store_oid))
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, ls_oid, "length", .Num(0.0f64))
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, ls_oid, "getItem", .NativeFn(API_STORAGE_GET))
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, ls_oid, "setItem", .NativeFn(API_STORAGE_SET))
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, ls_oid, "removeItem", .NativeFn(API_STORAGE_REMOVE))
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, ls_oid, "clear", .NativeFn(API_STORAGE_CLEAR))
+    fireblood_gecko_js_eval_vm.env_define(mut vm, g, "localStorage", .Object(ls_oid), true)
+
+    let crypto_oid = fireblood_gecko_js_eval_vm.alloc_object(mut vm)
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, crypto_oid, "__rng", .Num((rng_seed & 0x1FFFFFFFFFFFFF).to_f64()))
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, crypto_oid, "randomUUID", .NativeFn(API_CRYPTO_RANDOM_UUID))
+    fireblood_gecko_js_eval_vm.env_define(mut vm, g, "crypto", .Object(crypto_oid), true)
+
+    let el_oid = fireblood_gecko_js_eval_vm.alloc_object(mut vm)
+    let micro_aid = fireblood_gecko_js_eval_vm.alloc_array(mut vm, [])
+    let timers_aid = fireblood_gecko_js_eval_vm.alloc_array(mut vm, [])
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, el_oid, "microtasks", .Array(micro_aid))
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, el_oid, "timers", .Array(timers_aid))
+    fireblood_gecko_js_eval_vm.obj_set_prop(mut vm, el_oid, "next_id", .Num(0.0f64))
+    fireblood_gecko_js_eval_vm.env_define(mut vm, g, "__event_loop", .Object(el_oid), true)
+    fireblood_gecko_js_eval_vm.env_define(mut vm, g, "queueMicrotask", .NativeFn(API_QUEUE_MICROTASK), true)
+    fireblood_gecko_js_eval_vm.env_define(mut vm, g, "setTimeout", .NativeFn(API_SET_TIMEOUT), true)
+    fireblood_gecko_js_eval_vm.env_define(mut vm, g, "clearTimeout", .NativeFn(API_CLEAR_TIMEOUT), true)
+}
+
+/// Drains all microtasks before each macrotask in exact HTML §8.1.7.3 order.
+/// Returns total tasks executed.
+pub fn drain_event_loop(mut vm: fireblood_gecko_js_eval_vm.JsVm, max_ticks: u64) -> u64 fails { fireblood_gecko_js_eval_vm.JsEvalError } {
+    let .Some(el_oid) = event_loop_oid(vm) else { return 0 }
+    let micro_aid = match fireblood_gecko_js_eval_vm.obj_get_prop(vm, el_oid, "microtasks") {
+        .Array(id) => id,
+        _ => return 0,
+    }
+    let timers_aid = match fireblood_gecko_js_eval_vm.obj_get_prop(vm, el_oid, "timers") {
+        .Array(id) => id,
+        _ => return 0,
+    }
+    let ran: u64 = 0
+    loop {
+        // 1. Drain microtask checkpoint completely before any macrotask.
+        let m_idx: u64 = 0
+        while m_idx < vm.arrays[micro_aid].len() {
+            if ran >= max_ticks { fail .OutOfFuel }
+            let cb = fireblood_gecko_js_eval_vm.clone_val(vm.arrays[micro_aid][m_idx])
+            vm.arrays[micro_aid][m_idx] = .Undefined
+            m_idx += 1
+            match cb {
+                .Closure(cid) => {
+                    let _ = fireblood_gecko_js_eval_vm.call_closure(mut vm, cid, [], .Undefined)?
+                    ran += 1
+                },
+                _ => {},
+            }
+        }
+        vm.arrays[micro_aid].clear()
+
+        // 2. Pick earliest active timer (lowest delay, FIFO on tie).
+        let best_i: i64 = -1
+        let best_delay: f64 = 0.0f64
+        for i in 0..vm.arrays[timers_aid].len() {
+            match vm.arrays[timers_aid][i] {
+                .Array(tid) => {
+                    let active = fireblood_gecko_js_eval_vm.to_bool(vm.arrays[tid][3])
+                    if active {
+                        let d = fireblood_gecko_js_eval_vm.to_num(vm.arrays[tid][1])
+                        if best_i < 0 || d < best_delay {
+                            best_i = i.to_i64()
+                            best_delay = d
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        if best_i < 0 {
+            break
+        }
+        if ran >= max_ticks { fail .OutOfFuel }
+        let tid = match vm.arrays[timers_aid][best_i.to_u64()] { .Array(t) => t, _ => break }
+        vm.arrays[tid][3] = .Bool(false)
+        let tcb = fireblood_gecko_js_eval_vm.clone_val(vm.arrays[tid][2])
+        match tcb {
+            .Closure(cid) => {
+                let _ = fireblood_gecko_js_eval_vm.call_closure(mut vm, cid, [], .Undefined)?
+                ran += 1
+            },
+            _ => {},
+        }
+    }
+    ran
+}
+
+pub fn web_vm_from_script(script: str, rng_seed: u64, max_steps: u64) -> fireblood_gecko_js_eval_vm.JsVm fails { fireblood_gecko_js_eval_vm.JsEvalError } {
+    let vm = fireblood_gecko_js_eval_vm.vm_from_source(script, max_steps)?
+    mount_web_apis(mut vm, rng_seed)
+    vm
+}
