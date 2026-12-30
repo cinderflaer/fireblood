@@ -1,0 +1,272 @@
+namespace fireblood_gecko_libjpeg
+
+/// Exact ITU-T T.81 Annex A zigzag-to-natural 8x8 index mapping.
+pub fn zigzag_index(k: u64) -> u64 {
+    let tbl: [u64; 64] = [
+        0,  1,  8, 16,  9,  2,  3, 10,
+        17, 24, 32, 25, 18, 11,  4,  5,
+        12, 19, 26, 33, 40, 48, 41, 34,
+        27, 20, 13,  6,  7, 14, 21, 28,
+        35, 42, 49, 56, 57, 50, 43, 36,
+        29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46,
+        53, 60, 61, 54, 47, 55, 62, 63
+    ]
+    tbl[k]
+}
+
+/// Canonical JPEG Huffman decode table with 256-entry fast prefix lookup.
+pub struct HuffTable {
+    pub valid: bool
+    priv min_code: Vec<i32>
+    priv max_code: Vec<i32>
+    priv val_ptr: Vec<u64>
+    priv huffval: Vec<u8>
+    priv fast_sym: Vec<u8>
+    priv fast_len: Vec<u8>
+}
+
+pub fn HuffTable.empty() -> HuffTable {
+    HuffTable {
+        valid: false
+        min_code: Vec.filled(17, 0)
+        max_code: Vec.filled(17, -1)
+        val_ptr: Vec.filled(17, 0)
+        huffval: []
+        fast_sym: Vec.filled(256, 0)
+        fast_len: Vec.filled(256, 0)
+    }
+}
+
+/// Builds a canonical JPEG Huffman table from `counts[0..16]` (code counts for
+/// lengths 1..=16) and `values`.
+pub fn HuffTable.build(counts: [u8], values: [u8]) -> Result<HuffTable, JpegError> {
+    if counts.len() < 16 {
+        return .Err(JpegError.InvalidHuffman { msg: "DHT counts < 16 bytes" })
+    }
+    let min_code: Vec<i32> = Vec.filled(17, 0)
+    let max_code: Vec<i32> = Vec.filled(17, -1)
+    let val_ptr: Vec<u64> = Vec.filled(17, 0)
+    let fast_sym: Vec<u8> = Vec.filled(256, 0)
+    let fast_len: Vec<u8> = Vec.filled(256, 0)
+    let huffval: Vec<u8> = Vec.with_capacity(values.len())
+    for i in 0..values.len() {
+        huffval.push(values[i])
+    }
+
+    let code: i32 = 0
+    let idx: u64 = 0
+    for bits in 1..=16u64 {
+        let cnt = counts[bits - 1].to_u64()
+        if idx + cnt > values.len() {
+            return .Err(JpegError.InvalidHuffman { msg: "DHT symbol count exceeds table data" })
+        }
+        if cnt > 0 {
+            val_ptr[bits] = idx
+            min_code[bits] = code
+            max_code[bits] = code + cnt.to_i32() - 1
+            if bits <= 8 {
+                let shift = (8 - bits).to_u32()
+                for k in 0..cnt {
+                    let sym = values[idx + k]
+                    let c = (code + k.to_i32()).to_u32()
+                    let base = (c << shift).to_u64()
+                    let span = 1u64 << shift.to_u64()
+                    for p in 0..span {
+                        let slot = base + p
+                        if slot < 256 {
+                            fast_sym[slot] = sym
+                            fast_len[slot] = bits.to_u8()
+                        }
+                    }
+                }
+            }
+            code += cnt.to_i32()
+            idx += cnt
+        }
+        if code > (1i32 << bits.to_i32()) {
+            return .Err(JpegError.InvalidHuffman { msg: "over-subscribed Huffman table" })
+        }
+        code = code << 1
+    }
+
+    .Ok(HuffTable {
+        valid: true
+        min_code
+        max_code
+        val_ptr
+        huffval
+        fast_sym
+        fast_len
+    })
+}
+
+/// MSB-first JPEG entropy bit reader handling `0xFF 0x00` byte unstuffing and
+/// leaving real markers (`0xFF xx`, `xx != 0x00`) untouched for the caller.
+@derive(Copy)
+pub struct BitReader {
+    pub pos: u64
+    pub bit_buf: u64
+    pub bit_count: u32
+    pub hit_marker: bool
+    pub marker: u8
+}
+
+pub fn BitReader.new(start_pos: u64) -> BitReader {
+    BitReader {
+        pos: start_pos
+        bit_buf: 0
+        bit_count: 0
+        hit_marker: false
+        marker: 0
+    }
+}
+
+pub fn BitReader.reset(mut val: BitReader) {
+    val.bit_buf = 0
+    val.bit_count = 0
+    val.hit_marker = false
+    val.marker = 0
+}
+
+priv fn BitReader.refill(mut val: BitReader, data: [u8]) {
+    while val.bit_count <= 24 && !val.hit_marker {
+        if val.pos >= data.len() {
+            // Pad trailing EOF bits with 1s (canonical JPEG filler bits).
+            val.bit_buf = (val.bit_buf << 8) | 0xFF
+            val.bit_count += 8
+            return
+        }
+        let b = data[val.pos]
+        if b == 0xFF {
+            if val.pos + 1 >= data.len() {
+                val.hit_marker = true
+                val.marker = 0xD9
+                val.pos = data.len()
+                return
+            }
+            let nxt = data[val.pos + 1]
+            if nxt == 0x00 {
+                // Byte-stuffed literal 0xFF.
+                val.bit_buf = (val.bit_buf << 8) | 0xFF
+                val.bit_count += 8
+                val.pos += 2
+            } else if nxt == 0xFF {
+                // Fill byte, skip one 0xFF.
+                val.pos += 1
+            } else {
+                // Real marker encountered; do not consume it.
+                val.hit_marker = true
+                val.marker = nxt
+                return
+            }
+        } else {
+            val.bit_buf = (val.bit_buf << 8) | b.to_u64()
+            val.bit_count += 8
+            val.pos += 1
+        }
+    }
+}
+
+/// Reads `nbits` (`1..=16`) MSB-first unsigned bits.
+pub fn BitReader.read_bits(mut val: BitReader, data: [u8], nbits: u32) -> Result<u32, JpegError> {
+    if nbits == 0 {
+        return .Ok(0)
+    }
+    if val.bit_count < nbits {
+        val.refill(data)
+    }
+    if val.bit_count < nbits {
+        // Fill remaining bits with 0s if right at marker boundary (safe truncation guard).
+        let rem = val.bit_count
+        let avail = if rem > 0 {
+            let mask = (1u64 << rem.to_u64()) - 1
+            (val.bit_buf & mask).to_u32() << (nbits - rem)
+        } else {
+            0
+        }
+        val.bit_count = 0
+        return .Ok(avail)
+    }
+    val.bit_count -= nbits
+    let mask = (1u64 << nbits.to_u64()) - 1
+    .Ok(((val.bit_buf >> val.bit_count.to_u64()) & mask).to_u32())
+}
+
+pub fn BitReader.read_bit(mut val: BitReader, data: [u8]) -> Result<u32, JpegError> {
+    val.read_bits(data, 1)
+}
+
+/// Decodes one Huffman symbol from `table` using the 8-bit fast path first.
+pub fn BitReader.decode_huff(mut val: BitReader, data: [u8], table: HuffTable) -> Result<u8, JpegError> {
+    if !table.valid {
+        return .Err(JpegError.InvalidHuffman { msg: "missing Huffman table referenced by scan" })
+    }
+    if val.bit_count < 8 {
+        val.refill(data)
+    }
+    if val.bit_count >= 8 {
+        let peek8 = (val.bit_buf >> (val.bit_count - 8).to_u64()) & 0xFF
+        let fl = table.fast_len[peek8]
+        if fl > 0 {
+            val.bit_count -= fl.to_u32()
+            return .Ok(table.fast_sym[peek8])
+        }
+    }
+    let code: i32 = 0
+    for bits in 1..=16u64 {
+        let b = val.read_bit(data)?
+        code = (code << 1) | b.to_i32()
+        let mc = table.max_code[bits]
+        if mc >= 0 && code <= mc {
+            let idx = table.val_ptr[bits] + (code - table.min_code[bits]).to_u64()
+            if idx >= table.huffval.len() {
+                return .Err(JpegError.InvalidHuffman { msg: "Huffman value index out of range" })
+            }
+            return .Ok(table.huffval[idx])
+        }
+    }
+    .Err(JpegError.InvalidHuffman { msg: "invalid Huffman code > 16 bits" })
+}
+
+/// Exact ITU-T T.81 `EXTEND` sign extension for a magnitude of `nbits` bits.
+pub fn extend_value(v: u32, nbits: u32) -> i32 {
+    if nbits == 0 {
+        return 0
+    }
+    let vt = 1u32 << (nbits - 1)
+    if v < vt {
+        v.to_i32() + ((-1i32) << nbits.to_i32()) + 1
+    } else {
+        v.to_i32()
+    }
+}
+
+/// Advances `val.pos` past the current marker (or scans forward to next `0xFF xx`).
+pub fn BitReader.consume_restart_marker(mut val: BitReader, data: [u8]) -> bool {
+    if val.hit_marker {
+        if val.marker >= 0xD0 && val.marker <= 0xD7 {
+            val.pos += 2
+            val.reset()
+            return true
+        }
+        return false
+    }
+    while val.pos + 1 < data.len() {
+        if data[val.pos] == 0xFF {
+            let m = data[val.pos + 1]
+            if m >= 0xD0 && m <= 0xD7 {
+                val.pos += 2
+                val.reset()
+                return true
+            }
+            if m != 0x00 && m != 0xFF {
+                val.hit_marker = true
+                val.marker = m
+                return false
+            }
+        }
+        val.pos += 1
+    }
+    false
+}
