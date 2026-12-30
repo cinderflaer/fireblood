@@ -1,0 +1,224 @@
+namespace fireblood_gecko_mozpkix_chain
+
+// RFC 5280 + Mozilla moz::pkix certificate chain validator.
+
+priv fn names_equal(a: [fireblood_gecko_x509_der.NameAttr], b: [fireblood_gecko_x509_der.NameAttr]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].oid != b[i].oid || a[i].value != b[i].value {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cert_matches_issuer(
+    child: fireblood_gecko_x509_der.X509Certificate,
+    issuer: fireblood_gecko_x509_der.X509Certificate,
+) -> bool {
+    if !names_equal(child.issuer, issuer.subject) {
+        return false
+    }
+    match (child.aki_hex, issuer.ski_hex) {
+        (.Some(aki), .Some(ski)) => aki == ski
+        _ => true
+    }
+}
+
+priv fn required_eku_oid(purpose: CertPurpose) -> Option<str> {
+    match purpose {
+        CertPurpose.ServerAuth => .Some(OID_EKU_SERVER_AUTH)
+        CertPurpose.ClientAuth => .Some(OID_EKU_CLIENT_AUTH)
+        CertPurpose.CodeSigning => .Some(OID_EKU_CODE_SIGNING)
+        CertPurpose.Any => .None
+    }
+}
+
+priv fn cert_allows_eku(cert: fireblood_gecko_x509_der.X509Certificate, req_oid: str) -> bool {
+    if cert.ext_key_usage.len() == 0 {
+        return true
+    }
+    for i in 0..cert.ext_key_usage.len() {
+        if cert.ext_key_usage[i] == req_oid {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_cert_pkix(der: [u8]) -> fireblood_gecko_x509_der.X509Certificate fails { PkixError } {
+    fireblood_gecko_x509_der.parse_x509_der(der) catch { _ => fail PkixError.MalformedDer }
+}
+
+priv fn validate_ca_constraints(
+    ca: fireblood_gecko_x509_der.X509Certificate,
+    intermediates_below: u64,
+    purpose: CertPurpose,
+) fails { PkixError } {
+    let .Some(bc) = ca.basic_constraints else { fail PkixError.NotACa }
+    if !bc.is_ca {
+        fail PkixError.NotACa
+    }
+    if bc.path_len is .Some(limit) {
+        if intermediates_below > limit {
+            fail PkixError.PathLenExceeded
+        }
+    }
+    if ca.key_usage is .Some(ku) {
+        if !ku.key_cert_sign() {
+            fail PkixError.KeyUsageViolation
+        }
+    }
+    if required_eku_oid(purpose) is .Some(req) {
+        if !cert_allows_eku(ca, req) {
+            fail PkixError.EkuMismatch
+        }
+    }
+}
+
+priv fn cert_fingerprint_key(cert: fireblood_gecko_x509_der.X509Certificate) -> str {
+    let k = cert.serial_hex.clone()
+    k.push("|")
+    if cert.subject_cn is .Some(cn) {
+        k.push(cn)
+    }
+    k
+}
+
+/// Load a PEM certificate bundle (e.g. system CA store) into DER-encoded trust anchors.
+pub fn load_trust_anchors_pem(pem: str) -> Vec<Vec<u8>> fails { PkixError } {
+    fireblood_gecko_x509_der.extract_pem_blocks(pem, "CERTIFICATE") catch { _ => fail PkixError.MalformedDer }
+}
+
+/// Verify an X.509 certificate chain from `leaf_der` through `intermediates` to a trusted anchor in `trust_anchors`.
+/// Enforces validity windows, DN + AKI/SKI linkage, `BasicConstraints.is_ca`, `pathLenConstraint`, `KeyUsage`,
+/// `ExtendedKeyUsage`, `NameConstraints`, RFC 6125 hostname matching, depth cap (`MAX_CHAIN_DEPTH=8`), and cycle guard.
+pub fn verify_cert_chain(
+    leaf_der: [u8],
+    intermediates: [Vec<u8>],
+    trust_anchors: [Vec<u8>],
+    hostname: str,
+    now_unix: i64,
+    purpose: CertPurpose,
+) -> ChainVerification fails { PkixError } {
+    let leaf = parse_cert_pkix(leaf_der)?
+
+    // Leaf validity window
+    if !leaf.is_valid_at(now_unix) {
+        fail PkixError.ExpiredOrNotYetValid
+    }
+    // Leaf KeyUsage (if present, require digitalSignature or keyEncipherment for TLS)
+    if leaf.key_usage is .Some(ku) {
+        if !ku.digital_signature() && !ku.key_encipherment() {
+            fail PkixError.KeyUsageViolation
+        }
+    }
+    // Leaf EKU
+    if required_eku_oid(purpose) is .Some(req) {
+        if !cert_allows_eku(leaf, req) {
+            fail PkixError.EkuMismatch
+        }
+    }
+    // RFC 6125 hostname match
+    if hostname.len() > 0 && !leaf.matches_hostname(hostname) {
+        fail PkixError.HostnameMismatch
+    }
+
+    // Pre-parse trust anchors and intermediates once.
+    let parsed_anchors: Vec<fireblood_gecko_x509_der.X509Certificate> = []
+    for i in 0..trust_anchors.len() {
+        let ac = fireblood_gecko_x509_der.parse_x509_der(trust_anchors[i])
+        if ac is .Ok(c) {
+            parsed_anchors.push(c)
+        }
+    }
+    let parsed_inters: Vec<fireblood_gecko_x509_der.X509Certificate> = []
+    for i in 0..intermediates.len() {
+        let ic = fireblood_gecko_x509_der.parse_x509_der(intermediates[i])
+        if ic is .Ok(c) {
+            parsed_inters.push(c)
+        }
+    }
+
+    // Walk issuer chain from leaf upward.
+    let visited: Vec<str> = [cert_fingerprint_key(leaf)]
+    let cur_cert = leaf
+    let cur_cn = leaf.subject_cn.clone()
+    let depth: u64 = 0
+    let last_error: Option<PkixError> = .None
+
+    loop {
+        if depth >= MAX_CHAIN_DEPTH {
+            fail PkixError.ChainTooDeep
+        }
+        // 1. Check direct trust anchors first (shortest valid chain).
+        let matched_anchor: i64 = -1
+        for ai in 0..parsed_anchors.len() {
+            if names_equal(cur_cert.issuer, parsed_anchors[ai].subject) {
+                if !cert_matches_issuer(cur_cert, parsed_anchors[ai]) {
+                    last_error = .Some(PkixError.AkiSkiMismatch)
+                    continue
+                }
+                if !parsed_anchors[ai].is_valid_at(now_unix) {
+                    last_error = .Some(PkixError.ExpiredOrNotYetValid)
+                    continue
+                }
+                // Check anchor NameConstraints against leaf
+                if extract_name_constraints(trust_anchors[ai])? is .Some(nc) {
+                    check_name_constraints_on_leaf(nc, leaf, hostname)?
+                }
+                matched_anchor = ai.to_i64()
+                break
+            }
+        }
+        if matched_anchor >= 0 {
+            let ai = matched_anchor.to_u64()
+            return ChainVerification {
+                depth: depth + 1,
+                trust_anchor_cn: parsed_anchors[ai].subject_cn.clone(),
+                leaf_cn: cur_cn,
+            }
+        }
+
+        // 2. Find matching intermediate CA
+        let next_idx: i64 = -1
+        for ii in 0..parsed_inters.len() {
+            if names_equal(cur_cert.issuer, parsed_inters[ii].subject) {
+                if !cert_matches_issuer(cur_cert, parsed_inters[ii]) {
+                    last_error = .Some(PkixError.AkiSkiMismatch)
+                    continue
+                }
+                // Cycle / self-loop detection
+                let fp = cert_fingerprint_key(parsed_inters[ii])
+                let is_dup = for vi in 0..visited.len() {
+                    if visited[vi] == fp { break true }
+                } else {
+                    false
+                }
+                if is_dup {
+                    fail PkixError.ChainCycle
+                }
+                if !parsed_inters[ii].is_valid_at(now_unix) {
+                    fail PkixError.ExpiredOrNotYetValid
+                }
+                // Enforce CA BasicConstraints, pathLenConstraint, KeyUsage, EKU
+                validate_ca_constraints(parsed_inters[ii], depth, purpose)?
+                // Enforce NameConstraints on leaf
+                if extract_name_constraints(intermediates[ii])? is .Some(nc) {
+                    check_name_constraints_on_leaf(nc, leaf, hostname)?
+                }
+                visited.push(fp)
+                next_idx = ii.to_i64()
+                break
+            }
+        }
+        if next_idx < 0 {
+            if last_error is .Some(e) {
+                fail e
+            }
+            fail PkixError.UnknownIssuer
+        }
+        cur_cert = parsed_inters[next_idx.to_u64()]
+        depth += 1
+    }
+}
