@@ -808,10 +808,113 @@ priv fn handle_cold_render_fallback(
     }
 }
 
+priv fn emit_cached_hit_chunks(
+    req_id: str,
+    hit: TileHit,
+    stale: bool,
+    is_final: bool,
+) needs { std.sys.Stdio } {
+    let b64 = base64_encode(hit.png.view_of())
+    let chunks = chunk_base64_png(b64, RENDER_CHUNK_B64_BYTES)
+    let total = chunks.len()
+    let flags = ChunkFlags { cached: true, stale: stale, is_final: is_final }
+    for i in 0u64..total {
+        write_render_nm_message(build_render_chunk_json_swr(req_id, i, total, 0u64, hit, flags, chunks[i]))
+    }
+}
+
+priv fn prefetch_scroll_ahead_tiles(
+    prev_y: i64,
+    cur_y: i64,
+    sx: i64,
+    sy: i64,
+    width: u64,
+    height: u64,
+    tx: i64,
+    th: u64,
+    fmt: str,
+    mut vp: HostViewportState,
+    mut tile_cache: TileLruCache,
+    mut worker_opt: Option<std.sys.IoChild>,
+    mut daemon_rx: Vec<u8>,
+) needs { std.sys.Process } {
+    if (vp.url.is_empty() || vp.doc_h <= th) {
+        return
+    }
+    let targets = compute_prefetch_tile_ys(prev_y, cur_y, th, vp.doc_h, TILE_PREFETCH_COUNT)
+    for ti in 0u64..targets.len() {
+        let py = targets[ti]
+        let pkey = TileKey {
+            url: vp.url.clone(),
+            width: width,
+            tile_y: py,
+            tile_h: th,
+            dpr_bp: vp.dpr_bp,
+            dark: vp.dark,
+            fmt: fmt.clone(),
+        }
+        if (tile_cache_contains(tile_cache, pkey)) {
+            continue
+        }
+        let cur_w = std.mem.replace(mut worker_opt, .None)
+        let ch = match cur_w {
+            .Some(existing) => existing
+            .None => return
+        }
+        let pre_req = encode_daemon_scroll_req_json_ext("prefetch", sx, sy, width, height, true, tx, py, th, fmt)
+        match request_render_daemon(mut ch, mut daemon_rx, pre_req) {
+            .Ok((resp_json, png_bytes)) => {
+                abort_opt_daemon(std.mem.replace(mut worker_opt, .Some(move ch)))
+                let parsed = try {
+                    let v = std.json.Value.parse(resp_json)?
+                    if (!v.is_object()) { continue }
+                    v
+                } catch {
+                    std.json.Bad { .. } => continue
+                }
+                if (!json_bool_or(parsed, "ok", false) || png_bytes.is_empty()) {
+                    continue
+                }
+                let out_w = json_u64_or(parsed, "width", width)
+                let out_h = json_u64_or(parsed, "height", th)
+                let doc_w = json_u64_or(parsed, "doc_width", width)
+                let doc_h = json_u64_or(parsed, "doc_height", vp.doc_h)
+                let os_x = json_i64_or(parsed, "scroll_x", tx)
+                let os_y = json_i64_or(parsed, "scroll_y", py)
+                let resp_tile = json_bool_or(parsed, "tile", true)
+                let mime = json_str_or(parsed, "mime", if (fmt == "bmp") { "image/bmp" } else { "image/png" })
+                vp.doc_h = doc_h
+                tile_cache_put(mut tile_cache, TileEntry {
+                    key: pkey,
+                    png: move png_bytes,
+                    out_w: out_w,
+                    out_h: out_h,
+                    doc_w: doc_w,
+                    doc_h: doc_h,
+                    scroll_x: os_x,
+                    scroll_y: os_y,
+                    is_tile: resp_tile,
+                    mime: mime,
+                    last_use: 0u64,
+                })
+                tile_cache.prefetches += 1u64
+            }
+            .Err(_) => {
+                std.sys.IoChild.abort(move ch)
+                daemon_rx.clear()
+                return
+            }
+        }
+    }
+}
+
 priv fn handle_render_action(
     req_id: str,
     obj: view std.json.Value,
     seq: u64,
+    mut vp: HostViewportState,
+    mut tile_cache: TileLruCache,
+    mut swr_cache: SwrFirstPaintCache,
     mut worker_opt: Option<std.sys.IoChild>,
     mut daemon_rx: Vec<u8>,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, LaunchSys } {
@@ -831,6 +934,43 @@ priv fn handle_render_action(
     let dpr_bp = if (dpr_raw < 10000u64) { 10000u64 } else if (dpr_raw > 30000u64) { 30000u64 } else { dpr_raw }
     let req_fmt = json_str_or(obj, "format", "png")
     let fmt = if (req_fmt == "bmp") { "bmp" } else { "png" }
+
+    let can_swr = !url.is_empty() && req_sx == 0 && req_sy == 0 && !enable_js
+    let html_hash = if (can_swr) { fnv1a_64_str(html) } else { 0u64 }
+    let html_len = html.len()
+    let swr_key = SwrKey {
+        url: url.clone(),
+        width: width,
+        height: height,
+        dpr_bp: dpr_bp,
+        dark: dark,
+        fmt: fmt.clone(),
+    }
+
+    if (can_swr) {
+        match swr_cache_lookup(mut swr_cache, swr_key, html_hash, html_len) {
+            .Fresh { hit } => {
+                vp.url = url.clone()
+                vp.width = width
+                vp.height = height
+                vp.dpr_bp = dpr_bp
+                vp.dark = dark
+                vp.fmt = fmt.clone()
+                vp.doc_h = hit.doc_h
+                vp.last_tile_y = 0
+                emit_cached_hit_chunks(req_id, hit, false, true)
+                return
+            }
+            .Stale { hit } => {
+                // Instant stale first-paint while revalidating fresh HTML below.
+                tile_cache_invalidate_url(mut tile_cache, url)
+                emit_cached_hit_chunks(req_id, hit, true, false)
+            }
+            .Miss => {
+                let _ = 0u64
+            }
+        }
+    }
 
     let tool_bin = match resolve_fireblood_tool_bin() {
         .Some(p) => p
@@ -888,6 +1028,30 @@ priv fn handle_render_action(
                 let sy = json_i64_or(parsed, "scroll_y", req_sy)
                 let is_tile = json_bool_or(parsed, "tile", false)
                 let mime = json_str_or(parsed, "mime", if (fmt == "bmp") { "image/bmp" } else { "image/png" })
+                vp.url = url.clone()
+                vp.width = width
+                vp.height = height
+                vp.dpr_bp = dpr_bp
+                vp.dark = dark
+                vp.fmt = fmt.clone()
+                vp.doc_h = doc_h
+                vp.last_tile_y = sy
+                if (can_swr) {
+                    swr_cache_put(mut swr_cache, SwrEntry {
+                        key: swr_key,
+                        html_hash: html_hash,
+                        html_len: html_len,
+                        png: copy_bytes(png_bytes.view_of()),
+                        out_w: out_w,
+                        out_h: out_h,
+                        doc_w: doc_w,
+                        doc_h: doc_h,
+                        scroll_x: sx,
+                        scroll_y: sy,
+                        mime: mime.clone(),
+                        last_use: 0u64,
+                    })
+                }
                 let b64 = base64_encode(png_bytes.view_of())
                 let chunks = chunk_base64_png(b64, RENDER_CHUNK_B64_BYTES)
                 let total = chunks.len()
@@ -911,6 +1075,8 @@ priv fn handle_render_action(
 priv fn handle_scroll_action(
     req_id: str,
     obj: view std.json.Value,
+    mut vp: HostViewportState,
+    mut tile_cache: TileLruCache,
     mut worker_opt: Option<std.sys.IoChild>,
     mut daemon_rx: Vec<u8>,
 ) needs { std.sys.Process, std.sys.Stdio } {
@@ -925,6 +1091,26 @@ priv fn handle_scroll_action(
     let fmt = if (req_fmt == "bmp") { "bmp" } else { "png" }
     let width = clamp_render_dim(json_u64_or(obj, "width", 1280u64), 1280u64)
     let height = clamp_render_dim(json_u64_or(obj, "height", 800u64), 800u64)
+    let prev_y = vp.last_tile_y
+
+    if (is_tile && !vp.url.is_empty()) {
+        let tkey = TileKey {
+            url: vp.url.clone(),
+            width: width,
+            tile_y: ty,
+            tile_h: th,
+            dpr_bp: vp.dpr_bp,
+            dark: vp.dark,
+            fmt: fmt.clone(),
+        }
+        if (tile_cache_get(mut tile_cache, tkey) is .Some(hit)) {
+            vp.last_tile_y = ty
+            emit_cached_hit_chunks(req_id, hit, false, true)
+            prefetch_scroll_ahead_tiles(prev_y, ty, sx, sy, width, height, tx, th, fmt, mut vp, mut tile_cache, mut worker_opt, mut daemon_rx)
+            return
+        }
+    }
+
     let cur_w = std.mem.replace(mut worker_opt, .None)
     let ch = match cur_w {
         .Some(existing) => existing
@@ -963,11 +1149,39 @@ priv fn handle_scroll_action(
             let os_y = json_i64_or(parsed, "scroll_y", if (is_tile) { ty } else { sy })
             let resp_tile = json_bool_or(parsed, "tile", is_tile)
             let mime = json_str_or(parsed, "mime", if (fmt == "bmp") { "image/bmp" } else { "image/png" })
+            vp.doc_h = doc_h
+            vp.last_tile_y = if (is_tile) { ty } else { sy }
+            if (is_tile && !vp.url.is_empty()) {
+                tile_cache_put(mut tile_cache, TileEntry {
+                    key: TileKey {
+                        url: vp.url.clone(),
+                        width: width,
+                        tile_y: ty,
+                        tile_h: th,
+                        dpr_bp: vp.dpr_bp,
+                        dark: vp.dark,
+                        fmt: fmt.clone(),
+                    },
+                    png: copy_bytes(png_bytes.view_of()),
+                    out_w: out_w,
+                    out_h: out_h,
+                    doc_w: doc_w,
+                    doc_h: doc_h,
+                    scroll_x: os_x,
+                    scroll_y: os_y,
+                    is_tile: resp_tile,
+                    mime: mime.clone(),
+                    last_use: 0u64,
+                })
+            }
             let b64 = base64_encode(png_bytes.view_of())
             let chunks = chunk_base64_png(b64, RENDER_CHUNK_B64_BYTES)
             let total = chunks.len()
             for i in 0u64..total {
                 write_render_nm_message(build_render_chunk_json_vp_ext(req_id, i, total, render_ms, out_w, out_h, doc_w, doc_h, os_x, os_y, resp_tile, mime, chunks[i]))
+            }
+            if (is_tile) {
+                prefetch_scroll_ahead_tiles(prev_y, ty, sx, sy, width, height, tx, th, fmt, mut vp, mut tile_cache, mut worker_opt, mut daemon_rx)
             }
         }
         .Err(e) => {
@@ -1077,6 +1291,9 @@ pub fn run_render_host() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process,
     let daemon_rx: Vec<u8> = Vec.new()
     let seq: u64 = 0u64
     let worker_opt: Option<std.sys.IoChild> = .None
+    let vp = host_viewport_state_new()
+    let tile_cache = tile_cache_new(TILE_CACHE_MAX_BYTES, TILE_CACHE_MAX_ENTRIES)
+    let swr_cache = swr_cache_new(SWR_CACHE_MAX_BYTES, SWR_CACHE_MAX_ENTRIES)
     while (true) {
         let msg = match read_render_nm_message(mut rx) {
             .Ok(.Some(s)) => s
@@ -1107,14 +1324,18 @@ pub fn run_render_host() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process,
         let action = json_str_or(obj, "action", "")
         if (action == "ping") {
             write_render_nm_message(build_render_ping_json(req_id, resolve_fireblood_tool_bin().is_some()))
+        } else if (action == "cache_stats") {
+            write_render_nm_message(build_cache_stats_json(req_id, tile_cache, swr_cache))
         } else if (action == "render") {
             seq += 1u64
-            handle_render_action(req_id, obj, seq, mut worker_opt, mut daemon_rx)
+            handle_render_action(req_id, obj, seq, mut vp, mut tile_cache, mut swr_cache, mut worker_opt, mut daemon_rx)
         } else if (action == "scroll") {
-            handle_scroll_action(req_id, obj, mut worker_opt, mut daemon_rx)
+            handle_scroll_action(req_id, obj, mut vp, mut tile_cache, mut worker_opt, mut daemon_rx)
         } else if (action == "hit_test") {
             handle_hit_test_action(req_id, obj, mut worker_opt, mut daemon_rx)
         } else if (action == "set_state") {
+            tile_cache_invalidate_url(mut tile_cache, vp.url)
+            swr_cache_invalidate_url(mut swr_cache, vp.url)
             let h_nid = json_u64_or(obj, "hover_node_id", 0u64)
             let f_nid = json_u64_or(obj, "focus_node_id", 0u64)
             let sx = json_i64_or(obj, "scroll_x", 0)
@@ -1122,12 +1343,16 @@ pub fn run_render_host() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process,
             let rj = encode_daemon_set_state_req_json(req_id, h_nid, f_nid, sx, sy)
             forward_daemon_png_action(req_id, rj, sx, sy, mut worker_opt, mut daemon_rx)
         } else if (action == "js_click") {
+            tile_cache_invalidate_url(mut tile_cache, vp.url)
+            swr_cache_invalidate_url(mut swr_cache, vp.url)
             let nid = json_u64_or(obj, "node_id", 0u64)
             let sx = json_i64_or(obj, "scroll_x", 0)
             let sy = json_i64_or(obj, "scroll_y", 0)
             let rj = encode_daemon_js_click_req_json(req_id, nid, sx, sy)
             forward_daemon_png_action(req_id, rj, sx, sy, mut worker_opt, mut daemon_rx)
         } else if (action == "js_input") {
+            tile_cache_invalidate_url(mut tile_cache, vp.url)
+            swr_cache_invalidate_url(mut swr_cache, vp.url)
             let nid = json_u64_or(obj, "node_id", 0u64)
             let val = json_str_or(obj, "value", "")
             let sx = json_i64_or(obj, "scroll_x", 0)

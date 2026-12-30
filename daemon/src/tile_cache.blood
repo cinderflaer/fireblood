@@ -1,0 +1,514 @@
+namespace fireblood_daemon
+
+// Bounded LRU tile cache, predictive scroll-ahead planner, and instant
+// stale-while-revalidate (SWR) first-paint cache for `render_host`.
+
+pub const TILE_CACHE_MAX_BYTES: u64 = 67_108_864u64
+pub const TILE_CACHE_MAX_ENTRIES: u64 = 128u64
+pub const TILE_PREFETCH_COUNT: u64 = 2u64
+pub const SWR_CACHE_MAX_BYTES: u64 = 33_554_432u64
+pub const SWR_CACHE_MAX_ENTRIES: u64 = 32u64
+
+/// Fast 64-bit FNV-1a content hash for SWR HTML change detection.
+@overflow(wrap)
+pub fn fnv1a_64_str(s: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    let n = s.len()
+    let i: u64 = 0u64
+    while (i < n) {
+        h = h ^ s.byte(i).to_u64()
+        h = h * prime
+        i += 1u64
+    }
+    h
+}
+
+/// Key uniquely identifying one rendered PNG/BMP tile.
+pub struct TileKey {
+    pub url: str
+    pub width: u64
+    pub tile_y: i64
+    pub tile_h: u64
+    pub dpr_bp: u64
+    pub dark: bool
+    pub fmt: str
+}
+
+/// Cached tile payload and viewport metadata.
+pub struct TileEntry {
+    pub key: TileKey
+    pub png: Vec<u8>
+    pub out_w: u64
+    pub out_h: u64
+    pub doc_w: u64
+    pub doc_h: u64
+    pub scroll_x: i64
+    pub scroll_y: i64
+    pub is_tile: bool
+    pub mime: str
+    pub last_use: u64
+}
+
+/// Returned snapshot on a tile cache hit.
+pub struct TileHit {
+    pub png: Vec<u8>
+    pub out_w: u64
+    pub out_h: u64
+    pub doc_w: u64
+    pub doc_h: u64
+    pub scroll_x: i64
+    pub scroll_y: i64
+    pub is_tile: bool
+    pub mime: str
+}
+
+/// Bounded LRU cache for rendered `(url, dpr, tile_y)` tiles.
+pub struct TileLruCache {
+    pub entries: Vec<TileEntry>
+    pub total_bytes: u64
+    pub max_bytes: u64
+    pub max_entries: u64
+    pub tick: u64
+    pub hits: u64
+    pub misses: u64
+    pub prefetches: u64
+    pub evictions: u64
+}
+
+pub fn tile_cache_new(max_bytes: u64, max_entries: u64) -> TileLruCache {
+    TileLruCache {
+        entries: [],
+        total_bytes: 0u64,
+        max_bytes: max_bytes,
+        max_entries: max_entries,
+        tick: 0u64,
+        hits: 0u64,
+        misses: 0u64,
+        prefetches: 0u64,
+        evictions: 0u64,
+    }
+}
+
+priv fn tile_key_eq(a: TileKey, b: TileKey) -> bool {
+    a.url == b.url
+        && a.width == b.width
+        && a.tile_y == b.tile_y
+        && a.tile_h == b.tile_h
+        && a.dpr_bp == b.dpr_bp
+        && a.dark == b.dark
+        && a.fmt == b.fmt
+}
+
+priv fn copy_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+pub fn tile_cache_contains(cache: TileLruCache, key: TileKey) -> bool {
+    for i in 0u64..cache.entries.len() {
+        if (tile_key_eq(cache.entries[i].key, key)) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn tile_cache_get(mut cache: TileLruCache, key: TileKey) -> Option<TileHit> {
+    cache.tick += 1u64
+    for i in 0u64..cache.entries.len() {
+        if (tile_key_eq(cache.entries[i].key, key)) {
+            cache.entries[i].last_use = cache.tick
+            cache.hits += 1u64
+            let e = cache.entries[i]
+            return .Some(TileHit {
+                png: copy_bytes(e.png.view_of()),
+                out_w: e.out_w,
+                out_h: e.out_h,
+                doc_w: e.doc_w,
+                doc_h: e.doc_h,
+                scroll_x: e.scroll_x,
+                scroll_y: e.scroll_y,
+                is_tile: e.is_tile,
+                mime: e.mime.clone(),
+            })
+        }
+    }
+    cache.misses += 1u64
+    .None
+}
+
+pub fn tile_cache_put(mut cache: TileLruCache, move entry: TileEntry) {
+    let cost = entry.png.len()
+    if (cost == 0u64 || cost > cache.max_bytes || cache.max_entries == 0u64) {
+        return
+    }
+    cache.tick += 1u64
+    for i in 0u64..cache.entries.len() {
+        if (tile_key_eq(cache.entries[i].key, entry.key)) {
+            let old = cache.entries[i].png.len()
+            cache.total_bytes = if (old <= cache.total_bytes) { cache.total_bytes - old } else { 0u64 }
+            cache.entries[i] = move entry
+            cache.entries[i].last_use = cache.tick
+            cache.total_bytes += cost
+            return
+        }
+    }
+    while (!cache.entries.is_empty() && (cache.total_bytes + cost > cache.max_bytes || cache.entries.len() >= cache.max_entries)) {
+        let victim: u64 = 0u64
+        let min_tick = cache.entries[0u64].last_use
+        for i in 1u64..cache.entries.len() {
+            if (cache.entries[i].last_use < min_tick) {
+                min_tick = cache.entries[i].last_use
+                victim = i
+            }
+        }
+        let vcost = cache.entries[victim].png.len()
+        cache.total_bytes = if (vcost <= cache.total_bytes) { cache.total_bytes - vcost } else { 0u64 }
+        let last = cache.entries.len() - 1u64
+        if (victim < last) {
+            let moved = cache.entries.pop() catch { NotFound { .. } => break }
+            cache.entries[victim] = move moved
+        } else {
+            let _ = cache.entries.pop() catch { NotFound { .. } => break }
+        }
+        cache.evictions += 1u64
+    }
+    let stamp = cache.tick
+    let stored = move entry
+    stored.last_use = stamp
+    cache.entries.push(move stored)
+    cache.total_bytes += cost
+}
+
+pub fn tile_cache_invalidate_url(mut cache: TileLruCache, url: str) {
+    let i: u64 = 0u64
+    while (i < cache.entries.len()) {
+        if (cache.entries[i].key.url == url) {
+            let cost = cache.entries[i].png.len()
+            cache.total_bytes = if (cost <= cache.total_bytes) { cache.total_bytes - cost } else { 0u64 }
+            let last = cache.entries.len() - 1u64
+            if (i < last) {
+                let moved = cache.entries.pop() catch { NotFound { .. } => break }
+                cache.entries[i] = move moved
+            } else {
+                let _ = cache.entries.pop() catch { NotFound { .. } => break }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Predict the next `max_count` scroll-ahead tile Y offsets in the active scroll direction.
+pub fn compute_prefetch_tile_ys(
+    prev_y: i64,
+    cur_y: i64,
+    tile_h: u64,
+    doc_h: u64,
+    max_count: u64,
+) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if (tile_h == 0u64 || max_count == 0u64 || doc_h <= tile_h) {
+        return out
+    }
+    let step = tile_h.to_i64()
+    let max_y = (doc_h - tile_h).to_i64()
+    let dir: i64 = if (cur_y >= prev_y) { 1 } else { -1 }
+    let base = cur_y
+
+    for k in 1u64..(max_count + 1u64) {
+        let raw = base + dir * (k.to_i64() * step)
+        let clamped = if (raw < 0) { 0 } else if (raw > max_y) { max_y } else { raw }
+        if (clamped == cur_y) {
+            continue
+        }
+        let dup = for j in 0u64..out.len() {
+            if (out[j] == clamped) {
+                break true
+            }
+        } else {
+            false
+        }
+        if (!dup) {
+            out.push(clamped)
+        }
+    }
+    out
+}
+
+/// Key for first-viewport stale-while-revalidate (SWR) instant navigation cache.
+pub struct SwrKey {
+    pub url: str
+    pub width: u64
+    pub height: u64
+    pub dpr_bp: u64
+    pub dark: bool
+    pub fmt: str
+}
+
+/// Cached first-paint entry including HTML content hash for change detection.
+pub struct SwrEntry {
+    pub key: SwrKey
+    pub html_hash: u64
+    pub html_len: u64
+    pub png: Vec<u8>
+    pub out_w: u64
+    pub out_h: u64
+    pub doc_w: u64
+    pub doc_h: u64
+    pub scroll_x: i64
+    pub scroll_y: i64
+    pub mime: str
+    pub last_use: u64
+}
+
+/// Outcome of an SWR first-paint cache lookup.
+pub enum SwrLookup {
+    Miss
+    Fresh { hit: TileHit }
+    Stale { hit: TileHit }
+}
+
+/// Bounded LRU stale-while-revalidate first-paint cache.
+pub struct SwrFirstPaintCache {
+    pub entries: Vec<SwrEntry>
+    pub total_bytes: u64
+    pub max_bytes: u64
+    pub max_entries: u64
+    pub tick: u64
+    pub fresh_hits: u64
+    pub stale_hits: u64
+    pub misses: u64
+}
+
+pub fn swr_cache_new(max_bytes: u64, max_entries: u64) -> SwrFirstPaintCache {
+    SwrFirstPaintCache {
+        entries: [],
+        total_bytes: 0u64,
+        max_bytes: max_bytes,
+        max_entries: max_entries,
+        tick: 0u64,
+        fresh_hits: 0u64,
+        stale_hits: 0u64,
+        misses: 0u64,
+    }
+}
+
+priv fn swr_key_eq(a: SwrKey, b: SwrKey) -> bool {
+    a.url == b.url
+        && a.width == b.width
+        && a.height == b.height
+        && a.dpr_bp == b.dpr_bp
+        && a.dark == b.dark
+        && a.fmt == b.fmt
+}
+
+pub fn swr_cache_lookup(
+    mut cache: SwrFirstPaintCache,
+    key: SwrKey,
+    html_hash: u64,
+    html_len: u64,
+) -> SwrLookup {
+    cache.tick += 1u64
+    for i in 0u64..cache.entries.len() {
+        if (swr_key_eq(cache.entries[i].key, key)) {
+            cache.entries[i].last_use = cache.tick
+            let e = cache.entries[i]
+            let hit = TileHit {
+                png: copy_bytes(e.png.view_of()),
+                out_w: e.out_w,
+                out_h: e.out_h,
+                doc_w: e.doc_w,
+                doc_h: e.doc_h,
+                scroll_x: e.scroll_x,
+                scroll_y: e.scroll_y,
+                is_tile: false,
+                mime: e.mime.clone(),
+            }
+            if (e.html_hash == html_hash && e.html_len == html_len) {
+                cache.fresh_hits += 1u64
+                return .Fresh { hit: move hit }
+            }
+            cache.stale_hits += 1u64
+            return .Stale { hit: move hit }
+        }
+    }
+    cache.misses += 1u64
+    .Miss
+}
+
+pub fn swr_cache_put(mut cache: SwrFirstPaintCache, move entry: SwrEntry) {
+    let cost = entry.png.len()
+    if (cost == 0u64 || cost > cache.max_bytes || cache.max_entries == 0u64) {
+        return
+    }
+    cache.tick += 1u64
+    for i in 0u64..cache.entries.len() {
+        if (swr_key_eq(cache.entries[i].key, entry.key)) {
+            let old = cache.entries[i].png.len()
+            cache.total_bytes = if (old <= cache.total_bytes) { cache.total_bytes - old } else { 0u64 }
+            cache.entries[i] = move entry
+            cache.entries[i].last_use = cache.tick
+            cache.total_bytes += cost
+            return
+        }
+    }
+    while (!cache.entries.is_empty() && (cache.total_bytes + cost > cache.max_bytes || cache.entries.len() >= cache.max_entries)) {
+        let victim: u64 = 0u64
+        let min_tick = cache.entries[0u64].last_use
+        for i in 1u64..cache.entries.len() {
+            if (cache.entries[i].last_use < min_tick) {
+                min_tick = cache.entries[i].last_use
+                victim = i
+            }
+        }
+        let vcost = cache.entries[victim].png.len()
+        cache.total_bytes = if (vcost <= cache.total_bytes) { cache.total_bytes - vcost } else { 0u64 }
+        let last = cache.entries.len() - 1u64
+        if (victim < last) {
+            let moved = cache.entries.pop() catch { NotFound { .. } => break }
+            cache.entries[victim] = move moved
+        } else {
+            let _ = cache.entries.pop() catch { NotFound { .. } => break }
+        }
+    }
+    let stamp = cache.tick
+    let stored = move entry
+    stored.last_use = stamp
+    cache.entries.push(move stored)
+    cache.total_bytes += cost
+}
+
+pub fn swr_cache_invalidate_url(mut cache: SwrFirstPaintCache, url: str) {
+    let i: u64 = 0u64
+    while (i < cache.entries.len()) {
+        if (cache.entries[i].key.url == url) {
+            let cost = cache.entries[i].png.len()
+            cache.total_bytes = if (cost <= cache.total_bytes) { cache.total_bytes - cost } else { 0u64 }
+            let last = cache.entries.len() - 1u64
+            if (i < last) {
+                let moved = cache.entries.pop() catch { NotFound { .. } => break }
+                cache.entries[i] = move moved
+            } else {
+                let _ = cache.entries.pop() catch { NotFound { .. } => break }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Active viewport state tracked across render/scroll/prefetch actions in `render_host`.
+pub struct HostViewportState {
+    pub url: str
+    pub width: u64
+    pub height: u64
+    pub dpr_bp: u64
+    pub dark: bool
+    pub fmt: str
+    pub doc_h: u64
+    pub last_tile_y: i64
+}
+
+pub fn host_viewport_state_new() -> HostViewportState {
+    HostViewportState {
+        url: "",
+        width: 1280u64,
+        height: 800u64,
+        dpr_bp: 10000u64,
+        dark: true,
+        fmt: "png",
+        doc_h: 800u64,
+        last_tile_y: 0,
+    }
+}
+
+/// Format JSON diagnostics for the bounded tile + SWR caches.
+pub fn build_cache_stats_json(req_id: str, tiles: TileLruCache, swr: SwrFirstPaintCache) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{\"ok\":true,\"req_id\":")
+    push_nm_json_str(mut b, req_id)
+    b.push_str(",\"tile_hits\":")
+    b.push_u64(tiles.hits)
+    b.push_str(",\"tile_misses\":")
+    b.push_u64(tiles.misses)
+    b.push_str(",\"tile_prefetches\":")
+    b.push_u64(tiles.prefetches)
+    b.push_str(",\"tile_evictions\":")
+    b.push_u64(tiles.evictions)
+    b.push_str(",\"tile_bytes\":")
+    b.push_u64(tiles.total_bytes)
+    b.push_str(",\"tile_entries\":")
+    b.push_u64(tiles.entries.len())
+    b.push_str(",\"swr_fresh_hits\":")
+    b.push_u64(swr.fresh_hits)
+    b.push_str(",\"swr_stale_hits\":")
+    b.push_u64(swr.stale_hits)
+    b.push_str(",\"swr_misses\":")
+    b.push_u64(swr.misses)
+    b.push_str(",\"swr_bytes\":")
+    b.push_u64(swr.total_bytes)
+    b.push_str(",\"swr_entries\":")
+    b.push_u64(swr.entries.len())
+    b.push_str("}")
+    b.to_str() catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"stats encode error\"}" }
+}
+
+/// Delivery flags attached to each chunk frame for SWR first-paint.
+@derive(Copy, Eq)
+pub struct ChunkFlags {
+    pub cached: bool
+    pub stale: bool
+    pub is_final: bool
+}
+
+/// Chunk metadata JSON carrying `cached`, `stale`, and `final` flags for SWR first-paint.
+pub fn build_render_chunk_json_swr(
+    req_id: str,
+    idx: u64,
+    total: u64,
+    render_ms: u64,
+    hit: TileHit,
+    flags: ChunkFlags,
+    chunk_b64: str,
+) -> str {
+    let b = std.bytes.Bytes.with_capacity(chunk_b64.len() + req_id.len() + 336u64)
+    b.push_str("{\"ok\":true,\"req_id\":")
+    push_nm_json_str(mut b, req_id)
+    b.push_str(",\"chunk_idx\":")
+    b.push_u64(idx)
+    b.push_str(",\"chunk_total\":")
+    b.push_u64(total)
+    b.push_str(",\"render_ms\":")
+    b.push_u64(render_ms)
+    b.push_str(",\"width\":")
+    b.push_u64(hit.out_w)
+    b.push_str(",\"height\":")
+    b.push_u64(hit.out_h)
+    b.push_str(",\"doc_width\":")
+    b.push_u64(hit.doc_w)
+    b.push_str(",\"doc_height\":")
+    b.push_u64(hit.doc_h)
+    b.push_str(",\"scroll_x\":")
+    b.push_i64(hit.scroll_x)
+    b.push_str(",\"scroll_y\":")
+    b.push_i64(hit.scroll_y)
+    b.push_str(",\"tile\":")
+    b.push_str(if (hit.is_tile) { "true" } else { "false" })
+    b.push_str(",\"mime\":")
+    push_nm_json_str(mut b, hit.mime)
+    b.push_str(",\"cached\":")
+    b.push_str(if (flags.cached) { "true" } else { "false" })
+    b.push_str(",\"stale\":")
+    b.push_str(if (flags.stale) { "true" } else { "false" })
+    b.push_str(",\"final\":")
+    b.push_str(if (flags.is_final) { "true" } else { "false" })
+    b.push_str(",\"data_b64\":")
+    push_nm_json_str(mut b, chunk_b64)
+    b.push_str("}")
+    b.to_str() catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"encode error\"}" }
+}
