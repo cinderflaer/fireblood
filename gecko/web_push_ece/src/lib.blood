@@ -1,0 +1,256 @@
+namespace fireblood_gecko_web_push_ece
+
+// RFC 8188 `aes128gcm` HTTP Encrypted Content-Encoding + RFC 8291 §3.4 Web Push
+// IKM combiner, reusing hardware-accelerated `std.crypto.{hkdf_sha256_*, AesGcmKey}`.
+
+@derive(Copy, Eq, std.Show)
+pub enum EceError {
+    TruncatedHeader,
+    InvalidRecordSize,
+    InvalidKeyIdLen,
+    EmptyCiphertext,
+    TruncatedRecord,
+    CryptoError,
+    InvalidPadding,
+    MissingDelimiter,
+    TrailingData,
+    InvalidKeyLength,
+    NonceOverflow,
+}
+
+pub struct EceHeader {
+    pub salt: [u8; 16]
+    pub rs: u32
+    pub keyid: Vec<u8>
+}
+
+priv fn read_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1u64].to_u32() << 16u32)
+        | (data[off + 2u64].to_u32() << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+/// Parses an RFC 8188 §2.1 binary header (`16B salt | 4B BE rs | 1B idlen | keyid`).
+/// Returns `(header, body_offset)`.
+pub fn parse_ece_header(data: [u8]) -> Result<(EceHeader, u64), EceError> {
+    if data.len() < 21u64 { return .Err(.TruncatedHeader) }
+    let salt: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { salt[i] = data[i] }
+    let rs = read_u32_be(data, 16u64)
+    if rs < 18u32 { return .Err(.InvalidRecordSize) }
+    let idlen = data[20u64].to_u64()
+    if 21u64 + idlen > data.len() { return .Err(.TruncatedHeader) }
+    let keyid: Vec<u8> = Vec.with_capacity(idlen)
+    for i in 0..idlen {
+        keyid.push(data[21u64 + i])
+    }
+    .Ok((EceHeader { salt: salt, rs: rs, keyid: keyid }, 21u64 + idlen))
+}
+
+/// Encodes an RFC 8188 §2.1 binary header into `out`.
+pub fn encode_ece_header(header: EceHeader, mut out: std.bytes.Bytes) -> Result<(), EceError> {
+    if header.rs < 18u32 { return .Err(.InvalidRecordSize) }
+    if header.keyid.len() > 255u64 { return .Err(.InvalidKeyIdLen) }
+    out.push_bytes(header.salt)
+    out.push_u32_be(header.rs)
+    out.push_byte(header.keyid.len().to_u8())
+    out.push_bytes(header.keyid)
+    .Ok(())
+}
+
+/// Derives the 16-byte AES-128-GCM CEK and 12-byte base nonce per RFC 8188 §2.2/§2.3.
+pub fn derive_ece_cek_and_nonce(salt: [u8], ikm: [u8]) -> Result<([u8; 16], [u8; 12]), EceError> {
+    if salt.len() != 16u64 { return .Err(.InvalidKeyLength) }
+    let prk = std.crypto.hkdf_sha256_extract(salt, ikm)
+    let cek_info = std.bytes.Bytes.new()
+    cek_info.push_str("Content-Encoding: aes128gcm")
+    cek_info.push_byte(0u8)
+    let cek_vec = std.crypto.hkdf_sha256_expand(prk, cek_info, 16u64) catch {
+        std.crypto.HkdfError.OutputTooLong => return .Err(.CryptoError),
+    }
+    let nonce_info = std.bytes.Bytes.new()
+    nonce_info.push_str("Content-Encoding: nonce")
+    nonce_info.push_byte(0u8)
+    let nonce_vec = std.crypto.hkdf_sha256_expand(prk, nonce_info, 12u64) catch {
+        std.crypto.HkdfError.OutputTooLong => return .Err(.CryptoError),
+    }
+    let cek: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { cek[i] = cek_vec[i] }
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 { nonce[i] = nonce_vec[i] }
+    .Ok((cek, nonce))
+}
+
+/// Computes the per-record 96-bit nonce by XORing big-endian `seq` into the base nonce.
+pub fn record_nonce(base_nonce: [u8; 12], seq: u64) -> [u8; 12] {
+    let out = base_nonce
+    for i in 0..8u64 {
+        let shift = (7u64 - i) * 8u64
+        out[4u64 + i] = out[4u64 + i] ^ ((seq >> shift) & 0xFFu64).to_u8()
+    }
+    out
+}
+
+/// Derives the 32-byte RFC 8291 §3.4 Web Push IKM from ECDH shared secret, auth secret,
+/// and the 65-byte uncompressed P-256 UA & AS public keys.
+pub fn webpush_derive_ikm(
+    auth_secret: [u8],
+    ecdh_secret: [u8],
+    ua_public: [u8],
+    as_public: [u8],
+) -> Result<[u8; 32], EceError> {
+    if auth_secret.len() != 16u64 { return .Err(.InvalidKeyLength) }
+    if ua_public.len() != 65u64 || as_public.len() != 65u64 {
+        return .Err(.InvalidKeyLength)
+    }
+    let prk_key = std.crypto.hkdf_sha256_extract(auth_secret, ecdh_secret)
+    let info = std.bytes.Bytes.with_capacity(14u64 + 65u64 + 65u64)
+    info.push_str("WebPush: info")
+    info.push_byte(0u8)
+    info.push_bytes(ua_public)
+    info.push_bytes(as_public)
+    let okm = std.crypto.hkdf_sha256_expand(prk_key, info, 32u64) catch {
+        std.crypto.HkdfError.OutputTooLong => return .Err(.CryptoError),
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = okm[i] }
+    .Ok(out)
+}
+
+/// Encrypts `plain` using RFC 8188 `aes128gcm` with optional leading padding bytes
+/// appended after the `0x01` delimiter on the first non-final record (for RFC 8188 §3.2).
+pub fn ece_encrypt_with_pad(
+    ikm: [u8],
+    salt: [u8; 16],
+    rs: u32,
+    keyid: [u8],
+    plain: [u8],
+    first_record_pad: u64,
+) -> Result<Vec<u8>, EceError> {
+    if rs < 18u32 { return .Err(.InvalidRecordSize) }
+    if keyid.len() > 255u64 { return .Err(.InvalidKeyIdLen) }
+    let max_chunk = rs.to_u64() - 17u64 // 16B tag + >=1B delimiter
+    if first_record_pad >= max_chunk && plain.len() > 0u64 {
+        return .Err(.InvalidPadding)
+    }
+    let (cek, base_nonce) = derive_ece_cek_and_nonce(salt, ikm)?
+    let key = std.crypto.AesGcmKey.new(cek) catch {
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => return .Err(.CryptoError),
+    }
+    let out = std.bytes.Bytes.with_capacity(21u64 + keyid.len() + plain.len() + 32u64)
+    out.push_bytes(salt)
+    out.push_u32_be(rs)
+    out.push_byte(keyid.len().to_u8())
+    out.push_bytes(keyid)
+
+    let empty_aad: [u8] = []
+    let pos: u64 = 0u64
+    let seq: u64 = 0u64
+    let total = plain.len()
+    let rec_buf = std.bytes.Bytes.with_capacity(rs.to_u64() - 16u64)
+
+    while true {
+        let pad_len = if seq == 0u64 { first_record_pad } else { 0u64 }
+        let avail = max_chunk - pad_len
+        let remaining = total - pos
+        let take = if remaining < avail { remaining } else { avail }
+        let is_final = (pos + take) == total && pad_len == 0u64
+        // If caller requested padding on record 0 and remaining fits with pad, force split only if remaining > avail.
+        if seq == 0u64 && first_record_pad > 0u64 && remaining == avail {
+            // Exact fit with pad: still need a final record only if caller asked; keep final if done.
+            is_final = true
+        } else if (pos + take) == total {
+            is_final = true
+        }
+
+        rec_buf.clear()
+        for i in 0..take {
+            rec_buf.push_byte(plain[pos + i])
+        }
+        rec_buf.push_byte(if is_final { 2u8 } else { 1u8 })
+        for _ in 0..pad_len {
+            rec_buf.push_byte(0u8)
+        }
+        let nonce = record_nonce(base_nonce, seq)
+        key.seal(nonce, empty_aad, rec_buf, mut out) catch {
+            std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => return .Err(.CryptoError),
+        }
+        pos += take
+        seq += 1u64
+        if is_final { break }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Encrypts `plain` using RFC 8188 `aes128gcm` with zero padding overhead.
+pub fn ece_encrypt(
+    ikm: [u8],
+    salt: [u8; 16],
+    rs: u32,
+    keyid: [u8],
+    plain: [u8],
+) -> Result<Vec<u8>, EceError> {
+    ece_encrypt_with_pad(ikm, salt, rs, keyid, plain, 0u64)
+}
+
+/// Decrypts and strictly validates an RFC 8188 `aes128gcm` payload per §2.2.
+/// Rejects tampered tags, truncated records, missing delimiters, non-zero trailing
+/// padding bytes, misplaced `0x01`/`0x02` delimiters, and trailing extra data.
+pub fn ece_decrypt(ikm: [u8], body: [u8]) -> Result<Vec<u8>, EceError> {
+    let (hdr, body_off) = parse_ece_header(body)?
+    if body_off >= body.len() { return .Err(.EmptyCiphertext) }
+    let (cek, base_nonce) = derive_ece_cek_and_nonce(hdr.salt, ikm)?
+    let key = std.crypto.AesGcmKey.new(cek) catch {
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => return .Err(.CryptoError),
+    }
+
+    let rs_u64 = hdr.rs.to_u64()
+    let empty_aad: [u8] = []
+    let plain = std.bytes.Bytes.with_capacity(body.len() - body_off)
+    let rec_plain = std.bytes.Bytes.with_capacity(rs_u64)
+
+    let pos = body_off
+    let seq: u64 = 0u64
+    let seen_final = false
+
+    while pos < body.len() {
+        if seen_final { return .Err(.TrailingData) }
+        let rem = body.len() - pos
+        let rec_len = if rem < rs_u64 { rem } else { rs_u64 }
+        // Minimum encrypted record size is 16B tag + 1B delimiter = 17B.
+        if rec_len < 17u64 { return .Err(.TruncatedRecord) }
+        let is_last = (pos + rec_len) == body.len()
+
+        let nonce = record_nonce(base_nonce, seq)
+        rec_plain.clear()
+        key.open(nonce, empty_aad, body[pos..(pos + rec_len)], mut rec_plain) catch {
+            std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => return .Err(.CryptoError),
+        }
+
+        // Strip trailing 0x00 padding bytes and inspect the delimiter byte.
+        let rlen = rec_plain.len()
+        if rlen == 0u64 { return .Err(.MissingDelimiter) }
+        let idx = rlen
+        while idx > 0u64 && rec_plain.view_of()[idx - 1u64] == 0u8 {
+            idx -= 1u64
+        }
+        if idx == 0u64 { return .Err(.MissingDelimiter) }
+        let delim = rec_plain.view_of()[idx - 1u64]
+        if is_last {
+            if delim != 2u8 { return .Err(.InvalidPadding) }
+            seen_final = true
+        } else {
+            if delim != 1u8 { return .Err(.InvalidPadding) }
+        }
+        let data_len = idx - 1u64
+        if data_len > 0u64 {
+            plain.push_bytes(rec_plain.view_of()[0..data_len])
+        }
+        pos += rec_len
+        seq += 1u64
+    }
+
+    if !seen_final { return .Err(.MissingDelimiter) }
+    .Ok(std.bytes.Bytes.into_vec(move plain))
+}
