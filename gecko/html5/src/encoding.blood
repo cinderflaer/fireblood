@@ -1,0 +1,374 @@
+namespace fireblood_gecko_html5
+
+// WHATWG HTML5 §13.2.3.2 byte-stream encoding prescanner & decoder wired to
+// `fireblood_gecko_chardetng` and `fireblood_gecko_encoding_rs` (zero duplication).
+
+@derive(Copy, Eq)
+pub enum EncodingSource {
+    Bom
+    HttpHeader
+    MetaTag
+    AutoDetected
+    DefaultUtf8
+}
+
+pub struct DecodedHtml {
+    pub html: str
+    pub encoding_name: str
+    pub source: EncodingSource
+    pub had_errors: bool
+}
+
+priv fn enc_is_ws(b: u8) -> bool {
+    b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 || b == 32u8
+}
+
+priv fn enc_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn enc_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn enc_matches_ci_at(bytes: [u8], pos: u64, lit: str) -> bool {
+    if pos + lit.len() > bytes.len() {
+        return false
+    }
+    for i in 0..lit.len() {
+        if enc_lower_byte(bytes[pos + i]) != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn enc_str_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if enc_lower_byte(a.byte(i)) != enc_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn enc_bytes_to_ascii_str(src: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0..src.len() {
+        let b = src[i]
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(63u8)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "\u{FFFD}" }
+}
+
+/// Extracts a `charset=` parameter value from an HTTP `Content-Type` header or `<meta content="...">`.
+pub fn extract_charset_from_content_type(content_type: str) -> Option<str> {
+    let bytes = std.bytes.of_str(content_type)
+    let n = bytes.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        while pos < n && !enc_matches_ci_at(bytes.view_of(), pos, "charset") {
+            pos += 1u64
+        }
+        if pos >= n {
+            return .None
+        }
+        pos += 7u64
+        while pos < n && enc_is_ws(bytes.byte(pos)) {
+            pos += 1u64
+        }
+        if pos >= n || bytes.byte(pos) != 61u8 {
+            continue
+        }
+        pos += 1u64
+        while pos < n && enc_is_ws(bytes.byte(pos)) {
+            pos += 1u64
+        }
+        if pos >= n {
+            return .None
+        }
+        let quote = bytes.byte(pos)
+        if quote == 34u8 || quote == 39u8 {
+            pos += 1u64
+            let start = pos
+            while pos < n && bytes.byte(pos) != quote {
+                pos += 1u64
+            }
+            if pos >= n || pos == start {
+                return .None
+            }
+            return .Some(content_type[start..pos].trim().clone())
+        }
+        let start = pos
+        while pos < n && bytes.byte(pos) != 59u8 && !enc_is_ws(bytes.byte(pos)) {
+            pos += 1u64
+        }
+        if pos > start {
+            return .Some(content_type[start..pos].trim().clone())
+        }
+        return .None
+    }
+    .None
+}
+
+priv struct MetaAttrResult {
+    priv name: str
+    priv value: str
+    priv next_pos: u64
+}
+
+// WHATWG HTML5 §13.2.3.2 "get an attribute" algorithm.
+priv fn prescan_get_attribute(bytes: [u8], start_pos: u64) -> Option<MetaAttrResult> {
+    let n = bytes.len()
+    let p = start_pos
+    while p < n && (enc_is_ws(bytes[p]) || bytes[p] == 47u8) {
+        p += 1u64
+    }
+    if p >= n || bytes[p] == 62u8 {
+        return .None
+    }
+    let name_buf = std.bytes.Bytes.new()
+    while p < n {
+        let b = bytes[p]
+        if b == 61u8 && !name_buf.is_empty() {
+            break
+        }
+        if enc_is_ws(b) || b == 47u8 || b == 62u8 {
+            break
+        }
+        if b < 0x80u8 {
+            name_buf.push_byte(enc_lower_byte(b))
+        }
+        p += 1u64
+    }
+    let attr_name = name_buf.to_str() catch { std.Malformed { .. } => "\u{FFFD}" }
+    while p < n && enc_is_ws(bytes[p]) {
+        p += 1u64
+    }
+    if p >= n || bytes[p] != 61u8 {
+        return .Some(MetaAttrResult { name: move attr_name, value: "", next_pos: p })
+    }
+    p += 1u64
+    while p < n && enc_is_ws(bytes[p]) {
+        p += 1u64
+    }
+    if p >= n {
+        return .None
+    }
+    let b = bytes[p]
+    if b == 34u8 || b == 39u8 {
+        let quote = b
+        p += 1u64
+        let v_start = p
+        while p < n && bytes[p] != quote {
+            p += 1u64
+        }
+        if p >= n {
+            return .None
+        }
+        let val = enc_bytes_to_ascii_str(bytes[v_start..p])
+        return .Some(MetaAttrResult { name: move attr_name, value: move val, next_pos: p + 1u64 })
+    }
+    if b == 62u8 {
+        return .Some(MetaAttrResult { name: move attr_name, value: "", next_pos: p })
+    }
+    let v_start = p
+    while p < n && !enc_is_ws(bytes[p]) && bytes[p] != 62u8 {
+        p += 1u64
+    }
+    let val = enc_bytes_to_ascii_str(bytes[v_start..p])
+    .Some(MetaAttrResult { name: move attr_name, value: move val, next_pos: p })
+}
+
+priv fn prescan_skip_tag(bytes: [u8], start_pos: u64) -> u64 {
+    let n = bytes.len()
+    let p = start_pos
+    while p < n && bytes[p] != 62u8 {
+        let b = bytes[p]
+        if b == 34u8 || b == 39u8 {
+            let q = b
+            p += 1u64
+            while p < n && bytes[p] != q {
+                p += 1u64
+            }
+            if p < n {
+                p += 1u64
+            }
+            continue
+        }
+        p += 1u64
+    }
+    if p < n { p + 1u64 } else { n }
+}
+
+/// WHATWG HTML5 §13.2.3.2 prescan of the first 1024 bytes for `<meta charset>` or
+/// `<meta http-equiv="Content-Type" content="text/html; charset=...">`.
+pub fn prescan_html_encoding(bytes: [u8]) -> Option<str> {
+    let limit = if bytes.len() < 1024u64 { bytes.len() } else { 1024u64 }
+    let view = bytes[0u64..limit]
+    let p: u64 = 0u64
+
+    while p < limit {
+        if view[p] != 60u8 {
+            p += 1u64
+            continue
+        }
+        // 1. Skip `<!-- ... -->` comments.
+        if p + 3u64 < limit && view[p + 1u64] == 33u8 && view[p + 2u64] == 45u8 && view[p + 3u64] == 45u8 {
+            p += 4u64
+            while p + 2u64 < limit {
+                if view[p] == 45u8 && view[p + 1u64] == 45u8 && view[p + 2u64] == 62u8 {
+                    p += 3u64
+                    break
+                }
+                p += 1u64
+            }
+            continue
+        }
+        // 2. `<meta ...>` start tag.
+        if p + 5u64 < limit && enc_matches_ci_at(view, p + 1u64, "meta") && (enc_is_ws(view[p + 5u64]) || view[p + 5u64] == 47u8) {
+            p += 5u64
+            let got_pragma = false
+            let need_pragma: i8 = -1i8
+            let saw_charset = false
+            let charset_val = ""
+            let saw_http_equiv = false
+            let saw_content = false
+            while p < limit {
+                let .Some(attr) = prescan_get_attribute(view, p) else {
+                    break
+                }
+                p = attr.next_pos
+                if attr.name == "http-equiv" && !saw_http_equiv {
+                    saw_http_equiv = true
+                    if enc_str_eq_ci(attr.value.trim(), "content-type") {
+                        got_pragma = true
+                    }
+                } else if attr.name == "content" && !saw_content {
+                    saw_content = true
+                    if !saw_charset {
+                        if extract_charset_from_content_type(attr.value) is .Some(cs) {
+                            saw_charset = true
+                            charset_val = move cs
+                            need_pragma = 1i8
+                        }
+                    }
+                } else if attr.name == "charset" && !saw_charset {
+                    saw_charset = true
+                    charset_val = attr.value.trim().clone()
+                    need_pragma = 0i8
+                }
+            }
+            while p < limit && view[p] != 62u8 {
+                p += 1u64
+            }
+            if p < limit {
+                p += 1u64
+            }
+            if need_pragma != -1i8 && (need_pragma == 0i8 || got_pragma) && saw_charset {
+                if fireblood_gecko_encoding_rs.encoding_for_label_str(charset_val) is .Some(enc) {
+                    let ename = enc.name()
+                    // WHATWG §13.2.3.2: `<meta charset="utf-16...">` is treated as UTF-8.
+                    if ename == "UTF-16LE" || ename == "UTF-16BE" {
+                        return .Some("UTF-8")
+                    }
+                    return .Some(move ename)
+                }
+            }
+            continue
+        }
+        // 3. Other `<tag ...>` or `</tag ...>`.
+        if p + 1u64 < limit && (enc_is_ascii_alpha(view[p + 1u64]) || view[p + 1u64] == 47u8) {
+            p = prescan_skip_tag(view, p + 1u64)
+            continue
+        }
+        // 4. `<!...>` or `<?...>`.
+        if p + 1u64 < limit && (view[p + 1u64] == 33u8 || view[p + 1u64] == 63u8) {
+            p = prescan_skip_tag(view, p + 2u64)
+            continue
+        }
+        p += 1u64
+    }
+    .None
+}
+
+/// Decodes raw HTML bytes to UTF-8 following WHATWG HTML5 §13.2.3.2 priority order:
+/// (1) BOM -> (2) HTTP `Content-Type` `charset=` -> (3) first-1024B `<meta>` prescan ->
+/// (4) `fireblood_gecko_chardetng` auto-detection -> (5) UTF-8 default.
+pub fn decode_html_bytes(bytes: [u8], content_type: str, tld_hint: str) -> DecodedHtml {
+    // 1. BOM sniffing (highest priority per WHATWG Encoding/HTML5 spec).
+    if fireblood_gecko_encoding_rs.encoding_for_bom(bytes) is .Some((enc, bom_len)) {
+        let (text, had_err) = enc.decode_without_bom_handling(bytes[bom_len..bytes.len()])
+        return DecodedHtml {
+            html: move text,
+            encoding_name: enc.name(),
+            source: .Bom,
+            had_errors: had_err,
+        }
+    }
+    // 2. HTTP `Content-Type` header `charset=`.
+    if extract_charset_from_content_type(content_type) is .Some(hdr_cs) {
+        if fireblood_gecko_encoding_rs.encoding_for_label_str(hdr_cs) is .Some(enc) {
+            let (text, had_err) = enc.decode_without_bom_handling(bytes)
+            return DecodedHtml {
+                html: move text,
+                encoding_name: enc.name(),
+                source: .HttpHeader,
+                had_errors: had_err,
+            }
+        }
+    }
+    // 3. First-1024-byte `<meta>` prescan.
+    if prescan_html_encoding(bytes) is .Some(meta_cs) {
+        if fireblood_gecko_encoding_rs.encoding_for_label_str(meta_cs) is .Some(enc) {
+            let (text, had_err) = enc.decode_without_bom_handling(bytes)
+            return DecodedHtml {
+                html: move text,
+                encoding_name: enc.name(),
+                source: .MetaTag,
+                had_errors: had_err,
+            }
+        }
+    }
+    // 4. `chardetng` auto-detection fallback (with optional TLD hint).
+    let guessed = detect_encoding(bytes, tld_hint, true)
+    if fireblood_gecko_encoding_rs.encoding_for_label_str(guessed) is .Some(enc) {
+        let (text, had_err) = enc.decode_without_bom_handling(bytes)
+        return DecodedHtml {
+            html: move text,
+            encoding_name: enc.name(),
+            source: .AutoDetected,
+            had_errors: had_err,
+        }
+    }
+    // 5. Default UTF-8 fallback.
+    let utf8_enc = fireblood_gecko_encoding_rs.encoding_for_label_str("utf-8")
+    if utf8_enc is .Some(enc) {
+        let (text, had_err) = enc.decode_without_bom_handling(bytes)
+        return DecodedHtml {
+            html: move text,
+            encoding_name: enc.name(),
+            source: .DefaultUtf8,
+            had_errors: had_err,
+        }
+    }
+    DecodedHtml {
+        html: "",
+        encoding_name: "UTF-8",
+        source: .DefaultUtf8,
+        had_errors: true,
+    }
+}
+
+/// Decodes raw HTML bytes using WHATWG §13.2.3.2 priority order and parses into an `HtmlDocument`.
+pub fn parse_html_bytes(bytes: [u8], content_type: str, tld_hint: str) -> HtmlDocument {
+    let decoded = decode_html_bytes(bytes, content_type, tld_hint)
+    parse_html(decoded.html)
+}
