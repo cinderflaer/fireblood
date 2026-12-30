@@ -1,0 +1,205 @@
+namespace fireblood_gecko_zip_jar
+
+// Standard ZIP EOCD, ZIP64 EOCD/Locator, Mozilla optimized `omni.ja`
+// front-loaded Central Directory (bug 559961), and Central Directory indexer.
+
+priv fn parse_zip64_extra(
+    data: [u8]
+    off: u64
+    extra_len: u64
+    comp_32: u64
+    uncomp_32: u64
+    lho_32: u64
+) -> Result<(u64, u64, u64), ZipError> {
+    let end = off + extra_len
+    if end > data.len() { return .Err(.Truncated) }
+    let comp = comp_32
+    let uncomp = uncomp_32
+    let lho = lho_32
+    let p = off
+    while p + 4u64 <= end {
+        let tag = read_u16_le(data, p)?
+        let sz = read_u16_le(data, p + 2u64)?.to_u64()
+        let fstart = p + 4u64
+        let fend = fstart + sz
+        if fend > end { return .Err(.InvalidCentralDir) }
+        if tag == 0x0001u16 {
+            let fp = fstart
+            if uncomp == 0xffffffffu64 {
+                if fp + 8u64 > fend { return .Err(.InvalidZip64) }
+                uncomp = read_u64_le(data, fp)?
+                fp += 8u64
+            }
+            if comp == 0xffffffffu64 {
+                if fp + 8u64 > fend { return .Err(.InvalidZip64) }
+                comp = read_u64_le(data, fp)?
+                fp += 8u64
+            }
+            if lho == 0xffffffffu64 {
+                if fp + 8u64 > fend { return .Err(.InvalidZip64) }
+                lho = read_u64_le(data, fp)?
+            }
+            return .Ok((comp, uncomp, lho))
+        }
+        p = fend
+    }
+    .Ok((comp, uncomp, lho))
+}
+
+priv fn parse_cd_entries(
+    data: [u8]
+    cd_start: u64
+    cd_end: u64
+    expected_count: Option<u64>
+    limits: ZipLimits
+) -> Result<(Vec<ZipEntry>, Map<str, u64>), ZipError> {
+    let entries: Vec<ZipEntry> = []
+    let index: Map<str, u64> = Map.new()
+    let pos = cd_start
+
+    while pos + 46u64 <= cd_end {
+        let sig = read_u32_le(data, pos)?
+        if sig != SIG_CENTRAL_DIR {
+            if expected_count is .None {
+                break
+            }
+            return .Err(.InvalidCentralDir)
+        }
+        if entries.len() >= limits.max_entries {
+            return .Err(.BombLimitExceeded)
+        }
+        let flags = read_u16_le(data, pos + 8u64)?
+        let method = read_u16_le(data, pos + 10u64)?
+        let crc = read_u32_le(data, pos + 16u64)?
+        let comp32 = read_u32_le(data, pos + 20u64)?.to_u64()
+        let uncomp32 = read_u32_le(data, pos + 24u64)?.to_u64()
+        let name_len = read_u16_le(data, pos + 28u64)?.to_u64()
+        let extra_len = read_u16_le(data, pos + 30u64)?.to_u64()
+        let comment_len = read_u16_le(data, pos + 32u64)?.to_u64()
+        let ext_attrs = read_u32_le(data, pos + 38u64)?
+        let lho32 = read_u32_le(data, pos + 42u64)?.to_u64()
+
+        let rec_end = pos + 46u64 + name_len + extra_len + comment_len
+        if rec_end > data.len() || rec_end > cd_end {
+            return .Err(.Truncated)
+        }
+        let name = try {
+            std.text.from_utf8_slice(data[pos + 46u64..pos + 46u64 + name_len])?
+        } catch {
+            std.Malformed { .. } => return .Err(.UnsafePath)
+        }
+        validate_entry_name(name)?
+
+        let (comp, uncomp, lho) = if comp32 == 0xffffffffu64 || uncomp32 == 0xffffffffu64 || lho32 == 0xffffffffu64 {
+            parse_zip64_extra(data, pos + 46u64 + name_len, extra_len, comp32, uncomp32, lho32)?
+        } else {
+            (comp32, uncomp32, lho32)
+        }
+
+        let idx = entries.len()
+        index.insert(name.clone(), idx)
+        entries.push(ZipEntry {
+            name
+            method
+            flags
+            crc32: crc
+            compressed_size: comp
+            uncompressed_size: uncomp
+            local_header_offset: lho
+            external_attrs: ext_attrs
+        })
+        pos = rec_end
+        if expected_count is .Some(exp) {
+            if entries.len() >= exp {
+                break
+            }
+        }
+    }
+
+    if expected_count is .Some(exp) {
+        if entries.len() != exp {
+            return .Err(.InvalidCentralDir)
+        }
+    }
+    .Ok((entries, index))
+}
+
+priv fn find_eocd(data: [u8]) -> Result<u64, ZipError> {
+    let n = data.len()
+    if n < 22u64 { return .Err(.Truncated) }
+    let max_back: u64 = if n < 65557u64 { n } else { 65557u64 }
+    let min_pos = n - max_back
+    let p = n - 22u64
+    loop {
+        if read_u32_le(data, p)? == SIG_EOCD {
+            let comment_len = read_u16_le(data, p + 20u64)?.to_u64()
+            if p + 22u64 + comment_len == n {
+                return .Ok(p)
+            }
+        }
+        if p == min_pos { break }
+        p -= 1u64
+    }
+    .Err(.InvalidSignature)
+}
+
+pub fn parse_zip(data: [u8], allow_optimized: bool, limits: ZipLimits) -> Result<ZipArchive, ZipError> {
+    let n = data.len()
+    if n < 22u64 { return .Err(.Truncated) }
+
+    // Mozilla optimized `omni.ja` layout: Central Directory starts directly at offset 4.
+    if allow_optimized && n >= 8u64 && read_u32_le(data, 4u64)? == SIG_CENTRAL_DIR {
+        let preload_end = read_u32_le(data, 0u64)?.to_u64()
+        let cd_limit = if preload_end > 4u64 && preload_end <= n { preload_end } else { n }
+        let (entries, index) = parse_cd_entries(data, 4u64, cd_limit, .None, limits)?
+        if !entries.is_empty() {
+            return .Ok(ZipArchive {
+                is_optimized_omni: true
+                is_zip64: false
+                entries
+                index
+            })
+        }
+    }
+
+    let eocd = find_eocd(data)?
+    let total_entries = read_u16_le(data, eocd + 10u64)?.to_u64()
+    let cd_size = read_u32_le(data, eocd + 12u64)?.to_u64()
+    let cd_offset = read_u32_le(data, eocd + 16u64)?.to_u64()
+    let is_zip64 = false
+
+    if total_entries == 0xffffu64 || cd_size == 0xffffffffu64 || cd_offset == 0xffffffffu64 {
+        if eocd < 20u64 { return .Err(.InvalidZip64) }
+        let loc = eocd - 20u64
+        if read_u32_le(data, loc)? != SIG_ZIP64_LOCATOR {
+            return .Err(.InvalidZip64)
+        }
+        let z64_off = read_u64_le(data, loc + 8u64)?
+        if z64_off + 56u64 > n || read_u32_le(data, z64_off)? != SIG_ZIP64_EOCD {
+            return .Err(.InvalidZip64)
+        }
+        total_entries = read_u64_le(data, z64_off + 32u64)?
+        cd_size = read_u64_le(data, z64_off + 40u64)?
+        cd_offset = read_u64_le(data, z64_off + 48u64)?
+        is_zip64 = true
+    }
+
+    if total_entries > limits.max_entries {
+        return .Err(.BombLimitExceeded)
+    }
+    if cd_offset > n || cd_size > n - cd_offset {
+        return .Err(.Truncated)
+    }
+
+    let (entries, index) = parse_cd_entries(data, cd_offset, cd_offset + cd_size, .Some(total_entries), limits)?
+    .Ok(ZipArchive {
+        is_optimized_omni: false
+        is_zip64
+        entries
+        index
+    })
+}
+
+pub fn find_entry(archive: ZipArchive, name: str) -> Option<u64> {
+    archive.index.lookup(name)
+}
