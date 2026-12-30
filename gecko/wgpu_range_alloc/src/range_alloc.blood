@@ -1,0 +1,429 @@
+// Pure-Blood port of WebGPU `range-alloc` (`engine/third_party/rust/range-alloc/`):
+// best-fit GPU heap range allocator with power-of-two aligned sub-allocation,
+// strict double-free/overlap/bounds validation, bidirectional coalescing,
+// safe `grow_to`, and invariant checking. Zero unsafe.
+
+@derive(Copy, Eq)
+pub struct AddrRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+@derive(Copy, Eq)
+pub struct RangeAllocationError {
+    pub fragmented_free_length: u64,
+}
+
+@derive(Copy, Eq)
+pub enum RangeFreeError {
+    EmptyRange,
+    OutOfBounds,
+    DoubleFreeOrOverlap,
+}
+
+@derive(Copy, Eq)
+pub enum RangeGrowError {
+    ShrinkNotAllowed,
+}
+
+pub struct RangeAllocator {
+    initial_start: u64,
+    initial_end: u64,
+    free_ranges: Vec<AddrRange>,
+}
+
+fn wra_is_pow2(x: u64) -> bool {
+    x > 0u64 && (x & (x - 1u64)) == 0u64
+}
+
+fn wra_align_up_checked(addr: u64, alignment: u64) -> Option<u64> {
+    let mask = alignment - 1u64;
+    let max_u64: u64 = 0xffffffffffffffffu64;
+    if addr > max_u64 - mask {
+        .None
+    } else {
+        .Some((addr + mask) & (max_u64 - mask))
+    }
+}
+
+fn wra_vec_remove(mut v: Vec<AddrRange>, idx: u64) -> AddrRange {
+    let removed = v[idx];
+    let n = v.len();
+    let i = idx;
+    while i + 1u64 < n {
+        v[i] = v[i + 1u64];
+        i = i + 1u64;
+    }
+    let _ = v.pop() ?? removed;
+    removed
+}
+
+fn wra_vec_insert(mut v: Vec<AddrRange>, idx: u64, item: AddrRange) {
+    let n = v.len();
+    v.push(item);
+    let i = n;
+    while i > idx {
+        v[i] = v[i - 1u64];
+        i = i - 1u64;
+    }
+    v[idx] = item;
+}
+
+pub fn range_allocator_new(start: u64, end: u64) -> RangeAllocator {
+    assert(start <= end);
+    let free_ranges: Vec<AddrRange> = Vec.new();
+    if start < end {
+        free_ranges.push(AddrRange { start, end });
+    }
+    RangeAllocator {
+        initial_start: start,
+        initial_end: end,
+        free_ranges,
+    }
+}
+
+pub fn range_allocator_initial_range(alloc: RangeAllocator) -> AddrRange {
+    AddrRange {
+        start: alloc.initial_start,
+        end: alloc.initial_end,
+    }
+}
+
+pub fn range_allocator_free_ranges(alloc: RangeAllocator) -> Vec<AddrRange> {
+    let out: Vec<AddrRange> = Vec.with_capacity(alloc.free_ranges.len());
+    let i: u64 = 0u64;
+    while i < alloc.free_ranges.len() {
+        out.push(alloc.free_ranges[i]);
+        i = i + 1u64;
+    }
+    out
+}
+
+pub fn range_allocator_allocated_ranges(alloc: RangeAllocator) -> Vec<AddrRange> {
+    let out: Vec<AddrRange> = Vec.new();
+    let n = alloc.free_ranges.len();
+    if n == 0u64 {
+        if alloc.initial_start < alloc.initial_end {
+            out.push(AddrRange {
+                start: alloc.initial_start,
+                end: alloc.initial_end,
+            });
+        }
+        return out;
+    }
+    let first = alloc.free_ranges[0u64];
+    if first.start > alloc.initial_start {
+        out.push(AddrRange {
+            start: alloc.initial_start,
+            end: first.start,
+        });
+    }
+    let i: u64 = 0u64;
+    while i + 1u64 < n {
+        let ra = alloc.free_ranges[i];
+        let rb = alloc.free_ranges[i + 1u64];
+        if ra.end < rb.start {
+            out.push(AddrRange {
+                start: ra.end,
+                end: rb.start,
+            });
+        }
+        i = i + 1u64;
+    }
+    let last = alloc.free_ranges[n - 1u64];
+    if last.end < alloc.initial_end {
+        out.push(AddrRange {
+            start: last.end,
+            end: alloc.initial_end,
+        });
+    }
+    out
+}
+
+pub fn range_allocator_total_available(alloc: RangeAllocator) -> u64 {
+    let total: u64 = 0u64;
+    let i: u64 = 0u64;
+    while i < alloc.free_ranges.len() {
+        let r = alloc.free_ranges[i];
+        total = total + (r.end - r.start);
+        i = i + 1u64;
+    }
+    total
+}
+
+pub fn range_allocator_largest_free_range(alloc: RangeAllocator) -> u64 {
+    let best: u64 = 0u64;
+    let i: u64 = 0u64;
+    while i < alloc.free_ranges.len() {
+        let r = alloc.free_ranges[i];
+        let rlen = r.end - r.start;
+        if rlen > best {
+            best = rlen;
+        }
+        i = i + 1u64;
+    }
+    best
+}
+
+pub fn range_allocator_is_empty(alloc: RangeAllocator) -> bool {
+    if alloc.initial_start == alloc.initial_end {
+        alloc.free_ranges.len() == 0u64
+    } else {
+        alloc.free_ranges.len() == 1u64
+            && alloc.free_ranges[0u64].start == alloc.initial_start
+            && alloc.free_ranges[0u64].end == alloc.initial_end
+    }
+}
+
+pub fn range_allocator_reset(mut alloc: RangeAllocator) {
+    alloc.free_ranges.clear();
+    if alloc.initial_start < alloc.initial_end {
+        alloc.free_ranges.push(AddrRange {
+            start: alloc.initial_start,
+            end: alloc.initial_end,
+        });
+    }
+}
+
+pub fn range_allocator_grow_to(mut alloc: RangeAllocator, new_end: u64) -> Result<(), RangeGrowError> {
+    if new_end < alloc.initial_end {
+        return .Err(.ShrinkNotAllowed);
+    }
+    if new_end == alloc.initial_end {
+        return .Ok(());
+    }
+    let n = alloc.free_ranges.len();
+    if n > 0u64 && alloc.free_ranges[n - 1u64].end == alloc.initial_end {
+        alloc.free_ranges[n - 1u64].end = new_end;
+    } else {
+        alloc.free_ranges.push(AddrRange {
+            start: alloc.initial_end,
+            end: new_end,
+        });
+    }
+    alloc.initial_end = new_end;
+    .Ok(())
+}
+
+pub fn range_allocator_allocate(
+    mut alloc: RangeAllocator,
+    length: u64,
+) -> Result<AddrRange, RangeAllocationError> {
+    let fragmented: u64 = 0u64;
+    let n = alloc.free_ranges.len();
+    if length == 0u64 {
+        return .Err(RangeAllocationError {
+            fragmented_free_length: range_allocator_total_available(alloc),
+        });
+    }
+    let has_best = false;
+    let best_idx: u64 = 0u64;
+    let best_len: u64 = 0u64;
+    let i: u64 = 0u64;
+    while i < n {
+        let r = alloc.free_ranges[i];
+        let rlen = r.end - r.start;
+        fragmented = fragmented + rlen;
+        if rlen == length {
+            has_best = true;
+            best_idx = i;
+            best_len = rlen;
+            break;
+        }
+        if rlen > length && (!has_best || rlen < best_len) {
+            has_best = true;
+            best_idx = i;
+            best_len = rlen;
+        }
+        i = i + 1u64;
+    }
+    if !has_best {
+        return .Err(RangeAllocationError {
+            fragmented_free_length: fragmented,
+        });
+    }
+    let chosen = alloc.free_ranges[best_idx];
+    let result = AddrRange {
+        start: chosen.start,
+        end: chosen.start + length,
+    };
+    if best_len == length {
+        let _ = wra_vec_remove(mut alloc.free_ranges, best_idx);
+    } else {
+        alloc.free_ranges[best_idx].start = chosen.start + length;
+    }
+    .Ok(result)
+}
+
+pub fn range_allocator_allocate_aligned(
+    mut alloc: RangeAllocator,
+    length: u64,
+    alignment: u64,
+) -> Result<AddrRange, RangeAllocationError> {
+    if length == 0u64 || !wra_is_pow2(alignment) {
+        return .Err(RangeAllocationError {
+            fragmented_free_length: range_allocator_total_available(alloc),
+        });
+    }
+    if alignment == 1u64 {
+        return range_allocator_allocate(mut alloc, length);
+    }
+    let fragmented: u64 = 0u64;
+    let n = alloc.free_ranges.len();
+    let has_best = false;
+    let best_idx: u64 = 0u64;
+    let best_start: u64 = 0u64;
+    let best_rlen: u64 = 0u64;
+    let best_pad: u64 = 0u64;
+
+    let i: u64 = 0u64;
+    while i < n {
+        let r = alloc.free_ranges[i];
+        let rlen = r.end - r.start;
+        fragmented = fragmented + rlen;
+        if rlen >= length {
+            match wra_align_up_checked(r.start, alignment) {
+                .Some(aligned_start) => {
+                    if aligned_start <= r.end && r.end - aligned_start >= length {
+                        let pad = aligned_start - r.start;
+                        if pad == 0u64 && rlen == length {
+                            has_best = true;
+                            best_idx = i;
+                            best_start = aligned_start;
+                            best_rlen = rlen;
+                            best_pad = 0u64;
+                            break;
+                        }
+                        if !has_best || rlen < best_rlen || (rlen == best_rlen && pad < best_pad) {
+                            has_best = true;
+                            best_idx = i;
+                            best_start = aligned_start;
+                            best_rlen = rlen;
+                            best_pad = pad;
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        i = i + 1u64;
+    }
+    if !has_best {
+        return .Err(RangeAllocationError {
+            fragmented_free_length: fragmented,
+        });
+    }
+    let chosen = alloc.free_ranges[best_idx];
+    let alloc_end = best_start + length;
+    let has_left = best_start > chosen.start;
+    let has_right = alloc_end < chosen.end;
+    if has_left && has_right {
+        alloc.free_ranges[best_idx] = AddrRange {
+            start: chosen.start,
+            end: best_start,
+        };
+        wra_vec_insert(
+            mut alloc.free_ranges,
+            best_idx + 1u64,
+            AddrRange {
+                start: alloc_end,
+                end: chosen.end,
+            },
+        );
+    } else if has_left {
+        alloc.free_ranges[best_idx] = AddrRange {
+            start: chosen.start,
+            end: best_start,
+        };
+    } else if has_right {
+        alloc.free_ranges[best_idx] = AddrRange {
+            start: alloc_end,
+            end: chosen.end,
+        };
+    } else {
+        let _ = wra_vec_remove(mut alloc.free_ranges, best_idx);
+    }
+    .Ok(AddrRange {
+        start: best_start,
+        end: alloc_end,
+    })
+}
+
+pub fn range_allocator_free(
+    mut alloc: RangeAllocator,
+    start: u64,
+    end: u64,
+) -> Result<(), RangeFreeError> {
+    if start >= end {
+        return .Err(.EmptyRange);
+    }
+    if start < alloc.initial_start || end > alloc.initial_end {
+        return .Err(.OutOfBounds);
+    }
+
+    let n = alloc.free_ranges.len();
+    let i: u64 = 0u64;
+    while i < n {
+        if alloc.free_ranges[i].start > start {
+            break;
+        }
+        i = i + 1u64;
+    }
+
+    // Strict overlap / double-free checks against neighbors.
+    if i > 0u64 && alloc.free_ranges[i - 1u64].end > start {
+        return .Err(.DoubleFreeOrOverlap);
+    }
+    if i < n && end > alloc.free_ranges[i].start {
+        return .Err(.DoubleFreeOrOverlap);
+    }
+
+    let merge_left = i > 0u64 && start == alloc.free_ranges[i - 1u64].end;
+    let merge_right = i < n && end == alloc.free_ranges[i].start;
+    if merge_left && merge_right {
+        let right = wra_vec_remove(mut alloc.free_ranges, i);
+        alloc.free_ranges[i - 1u64].end = right.end;
+    } else if merge_left {
+        alloc.free_ranges[i - 1u64].end = end;
+    } else if merge_right {
+        alloc.free_ranges[i].start = start;
+    } else {
+        wra_vec_insert(mut alloc.free_ranges, i, AddrRange { start, end });
+    }
+    .Ok(())
+}
+
+pub fn range_allocator_validate_invariants(alloc: RangeAllocator) -> bool {
+    if alloc.initial_start > alloc.initial_end {
+        return false;
+    }
+    let n = alloc.free_ranges.len();
+    let total_free: u64 = 0u64;
+    let i: u64 = 0u64;
+    while i < n {
+        let r = alloc.free_ranges[i];
+        if r.start >= r.end {
+            return false;
+        }
+        if r.start < alloc.initial_start || r.end > alloc.initial_end {
+            return false;
+        }
+        if i > 0u64 && alloc.free_ranges[i - 1u64].end >= r.start {
+            return false;
+        }
+        total_free = total_free + (r.end - r.start);
+        i = i + 1u64;
+    }
+    let allocated = range_allocator_allocated_ranges(alloc);
+    let total_alloc: u64 = 0u64;
+    let j: u64 = 0u64;
+    while j < allocated.len() {
+        let a = allocated[j];
+        if a.start >= a.end {
+            return false;
+        }
+        total_alloc = total_alloc + (a.end - a.start);
+        j = j + 1u64;
+    }
+    total_free + total_alloc == alloc.initial_end - alloc.initial_start
+}
