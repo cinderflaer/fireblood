@@ -1,0 +1,282 @@
+// Pure-Blood port of `tempfile` (`engine/third_party/rust/tempfile/`):
+// deterministic alphanumeric `TempBuilder`/`generate_temp_name`, strict
+// `is_safe_filename_component` (path-traversal, control chars, trailing dot/space,
+// Windows reserved device names), atomic staging plan, and bounded
+// collision-retry `TempSlotRegistry` (`NUM_RETRIES = 1 << 16`). Zero unsafe.
+
+pub const TEMP_NUM_RETRIES: u64 = 65536u64;
+const TF_ALPHABET: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+@derive(Copy, Eq)
+pub enum TempNameErr {
+    InvalidPrefix,
+    InvalidSuffix,
+    RandLenTooLarge,
+    InvalidDir,
+    UnsafeFilename,
+    TooManyRetries,
+}
+
+pub struct TempBuilder {
+    pub prefix: str,
+    pub suffix: str,
+    pub rand_len: u64,
+    pub append: bool,
+}
+
+pub fn tf_builder_new() -> TempBuilder {
+    TempBuilder { prefix: ".tmp", suffix: "", rand_len: 6u64, append: false }
+}
+
+pub fn tf_builder_prefix(b: TempBuilder, prefix: str) -> TempBuilder {
+    TempBuilder { prefix: prefix.clone(), suffix: b.suffix.clone(), rand_len: b.rand_len, append: b.append }
+}
+
+pub fn tf_builder_suffix(b: TempBuilder, suffix: str) -> TempBuilder {
+    TempBuilder { prefix: b.prefix.clone(), suffix: suffix.clone(), rand_len: b.rand_len, append: b.append }
+}
+
+pub fn tf_builder_rand_len(b: TempBuilder, rand_len: u64) -> TempBuilder {
+    TempBuilder { prefix: b.prefix.clone(), suffix: b.suffix.clone(), rand_len, append: b.append }
+}
+
+pub fn tf_builder_append(b: TempBuilder, append: bool) -> TempBuilder {
+    TempBuilder { prefix: b.prefix.clone(), suffix: b.suffix.clone(), rand_len: b.rand_len, append }
+}
+
+@overflow(wrap)
+fn tf_splitmix64(state: u64) -> (u64, u64) {
+    let next = state + 0x9e3779b97f4a7c15u64;
+    let z = (next ^ (next >> 30u64)) * 0xbf58476d1ce4e5b9u64;
+    let z1 = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64;
+    (next, z1 ^ (z1 >> 31u64))
+}
+
+fn tf_has_sep_or_nul(s: str) -> bool {
+    let i: u64 = 0u64;
+    while i < s.len() {
+        let b = s.byte(i);
+        if b == 0u8 || b == 47u8 || b == 92u8 {
+            return true;
+        }
+        i = i + 1u64;
+    }
+    false
+}
+
+fn tf_validate_affix(s: str) -> bool {
+    if tf_has_sep_or_nul(s) {
+        return false;
+    }
+    if s.contains("..") {
+        return false;
+    }
+    let i: u64 = 0u64;
+    while i < s.len() {
+        if s.byte(i) < 0x20u8 {
+            return false;
+        }
+        i = i + 1u64;
+    }
+    true
+}
+
+pub fn generate_temp_name(builder: TempBuilder, seed: u64) -> Result<str, TempNameErr> {
+    if !tf_validate_affix(builder.prefix) {
+        return .Err(.InvalidPrefix);
+    }
+    if !tf_validate_affix(builder.suffix) {
+        return .Err(.InvalidSuffix);
+    }
+    if builder.rand_len > 64u64 {
+        return .Err(.RandLenTooLarge);
+    }
+    let buf = std.bytes.Bytes.with_capacity(builder.prefix.len() + builder.rand_len + builder.suffix.len());
+    buf.push_str(builder.prefix);
+    let st = seed;
+    let i: u64 = 0u64;
+    while i < builder.rand_len {
+        let (ns, r) = tf_splitmix64(st);
+        st = ns;
+        let idx = r % 62u64;
+        buf.push_byte(TF_ALPHABET.byte(idx));
+        i = i + 1u64;
+    }
+    buf.push_str(builder.suffix);
+    try {
+        .Ok(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidPrefix),
+    }
+}
+
+// ---- Security-hardened filename component check ----
+
+fn tf_to_upper_ascii(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+fn tf_stem_eq_ci(name: str, stem_len: u64, target: str) -> bool {
+    if stem_len != target.len() {
+        return false;
+    }
+    let i: u64 = 0u64;
+    while i < stem_len {
+        if tf_to_upper_ascii(name.byte(i)) != target.byte(i) {
+            return false;
+        }
+        i = i + 1u64;
+    }
+    true
+}
+
+fn tf_is_windows_reserved(name: str) -> bool {
+    // Stem is everything before the first '.' (matches Windows NT path rules).
+    let stem_len: u64 = 0u64;
+    while stem_len < name.len() && name.byte(stem_len) != 46u8 {
+        stem_len = stem_len + 1u64;
+    }
+    if stem_len == 3u64 {
+        tf_stem_eq_ci(name, 3u64, "CON")
+            || tf_stem_eq_ci(name, 3u64, "PRN")
+            || tf_stem_eq_ci(name, 3u64, "AUX")
+            || tf_stem_eq_ci(name, 3u64, "NUL")
+    } else if stem_len == 4u64 {
+        let d = name.byte(3u64);
+        if d >= 49u8 && d <= 57u8 { // '1'..='9'
+            let c0 = tf_to_upper_ascii(name.byte(0u64));
+            let c1 = tf_to_upper_ascii(name.byte(1u64));
+            let c2 = tf_to_upper_ascii(name.byte(2u64));
+            (c0 == 67u8 && c1 == 79u8 && c2 == 77u8) || (c0 == 76u8 && c1 == 80u8 && c2 == 84u8)
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
+
+pub fn is_safe_filename_component(name: str) -> bool {
+    let n = name.len();
+    if n == 0u64 {
+        return false;
+    }
+    if name == "." || name == ".." {
+        return false;
+    }
+    let last = name.byte(n - 1u64);
+    if last == 32u8 || last == 46u8 {
+        return false;
+    }
+    let i: u64 = 0u64;
+    while i < n {
+        let b = name.byte(i);
+        if b < 0x20u8 || b == 47u8 || b == 92u8 {
+            return false;
+        }
+        i = i + 1u64;
+    }
+    if tf_is_windows_reserved(name) {
+        return false;
+    }
+    true
+}
+
+// ---- Atomic staging plan ----
+
+pub struct TempStagingPlan {
+    pub target_dir: str,
+    pub final_name: str,
+    pub staged_name: str,
+    pub staged_path: str,
+}
+
+fn tf_join_path(dir: str, name: str) -> str {
+    let dlen = dir.len();
+    let out = dir.clone();
+    if dlen > 0u64 && dir.byte(dlen - 1u64) != 47u8 {
+        out.push("/");
+    }
+    out.push(name);
+    out
+}
+
+pub fn plan_atomic_stage(dir: str, final_name: str, seed: u64) -> Result<TempStagingPlan, TempNameErr> {
+    if dir.len() == 0u64 {
+        return .Err(.InvalidDir);
+    }
+    let di: u64 = 0u64;
+    while di < dir.len() {
+        if dir.byte(di) == 0u8 {
+            return .Err(.InvalidDir);
+        }
+        di = di + 1u64;
+    }
+    if !is_safe_filename_component(final_name) {
+        return .Err(.UnsafeFilename);
+    }
+    let b = tf_builder_new();
+    let staged_name = match generate_temp_name(b, seed) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    };
+    let staged_path = tf_join_path(dir, staged_name);
+    .Ok(TempStagingPlan {
+        target_dir: dir.clone(),
+        final_name: final_name.clone(),
+        staged_name,
+        staged_path,
+    })
+}
+
+// ---- In-memory collision-retry TempSlotRegistry ----
+
+pub struct TempSlotRegistry {
+    used: Set<str>,
+}
+
+pub fn tf_registry_new() -> TempSlotRegistry {
+    TempSlotRegistry { used: Set.new() }
+}
+
+pub fn tf_registry_len(r: TempSlotRegistry) -> u64 {
+    r.used.len()
+}
+
+pub fn tf_registry_mark_used(mut r: TempSlotRegistry, name: str) -> bool {
+    r.used.insert(name.clone())
+}
+
+pub fn tf_registry_release(mut r: TempSlotRegistry, name: str) -> bool {
+    r.used.remove(name)
+}
+
+pub fn tf_registry_allocate(
+    mut r: TempSlotRegistry,
+    builder: TempBuilder,
+    seed: u64,
+    max_retries: u64,
+) -> Result<str, TempNameErr> {
+    let limit = if builder.rand_len == 0u64 {
+        1u64
+    } else if max_retries == 0u64 || max_retries > TEMP_NUM_RETRIES {
+        TEMP_NUM_RETRIES
+    } else {
+        max_retries
+    };
+    let cur_seed = seed;
+    let attempt: u64 = 0u64;
+    while attempt < limit {
+        let name = match generate_temp_name(builder, cur_seed) {
+            .Ok(n) => n,
+            .Err(e) => return .Err(e),
+        };
+        if r.used.insert(name.clone()) {
+            return .Ok(name);
+        }
+        let (ns, _) = tf_splitmix64(cur_seed);
+        cur_seed = ns;
+        attempt = attempt + 1u64;
+    }
+    .Err(.TooManyRetries)
+}
