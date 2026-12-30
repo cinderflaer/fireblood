@@ -123,7 +123,7 @@ open dist/mac/macos-font-test.png
 `patch-macos-runtime` automatically downloads the Waterfox 6.7.5 Universal DMG (`https://cdn.waterfox.com/waterfox/releases/6.7.5/Darwin_x86_64-aarch64/Waterfox%206.7.5.dmg`), copies `Waterfox.app` to `Octopus.app`, renames `Contents/MacOS/waterfox` to `octopus-browser`, copies in your built `octopus`, `fireblood-mcp`, and `fireblood-tool` binaries, patches `omni.ja`/branding/policies, builds `Octopus.icns` with `sips`/`iconutil`, ad-hoc signs the bundle with `codesign --force --deep --sign -`, and creates a compressed `.dmg` with `hdiutil`:
 
 ```bash
-VER="0.2.2-exp.$(git rev-parse --short HEAD)"
+VER="0.2.3-exp.$(git rev-parse --short HEAD)"
 ./dist/mac/fireblood-tool patch-macos-runtime \
   --root . \
   --out dist/mac \
