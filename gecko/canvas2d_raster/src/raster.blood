@@ -1,0 +1,409 @@
+namespace fireblood_gecko_canvas2d_raster
+
+// Anti-aliased 4-sub-row analytic-X scanline polygon filler (NonZero & EvenOdd)
+// plus polyline stroker (Butt/Round/Square caps, Miter/Bevel/Round joins).
+
+@derive(Copy, Eq)
+priv struct Edge {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    inv_slope: f64,
+    dir: i32,
+}
+
+@derive(Copy, Eq)
+priv struct Crossing {
+    x: f64,
+    dir: i32,
+}
+
+priv fn push_edge(
+    mut edges: Vec<Edge>,
+    a: fireblood_gecko_lyon_geom.Point2,
+    b: fireblood_gecko_lyon_geom.Point2,
+    min_y_out: f64,
+    max_y_out: f64,
+) -> (f64, f64) {
+    let dy = b.y - a.y
+    if c2d_abs(dy) <= 1e-12 {
+        return (min_y_out, max_y_out)
+    }
+    let y0 = if a.y < b.y { a.y } else { b.y }
+    let y1 = if a.y < b.y { b.y } else { a.y }
+    let x0 = if a.y < b.y { a.x } else { b.x }
+    let x1 = if a.y < b.y { b.x } else { a.x }
+    let dir = if b.y > a.y { 1i32 } else { -1i32 }
+    edges.push(Edge {
+        x0,
+        y0,
+        x1,
+        y1,
+        inv_slope: (x1 - x0) / (y1 - y0),
+        dir,
+    })
+    (c2d_min(min_y_out, y0), c2d_max(max_y_out, y1))
+}
+
+priv fn sort_crossings(mut xs: Vec<Crossing>) {
+    let n = xs.len()
+    for i in 1u64..n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64].x > key.x {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+    }
+}
+
+priv fn add_span_coverage(mut cov: Vec<f64>, width: u64, x_start: f64, x_end: f64, weight: f64) {
+    if x_end <= x_start || width == 0u64 { return }
+    let wf = width.to_f64()
+    let s = c2d_max(0.0, x_start)
+    let e = c2d_min(wf, x_end)
+    if e <= s { return }
+    let ix0 = s.to_u64()
+    let ix1_raw = e.to_u64()
+    let ix1 = if ix1_raw.to_f64() < e { ix1_raw + 1u64 } else { ix1_raw }
+    let end_i = if ix1 > width { width } else { ix1 }
+    for px in ix0..end_i {
+        let pxf = px.to_f64()
+        let ol = c2d_min(e, pxf + 1.0) - c2d_max(s, pxf)
+        if ol > 0.0 {
+            cov[px] += ol * weight
+        }
+    }
+}
+
+/// Rasterizes closed subpaths into `pixels` using 4-sub-row analytic-X scanline coverage.
+/// When `is_clear` is true, punches out coverage via `CompositeOp.DestinationOut`.
+pub fn rasterize_subpaths(
+    mut pixels: Vec<u8>,
+    width: u64,
+    height: u64,
+    subpaths: [Subpath],
+    rule: FillRule,
+    color: fireblood_gecko_css_blend_compositing.Rgba8,
+    blend_mode: fireblood_gecko_css_blend_compositing.BlendMode,
+    global_alpha: f64,
+    is_clear: bool,
+) {
+    if width == 0u64 || height == 0u64 || subpaths.len() == 0u64 { return }
+    let edges: Vec<Edge> = []
+    let min_y = 1e30
+    let max_y = -1e30
+
+    for si in 0u64..subpaths.len() {
+        let pts = subpaths[si].pts.view_of()
+        let n = pts.len()
+        if n < 2u64 { continue }
+        for i in 0u64..(n - 1u64) {
+            let (ny0, ny1) = push_edge(mut edges, pts[i], pts[i + 1u64], min_y, max_y)
+            min_y = ny0
+            max_y = ny1
+        }
+        let (cy0, cy1) = push_edge(mut edges, pts[n - 1u64], pts[0], min_y, max_y)
+        min_y = cy0
+        max_y = cy1
+    }
+    if edges.len() == 0u64 || max_y <= 0.0 || min_y >= height.to_f64() { return }
+
+    let y0 = if min_y <= 0.0 { 0u64 } else { min_y.to_u64() }
+    let max_y_i = max_y.to_u64()
+    let y1_raw = if max_y_i.to_f64() < max_y { max_y_i + 1u64 } else { max_y_i }
+    let y1 = if y1_raw > height { height } else { y1_raw }
+
+    let cov: Vec<f64> = Vec.filled(width, 0.0)
+    let touched: Vec<u64> = []
+    let crossings: Vec<Crossing> = []
+    let clear_src = fireblood_gecko_css_blend_compositing.Rgba8 { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+
+    for py in y0..y1 {
+        let pyf = py.to_f64()
+        let row_min_x: u64 = width
+        let row_max_x: u64 = 0u64
+        for px in 0u64..touched.len() {
+            cov[touched[px]] = 0.0
+        }
+        touched.clear()
+
+        for s in 0u64..4u64 {
+            let sy = pyf + (s.to_f64() + 0.5) * 0.25
+            crossings.clear()
+            for ei in 0u64..edges.len() {
+                let ed = edges[ei]
+                if ed.y0 <= sy && sy < ed.y1 {
+                    let x = ed.x0 + (sy - ed.y0) * ed.inv_slope
+                    crossings.push(Crossing { x, dir: ed.dir })
+                }
+            }
+            if crossings.len() < 2u64 { continue }
+            sort_crossings(mut crossings)
+
+            let winding: i32 = 0i32
+            let parity: u64 = 0u64
+            let inside = false
+            let span_start = 0.0
+            for ci in 0u64..crossings.len() {
+                let c = crossings[ci]
+                winding += c.dir
+                parity += 1u64
+                let now_inside = match rule {
+                    FillRule.NonZero => winding != 0i32
+                    FillRule.EvenOdd => (parity & 1u64) == 1u64
+                }
+                if !inside && now_inside {
+                    inside = true
+                    span_start = c.x
+                } else if inside && !now_inside {
+                    inside = false
+                    add_span_coverage(mut cov, width, span_start, c.x, 0.25)
+                    let sx = if span_start <= 0.0 { 0u64 } else { span_start.to_u64() }
+                    let ex_i = if c.x <= 0.0 { 0u64 } else { c.x.to_u64() + 1u64 }
+                    let ex = if ex_i > width { width } else { ex_i }
+                    if sx < row_min_x { row_min_x = sx }
+                    if ex > row_max_x { row_max_x = ex }
+                }
+            }
+        }
+
+        if row_min_x >= row_max_x { continue }
+        let row_base = py * width * 4u64
+        for px in row_min_x..row_max_x {
+            let cv = cov[px]
+            if cv <= 0.0 { continue }
+            touched.push(px)
+            let clamped = if cv > 1.0 { 1.0 } else { cv }
+            let idx = row_base + px * 4u64
+            let dst = fireblood_gecko_css_blend_compositing.Rgba8 {
+                r: pixels[idx],
+                g: pixels[idx + 1u64],
+                b: pixels[idx + 2u64],
+                a: pixels[idx + 3u64],
+            }
+            let out = if is_clear {
+                fireblood_gecko_css_blend_compositing.composite_pixel(
+                    dst,
+                    clear_src,
+                    fireblood_gecko_css_blend_compositing.CompositeOp.DestinationOut,
+                    clamped,
+                )
+            } else {
+                fireblood_gecko_css_blend_compositing.blend_pixel(dst, color, blend_mode, global_alpha * clamped)
+            }
+            pixels[idx] = out.r
+            pixels[idx + 1u64] = out.g
+            pixels[idx + 2u64] = out.b
+            pixels[idx + 3u64] = out.a
+        }
+    }
+}
+
+// ---- Polyline Stroker ----
+
+priv fn push_quad(
+    mut out: Vec<Subpath>,
+    a: fireblood_gecko_lyon_geom.Point2,
+    b: fireblood_gecko_lyon_geom.Point2,
+    c: fireblood_gecko_lyon_geom.Point2,
+    d: fireblood_gecko_lyon_geom.Point2,
+) {
+    out.push(Subpath { pts: [a, b, c, d], closed: true })
+}
+
+priv fn push_round_fan(
+    mut out: Vec<Subpath>,
+    center: fireblood_gecko_lyon_geom.Point2,
+    nx0: f64,
+    ny0: f64,
+    sweep: f64,
+    hw: f64,
+    segs: u64,
+) {
+    let pts: Vec<fireblood_gecko_lyon_geom.Point2> = [center]
+    let d_ang = sweep / segs.to_f64()
+    for i in 0u64..=segs {
+        let ang = d_ang * i.to_f64()
+        let cs = c2d_cos(ang)
+        let sn = c2d_sin(ang)
+        let rx = nx0 * cs - ny0 * sn
+        let ry = nx0 * sn + ny0 * cs
+        pts.push(fireblood_gecko_lyon_geom.pt2(center.x + rx * hw, center.y + ry * hw))
+    }
+    out.push(Subpath { pts, closed: true })
+}
+
+priv fn seg_unit_dir(
+    a: fireblood_gecko_lyon_geom.Point2,
+    b: fireblood_gecko_lyon_geom.Point2,
+) -> Option<(f64, f64)> {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = c2d_sqrt(dx * dx + dy * dy)
+    if len <= 1e-9 { return .None }
+    .Some((dx / len, dy / len))
+}
+
+priv fn emit_join(
+    mut out: Vec<Subpath>,
+    v: fireblood_gecko_lyon_geom.Point2,
+    t1x: f64,
+    t1y: f64,
+    t2x: f64,
+    t2y: f64,
+    hw: f64,
+    join: LineJoin,
+    miter_limit: f64,
+) {
+    let n1x = 0.0 - t1y
+    let n1y = t1x
+    let n2x = 0.0 - t2y
+    let n2y = t2x
+    let cross = t1x * t2y - t1y * t2x
+    if c2d_abs(cross) <= 1e-6 {
+        let dot = t1x * t2x + t1y * t2y
+        if dot < -0.5 {
+            match join {
+                LineJoin.Round => push_round_fan(mut out, v, n1x, n1y, C2D_PI, hw, 8u64)
+                LineJoin.Miter | LineJoin.Bevel => {}
+            }
+        }
+        return
+    }
+    let sign = if cross > 0.0 { -1.0 } else { 1.0 }
+    let o1x = n1x * sign
+    let o1y = n1y * sign
+    let o2x = n2x * sign
+    let o2y = n2y * sign
+    let p1 = fireblood_gecko_lyon_geom.pt2(v.x + o1x * hw, v.y + o1y * hw)
+    let p2 = fireblood_gecko_lyon_geom.pt2(v.x + o2x * hw, v.y + o2y * hw)
+
+    match join {
+        LineJoin.Bevel => {
+            out.push(Subpath { pts: [v, p1, p2], closed: true })
+        }
+        LineJoin.Miter => {
+            let dpx = p2.x - p1.x
+            let dpy = p2.y - p1.y
+            let u = (dpx * t2y - dpy * t2x) / cross
+            let mx = p1.x + u * t1x
+            let my = p1.y + u * t1y
+            let miter_len = c2d_sqrt((mx - v.x) * (mx - v.x) + (my - v.y) * (my - v.y))
+            if miter_len <= miter_limit * hw {
+                push_quad(mut out, v, p1, fireblood_gecko_lyon_geom.pt2(mx, my), p2)
+            } else {
+                out.push(Subpath { pts: [v, p1, p2], closed: true })
+            }
+        }
+        LineJoin.Round => {
+            let sweep = if cross > 0.0 { C2D_PI } else { 0.0 - C2D_PI }
+            let c_oo = o1x * o2y - o1y * o2x
+            let d_oo = o1x * o2x + o1y * o2y
+            let ang = if d_oo >= 1.0 { 0.0 }
+                else if d_oo <= -1.0 { sweep }
+                else {
+                    let half = c2d_sqrt(c2d_max(0.0, (1.0 - d_oo) * 0.5))
+                    let mag = 2.0 * half + (half * half * half) * (1.0 / 3.0)
+                    if c_oo >= 0.0 { mag } else { 0.0 - mag }
+                }
+            push_round_fan(mut out, v, o1x, o1y, ang, hw, 8u64)
+        }
+    }
+}
+
+/// Converts flattened subpaths into closed polygon outlines representing the stroked area.
+pub fn stroke_subpaths(
+    subpaths: [Subpath],
+    line_width: f64,
+    line_cap: LineCap,
+    line_join: LineJoin,
+    miter_limit: f64,
+) -> Vec<Subpath> {
+    let out: Vec<Subpath> = []
+    if line_width <= 0.0 { return out }
+    let hw = line_width * 0.5
+    let mlim = if miter_limit < 1.0 { 1.0 } else { miter_limit }
+
+    for si in 0u64..subpaths.len() {
+        let pts = subpaths[si].pts.view_of()
+        let closed = subpaths[si].closed
+        let n = pts.len()
+        if n < 2u64 { continue }
+
+        let dirs: Vec<(f64, f64)> = []
+        let seg_a: Vec<fireblood_gecko_lyon_geom.Point2> = []
+        let seg_b: Vec<fireblood_gecko_lyon_geom.Point2> = []
+        let seg_cnt = if closed { n } else { n - 1u64 }
+        for i in 0u64..seg_cnt {
+            let a = pts[i]
+            let b = pts[(i + 1u64) % n]
+            let .Some(d) = seg_unit_dir(a, b) else { continue }
+            dirs.push(d)
+            seg_a.push(a)
+            seg_b.push(b)
+        }
+        let m = dirs.len()
+        if m == 0u64 { continue }
+
+        for i in 0u64..m {
+            let (tx, ty) = dirs[i]
+            let nx = (0.0 - ty) * hw
+            let ny = tx * hw
+            let a = seg_a[i]
+            let b = seg_b[i]
+            push_quad(
+                mut out,
+                fireblood_gecko_lyon_geom.pt2(a.x + nx, a.y + ny),
+                fireblood_gecko_lyon_geom.pt2(b.x + nx, b.y + ny),
+                fireblood_gecko_lyon_geom.pt2(b.x - nx, b.y - ny),
+                fireblood_gecko_lyon_geom.pt2(a.x - nx, a.y - ny),
+            )
+        }
+
+        let join_cnt = if closed { m } else { m - 1u64 }
+        for i in 0u64..join_cnt {
+            let j = (i + 1u64) % m
+            let (t1x, t1y) = dirs[i]
+            let (t2x, t2y) = dirs[j]
+            emit_join(mut out, seg_b[i], t1x, t1y, t2x, t2y, hw, line_join, mlim)
+        }
+
+        if !closed {
+            let (s_tx, s_ty) = dirs[0]
+            let (e_tx, e_ty) = dirs[m - 1u64]
+            let s_pt = seg_a[0]
+            let e_pt = seg_b[m - 1u64]
+            match line_cap {
+                LineCap.Butt => {}
+                LineCap.Square => {
+                    let s_nx = (0.0 - s_ty) * hw
+                    let s_ny = s_tx * hw
+                    push_quad(
+                        mut out,
+                        fireblood_gecko_lyon_geom.pt2(s_pt.x - s_tx * hw + s_nx, s_pt.y - s_ty * hw + s_ny),
+                        fireblood_gecko_lyon_geom.pt2(s_pt.x + s_nx, s_pt.y + s_ny),
+                        fireblood_gecko_lyon_geom.pt2(s_pt.x - s_nx, s_pt.y - s_ny),
+                        fireblood_gecko_lyon_geom.pt2(s_pt.x - s_tx * hw - s_nx, s_pt.y - s_ty * hw - s_ny),
+                    )
+                    let e_nx = (0.0 - e_ty) * hw
+                    let e_ny = e_tx * hw
+                    push_quad(
+                        mut out,
+                        fireblood_gecko_lyon_geom.pt2(e_pt.x + e_nx, e_pt.y + e_ny),
+                        fireblood_gecko_lyon_geom.pt2(e_pt.x + e_tx * hw + e_nx, e_pt.y + e_ty * hw + e_ny),
+                        fireblood_gecko_lyon_geom.pt2(e_pt.x + e_tx * hw - e_nx, e_pt.y + e_ty * hw - e_ny),
+                        fireblood_gecko_lyon_geom.pt2(e_pt.x - e_nx, e_pt.y - e_ny),
+                    )
+                }
+                LineCap.Round => {
+                    push_round_fan(mut out, s_pt, 0.0 - s_ty, s_tx, C2D_PI, hw, 8u64)
+                    push_round_fan(mut out, e_pt, e_ty, 0.0 - e_tx, C2D_PI, hw, 8u64)
+                }
+            }
+        }
+    }
+    out
+}
