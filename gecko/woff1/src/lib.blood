@@ -1,0 +1,497 @@
+namespace fireblood_gecko_woff1
+
+// Pure-Blood W3C WOFF 1.0 validator, SFNT reassembler, metadata extractor, and encoder.
+// Composes fireblood_gecko_miniz for RFC 1950 zlib table/metadata inflate & deflate.
+
+priv fn read_u16_be(data: [u8], off: u64) -> u16 {
+    (data[off].to_u16() << 8u16) | data[off + 1u64].to_u16()
+}
+
+priv fn read_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1u64].to_u32() << 16u32)
+        | (data[off + 2u64].to_u32() << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn write_u32_be_at(mut out: Vec<u8>, off: u64, v: u32) {
+    out[off] = ((v >> 24u32) & 0xFFu32).to_u8()
+    out[off + 1u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 2u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 3u64] = (v & 0xFFu32).to_u8()
+}
+
+priv fn pad4(n: u64) -> u64 {
+    let rem = n & 3u64
+    if rem == 0u64 { n } else { n + (4u64 - rem) }
+}
+
+priv fn is_valid_flavor(f: u32) -> bool {
+    f == FLAVOR_TTF || f == FLAVOR_OTTO || f == FLAVOR_TRUE
+}
+
+/// Computes the OpenType/SFNT big-endian 32-bit wrapping checksum for a table.
+pub fn otf_table_checksum(data: [u8]) -> u32 {
+    let n = data.len()
+    let full = n & (~3u64)
+    let sum: u32 = 0u32
+    let i: u64 = 0u64
+    while i < full {
+        sum = sum.wrapping_add(read_u32_be(data, i))
+        i += 4u64
+    }
+    if full < n {
+        let word: u32 = 0u32
+        let shift: u32 = 24u32
+        while i < n {
+            word = word | (data[i].to_u32() << shift)
+            shift = shift.wrapping_sub(8u32)
+            i += 1u64
+        }
+        sum = sum.wrapping_add(word)
+    }
+    sum
+}
+
+/// Computes OpenType checksum for the `head` table, zeroing bytes 8..12 (`checkSumAdjustment`).
+priv fn otf_head_checksum(data: [u8]) -> u32 {
+    let n = data.len()
+    let sum = otf_table_checksum(data)
+    if n >= 12u64 {
+        sum = sum.wrapping_sub(read_u32_be(data, 8u64))
+    }
+    sum
+}
+
+/// Computes SFNT header `(searchRange, entrySelector, rangeShift)` for `num_tables`.
+pub fn compute_sfnt_search_params(num_tables: u16) -> (u16, u16, u16) {
+    let nt = num_tables.to_u64()
+    let max_pow2: u64 = 1u64
+    let sel: u16 = 0u16
+    while (max_pow2 << 1u64) <= nt {
+        max_pow2 = max_pow2 << 1u64
+        sel += 1u16
+    }
+    let search_range = (max_pow2 * 16u64).to_u16()
+    let range_shift = (nt * 16u64 - max_pow2 * 16u64).to_u16()
+    (search_range, sel, range_shift)
+}
+
+/// Parses and validates the 44-byte WOFF 1.0 header.
+pub fn parse_woff1_header(data: [u8]) -> Result<Woff1Header, Woff1Error> {
+    if data.len() < WOFF1_HEADER_SIZE {
+        return .Err(.TooShort)
+    }
+    let sig = read_u32_be(data, 0u64)
+    if sig != WOFF1_MAGIC {
+        return .Err(.BadSignature)
+    }
+    let flavor = read_u32_be(data, 4u64)
+    if !is_valid_flavor(flavor) {
+        return .Err(.InvalidFlavor)
+    }
+    let length = read_u32_be(data, 8u64)
+    let num_tables = read_u16_be(data, 12u64)
+    let reserved = read_u16_be(data, 14u64)
+    let total_sfnt_size = read_u32_be(data, 16u64)
+    let major_version = read_u16_be(data, 20u64)
+    let minor_version = read_u16_be(data, 22u64)
+    let meta_offset = read_u32_be(data, 24u64)
+    let meta_length = read_u32_be(data, 28u64)
+    let meta_orig_length = read_u32_be(data, 32u64)
+    let priv_offset = read_u32_be(data, 36u64)
+    let priv_length = read_u32_be(data, 40u64)
+
+    if reserved != 0u16 {
+        return .Err(.ReservedNonZero)
+    }
+    if num_tables == 0u16 {
+        return .Err(.NoTables)
+    }
+    if num_tables.to_u64() > MAX_TABLES {
+        return .Err(.BombLimitExceeded)
+    }
+    if length.to_u64() != data.len() {
+        return .Err(.TotalSizeMismatch)
+    }
+    if total_sfnt_size.to_u64() > MAX_SFNT_BYTES {
+        return .Err(.BombLimitExceeded)
+    }
+    if meta_orig_length.to_u64() > MAX_META_BYTES {
+        return .Err(.BombLimitExceeded)
+    }
+    if meta_offset == 0u32 && (meta_length != 0u32 || meta_orig_length != 0u32) {
+        return .Err(.InvalidMetaBlock)
+    }
+    if meta_offset != 0u32 {
+        let mo = meta_offset.to_u64()
+        let ml = meta_length.to_u64()
+        if ml == 0u64 || mo > data.len() || ml > data.len() - mo {
+            return .Err(.InvalidMetaBlock)
+        }
+    }
+    if priv_offset == 0u32 && priv_length != 0u32 {
+        return .Err(.TableOutOfBounds)
+    }
+    if priv_offset != 0u32 {
+        let po = priv_offset.to_u64()
+        let pl = priv_length.to_u64()
+        if po > data.len() || pl > data.len() - po {
+            return .Err(.TableOutOfBounds)
+        }
+    }
+
+    .Ok(Woff1Header {
+        flavor
+        length
+        num_tables
+        reserved
+        total_sfnt_size
+        major_version
+        minor_version
+        meta_offset
+        meta_length
+        meta_orig_length
+        priv_offset
+        priv_length
+    })
+}
+
+/// Validates the WOFF 1.0 table directory (ascending tags, alignment, non-overlap, totalSfntSize).
+pub fn parse_table_directory(
+    data: [u8],
+    hdr: Woff1Header,
+) -> Result<Vec<Woff1TableEntry>, Woff1Error> {
+    let nt = hdr.num_tables.to_u64()
+    let dir_end = WOFF1_HEADER_SIZE + nt * WOFF1_DIR_ENTRY_SIZE
+    if dir_end > data.len() {
+        return .Err(.TooShort)
+    }
+    let entries: Vec<Woff1TableEntry> = Vec.with_capacity(nt)
+    let prev_tag: u32 = 0u32
+    let expected_sfnt: u64 = SFNT_HEADER_SIZE + nt * SFNT_DIR_ENTRY_SIZE
+
+    for i in 0u64..nt {
+        let base = WOFF1_HEADER_SIZE + i * WOFF1_DIR_ENTRY_SIZE
+        let tag = read_u32_be(data, base)
+        let offset = read_u32_be(data, base + 4u64)
+        let comp_length = read_u32_be(data, base + 8u64)
+        let orig_length = read_u32_be(data, base + 12u64)
+        let orig_checksum = read_u32_be(data, base + 16u64)
+
+        if i > 0u64 && tag <= prev_tag {
+            return .Err(.TableNotAscending)
+        }
+        prev_tag = tag
+
+        if comp_length > orig_length {
+            return .Err(.InvalidCompression)
+        }
+        let off = offset.to_u64()
+        let cl = comp_length.to_u64()
+        let ol = orig_length.to_u64()
+        if (off & 3u64) != 0u64 || off < dir_end || off > data.len() || cl > data.len() - off {
+            return .Err(.TableOutOfBounds)
+        }
+        // Check zero padding bytes up to next 4-byte boundary.
+        let padded_end = pad4(off + cl)
+        if padded_end > data.len() {
+            return .Err(.TableOutOfBounds)
+        }
+        for p in (off + cl)..padded_end {
+            if data[p] != 0u8 {
+                return .Err(.BadPadding)
+            }
+        }
+        let next_sfnt = pad4(ol)
+        if next_sfnt > MAX_SFNT_BYTES || expected_sfnt > MAX_SFNT_BYTES - next_sfnt {
+            return .Err(.BombLimitExceeded)
+        }
+        expected_sfnt += next_sfnt
+
+        entries.push(Woff1TableEntry {
+            tag
+            offset
+            comp_length
+            orig_length
+            orig_checksum
+        })
+    }
+
+    if expected_sfnt != hdr.total_sfnt_size.to_u64() {
+        return .Err(.TotalSizeMismatch)
+    }
+
+    // Insertion-sort indices by offset to strictly verify non-overlapping table blocks.
+    let order: Vec<u64> = Vec.with_capacity(nt)
+    for i in 0u64..nt { order.push(i) }
+    for i in 1u64..nt {
+        let key = order[i]
+        let key_off = entries[key].offset
+        let j = i
+        while j > 0u64 && entries[order[j - 1u64]].offset > key_off {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key
+    }
+    let prev_end: u64 = dir_end
+    for i in 0u64..nt {
+        let e = entries[order[i]]
+        let start = e.offset.to_u64()
+        let end = pad4(start + e.comp_length.to_u64())
+        if start < prev_end {
+            return .Err(.TableOverlap)
+        }
+        prev_end = end
+    }
+
+    .Ok(entries)
+}
+
+/// Extracts and zlib-inflates the optional WOFF 1.0 XML metadata block.
+pub fn extract_woff1_metadata(data: [u8]) -> Result<Option<Vec<u8>>, Woff1Error> {
+    let hdr = match parse_woff1_header(data) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    if hdr.meta_offset == 0u32 {
+        return .Ok(.None)
+    }
+    let mo = hdr.meta_offset.to_u64()
+    let ml = hdr.meta_length.to_u64()
+    let mol = hdr.meta_orig_length.to_u64()
+    let inflated = match fireblood_gecko_miniz.decompress_to_vec_zlib_with_limit(
+        data[mo..(mo + ml)],
+        mol,
+    ) {
+        .Ok(b) => b
+        .Err(_) => return .Err(.InvalidMetaBlock)
+    }
+    if inflated.len() != mol {
+        return .Err(.InvalidMetaBlock)
+    }
+    .Ok(.Some(inflated))
+}
+
+/// Verifies that an SFNT buffer's `head.checkSumAdjustment` equals `0xB1B0AFBA - whole_font_sum`.
+pub fn verify_sfnt_head_adjustment(sfnt: [u8]) -> bool {
+    if sfnt.len() < SFNT_HEADER_SIZE { return false }
+    let nt = read_u16_be(sfnt, 4u64).to_u64()
+    if SFNT_HEADER_SIZE + nt * SFNT_DIR_ENTRY_SIZE > sfnt.len() { return false }
+    for i in 0u64..nt {
+        let pos = SFNT_HEADER_SIZE + i * SFNT_DIR_ENTRY_SIZE
+        if read_u32_be(sfnt, pos) == HEAD_TAG {
+            let off = read_u32_be(sfnt, pos + 8u64).to_u64()
+            let len = read_u32_be(sfnt, pos + 12u64).to_u64()
+            if len < 12u64 || off > sfnt.len() || len > sfnt.len() - off { return false }
+            let recorded_adj = read_u32_be(sfnt, off + 8u64)
+            let whole_sum = otf_table_checksum(sfnt).wrapping_sub(recorded_adj)
+            let expected_adj = HEAD_CHECKSUM_MAGIC.wrapping_sub(whole_sum)
+            return recorded_adj == expected_adj
+        }
+    }
+    false
+}
+
+/// Validates and decompresses a WOFF 1.0 font into a spec-compliant SFNT (TTF/OTF) byte buffer.
+/// When `verify_checksums` is true, every table's OpenType checksum (incl. `head` w/ bytes 8..12
+/// zeroed) is strictly verified.
+pub fn decompress_woff1_to_sfnt(
+    data: [u8],
+    verify_checksums: bool,
+) -> Result<Woff1Font, Woff1Error> {
+    let hdr = match parse_woff1_header(data) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let tables = match parse_table_directory(data, hdr) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let nt = hdr.num_tables.to_u64()
+    let total_sfnt = hdr.total_sfnt_size.to_u64()
+    let sfnt: Vec<u8> = Vec.with_capacity(total_sfnt)
+
+    // 12-byte SFNT offset table.
+    let (search_range, entry_selector, range_shift) = compute_sfnt_search_params(hdr.num_tables)
+    push_u32_be(mut sfnt, hdr.flavor)
+    push_u16_be(mut sfnt, hdr.num_tables)
+    push_u16_be(mut sfnt, search_range)
+    push_u16_be(mut sfnt, entry_selector)
+    push_u16_be(mut sfnt, range_shift)
+
+    // Reserve 16-byte SFNT table directory slots; filled as tables are emitted.
+    let dir_bytes = nt * SFNT_DIR_ENTRY_SIZE
+    for _i in 0u64..dir_bytes {
+        sfnt.push(0u8)
+    }
+
+    for i in 0u64..nt {
+        let e = tables[i]
+        let off = e.offset.to_u64()
+        let cl = e.comp_length.to_u64()
+        let ol = e.orig_length.to_u64()
+        let table_sfnt_off = sfnt.len()
+
+        let raw: Vec<u8> = if cl == ol {
+            let copy: Vec<u8> = Vec.with_capacity(ol)
+            for k in off..(off + ol) {
+                copy.push(data[k])
+            }
+            copy
+        } else {
+            match fireblood_gecko_miniz.decompress_to_vec_zlib_with_limit(
+                data[off..(off + cl)],
+                ol,
+            ) {
+                .Ok(b) => b
+                .Err(_) => return .Err(.InvalidCompression)
+            }
+        }
+
+        if raw.len() != ol {
+            return .Err(.OrigLengthMismatch)
+        }
+
+        if verify_checksums {
+            let actual_csum = if e.tag == HEAD_TAG {
+                otf_head_checksum(raw.view_of())
+            } else {
+                otf_table_checksum(raw.view_of())
+            }
+            if actual_csum != e.orig_checksum {
+                return .Err(.BadChecksum)
+            }
+        }
+
+        for k in 0u64..ol {
+            sfnt.push(raw[k])
+        }
+        let padded = pad4(ol)
+        for _p in ol..padded {
+            sfnt.push(0u8)
+        }
+
+        let dir_pos = SFNT_HEADER_SIZE + i * SFNT_DIR_ENTRY_SIZE
+        write_u32_be_at(mut sfnt, dir_pos, e.tag)
+        write_u32_be_at(mut sfnt, dir_pos + 4u64, e.orig_checksum)
+        write_u32_be_at(mut sfnt, dir_pos + 8u64, table_sfnt_off.to_u32())
+        write_u32_be_at(mut sfnt, dir_pos + 12u64, e.orig_length)
+    }
+
+    let metadata_xml: Option<Vec<u8>> = if hdr.meta_offset != 0u32 {
+        let mo = hdr.meta_offset.to_u64()
+        let ml = hdr.meta_length.to_u64()
+        let mol = hdr.meta_orig_length.to_u64()
+        let meta = match fireblood_gecko_miniz.decompress_to_vec_zlib_with_limit(
+            data[mo..(mo + ml)],
+            mol,
+        ) {
+            .Ok(b) => b
+            .Err(_) => return .Err(.InvalidMetaBlock)
+        }
+        if meta.len() != mol {
+            return .Err(.InvalidMetaBlock)
+        }
+        .Some(meta)
+    } else {
+        .None
+    }
+
+    .Ok(Woff1Font {
+        header: hdr
+        tables
+        sfnt_bytes: sfnt
+        metadata_xml
+    })
+}
+
+/// Encodes a valid SFNT (TTF/OTF) font into a WOFF 1.0 byte buffer using `gecko/miniz`.
+pub fn encode_woff1_from_sfnt(sfnt: [u8], level: u8) -> Result<Vec<u8>, Woff1Error> {
+    if sfnt.len() < SFNT_HEADER_SIZE {
+        return .Err(.TooShort)
+    }
+    let flavor = read_u32_be(sfnt, 0u64)
+    if !is_valid_flavor(flavor) {
+        return .Err(.InvalidFlavor)
+    }
+    let num_tables = read_u16_be(sfnt, 4u64)
+    let nt = num_tables.to_u64()
+    if nt == 0u64 {
+        return .Err(.NoTables)
+    }
+    if nt > MAX_TABLES {
+        return .Err(.BombLimitExceeded)
+    }
+    let dir_end = SFNT_HEADER_SIZE + nt * SFNT_DIR_ENTRY_SIZE
+    if dir_end > sfnt.len() {
+        return .Err(.TooShort)
+    }
+
+    let woff: Vec<u8> = Vec.with_capacity(sfnt.len())
+    // Placeholder 44-byte WOFF 1.0 header + 20*nt directory entries.
+    let hdr_dir_len = WOFF1_HEADER_SIZE + nt * WOFF1_DIR_ENTRY_SIZE
+    for _i in 0u64..hdr_dir_len {
+        woff.push(0u8)
+    }
+
+    let total_sfnt_size: u64 = SFNT_HEADER_SIZE + nt * SFNT_DIR_ENTRY_SIZE
+    for i in 0u64..nt {
+        let sdir = SFNT_HEADER_SIZE + i * SFNT_DIR_ENTRY_SIZE
+        let tag = read_u32_be(sfnt, sdir)
+        let checksum = read_u32_be(sfnt, sdir + 4u64)
+        let offset = read_u32_be(sfnt, sdir + 8u64).to_u64()
+        let length = read_u32_be(sfnt, sdir + 12u64).to_u64()
+        if offset > sfnt.len() || length > sfnt.len() - offset {
+            return .Err(.TableOutOfBounds)
+        }
+        let table_slice = sfnt[offset..(offset + length)]
+        let comp = fireblood_gecko_miniz.compress_to_vec_zlib(table_slice, level)
+        let use_comp = comp.len() < length
+        let table_off = woff.len()
+        let comp_len: u64 = if use_comp {
+            for k in 0u64..comp.len() {
+                woff.push(comp[k])
+            }
+            comp.len()
+        } else {
+            for k in 0u64..length {
+                woff.push(table_slice[k])
+            }
+            length
+        }
+        let padded = pad4(comp_len)
+        for _p in comp_len..padded {
+            woff.push(0u8)
+        }
+        total_sfnt_size += pad4(length)
+
+        let wdir = WOFF1_HEADER_SIZE + i * WOFF1_DIR_ENTRY_SIZE
+        write_u32_be_at(mut woff, wdir, tag)
+        write_u32_be_at(mut woff, wdir + 4u64, table_off.to_u32())
+        write_u32_be_at(mut woff, wdir + 8u64, comp_len.to_u32())
+        write_u32_be_at(mut woff, wdir + 12u64, length.to_u32())
+        write_u32_be_at(mut woff, wdir + 16u64, checksum)
+    }
+
+    write_u32_be_at(mut woff, 0u64, WOFF1_MAGIC)
+    write_u32_be_at(mut woff, 4u64, flavor)
+    write_u32_be_at(mut woff, 8u64, woff.len().to_u32())
+    woff[12] = ((num_tables >> 8u16) & 0xFFu16).to_u8()
+    woff[13] = (num_tables & 0xFFu16).to_u8()
+    write_u32_be_at(mut woff, 16u64, total_sfnt_size.to_u32())
+    .Ok(woff)
+}
