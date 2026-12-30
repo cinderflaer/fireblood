@@ -110,6 +110,10 @@ pub struct TtfFont {
     priv hvar_slot: Vec<HvarTable>
     priv gvar_slot: Vec<GvarTable>
     priv var_coords: Vec<f64>
+    priv last_var_weight: i64
+    priv last_var_width: i64
+    priv last_var_italic: bool
+    priv last_var_fvs: str
     pub is_variable: bool
 }
 
@@ -1289,6 +1293,10 @@ pub fn ttf_parse_at(bytes: [u8], sfnt_off: u64) -> Option<TtfFont> {
         hvar_slot: move hvar_slot,
         gvar_slot: move gvar_slot,
         var_coords: [],
+        last_var_weight: 400,
+        last_var_width: 100,
+        last_var_italic: false,
+        last_var_fvs: "",
         is_variable: is_variable,
     })
 }
@@ -1363,8 +1371,149 @@ pub fn ttf_set_variation(mut font: TtfFont, weight: f64, width_pct: f64, italic:
     true
 }
 
+/// Applies CSS variation axis settings (`wght`, `wdth`, `ital`, plus `font-variation-settings`).
+/// O(1) no-op on static fonts or when coordinates match the last applied style.
+pub fn ttf_set_variation_settings(
+    mut font: TtfFont,
+    weight: i64,
+    width_pct: i64,
+    italic: bool,
+    fvs: str,
+) -> bool {
+    if (!font.is_variable || font.fvar_slot.is_empty()) {
+        return false
+    }
+    if (font.last_var_weight == weight
+        && font.last_var_width == width_pct
+        && font.last_var_italic == italic
+        && font.last_var_fvs == fvs) {
+        return true
+    }
+    let empty_avar: Vec<AvarAxisMap> = []
+    let avar_view = if (!font.avar_slot.is_empty()) {
+        font.avar_slot[0].view_of()
+    } else {
+        empty_avar.view_of()
+    }
+    let coords = resolve_var_coords_with_settings(
+        font.fvar_slot[0], avar_view, weight.to_f64(), width_pct.to_f64(), italic, fvs,
+    )
+    font.last_var_weight = weight
+    font.last_var_width = width_pct
+    font.last_var_italic = italic
+    font.last_var_fvs = fvs.clone()
+    if (var_coords_are_default(coords.view_of())) {
+        if (font.var_coords.is_empty()) {
+            return true
+        }
+        font.var_coords.clear()
+    } else {
+        let same = coords.len() == font.var_coords.len()
+        if (same) {
+            for i in 0..coords.len() {
+                let d = coords[i] - font.var_coords[i]
+                if (d > 0.0001 || d < -0.0001) {
+                    same = false
+                    break
+                }
+            }
+        }
+        if (same) {
+            return true
+        }
+        font.var_coords = move coords
+    }
+    ttf_clear_glyph_caches(mut font)
+    ttf_refresh_ascii_advances(mut font)
+    true
+}
+
+/// Read-only variable-font text width measurement applying `HVAR` deltas for `(weight, width_pct, italic, fvs)`.
+/// Single-branch fast path to `ttf_measure_text_stretched_f64` for static fonts.
+pub fn ttf_measure_text_var_ro(
+    font: TtfFont,
+    px_size: i64,
+    text: str,
+    letter_spacing_px: f64,
+    stretch_pct: i64,
+    weight: i64,
+    italic: bool,
+    fvs: str,
+) -> f64 {
+    if (!font.is_variable || font.fvar_slot.is_empty() || font.hvar_slot.is_empty()) {
+        return ttf_measure_text_stretched_f64(font, px_size, text, letter_spacing_px, 100)
+    }
+    if (font.last_var_weight == weight
+        && font.last_var_width == stretch_pct
+        && font.last_var_italic == italic
+        && font.last_var_fvs == fvs) {
+        return ttf_measure_text_stretched_f64(font, px_size, text, letter_spacing_px, 100)
+    }
+    let empty_avar: Vec<AvarAxisMap> = []
+    let avar_view = if (!font.avar_slot.is_empty()) {
+        font.avar_slot[0].view_of()
+    } else {
+        empty_avar.view_of()
+    }
+    let coords = resolve_var_coords_with_settings(
+        font.fvar_slot[0], avar_view, weight.to_f64(), stretch_pct.to_f64(), italic, fvs,
+    )
+    if (var_coords_are_default(coords.view_of())) {
+        let adv_sum: f64 = 0.0
+        let d = font.data.view_of()
+        let nhm = font.num_hmetrics.to_u64()
+        let upem_f = font.units_per_em.to_f64()
+        let sz_f = px_size.to_f64()
+        let pos: u64 = 0
+        let tlen = text.len()
+        while (pos < tlen) {
+            let (cp, np) = next_utf8_cp_str(text, tlen, pos)
+            pos = np
+            let gid = ttf_glyph_id(font, cp)
+            let base_u: f64 = if (nhm > 0) {
+                let idx = if (gid.to_u64() < nhm) { gid.to_u64() } else { nhm - 1 }
+                read_u16(d, font.hmtx_off + idx * 4).to_f64()
+            } else {
+                upem_f * 0.5
+            }
+            adv_sum += base_u * sz_f / upem_f + letter_spacing_px
+        }
+        return if (adv_sum > 0.0) { adv_sum } else { 0.0 }
+    }
+    let d = font.data.view_of()
+    let nhm = font.num_hmetrics.to_u64()
+    let upem_f = font.units_per_em.to_f64()
+    let sz_f = px_size.to_f64()
+    let total: f64 = 0.0
+    let pos: u64 = 0
+    let tlen = text.len()
+    let prev_gid: u16 = 0
+    while (pos < tlen) {
+        let (cp, np) = next_utf8_cp_str(text, tlen, pos)
+        pos = np
+        let gid = ttf_glyph_id(font, cp)
+        if (prev_gid != 0 && (font.has_gpos_kern || font.has_kern)) {
+            total += ttf_kern_px(font, prev_gid, gid, px_size)
+        }
+        let base_u: f64 = if (nhm > 0) {
+            let idx = if (gid.to_u64() < nhm) { gid.to_u64() } else { nhm - 1 }
+            read_u16(d, font.hmtx_off + idx * 4).to_f64()
+        } else {
+            upem_f * 0.5
+        }
+        let delta_u = hvar_advance_delta(d, font.hvar_slot[0], gid, coords.view_of())
+        total += (base_u + delta_u) * sz_f / upem_f + letter_spacing_px
+        prev_gid = gid
+    }
+    if (total > 0.0) { total } else { 0.0 }
+}
+
 /// Resets a variable font back to its default design-space instance.
 pub fn ttf_reset_variation(mut font: TtfFont) {
+    font.last_var_weight = 400
+    font.last_var_width = 100
+    font.last_var_italic = false
+    font.last_var_fvs = ""
     if (font.var_coords.is_empty()) {
         return
     }
