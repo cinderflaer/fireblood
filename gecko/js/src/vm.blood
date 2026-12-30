@@ -33,6 +33,10 @@ pub enum NativeFnKind {
     StructuredClone
     Fetch
     UrlSearchParams
+    GetComputedStyle
+    CreateDocumentFragment
+    StringFromCharCode
+    ArrayProtoSlice
     Noop
 }
 
@@ -46,6 +50,7 @@ pub enum JsVal {
     Obj(u32)
     Arr(u32)
     Func(u32)
+    BoundFunc(u32)
     DomNode(u32)
     ClassList(u32)
     StyleDecl(u32)
@@ -55,12 +60,17 @@ pub enum JsVal {
     Document
     Window
     Location
+    ScreenObj
+    HistoryObj
     Console
     ArrayCtor
     ObjectCtor
     StringCtor
     NumberCtor
     BooleanCtor
+    FunctionCtor
+    RegExpCtor
+    ErrorCtor(u8)
     DateObj
     MathObj
     PromiseCtor
@@ -152,6 +162,9 @@ pub struct JsVm {
     pub c2d_gradients: Vec<Canvas2DGradient>
     pub mutation_observers: Vec<MutationObserverEntry>
     pub parsed_docs: Vec<fireblood_gecko_html5.HtmlDocument>
+    pub bound_funcs: Vec<BoundFuncEntry>
+    pub history: Vec<HistoryEntry>
+    pub history_idx: u32
     pub prng_state: u64
     pub dom_mutations: u32
     pub ops_executed: u64
@@ -161,6 +174,7 @@ pub struct JsVm {
     priv object_proto: u32
     priv string_proto: u32
     priv array_proto: u32
+    priv function_proto: u32
     priv navigator_obj: u32
     priv intl_obj: u32
     priv stack: Vec<JsVal>
@@ -173,12 +187,28 @@ pub fn JsVm.new(cfg: JsEnvConfig) -> JsVm {
     let envs: Vec<EnvFrame> = []
     envs.push(EnvFrame { keys: [], vals: [], parent: NO_ENV })
     let objs: Vec<JsObj> = []
-    // 0: Object.prototype, 1: String.prototype, 2: Array.prototype, 3: navigator, 4: Intl
+    // 0: Object.prototype, 1: String.prototype, 2: Array.prototype, 3: navigator, 4: Intl, 5: Function.prototype
     objs.push(JsObj { keys: [], vals: [], proto: NO_PROTO })
     objs.push(JsObj { keys: ["replaceAll"], vals: [.NativeFn(.Noop)], proto: 0u32 })
-    objs.push(JsObj { keys: [], vals: [], proto: 0u32 })
-    objs.push(JsObj { keys: ["userAgent", "language", "platform"], vals: [.Str("Octopus/1.0"), .Str("en-US"), .Str("Linux x86_64")], proto: 0u32 })
+    objs.push(JsObj { keys: ["slice"], vals: [.NativeFn(.ArrayProtoSlice)], proto: 0u32 })
+    objs.push(JsObj {
+        keys: [
+            "userAgent", "language", "platform", "cookieEnabled", "onLine",
+            "hardwareConcurrency", "maxTouchPoints", "vendor", "appName",
+            "appVersion", "product", "javaEnabled", "sendBeacon",
+        ],
+        vals: [
+            .Str("Octopus/1.0"), .Str("en-US"), .Str("Linux x86_64"), .Bool(true), .Bool(true),
+            .Num(4.0), .Num(0.0), .Str("Octopus"), .Str("Netscape"),
+            .Str("5.0 (X11; Linux x86_64) Octopus/1.0"), .Str("Gecko"),
+            .NativeFn(.Noop), .NativeFn(.Noop),
+        ],
+        proto: 0u32,
+    })
     objs.push(JsObj { keys: ["RelativeTimeFormat"], vals: [.NativeFn(.Noop)], proto: 0u32 })
+    objs.push(JsObj { keys: ["bind", "call", "apply"], vals: [.NativeFn(.Noop), .NativeFn(.Noop), .NativeFn(.Noop)], proto: 0u32 })
+    let init_hist: Vec<HistoryEntry> = []
+    init_hist.push(HistoryEntry { state: .Null, url: cfg.url.clone() })
     JsVm {
         fuel_remaining: cfg.max_ops_per_script,
         cfg: cfg.clone(),
@@ -202,6 +232,9 @@ pub fn JsVm.new(cfg: JsEnvConfig) -> JsVm {
         c2d_gradients: [],
         mutation_observers: [],
         parsed_docs: [],
+        bound_funcs: [],
+        history: move init_hist,
+        history_idx: 0u32,
         prng_state: 0x243F_6A88_85A3_08D3u64,
         dom_mutations: 0u32,
         ops_executed: 0u64,
@@ -210,6 +243,7 @@ pub fn JsVm.new(cfg: JsEnvConfig) -> JsVm {
         object_proto: 0u32,
         string_proto: 1u32,
         array_proto: 2u32,
+        function_proto: 5u32,
         navigator_obj: 3u32,
         intl_obj: 4u32,
         stack: [],
@@ -363,6 +397,7 @@ pub fn js_val_typeof(val: JsVal) -> str {
         .Num(_) => "number",
         .Str(_) => "string",
         .Func(_) => "function",
+        .BoundFunc(_) => "function",
         .NativeFn(_) => "function",
         .PromiseResolver { .. } => "function",
         .PromiseCtor => "function",
@@ -376,6 +411,9 @@ pub fn js_val_typeof(val: JsVal) -> str {
         .StringCtor => "function",
         .NumberCtor => "function",
         .BooleanCtor => "function",
+        .FunctionCtor => "function",
+        .RegExpCtor => "function",
+        .ErrorCtor(_) => "function",
         .Noop => "function",
         _ => "object",
     }
@@ -403,6 +441,7 @@ pub fn js_val_to_str(val: JsVal) -> str {
         .Num(n) => format_js_num(n),
         .Str(s) => s.clone(),
         .Func(_) => "[Function]",
+        .BoundFunc(_) => "[Function]",
         .NativeFn(_) => "[Function]",
         .Obj(_) => "[object Object]",
         .Arr(_) => "[Array]",
@@ -438,10 +477,13 @@ priv fn js_strict_eq(a: JsVal, b: JsVal) -> bool {
         (.Obj(x), .Obj(y)) => x == y,
         (.Arr(x), .Arr(y)) => x == y,
         (.Func(x), .Func(y)) => x == y,
+        (.BoundFunc(x), .BoundFunc(y)) => x == y,
         (.DomNode(x), .DomNode(y)) => x == y,
         (.Document, .Document) => true,
         (.Window, .Window) => true,
         (.Location, .Location) => true,
+        (.ScreenObj, .ScreenObj) => true,
+        (.HistoryObj, .HistoryObj) => true,
         (.Console, .Console) => true,
         _ => false,
     }
@@ -475,12 +517,21 @@ priv fn lookup_global(vm: JsVm, env_id: u32, name: str) -> JsVal {
         "localStorage" => .Storage { is_session: false },
         "sessionStorage" => .Storage { is_session: true },
         "location" => .Location,
+        "screen" => .ScreenObj,
+        "history" => .HistoryObj,
+        "getComputedStyle" => .NativeFn(.GetComputedStyle),
         "console" => .Console,
         "Array" => .ArrayCtor,
         "Object" => .ObjectCtor,
         "String" => .StringCtor,
         "Number" => .NumberCtor,
         "Boolean" => .BooleanCtor,
+        "Function" => .FunctionCtor,
+        "RegExp" => .RegExpCtor,
+        "Error" => .ErrorCtor(ERR_KIND_ERROR),
+        "TypeError" => .ErrorCtor(ERR_KIND_TYPE),
+        "RangeError" => .ErrorCtor(ERR_KIND_RANGE),
+        "SyntaxError" => .ErrorCtor(ERR_KIND_SYNTAX),
         "Date" => .DateObj,
         "Math" => .MathObj,
         "Promise" => .PromiseCtor,
@@ -567,7 +618,7 @@ priv fn vm_throw_val(mut vm: JsVm, move val: JsVal) -> bool {
     }
 }
 
-priv fn get_prop_val(mut vm: JsVm, doc: fireblood_gecko_html5.HtmlDocument, recv: JsVal, prop: str) -> Result<JsVal, str> {
+priv fn get_prop_val(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, recv: JsVal, prop: str) -> Result<JsVal, str> {
     match recv {
         .Null => .Err("TypeError: Cannot read properties of null ('$prop')"),
         .Undefined => .Err("TypeError: Cannot read properties of undefined ('$prop')"),
@@ -597,7 +648,15 @@ priv fn get_prop_val(mut vm: JsVm, doc: fireblood_gecko_html5.HtmlDocument, recv
                     return .Ok(.Num(len.to_f64()))
                 }
             }
-            .Ok(obj_get(vm, oid, prop))
+            .Ok(vm_obj_get_with_getter(mut vm, mut doc, oid, prop))
+        }
+        .ScreenObj => .Ok(vm_screen_get_prop(vm, prop)),
+        .HistoryObj => .Ok(vm_history_get_prop(vm, prop)),
+        .FunctionCtor => {
+            if prop == "prototype" { .Ok(.Obj(vm.function_proto)) } else { .Ok(.Undefined) }
+        }
+        .Func(_) | .BoundFunc(_) => {
+            if prop == "prototype" { .Ok(.Obj(vm.object_proto)) } else { .Ok(.Undefined) }
         }
         .Window => {
             if env_get(vm, 0u32, prop) is .Some(v) {
@@ -611,6 +670,10 @@ priv fn get_prop_val(mut vm: JsVm, doc: fireblood_gecko_html5.HtmlDocument, recv
                 "localStorage" => .Storage { is_session: false },
                 "sessionStorage" => .Storage { is_session: true },
                 "location" => .Location,
+                "screen" => .ScreenObj,
+                "history" => .HistoryObj,
+                "getComputedStyle" => .NativeFn(.GetComputedStyle),
+                "navigator" => .Obj(vm.navigator_obj),
                 "console" => .Console,
                 "innerWidth" => .Num(vm.cfg.viewport_w.to_f64()),
                 "innerHeight" => .Num(vm.cfg.viewport_h.to_f64()),
@@ -657,6 +720,7 @@ priv fn get_prop_val(mut vm: JsVm, doc: fireblood_gecko_html5.HtmlDocument, recv
                 "cookie" => .Str(""),
                 "referrer" => .Str(""),
                 "readyState" => .Str("interactive"),
+                "compatMode" => .Str("CSS1Compat"),
                 "write" => .NativeFn(.Noop),
                 "writeln" => .NativeFn(.Noop),
                 "getElementById" => .NativeFn(.GetElementById),
@@ -665,6 +729,7 @@ priv fn get_prop_val(mut vm: JsVm, doc: fireblood_gecko_html5.HtmlDocument, recv
                 "querySelector" => .NativeFn(.QuerySelector),
                 "querySelectorAll" => .NativeFn(.QuerySelectorAll),
                 "createElement" => .NativeFn(.CreateElement),
+                "createDocumentFragment" => .NativeFn(.CreateDocumentFragment),
                 "createTextNode" => .NativeFn(.Noop),
                 "addEventListener" => .NativeFn(.AddEventListener),
                 _ => .Undefined,
@@ -907,7 +972,13 @@ priv fn get_prop_val(mut vm: JsVm, doc: fireblood_gecko_html5.HtmlDocument, recv
             }
         }
         .StringCtor => {
-            if prop == "prototype" { .Ok(.Obj(vm.string_proto)) } else { .Ok(.Undefined) }
+            if prop == "prototype" {
+                .Ok(.Obj(vm.string_proto))
+            } else if prop == "fromCharCode" {
+                .Ok(.NativeFn(.StringFromCharCode))
+            } else {
+                .Ok(.Undefined)
+            }
         }
         .MathObj => {
             match prop {
@@ -937,7 +1008,7 @@ priv fn get_prop_val(mut vm: JsVm, doc: fireblood_gecko_html5.HtmlDocument, recv
 
 priv fn set_prop_val(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, recv: JsVal, prop: str, move val: JsVal) {
     match recv {
-        .Obj(oid) => { obj_set(mut vm, oid, prop, move val) }
+        .Obj(oid) => { vm_obj_set_with_setter(mut vm, mut doc, oid, prop, move val) }
         .Window => {
             if ev_normalize_handler_prop(prop) is .Some(ev) {
                 event_set_handler_prop(mut vm, EV_TARGET_WINDOW, 0u32, ev, move val)
@@ -1070,6 +1141,42 @@ priv fn call_native(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, k
                     .DomNode(nid)
                 }
                 .None => .Null,
+            }
+        }
+        .CreateDocumentFragment => {
+            match dom_create_element(mut doc, "div") {
+                .Some(nid) => {
+                    vm.dom_mutations += 1u32
+                    .DomNode(nid)
+                }
+                .None => .Null,
+            }
+        }
+        .GetComputedStyle => {
+            match arg0 {
+                .DomNode(nid) => .StyleDecl(nid),
+                _ => .Obj(alloc_obj(mut vm)),
+            }
+        }
+        .StringFromCharCode => js_string_from_char_code(args),
+        .ArrayProtoSlice => {
+            if args.len() > 0u64 && args[0u64] is .Arr(aid) && aid.to_u64() < vm.arrs.len() {
+                let len = vm.arrs[aid.to_u64()].items.len().to_i64()
+                let raw_start: i64 = if args.len() > 1u64 { js_val_to_num(args[1u64].clone()).to_i64() } else { 0 }
+                let raw_end: i64 = if args.len() > 2u64 { js_val_to_num(args[2u64].clone()).to_i64() } else { len }
+                let s0 = if raw_start < 0 { len + raw_start } else { raw_start }
+                let e0 = if raw_end < 0 { len + raw_end } else { raw_end }
+                let lo = if s0 < 0 { 0u64 } else if s0 > len { len.to_u64() } else { s0.to_u64() }
+                let hi = if e0 < 0 { 0u64 } else if e0 > len { len.to_u64() } else { e0.to_u64() }
+                let out_items: Vec<JsVal> = []
+                if hi > lo {
+                    for i in lo..hi {
+                        out_items.push(vm.arrs[aid.to_u64()].items[i].clone())
+                    }
+                }
+                .Arr(alloc_arr(mut vm, move out_items))
+            } else {
+                .Arr(alloc_arr(mut vm, []))
             }
         }
         .ArrayFrom => {
@@ -1359,6 +1466,27 @@ priv fn call_string_method(s: str, method: str, args: [JsVal]) -> JsVal {
             let lo = s.floor_char_boundary((if c0 <= c1 { c0 } else { c1 }).to_u64())
             let hi = s.floor_char_boundary((if c0 <= c1 { c1 } else { c0 }).to_u64())
             .Str(s[lo..hi].clone())
+        }
+        "substr" => {
+            let len = s.len().to_i64()
+            let r0 = if args.len() > 0u64 { js_val_to_num(args[0u64].clone()).to_i64() } else { 0 }
+            let start = if r0 < 0 {
+                let adj = len + r0
+                if adj < 0 { 0 } else { adj }
+            } else if r0 > len {
+                len
+            } else {
+                r0
+            }
+            let raw_len = if args.len() > 1u64 { js_val_to_num(args[1u64].clone()).to_i64() } else { len - start }
+            if raw_len <= 0 || start >= len {
+                .Str("")
+            } else {
+                let end = if start + raw_len > len { len } else { start + raw_len }
+                let lo = s.floor_char_boundary(start.to_u64())
+                let hi = s.floor_char_boundary(end.to_u64())
+                if lo >= hi { .Str("") } else { .Str(s[lo..hi].clone()) }
+            }
         }
         "replace" => {
             if a0.is_empty() {
@@ -1765,6 +1893,11 @@ priv fn vm_push_closure_call_this(mut vm: JsVm, closure_id: u32, args: [JsVal], 
     if !(this_val is .Undefined) {
         env_decl(mut vm, fenv, "this", this_val.clone())
     }
+    let arg_items: Vec<JsVal> = []
+    for ai in 0..args.len() {
+        arg_items.push(args[ai].clone())
+    }
+    env_decl(mut vm, fenv, "arguments", .Arr(alloc_arr(mut vm, move arg_items)))
     let plen = vm.funcs[cl.func_id.to_u64()].params.len()
     for i in 0..plen {
         let pni = vm.funcs[cl.func_id.to_u64()].params[i].to_u64()
@@ -1979,6 +2112,13 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                     items.push(.Str(parts[i].clone()))
                 }
                 .Ok(.Arr(alloc_arr(mut vm, move items)))
+            } else if method == "match" {
+                let arg0: JsVal = if args.len() > 0u64 { args[0u64].clone() } else { .Str("") }
+                vm_string_match(mut vm, s, arg0)
+            } else if method == "replace" {
+                let a0: JsVal = if args.len() > 0u64 { args[0u64].clone() } else { .Str("") }
+                let a1: JsVal = if args.len() > 1u64 { args[1u64].clone() } else { .Str("undefined") }
+                vm_string_replace(mut vm, mut doc, s, a0, a1)
             } else {
                 .Ok(call_string_method(s, method, args))
             }
@@ -2759,6 +2899,7 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                 "querySelector" => .Ok(call_native(mut vm, mut doc, .QuerySelector, args)),
                 "querySelectorAll" => .Ok(call_native(mut vm, mut doc, .QuerySelectorAll, args)),
                 "createElement" => .Ok(call_native(mut vm, mut doc, .CreateElement, args)),
+                "createDocumentFragment" => .Ok(call_native(mut vm, mut doc, .CreateDocumentFragment, args)),
                 "createTextNode" => {
                     let txt = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
                     match dom_create_text_node(mut doc, txt) {
@@ -2821,6 +2962,7 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                 "setInterval" => .Ok(call_native(mut vm, mut doc, .SetInterval, args)),
                 "clearInterval" => .Ok(call_native(mut vm, mut doc, .ClearInterval, args)),
                 "queueMicrotask" => .Ok(call_native(mut vm, mut doc, .QueueMicrotask, args)),
+                "getComputedStyle" => .Ok(call_native(mut vm, mut doc, .GetComputedStyle, args)),
                 "addEventListener" => {
                     if args.len() >= 2u64 {
                         let ev = dom_ascii_lower(js_val_to_str(args[0u64].clone()))
@@ -3027,10 +3169,38 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                     }
                 }
                 .Ok(.Obj(oid))
+            } else if method == "defineProperty" {
+                if args.len() >= 3u64 && args[0u64] is .Obj(oid) && args[2u64] is .Obj(desc_oid) {
+                    let k = js_val_to_str(args[1u64].clone())
+                    vm_define_property(mut vm, oid, k, desc_oid)
+                    .Ok(.Obj(oid))
+                } else if args.len() > 0u64 {
+                    .Ok(args[0u64].clone())
+                } else {
+                    .Ok(.Undefined)
+                }
+            } else if method == "getOwnPropertyDescriptor" {
+                if args.len() >= 2u64 && args[0u64] is .Obj(oid) {
+                    let k = js_val_to_str(args[1u64].clone())
+                    .Ok(vm_get_own_property_descriptor(mut vm, oid, k))
+                } else {
+                    .Ok(.Undefined)
+                }
+            } else if method == "getOwnPropertyNames" {
+                let target: JsVal = if args.len() > 0u64 { args[0u64].clone() } else { .Undefined }
+                .Ok(vm_get_own_property_names(mut vm, target))
             } else {
                 .Ok(.Undefined)
             }
         }
+        .StringCtor => {
+            if method == "fromCharCode" {
+                .Ok(js_string_from_char_code(args))
+            } else {
+                .Ok(.Undefined)
+            }
+        }
+        .HistoryObj => .Ok(vm_history_call_method(mut vm, method, args)),
         .NumberCtor => {
             let n0 = if args.len() > 0u64 { js_val_to_num(args[0u64].clone()) } else { 0.0 / 0.0 }
             let raw_a0: JsVal = if args.len() > 0u64 { args[0u64].clone() } else { .Undefined }
@@ -3107,6 +3277,12 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
             if method == "test" {
                 let s = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
                 .Ok(.Bool(js_regex_test(pattern, flags, s)))
+            } else if method == "exec" {
+                let s = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+                match js_regex_exec(pattern, flags, s, 0u64) {
+                    .Some(m) => .Ok(vm_regex_match_to_arr(mut vm, s, m)),
+                    .None => .Ok(.Null),
+                }
             } else {
                 .Ok(.Undefined)
             }
@@ -3230,6 +3406,35 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                     }
                 }
                 .Ok(vm_call_closure_sync_this(mut vm, mut doc, cid, call_args.view_of(), this_val))
+            } else if method == "bind" {
+                .Ok(vm_bind_func(mut vm, cid, args))
+            } else {
+                .Ok(.Undefined)
+            }
+        }
+        .BoundFunc(bid) => {
+            if method == "call" {
+                let call_args: Vec<JsVal> = []
+                if args.len() > 1u64 {
+                    for i in 1..args.len() {
+                        call_args.push(args[i].clone())
+                    }
+                }
+                .Ok(vm_call_bound_sync(mut vm, mut doc, bid, call_args.view_of()))
+            } else if method == "apply" {
+                let call_args: Vec<JsVal> = []
+                if args.len() > 1u64 && args[1u64] is .Arr(aid) && aid.to_u64() < vm.arrs.len() {
+                    let n = vm.arrs[aid.to_u64()].items.len()
+                    if !charge_bulk_fuel(mut vm, n) {
+                        return .Err("FuelExhausted")
+                    }
+                    for i in 0..n {
+                        call_args.push(vm.arrs[aid.to_u64()].items[i].clone())
+                    }
+                }
+                .Ok(vm_call_bound_sync(mut vm, mut doc, bid, call_args.view_of()))
+            } else if method == "bind" {
+                .Ok(vm_bind_bound(mut vm, bid, args))
             } else {
                 .Ok(.Undefined)
             }
@@ -3237,6 +3442,28 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
         .NativeFn(.PerformanceObj) => {
             if method == "now" {
                 .Ok(.Num(vm.ops_executed.to_f64() * 0.001))
+            } else {
+                .Ok(.Undefined)
+            }
+        }
+        .NativeFn(nk) => {
+            if method == "call" {
+                .Ok(call_native(mut vm, mut doc, nk, args))
+            } else if method == "apply" {
+                let merged: Vec<JsVal> = []
+                if args.len() > 0u64 {
+                    merged.push(args[0u64].clone())
+                }
+                if args.len() > 1u64 && args[1u64] is .Arr(aid) && aid.to_u64() < vm.arrs.len() {
+                    let n = vm.arrs[aid.to_u64()].items.len()
+                    if !charge_bulk_fuel(mut vm, n) {
+                        return .Err("FuelExhausted")
+                    }
+                    for i in 0..n {
+                        merged.push(vm.arrs[aid.to_u64()].items[i].clone())
+                    }
+                }
+                .Ok(call_native(mut vm, mut doc, nk, merged.view_of()))
             } else {
                 .Ok(.Undefined)
             }
@@ -3443,9 +3670,11 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                 let k = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
                 return .Ok(.Bool(obj_get_own(vm, oid, k).is_some()))
             }
-            let prop_val = obj_get(vm, oid, method)
+            let prop_val = vm_obj_get_with_getter(mut vm, mut doc, oid, method)
             if prop_val is .Func(cid) {
                 .Ok(vm_call_closure_sync_this(mut vm, mut doc, cid, args, .Obj(oid)))
+            } else if prop_val is .BoundFunc(bid) {
+                .Ok(vm_call_bound_sync(mut vm, mut doc, bid, args))
             } else {
                 .Ok(.Undefined)
             }
@@ -3505,6 +3734,21 @@ priv fn vm_construct(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, 
             }
         }
         .DateObj => .DateObj,
+        .RegExpCtor => {
+            let pat = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+            let flags = if args.len() > 1u64 { js_val_to_str(args[1u64].clone()) } else { "" }
+            .Regex { pattern: move pat, flags: move flags }
+        }
+        .FunctionCtor => .NativeFn(.Noop),
+        .ErrorCtor(ek) => .Obj(vm_make_error_obj(mut vm, ek, args)),
+        .BoundFunc(bid) => {
+            let inst_oid = alloc_obj(mut vm)
+            let rv = vm_call_bound_sync(mut vm, mut doc, bid, args)
+            match rv {
+                .Obj(_) | .Arr(_) | .Func(_) | .BoundFunc(_) => rv,
+                _ => .Obj(inst_oid),
+            }
+        }
         .EventCtor(ev_kind) => .Obj(construct_event_obj(mut vm, ev_kind, args)),
         .MutationObserverCtor => {
             if args.len() > 0u64 && args[0u64] is .Func(cb_cid) {
@@ -3566,6 +3810,18 @@ priv fn vm_invoke_callee(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocume
                 vm.stack.push(.Undefined)
             }
         }
+        .BoundFunc(bid) => {
+            if !vm_push_bound_call(mut vm, bid, args, false) {
+                vm.stack.push(.Undefined)
+            }
+        }
+        .RegExpCtor => {
+            let pat = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+            let flags = if args.len() > 1u64 { js_val_to_str(args[1u64].clone()) } else { "" }
+            vm.stack.push(.Regex { pattern: move pat, flags: move flags })
+        }
+        .FunctionCtor => { vm.stack.push(.NativeFn(.Noop)) }
+        .ErrorCtor(ek) => { vm.stack.push(.Obj(vm_make_error_obj(mut vm, ek, args))) }
         .NativeFn(nk) => { vm.stack.push(call_native(mut vm, mut doc, nk, args)) }
         .PromiseResolver { promise_id, is_resolve } => {
             let v: JsVal = if args.len() > 0u64 { args[0u64].clone() } else { .Undefined }
@@ -3642,7 +3898,7 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
             .GetProp(ni) => {
                 let prop = if is_top { vm.top_chunk.names[ni.to_u64()].clone() } else { vm.funcs[fid].chunk.names[ni.to_u64()].clone() }
                 let recv = pop_val(mut vm)
-                match get_prop_val(mut vm, doc, recv, prop) {
+                match get_prop_val(mut vm, mut doc, recv, prop) {
                     .Ok(v) => { vm.stack.push(move v) }
                     .Err(msg) => {
                         if !vm_throw_val(mut vm, .Str(move msg)) {
@@ -3670,7 +3926,7 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                             vm.stack.push(.Undefined)
                         }
                     }
-                    .Obj(oid) => { vm.stack.push(obj_get(vm, oid, js_val_to_str(key))) }
+                    .Obj(oid) => { vm.stack.push(vm_obj_get_with_getter(mut vm, mut doc, oid, js_val_to_str(key))) }
                     .Str(s) => {
                         let idx = js_val_to_num(key).to_i64()
                         if idx >= 0 && idx.to_u64() < s.len() {
@@ -4074,29 +4330,9 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                 let rhs = pop_val(mut vm)
                 let lhs = pop_val(mut vm)
                 if bop == .Instanceof {
-                    let hit = false
-                    if lhs is .Obj(loid) && rhs is .Obj(roid) {
-                        if obj_get_own(vm, roid, "__proto_obj") is .Some(.Obj(target_proto)) {
-                            let cur = if loid.to_u64() < vm.objs.len() { vm.objs[loid.to_u64()].proto } else { NO_PROTO }
-                            let steps: u32 = 0u32
-                            while cur != NO_PROTO && cur.to_u64() < vm.objs.len() && steps < 32u32 {
-                                if cur == target_proto {
-                                    hit = true
-                                    break
-                                }
-                                cur = vm.objs[cur.to_u64()].proto
-                                steps += 1u32
-                            }
-                        }
-                    }
-                    vm.stack.push(.Bool(hit))
+                    vm.stack.push(.Bool(vm_instanceof_check(vm, lhs, rhs)))
                 } else if bop == .In {
-                    let hit = false
-                    let key = js_val_to_str(lhs)
-                    if rhs is .Obj(roid) {
-                        hit = obj_get_own(vm, roid, key).is_some()
-                    }
-                    vm.stack.push(.Bool(hit))
+                    vm.stack.push(.Bool(vm_in_check(vm, doc, lhs, rhs)))
                 } else {
                     vm.stack.push(vm_eval_binop(bop, lhs, rhs))
                 }

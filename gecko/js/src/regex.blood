@@ -1,16 +1,46 @@
 namespace fireblood_gecko_js
 
-// Bounded, pure-Blood ES5 regex matcher (`js_regex_test`) supporting:
-// `^`, `$`, `.`, `*`, `+`, `?`, `[a-z]`/`[^a-z]`, `\d`/`\D`/`\w`/`\W`/`\s`/`\S`,
-// `\x` escapes, `|` alternation, `(...)` grouping, and `i` case-insensitive flag.
+// Bounded, pure-Blood ES5 regex matcher (`js_regex_test`, `js_regex_exec`, `js_regex_replace`)
+// supporting: `^`, `$`, `.`, `*`, `+`, `?`, `[a-z]`/`[^a-z]`, `\d`/`\D`/`\w`/`\W`/`\s`/`\S`,
+// `\x` escapes, `|` alternation, `(...)` / `(?:...)` grouping with captures, and `g`/`i`/`m` flags.
 // Enforces a strict step budget to eliminate ReDoS backtracking hazards.
 
 priv const MAX_REGEX_STEPS: u64 = 50_000u64
+priv const MAX_REGEX_CAPTURES: u64 = 16u64
+priv const NO_CAP: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
-@derive(Copy)
+pub struct RegexMatch {
+    pub index: u64
+    pub end: u64
+    pub captures: Vec<Option<str>>
+}
+
 priv struct ReState {
     steps: u64
     ci: bool
+    ml: bool
+    cap_starts: Vec<u64>
+    cap_ends: Vec<u64>
+    next_cap: u64
+}
+
+priv fn re_state_new(ci: bool, ml: bool) -> ReState {
+    let cs: Vec<u64> = []
+    let ce: Vec<u64> = []
+    for _i in 0u64..MAX_REGEX_CAPTURES {
+        cs.push(NO_CAP)
+        ce.push(NO_CAP)
+    }
+    ReState { steps: 0u64, ci: ci, ml: ml, cap_starts: move cs, cap_ends: move ce, next_cap: 0u64 }
+}
+
+priv fn re_clear_caps_from(mut st: ReState, from_idx: u64) {
+    let i = from_idx
+    while i < MAX_REGEX_CAPTURES {
+        st.cap_starts[i] = NO_CAP
+        st.cap_ends[i] = NO_CAP
+        i += 1u64
+    }
 }
 
 priv fn re_lower(b: u8) -> u8 {
@@ -133,7 +163,7 @@ priv fn re_find_class_end(pat: [u8], start: u64, end: u64) -> u64 {
     end
 }
 
-priv fn re_match_atom(pat: [u8], a_lo: u64, a_hi: u64, text: [u8], ti: u64, st: ReState) -> bool {
+priv fn re_match_atom(pat: [u8], a_lo: u64, a_hi: u64, text: [u8], ti: u64, ci: bool) -> bool {
     if ti >= text.len() || a_lo >= a_hi {
         return false
     }
@@ -143,13 +173,13 @@ priv fn re_match_atom(pat: [u8], a_lo: u64, a_hi: u64, text: [u8], ti: u64, st: 
         return ch != 10u8 && ch != 13u8
     }
     if first == 92u8 && a_lo + 1u64 < a_hi {
-        return re_match_escape(pat[a_lo + 1u64], ch, st.ci)
+        return re_match_escape(pat[a_lo + 1u64], ch, ci)
     }
     if first == 91u8 && a_hi > a_lo + 1u64 {
         let cls_end = if pat[a_hi - 1u64] == 93u8 { a_hi - 1u64 } else { a_hi }
-        return re_match_class(pat, a_lo + 1u64, cls_end, ch, st.ci)
+        return re_match_class(pat, a_lo + 1u64, cls_end, ch, ci)
     }
-    re_byte_eq(first, ch, st.ci)
+    re_byte_eq(first, ch, ci)
 }
 
 priv fn re_match_seq(pat: [u8], p: u64, p_end: u64, text: [u8], ti: u64, mut st: ReState) -> Option<u64> {
@@ -163,24 +193,34 @@ priv fn re_match_seq(pat: [u8], p: u64, p_end: u64, text: [u8], ti: u64, mut st:
     let b = pat[p]
     // Anchors
     if b == 94u8 { // '^'
-        if ti != 0u64 {
+        let at_start = ti == 0u64 || (st.ml && ti > 0u64 && text[ti - 1u64] == 10u8)
+        if !at_start {
             return .None
         }
         return re_match_seq(pat, p + 1u64, p_end, text, ti, mut st)
     }
     if b == 36u8 { // '$'
-        if ti != text.len() {
+        let at_end = ti == text.len() || (st.ml && ti < text.len() && text[ti] == 10u8)
+        if !at_end {
             return .None
         }
         return re_match_seq(pat, p + 1u64, p_end, text, ti, mut st)
     }
 
-    // Parse single atom `[a_lo..a_hi]` or parenthesized group `(inner)`
+    // Parenthesized group `(inner)` or non-capturing `(?:inner)`
     if b == 40u8 { // '('
         let g_end = re_find_group_end(pat, p + 1u64, p_end)
         let inner_lo = p + 1u64
-        if inner_lo + 1u64 < g_end && pat[inner_lo] == 63u8 && pat[inner_lo + 1u64] == 58u8 {
+        let is_non_cap = inner_lo + 1u64 < g_end && pat[inner_lo] == 63u8 && pat[inner_lo + 1u64] == 58u8
+        if is_non_cap {
             inner_lo += 2u64
+        }
+        let cap_idx = if !is_non_cap && st.next_cap < MAX_REGEX_CAPTURES {
+            let idx = st.next_cap
+            st.next_cap += 1u64
+            idx
+        } else {
+            NO_CAP
         }
         let next_p = if g_end < p_end { g_end + 1u64 } else { p_end }
         let q: u8 = 0u8
@@ -191,19 +231,31 @@ priv fn re_match_seq(pat: [u8], p: u64, p_end: u64, text: [u8], ti: u64, mut st:
                 next_p += 1u64
             }
         }
+        let saved_next_cap = st.next_cap
         if q == 63u8 { // '?'
             if re_match_alt(pat, inner_lo, g_end, text, ti, mut st) is .Some(t1) {
+                if cap_idx != NO_CAP {
+                    st.cap_starts[cap_idx] = ti
+                    st.cap_ends[cap_idx] = t1
+                }
                 if re_match_seq(pat, next_p, p_end, text, t1, mut st) is .Some(done) {
                     return .Some(done)
                 }
             }
+            if cap_idx != NO_CAP {
+                st.cap_starts[cap_idx] = NO_CAP
+                st.cap_ends[cap_idx] = NO_CAP
+            }
+            re_clear_caps_from(mut st, saved_next_cap)
+            st.next_cap = saved_next_cap
             return re_match_seq(pat, next_p, p_end, text, ti, mut st)
         }
         if q == 42u8 || q == 43u8 { // '*' or '+'
-            // Greedy bounded unroll using stack of positions.
             let positions: Vec<u64> = []
+            let prev_positions: Vec<u64> = []
             if q == 42u8 {
                 positions.push(ti)
+                prev_positions.push(NO_CAP)
             }
             let cur = ti
             while positions.len() < 128u64 && st.steps < MAX_REGEX_STEPS {
@@ -212,6 +264,7 @@ priv fn re_match_seq(pat: [u8], p: u64, p_end: u64, text: [u8], ti: u64, mut st:
                         if t1 == cur {
                             break
                         }
+                        prev_positions.push(cur)
                         positions.push(t1)
                         cur = t1
                     }
@@ -221,15 +274,40 @@ priv fn re_match_seq(pat: [u8], p: u64, p_end: u64, text: [u8], ti: u64, mut st:
             let idx = positions.len()
             while idx > 0u64 {
                 idx -= 1u64
+                if cap_idx != NO_CAP {
+                    if prev_positions[idx] == NO_CAP {
+                        st.cap_starts[cap_idx] = NO_CAP
+                        st.cap_ends[cap_idx] = NO_CAP
+                    } else {
+                        st.cap_starts[cap_idx] = prev_positions[idx]
+                        st.cap_ends[cap_idx] = positions[idx]
+                    }
+                }
                 if re_match_seq(pat, next_p, p_end, text, positions[idx], mut st) is .Some(done) {
                     return .Some(done)
                 }
             }
+            if cap_idx != NO_CAP {
+                st.cap_starts[cap_idx] = NO_CAP
+                st.cap_ends[cap_idx] = NO_CAP
+            }
             return .None
         }
         if re_match_alt(pat, inner_lo, g_end, text, ti, mut st) is .Some(t1) {
-            return re_match_seq(pat, next_p, p_end, text, t1, mut st)
+            if cap_idx != NO_CAP {
+                st.cap_starts[cap_idx] = ti
+                st.cap_ends[cap_idx] = t1
+            }
+            if re_match_seq(pat, next_p, p_end, text, t1, mut st) is .Some(done) {
+                return .Some(done)
+            }
         }
+        if cap_idx != NO_CAP {
+            st.cap_starts[cap_idx] = NO_CAP
+            st.cap_ends[cap_idx] = NO_CAP
+        }
+        re_clear_caps_from(mut st, saved_next_cap)
+        st.next_cap = saved_next_cap
         return .None
     }
 
@@ -254,7 +332,7 @@ priv fn re_match_seq(pat: [u8], p: u64, p_end: u64, text: [u8], ti: u64, mut st:
     }
 
     if q == 63u8 { // '?'
-        if re_match_atom(pat, a_lo, a_hi, text, ti, st) {
+        if re_match_atom(pat, a_lo, a_hi, text, ti, st.ci) {
             if re_match_seq(pat, next_p, p_end, text, ti + 1u64, mut st) is .Some(done) {
                 return .Some(done)
             }
@@ -265,7 +343,7 @@ priv fn re_match_seq(pat: [u8], p: u64, p_end: u64, text: [u8], ti: u64, mut st:
         let min_c = if q == 43u8 { 1u64 } else { 0u64 }
         let count: u64 = 0u64
         let cur = ti
-        while cur < text.len() && re_match_atom(pat, a_lo, a_hi, text, cur, st) {
+        while cur < text.len() && re_match_atom(pat, a_lo, a_hi, text, cur, st.ci) {
             cur += 1u64
             count += 1u64
         }
@@ -284,7 +362,7 @@ priv fn re_match_seq(pat: [u8], p: u64, p_end: u64, text: [u8], ti: u64, mut st:
         }
         return .None
     }
-    if re_match_atom(pat, a_lo, a_hi, text, ti, st) {
+    if re_match_atom(pat, a_lo, a_hi, text, ti, st.ci) {
         return re_match_seq(pat, next_p, p_end, text, ti + 1u64, mut st)
     }
     .None
@@ -314,9 +392,12 @@ priv fn re_match_alt(pat: [u8], p_start: u64, p_end: u64, text: [u8], ti: u64, m
             else if b == 124u8 && depth == 0u32 { is_split = true }
         }
         if is_split {
+            let saved_cap = st.next_cap
             if re_match_seq(pat, seg_start, p, text, ti, mut st) is .Some(end_ti) {
                 return .Some(end_ti)
             }
+            re_clear_caps_from(mut st, saved_cap)
+            st.next_cap = saved_cap
             if p == p_end {
                 break
             }
@@ -327,23 +408,157 @@ priv fn re_match_alt(pat: [u8], p_start: u64, p_end: u64, text: [u8], ti: u64, m
     .None
 }
 
-/// Tests whether ES5 `pattern` (with optional `i` flag) matches anywhere in `text`.
-/// Strictly bounded by `MAX_REGEX_STEPS` to guard against backtracking ReDoS.
-pub fn js_regex_test(pattern: str, flags: str, text: str) -> bool {
+/// Executes ES5 `pattern` (with optional `i`/`m` flags) starting at byte offset `start_pos`.
+/// Returns match span and captured substrings (index 0 = full match), strictly step-budgeted.
+pub fn js_regex_exec(pattern: str, flags: str, text: str, start_pos: u64) -> Option<RegexMatch> {
     let pat = std.bytes.of_str(pattern)
     let txt = std.bytes.of_str(text)
     let ci = flags.contains("i")
-    let st = ReState { steps: 0u64, ci: ci }
-    let anchored_start = !pat.is_empty() && pat[0u64] == 94u8 && !pattern.contains("|")
+    let ml = flags.contains("m")
+    let st = re_state_new(ci, ml)
+    let anchored_start = !ml && !pat.is_empty() && pat[0u64] == 94u8 && !pattern.contains("|")
     if anchored_start {
-        return re_match_alt(pat, 0u64, pat.len(), txt, 0u64, mut st).is_some()
+        if start_pos > 0u64 {
+            return .None
+        }
+        if re_match_alt(pat, 0u64, pat.len(), txt, 0u64, mut st) is .Some(end_ti) {
+            return .Some(re_build_match(text, 0u64, end_ti, st))
+        }
+        return .None
     }
-    let pos: u64 = 0u64
+    let pos = start_pos
     while pos <= txt.len() && st.steps < MAX_REGEX_STEPS {
-        if re_match_alt(pat, 0u64, pat.len(), txt, pos, mut st).is_some() {
-            return true
+        re_clear_caps_from(mut st, 0u64)
+        st.next_cap = 0u64
+        if re_match_alt(pat, 0u64, pat.len(), txt, pos, mut st) is .Some(end_ti) {
+            return .Some(re_build_match(text, pos, end_ti, st))
         }
         pos += 1u64
     }
-    false
+    .None
+}
+
+priv fn re_build_match(text: str, start_ti: u64, end_ti: u64, st: ReState) -> RegexMatch {
+    let caps: Vec<Option<str>> = []
+    let full_lo = text.floor_char_boundary(start_ti)
+    let full_hi = text.floor_char_boundary(end_ti)
+    let full_slice = if full_lo <= full_hi { text[full_lo..full_hi].clone() } else { "" }
+    caps.push(.Some(move full_slice))
+    for i in 0u64..st.next_cap {
+        let cs = st.cap_starts[i]
+        let ce = st.cap_ends[i]
+        if cs == NO_CAP || ce == NO_CAP || cs > ce {
+            caps.push(.None)
+        } else {
+            let lo = text.floor_char_boundary(cs)
+            let hi = text.floor_char_boundary(ce)
+            let s = if lo <= hi { text[lo..hi].clone() } else { "" }
+            caps.push(.Some(move s))
+        }
+    }
+    RegexMatch { index: start_ti, end: end_ti, captures: move caps }
+}
+
+/// Expands `$&`, `$$`, and `$1`..`$9` replacement tokens against `m`.
+pub fn js_regex_expand_repl(repl: str, m: RegexMatch) -> str {
+    if !repl.contains("$") {
+        return repl.clone()
+    }
+    let rb = std.bytes.of_str(repl)
+    let out = std.bytes.Bytes.with_capacity(rb.len() + 16u64)
+    let i: u64 = 0u64
+    while i < rb.len() {
+        if rb[i] == 36u8 && i + 1u64 < rb.len() {
+            let nx = rb[i + 1u64]
+            if nx == 36u8 { // '$$'
+                out.push_byte(36u8)
+                i += 2u64
+                continue
+            }
+            if nx == 38u8 { // '$&'
+                if m.captures.len() > 0u64 {
+                    if m.captures[0u64] is .Some(full) {
+                        out.push_str(full)
+                    }
+                }
+                i += 2u64
+                continue
+            }
+            if nx >= 49u8 && nx <= 57u8 { // '$1'..'$9'
+                let idx = (nx - 48u8).to_u64()
+                if idx < m.captures.len() {
+                    if m.captures[idx] is .Some(cg) {
+                        out.push_str(cg)
+                    }
+                }
+                i += 2u64
+                continue
+            }
+        }
+        out.push_byte(rb[i])
+        i += 1u64
+    }
+    fireblood_gecko_html5.bytes_to_str_lossy(out)
+}
+
+pub struct RegexPat {
+    pub pattern: str
+    pub flags: str
+}
+
+/// Replaces matches of ES5 `re` in `text` using `repl` (bounded to 256 replacements).
+pub fn js_regex_replace(re: RegexPat, text: str, repl: str) -> str {
+    let pattern = re.pattern
+    let flags = re.flags
+    let global = flags.contains("g")
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16u64)
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    let n = text.len()
+    while count < 256u64 {
+        match js_regex_exec(pattern, flags, text, pos) {
+            .Some(m) => {
+                let pre_lo = text.floor_char_boundary(pos)
+                let pre_hi = text.floor_char_boundary(m.index)
+                if pre_lo < pre_hi {
+                    out.push_str(text[pre_lo..pre_hi])
+                }
+                out.push_str(js_regex_expand_repl(repl, m))
+                let next_pos = if m.end > m.index { m.end } else { m.index + 1u64 }
+                count += 1u64
+                if !global {
+                    let tail_lo = text.floor_char_boundary(m.end)
+                    if tail_lo < n {
+                        out.push_str(text[tail_lo..n])
+                    }
+                    return fireblood_gecko_html5.bytes_to_str_lossy(out)
+                }
+                if m.end == m.index && m.index < n {
+                    let ch_lo = text.floor_char_boundary(m.index)
+                    let ch_hi = text.floor_char_boundary(next_pos)
+                    if ch_lo < ch_hi {
+                        out.push_str(text[ch_lo..ch_hi])
+                    }
+                }
+                pos = next_pos
+                if pos > n {
+                    break
+                }
+            }
+            .None => {
+                let tail_lo = text.floor_char_boundary(pos)
+                if tail_lo < n {
+                    out.push_str(text[tail_lo..n])
+                }
+                break
+            }
+        }
+    }
+    fireblood_gecko_html5.bytes_to_str_lossy(out)
+}
+
+/// Tests whether ES5 `pattern` (with optional `i`/`m` flag) matches anywhere in `text`.
+/// Strictly bounded by `MAX_REGEX_STEPS` to guard against backtracking ReDoS.
+pub fn js_regex_test(pattern: str, flags: str, text: str) -> bool {
+    js_regex_exec(pattern, flags, text, 0u64).is_some()
 }
