@@ -1,0 +1,390 @@
+namespace fireblood_gecko_aa_stroke
+
+// Pure-Blood port of Mozilla's `aa-stroke` anti-aliased vector stroke tessellator.
+// Covers caps (Butt/Square/Round), joins (Bevel/Miter/Round + miter limit),
+// adaptive Wang's-formula quadratic/cubic Bezier flattening, and AA ramp fringes.
+
+@derive(Copy, Eq)
+pub struct Point2f {
+    pub x: f32
+    pub y: f32
+}
+
+@derive(Copy, Eq)
+pub struct Vec2f {
+    pub x: f32
+    pub y: f32
+}
+
+@derive(Copy, Eq)
+pub enum LineCap {
+    Round,
+    Square,
+    Butt,
+}
+
+@derive(Copy, Eq)
+pub enum LineJoin {
+    Round,
+    Miter,
+    Bevel,
+}
+
+@derive(Copy, Eq)
+pub struct StrokeStyle {
+    pub width: f32
+    pub cap: LineCap
+    pub join: LineJoin
+    pub miter_limit: f32
+}
+
+@derive(Copy, Eq)
+pub struct Vertex {
+    pub x: f32
+    pub y: f32
+    pub coverage: f32
+}
+
+@derive(Copy, Eq)
+pub enum PathOp {
+    MoveTo(Point2f),
+    LineTo(Point2f),
+    QuadTo { c: Point2f, to: Point2f },
+    CubicTo { c1: Point2f, c2: Point2f, to: Point2f },
+    Close,
+}
+
+pub struct PathBuilder {
+    pub vertices: Vec<Vertex>
+    pub coverage: f32
+    pub aa: bool
+}
+
+pub fn pt(x: f32, y: f32) -> Point2f { Point2f { x: x, y: y } }
+pub fn v2(x: f32, y: f32) -> Vec2f { Vec2f { x: x, y: y } }
+pub fn v2_dot(a: Vec2f, b: Vec2f) -> f32 { a.x * b.x + a.y * b.y }
+pub fn v2_perp(v: Vec2f) -> Vec2f { Vec2f { x: -v.y, y: v.x } }
+pub fn v2_flip(v: Vec2f) -> Vec2f { Vec2f { x: -v.x, y: -v.y } }
+pub fn v2_add(a: Vec2f, b: Vec2f) -> Vec2f { Vec2f { x: a.x + b.x, y: a.y + b.y } }
+pub fn v2_len(v: Vec2f) -> f32 { std.f32.sqrt(v.x * v.x + v.y * v.y) }
+pub fn f32_abs(x: f32) -> f32 { if x < 0.0f32 { -x } else { x } }
+pub fn f32_max(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+pub fn f32_min(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+pub fn default_stroke_style(width: f32) -> StrokeStyle {
+    StrokeStyle {
+        width: width,
+        cap: .Butt,
+        join: .Miter,
+        miter_limit: 10.0f32,
+    }
+}
+
+pub fn builder_new(coverage: f32, aa: bool) -> PathBuilder {
+    PathBuilder { vertices: [], coverage: coverage, aa: aa }
+}
+
+pub fn push_tri_cov(
+    mut pb: PathBuilder,
+    v1: Vertex,
+    v2: Vertex,
+    v3: Vertex,
+) {
+    pb.vertices.push(v1)
+    pb.vertices.push(v2)
+    pb.vertices.push(v3)
+}
+
+pub fn push_tri(mut pb: PathBuilder, a: Point2f, b: Point2f, c: Point2f) {
+    let cov = pb.coverage
+    push_tri_cov(
+        mut pb,
+        Vertex { x: a.x, y: a.y, coverage: cov },
+        Vertex { x: b.x, y: b.y, coverage: cov },
+        Vertex { x: c.x, y: c.y, coverage: cov },
+    )
+}
+
+pub fn push_quad(mut pb: PathBuilder, a: Point2f, b: Point2f, c: Point2f, d: Point2f) {
+    push_tri(mut pb, a, b, c)
+    push_tri(mut pb, c, d, a)
+}
+
+// AA fringe ramp: (a, d) have full coverage; (b, c) taper to 0.
+pub fn push_ramp(mut pb: PathBuilder, a: Point2f, b: Point2f, c: Point2f, d: Point2f) {
+    let cov = pb.coverage
+    push_tri_cov(
+        mut pb,
+        Vertex { x: a.x, y: a.y, coverage: cov },
+        Vertex { x: b.x, y: b.y, coverage: 0.0f32 },
+        Vertex { x: c.x, y: c.y, coverage: 0.0f32 },
+    )
+    push_tri_cov(
+        mut pb,
+        Vertex { x: c.x, y: c.y, coverage: 0.0f32 },
+        Vertex { x: d.x, y: d.y, coverage: cov },
+        Vertex { x: a.x, y: a.y, coverage: cov },
+    )
+}
+
+priv fn compute_normal(p0: Point2f, p1: Point2f) -> Option<Vec2f> {
+    let ux = p1.x - p0.x
+    let uy = p1.y - p0.y
+    let ulen = std.f32.sqrt(ux * ux + uy * uy)
+    if ulen <= 1.0e-6f32 { return .None }
+    .Some(Vec2f { x: -uy / ulen, y: ux / ulen })
+}
+
+priv fn pt_add_scaled(p: Point2f, v: Vec2f, s: f32) -> Point2f {
+    Point2f { x: p.x + v.x * s, y: p.y + v.y * s }
+}
+
+priv fn emit_arc(mut pb: PathBuilder, center: Point2f, radius: f32, a: Vec2f, b: Vec2f) {
+    let d = v2_dot(a, b)
+    if d >= 0.9999f32 { return }
+    let steps: u32 = if d < 0.0f32 { 12u32 } else { 6u32 }
+    let cross = a.x * b.y - a.y * b.x
+    let sign = if cross < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let ang_a = std.f64.atan2(a.y.to_f64(), a.x.to_f64())
+    let clamped_d = f32_max(-1.0f32, f32_min(1.0f32, d)).to_f64()
+    let sweep = std.f64.acos(clamped_d) * sign.to_f64()
+    let prev = pt_add_scaled(center, a, radius)
+    let prev_n = a
+
+    for i in 1..=steps {
+        let frac = i.to_f64() / steps.to_f64()
+        let theta = ang_a + sweep * frac
+        let cur_n = Vec2f { x: std.f64.cos(theta).to_f32(), y: std.f64.sin(theta).to_f32() }
+        let cur = pt_add_scaled(center, cur_n, radius)
+        if pb.aa && radius > 0.5f32 {
+            let inner = radius - 0.5f32
+            let outer = radius + 0.5f32
+            let pi = pt_add_scaled(center, prev_n, inner)
+            let po = pt_add_scaled(center, prev_n, outer)
+            let ci = pt_add_scaled(center, cur_n, inner)
+            let co = pt_add_scaled(center, cur_n, outer)
+            push_tri(mut pb, center, pi, ci)
+            push_ramp(mut pb, pi, po, co, ci)
+        } else {
+            push_tri(mut pb, center, prev, cur)
+        }
+        prev = cur
+        prev_n = cur_n
+    }
+}
+
+priv fn cap_line(mut pb: PathBuilder, style: StrokeStyle, end: Point2f, normal: Vec2f) {
+    let hw = style.width * 0.5f32
+    let dir = Vec2f { x: normal.y, y: -normal.x }
+    match style.cap {
+        .Butt => {
+            if pb.aa && hw > 0.5f32 {
+                let inner_hw = hw - 0.5f32
+                let outer_hw = hw + 0.5f32
+                let a = pt_add_scaled(end, normal, -inner_hw)
+                let b = pt_add_scaled(pt_add_scaled(end, dir, 1.0f32), normal, -outer_hw)
+                let c = pt_add_scaled(pt_add_scaled(end, dir, 1.0f32), normal, outer_hw)
+                let d = pt_add_scaled(end, normal, inner_hw)
+                push_ramp(mut pb, a, b, c, d)
+            }
+        },
+        .Square => {
+            let ext = pt_add_scaled(end, dir, hw)
+            stroke_segment_core(mut pb, end, ext, normal, hw)
+        },
+        .Round => {
+            emit_arc(mut pb, end, hw, normal, v2_flip(normal))
+        },
+    }
+}
+
+priv fn stroke_segment_core(mut pb: PathBuilder, p0: Point2f, p1: Point2f, normal: Vec2f, hw: f32) {
+    if pb.aa {
+        let fringe: f32 = 0.5f32
+        let core_hw = f32_max(0.0f32, hw - fringe)
+        let out_hw = hw + fringe
+        let c0a = pt_add_scaled(p0, normal, core_hw)
+        let c0b = pt_add_scaled(p0, normal, -core_hw)
+        let c1a = pt_add_scaled(p1, normal, core_hw)
+        let c1b = pt_add_scaled(p1, normal, -core_hw)
+        let o0a = pt_add_scaled(p0, normal, out_hw)
+        let o0b = pt_add_scaled(p0, normal, -out_hw)
+        let o1a = pt_add_scaled(p1, normal, out_hw)
+        let o1b = pt_add_scaled(p1, normal, -out_hw)
+        if core_hw > 0.0f32 {
+            push_quad(mut pb, c0a, c1a, c1b, c0b)
+        }
+        push_ramp(mut pb, c0a, o0a, o1a, c1a)
+        push_ramp(mut pb, c0b, o0b, o1b, c1b)
+    } else {
+        let a = pt_add_scaled(p0, normal, hw)
+        let b = pt_add_scaled(p1, normal, hw)
+        let c = pt_add_scaled(p1, normal, -hw)
+        let d = pt_add_scaled(p0, normal, -hw)
+        push_quad(mut pb, a, b, c, d)
+    }
+}
+
+priv fn join_lines(mut pb: PathBuilder, style: StrokeStyle, center: Point2f, n1: Vec2f, n2: Vec2f) {
+    let hw = style.width * 0.5f32
+    let cross = n1.x * n2.y - n1.y * n2.x
+    if f32_abs(cross) < 1.0e-5f32 { return }
+    let sign = if cross > 0.0f32 { 1.0f32 } else { -1.0f32 }
+    let outer_n1 = Vec2f { x: n1.x * -sign, y: n1.y * -sign }
+    let outer_n2 = Vec2f { x: n2.x * -sign, y: n2.y * -sign }
+    let a = pt_add_scaled(center, outer_n1, hw)
+    let b = pt_add_scaled(center, outer_n2, hw)
+
+    match style.join {
+        .Bevel => {
+            push_tri(mut pb, center, a, b)
+        },
+        .Round => {
+            emit_arc(mut pb, center, hw, outer_n1, outer_n2)
+        },
+        .Miter => {
+            let denom = 1.0f32 + v2_dot(outer_n1, outer_n2)
+            if denom <= 1.0e-5f32 {
+                push_tri(mut pb, center, a, b)
+                return
+            }
+            let miter_len = std.f32.sqrt(2.0f32 / denom)
+            if miter_len > style.miter_limit {
+                push_tri(mut pb, center, a, b)
+                return
+            }
+            let bis = v2_add(outer_n1, outer_n2)
+            let bl = v2_len(bis)
+            if bl <= 1.0e-5f32 {
+                push_tri(mut pb, center, a, b)
+                return
+            }
+            let unit_bis = Vec2f { x: bis.x / bl, y: bis.y / bl }
+            let tip = pt_add_scaled(center, unit_bis, hw * miter_len)
+            push_quad(mut pb, center, a, tip, b)
+        },
+    }
+}
+
+priv fn flatten_quad(p0: Point2f, c: Point2f, p1: Point2f, tol: f32, mut out: Vec<Point2f>) {
+    // Wang's formula for quadratic Bezier segment count.
+    let dx = p0.x - 2.0f32 * c.x + p1.x
+    let dy = p0.y - 2.0f32 * c.y + p1.y
+    let err = std.f32.sqrt(dx * dx + dy * dy)
+    let raw_n = std.f32.sqrt(f32_max(1.0f32, err / (4.0f32 * tol)))
+    let steps = raw_n.to_u32() + 1u32
+    let capped = if steps > 64u32 { 64u32 } else { steps }
+    for i in 1..=capped {
+        let t = i.to_f32() / capped.to_f32()
+        let mt = 1.0f32 - t
+        let x = mt * mt * p0.x + 2.0f32 * mt * t * c.x + t * t * p1.x
+        let y = mt * mt * p0.y + 2.0f32 * mt * t * c.y + t * t * p1.y
+        out.push(Point2f { x: x, y: y })
+    }
+}
+
+priv fn flatten_cubic(p0: Point2f, c1: Point2f, c2: Point2f, p1: Point2f, tol: f32, mut out: Vec<Point2f>) {
+    // Wang's formula for cubic Bezier segment count.
+    let d1x = p0.x - 2.0f32 * c1.x + c2.x
+    let d1y = p0.y - 2.0f32 * c1.y + c2.y
+    let d2x = c1.x - 2.0f32 * c2.x + p1.x
+    let d2y = c1.y - 2.0f32 * c2.y + p1.y
+    let err = f32_max(std.f32.sqrt(d1x * d1x + d1y * d1y), std.f32.sqrt(d2x * d2x + d2y * d2y))
+    let raw_n = std.f32.sqrt(f32_max(1.0f32, 0.75f32 * err / tol))
+    let steps = raw_n.to_u32() + 1u32
+    let capped = if steps > 64u32 { 64u32 } else { steps }
+    for i in 1..=capped {
+        let t = i.to_f32() / capped.to_f32()
+        let mt = 1.0f32 - t
+        let x = mt * mt * mt * p0.x + 3.0f32 * mt * mt * t * c1.x + 3.0f32 * mt * t * t * c2.x + t * t * t * p1.x
+        let y = mt * mt * mt * p0.y + 3.0f32 * mt * mt * t * c1.y + 3.0f32 * mt * t * t * c2.y + t * t * t * p1.y
+        out.push(Point2f { x: x, y: y })
+    }
+}
+
+priv fn flush_subpath(mut pb: PathBuilder, style: StrokeStyle, pts: [Point2f], closed: bool) {
+    let n = pts.len()
+    if n < 2u64 { return }
+    let hw = style.width * 0.5f32
+    let first_n: Option<Vec2f> = .None
+    let prev_n: Option<Vec2f> = .None
+    let prev_pt = pts[0u64]
+
+    for i in 1..n {
+        let cur = pts[i]
+        let .Some(norm) = compute_normal(prev_pt, cur) else { continue }
+        if prev_n is .Some(pn) {
+            join_lines(mut pb, style, prev_pt, pn, norm)
+        } else {
+            first_n = .Some(norm)
+        }
+        stroke_segment_core(mut pb, prev_pt, cur, norm, hw)
+        prev_n = .Some(norm)
+        prev_pt = cur
+    }
+
+    if closed {
+        let start_pt = pts[0u64]
+        if compute_normal(prev_pt, start_pt) is .Some(close_n) {
+            if prev_n is .Some(pn) {
+                join_lines(mut pb, style, prev_pt, pn, close_n)
+            }
+            stroke_segment_core(mut pb, prev_pt, start_pt, close_n, hw)
+            if first_n is .Some(fn_vec) {
+                join_lines(mut pb, style, start_pt, close_n, fn_vec)
+            }
+        } else if prev_n is .Some(pn) && first_n is .Some(fn_vec) {
+            join_lines(mut pb, style, start_pt, pn, fn_vec)
+        }
+    } else {
+        if first_n is .Some(fn_vec) {
+            cap_line(mut pb, style, pts[0u64], v2_flip(fn_vec))
+        }
+        if prev_n is .Some(pn) {
+            cap_line(mut pb, style, prev_pt, pn)
+        }
+    }
+}
+
+pub fn stroke_path(ops: [PathOp], style: StrokeStyle, tolerance: f32, aa: bool) -> Vec<Vertex> {
+    let pb = builder_new(1.0f32, aa)
+    let tol = f32_max(0.05f32, tolerance)
+    let sub: Vec<Point2f> = []
+
+    for i in 0..ops.len() {
+        match ops[i] {
+            .MoveTo(p) => {
+                if sub.len() >= 2u64 {
+                    flush_subpath(mut pb, style, sub.view_of(), false)
+                }
+                sub.clear()
+                sub.push(p)
+            },
+            .LineTo(p) => {
+                sub.push(p)
+            },
+            .QuadTo { c, to } => {
+                if sub.len() > 0u64 {
+                    let p0 = sub[sub.len() - 1u64]
+                    flatten_quad(p0, c, to, tol, mut sub)
+                }
+            },
+            .CubicTo { c1, c2, to } => {
+                if sub.len() > 0u64 {
+                    let p0 = sub[sub.len() - 1u64]
+                    flatten_cubic(p0, c1, c2, to, tol, mut sub)
+                }
+            },
+            .Close => {
+                if sub.len() >= 2u64 {
+                    flush_subpath(mut pb, style, sub.view_of(), true)
+                }
+                sub.clear()
+            },
+        }
+    }
+    if sub.len() >= 2u64 {
+        flush_subpath(mut pb, style, sub.view_of(), false)
+    }
+    pb.vertices
+}
