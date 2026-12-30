@@ -1,0 +1,434 @@
+namespace fireblood_gecko_exif_meta
+
+// Pure-Blood TIFF/EXIF metadata parser (IFD0, ExifIFD, GPSInfo), CSS image-orientation
+// (1..=8) RGBA8 transform, and lossless JPEG APP1/APP2/COM privacy stripper.
+// Zero unsafe; modeled after Gecko image/decoders/EXIF.cpp.
+
+pub const MAX_IFD_ENTRIES: u64 = 512u64
+pub const MAX_IFD_VISITS: u64 = 16u64
+
+@derive(Copy, Eq)
+pub enum ExifError {
+    NotJpeg
+    ExifNotFound
+    InvalidTiffHeader
+    Truncated
+    InvalidIfdOffset
+    CycleDetected
+    TooManyEntries
+    InvalidDimensions
+}
+
+@derive(Copy, Eq)
+pub struct Rational {
+    pub num: u32
+    pub den: u32
+}
+
+pub fn rational_to_f64(r: Rational) -> f64 {
+    if r.den == 0u32 { 0.0f64 } else { r.num.to_f64() / r.den.to_f64() }
+}
+
+@derive(Copy, Eq)
+pub struct OrientationTransform {
+    pub rotation_deg: u16
+    pub flip_horizontal: bool
+    pub swaps_dims: bool
+}
+
+// EXIF 2.32 §4.6.4 Orientation (1..=8) -> rotation + horizontal flip mapping.
+pub fn orientation_transform(orient: u8) -> OrientationTransform {
+    match orient {
+        2u8 => OrientationTransform { rotation_deg: 0u16, flip_horizontal: true, swaps_dims: false },
+        3u8 => OrientationTransform { rotation_deg: 180u16, flip_horizontal: false, swaps_dims: false },
+        4u8 => OrientationTransform { rotation_deg: 180u16, flip_horizontal: true, swaps_dims: false },
+        5u8 => OrientationTransform { rotation_deg: 90u16, flip_horizontal: true, swaps_dims: true },
+        6u8 => OrientationTransform { rotation_deg: 90u16, flip_horizontal: false, swaps_dims: true },
+        7u8 => OrientationTransform { rotation_deg: 270u16, flip_horizontal: true, swaps_dims: true },
+        8u8 => OrientationTransform { rotation_deg: 270u16, flip_horizontal: false, swaps_dims: true },
+        _ => OrientationTransform { rotation_deg: 0u16, flip_horizontal: false, swaps_dims: false },
+    }
+}
+
+pub struct ExifData {
+    pub big_endian: bool
+    pub orientation: u8
+    pub make: str
+    pub model: str
+    pub software: str
+    pub date_time: str
+    pub x_resolution: Option<Rational>
+    pub y_resolution: Option<Rational>
+    pub date_time_original: str
+    pub exposure_time: Option<Rational>
+    pub f_number: Option<Rational>
+    pub iso_speed: Option<u32>
+    pub pixel_x_dim: Option<u32>
+    pub pixel_y_dim: Option<u32>
+    pub color_space: Option<u16>
+    pub gps_lat: Option<f64>
+    pub gps_lon: Option<f64>
+}
+
+priv fn rd_u16(data: [u8], off: u64, be: bool) -> u16 fails { ExifError } {
+    if off > data.len() || data.len() - off < 2u64 { fail .Truncated }
+    if be {
+        (data[off].to_u16() << 8u16) | data[off + 1u64].to_u16()
+    } else {
+        data[off].to_u16() | (data[off + 1u64].to_u16() << 8u16)
+    }
+}
+
+priv fn rd_u32(data: [u8], off: u64, be: bool) -> u32 fails { ExifError } {
+    if off > data.len() || data.len() - off < 4u64 { fail .Truncated }
+    if be {
+        (data[off].to_u32() << 24u32) |
+        (data[off + 1u64].to_u32() << 16u32) |
+        (data[off + 2u64].to_u32() << 8u32) |
+        data[off + 3u64].to_u32()
+    } else {
+        data[off].to_u32() |
+        (data[off + 1u64].to_u32() << 8u32) |
+        (data[off + 2u64].to_u32() << 16u32) |
+        (data[off + 3u64].to_u32() << 24u32)
+    }
+}
+
+priv fn rd_u16_be(data: [u8], off: u64) -> u16 fails { ExifError } {
+    rd_u16(data, off, true)?
+}
+
+priv fn rd_ascii_value(tiff: [u8], entry_off: u64, count: u64, be: bool) -> str fails { ExifError } {
+    let val_off = if count <= 4u64 {
+        entry_off + 8u64
+    } else {
+        let ptr = rd_u32(tiff, entry_off + 8u64, be)?.to_u64()
+        if ptr > tiff.len() || tiff.len() - ptr < count { fail .InvalidIfdOffset }
+        ptr
+    }
+    if val_off > tiff.len() || tiff.len() - val_off < count { fail .Truncated }
+    let end = val_off + count
+    while end > val_off && tiff[end - 1u64] == 0u8 { end -= 1u64 }
+    let s = std.text.from_utf8_slice(tiff[val_off..end]) catch { std.Malformed { .. } => { fail .InvalidIfdOffset } }
+    s.trim()
+}
+
+priv fn rd_uint_value(tiff: [u8], entry_off: u64, ty: u16, be: bool) -> Option<u32> {
+    if ty == 3u16 { // SHORT
+        match try { rd_u16(tiff, entry_off + 8u64, be)? } {
+            .Ok(v) => .Some(v.to_u32()),
+            .Err(_) => .None,
+        }
+    } else if ty == 4u16 { // LONG
+        match try { rd_u32(tiff, entry_off + 8u64, be)? } {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn rd_rational(tiff: [u8], offset: u64, be: bool) -> Option<Rational> {
+    if offset > tiff.len() || tiff.len() - offset < 8u64 { return .None }
+    let nr = try { rd_u32(tiff, offset, be)? }
+    let dr = try { rd_u32(tiff, offset + 4u64, be)? }
+    match (nr, dr) {
+        (.Ok(num), .Ok(den)) => .Some(Rational { num: num, den: den }),
+        _ => .None,
+    }
+}
+
+priv fn rd_dms_degrees(tiff: [u8], entry_off: u64, count: u64, be: bool) -> Option<f64> {
+    if count < 3u64 { return .None }
+    let pr = try { rd_u32(tiff, entry_off + 8u64, be)? }
+    let .Ok(ptr32) = pr else { return .None }
+    let ptr = ptr32.to_u64()
+    if ptr > tiff.len() || tiff.len() - ptr < 24u64 { return .None }
+    let .Some(d) = rd_rational(tiff, ptr, be) else { return .None }
+    let .Some(m) = rd_rational(tiff, ptr + 8u64, be) else { return .None }
+    let .Some(s) = rd_rational(tiff, ptr + 16u64, be) else { return .None }
+    .Some(rational_to_f64(d) + rational_to_f64(m) / 60.0f64 + rational_to_f64(s) / 3600.0f64)
+}
+
+priv fn check_visit(mut visited: Vec<u64>, off: u64) fails { ExifError } {
+    if visited.len() >= MAX_IFD_VISITS { fail .CycleDetected }
+    for i in 0u64..visited.len() {
+        if visited[i] == off { fail .CycleDetected }
+    }
+    visited.push(off)
+}
+
+priv fn parse_gps_ifd(tiff: [u8], ifd_off: u64, be: bool, mut visited: Vec<u64>, mut out: ExifData) fails { ExifError } {
+    check_visit(mut visited, ifd_off)?
+    if ifd_off > tiff.len() || tiff.len() - ifd_off < 2u64 { fail .InvalidIfdOffset }
+    let cnt = rd_u16(tiff, ifd_off, be)?.to_u64()
+    if cnt > MAX_IFD_ENTRIES { fail .TooManyEntries }
+    if tiff.len() - (ifd_off + 2u64) < cnt * 12u64 { fail .Truncated }
+
+    let lat_ref = ""
+    let lon_ref = ""
+    let lat_val: Option<f64> = .None
+    let lon_val: Option<f64> = .None
+
+    for i in 0u64..cnt {
+        let eo = ifd_off + 2u64 + i * 12u64
+        let tag = rd_u16(tiff, eo, be)?
+        let ty = rd_u16(tiff, eo + 2u64, be)?
+        let tcnt = rd_u32(tiff, eo + 4u64, be)?.to_u64()
+        if tag == 0x0001u16 && ty == 2u16 {
+            lat_ref = rd_ascii_value(tiff, eo, tcnt, be)?
+        } else if tag == 0x0002u16 && ty == 5u16 {
+            lat_val = rd_dms_degrees(tiff, eo, tcnt, be)
+        } else if tag == 0x0003u16 && ty == 2u16 {
+            lon_ref = rd_ascii_value(tiff, eo, tcnt, be)?
+        } else if tag == 0x0004u16 && ty == 5u16 {
+            lon_val = rd_dms_degrees(tiff, eo, tcnt, be)
+        }
+    }
+    if lat_val is .Some(lv) {
+        out.gps_lat = .Some(if lat_ref == "S" || lat_ref == "s" { -lv } else { lv })
+    }
+    if lon_val is .Some(lv) {
+        out.gps_lon = .Some(if lon_ref == "W" || lon_ref == "w" { -lv } else { lv })
+    }
+}
+
+priv fn parse_exif_sub_ifd(tiff: [u8], ifd_off: u64, be: bool, mut visited: Vec<u64>, mut out: ExifData) fails { ExifError } {
+    check_visit(mut visited, ifd_off)?
+    if ifd_off > tiff.len() || tiff.len() - ifd_off < 2u64 { fail .InvalidIfdOffset }
+    let cnt = rd_u16(tiff, ifd_off, be)?.to_u64()
+    if cnt > MAX_IFD_ENTRIES { fail .TooManyEntries }
+    if tiff.len() - (ifd_off + 2u64) < cnt * 12u64 { fail .Truncated }
+
+    for i in 0u64..cnt {
+        let eo = ifd_off + 2u64 + i * 12u64
+        let tag = rd_u16(tiff, eo, be)?
+        let ty = rd_u16(tiff, eo + 2u64, be)?
+        let tcnt = rd_u32(tiff, eo + 4u64, be)?.to_u64()
+        if tag == 0x829au16 && ty == 5u16 {
+            let off = rd_u32(tiff, eo + 8u64, be)?.to_u64()
+            out.exposure_time = rd_rational(tiff, off, be)
+        } else if tag == 0x829du16 && ty == 5u16 {
+            let off = rd_u32(tiff, eo + 8u64, be)?.to_u64()
+            out.f_number = rd_rational(tiff, off, be)
+        } else if tag == 0x8827u16 {
+            out.iso_speed = rd_uint_value(tiff, eo, ty, be)
+        } else if tag == 0x9003u16 && ty == 2u16 {
+            out.date_time_original = rd_ascii_value(tiff, eo, tcnt, be)?
+        } else if tag == 0xa001u16 {
+            if rd_uint_value(tiff, eo, ty, be) is .Some(cs) {
+                out.color_space = .Some(cs.to_u16())
+            }
+        } else if tag == 0xa002u16 {
+            out.pixel_x_dim = rd_uint_value(tiff, eo, ty, be)
+        } else if tag == 0xa003u16 {
+            out.pixel_y_dim = rd_uint_value(tiff, eo, ty, be)
+        }
+    }
+}
+
+pub fn parse_tiff_exif(tiff: [u8]) -> ExifData fails { ExifError } {
+    if tiff.len() < 8u64 { fail .Truncated }
+    let be = if tiff[0u64] == 77u8 && tiff[1u64] == 77u8 { // "MM"
+        true
+    } else if tiff[0u64] == 73u8 && tiff[1u64] == 73u8 { // "II"
+        false
+    } else {
+        fail .InvalidTiffHeader
+    }
+    if rd_u16(tiff, 2u64, be)? != 42u16 { fail .InvalidTiffHeader }
+    let ifd0_off = rd_u32(tiff, 4u64, be)?.to_u64()
+    if ifd0_off < 8u64 || ifd0_off >= tiff.len() { fail .InvalidIfdOffset }
+
+    let out = ExifData {
+        big_endian: be,
+        orientation: 1u8,
+        make: "",
+        model: "",
+        software: "",
+        date_time: "",
+        x_resolution: .None,
+        y_resolution: .None,
+        date_time_original: "",
+        exposure_time: .None,
+        f_number: .None,
+        iso_speed: .None,
+        pixel_x_dim: .None,
+        pixel_y_dim: .None,
+        color_space: .None,
+        gps_lat: .None,
+        gps_lon: .None,
+    }
+
+    let visited: Vec<u64> = []
+    check_visit(mut visited, ifd0_off)?
+    if tiff.len() - ifd0_off < 2u64 { fail .Truncated }
+    let cnt = rd_u16(tiff, ifd0_off, be)?.to_u64()
+    if cnt > MAX_IFD_ENTRIES { fail .TooManyEntries }
+    if tiff.len() - (ifd0_off + 2u64) < cnt * 12u64 { fail .Truncated }
+
+    let exif_ifd: Option<u64> = .None
+    let gps_ifd: Option<u64> = .None
+    for i in 0u64..cnt {
+        let eo = ifd0_off + 2u64 + i * 12u64
+        let tag = rd_u16(tiff, eo, be)?
+        let ty = rd_u16(tiff, eo + 2u64, be)?
+        let tcnt = rd_u32(tiff, eo + 4u64, be)?.to_u64()
+        if tag == 0x010fu16 && ty == 2u16 {
+            out.make = rd_ascii_value(tiff, eo, tcnt, be)?
+        } else if tag == 0x0110u16 && ty == 2u16 {
+            out.model = rd_ascii_value(tiff, eo, tcnt, be)?
+        } else if tag == 0x0112u16 {
+            if rd_uint_value(tiff, eo, ty, be) is .Some(ov) && ov >= 1u32 && ov <= 8u32 {
+                out.orientation = ov.to_u8()
+            }
+        } else if tag == 0x011au16 && ty == 5u16 {
+            let off = rd_u32(tiff, eo + 8u64, be)?.to_u64()
+            out.x_resolution = rd_rational(tiff, off, be)
+        } else if tag == 0x011bu16 && ty == 5u16 {
+            let off = rd_u32(tiff, eo + 8u64, be)?.to_u64()
+            out.y_resolution = rd_rational(tiff, off, be)
+        } else if tag == 0x0131u16 && ty == 2u16 {
+            out.software = rd_ascii_value(tiff, eo, tcnt, be)?
+        } else if tag == 0x0132u16 && ty == 2u16 {
+            out.date_time = rd_ascii_value(tiff, eo, tcnt, be)?
+        } else if tag == 0x8769u16 && ty == 4u16 {
+            exif_ifd = .Some(rd_u32(tiff, eo + 8u64, be)?.to_u64())
+        } else if tag == 0x8825u16 && ty == 4u16 {
+            gps_ifd = .Some(rd_u32(tiff, eo + 8u64, be)?.to_u64())
+        }
+    }
+
+    if exif_ifd is .Some(eo) {
+        parse_exif_sub_ifd(tiff, eo, be, mut visited, mut out)?
+    }
+    if gps_ifd is .Some(go) {
+        parse_gps_ifd(tiff, go, be, mut visited, mut out)?
+    }
+    out
+}
+
+pub fn extract_jpeg_exif(jpeg: [u8]) -> Vec<u8> fails { ExifError } {
+    if jpeg.len() < 4u64 || jpeg[0u64] != 0xffu8 || jpeg[1u64] != 0xd8u8 {
+        fail .NotJpeg
+    }
+    let pos: u64 = 2u64
+    while pos + 4u64 <= jpeg.len() {
+        if jpeg[pos] != 0xffu8 { fail .NotJpeg }
+        while pos < jpeg.len() && jpeg[pos] == 0xffu8 { pos += 1u64 }
+        if pos >= jpeg.len() { break }
+        let marker = jpeg[pos]
+        pos += 1u64
+        if marker == 0xdau8 || marker == 0xd9u8 { break }
+        if marker == 0x01u8 || (marker >= 0xd0u8 && marker <= 0xd7u8) { continue }
+        let seg_len = rd_u16_be(jpeg, pos)?.to_u64()
+        if seg_len < 2u64 || jpeg.len() - pos < seg_len { fail .Truncated }
+        let payload_off = pos + 2u64
+        let payload_len = seg_len - 2u64
+        // APP1 (0xE1) starting with "Exif\0\0"
+        if marker == 0xe1u8 && payload_len >= 6u64 &&
+           jpeg[payload_off] == 69u8 && jpeg[payload_off + 1u64] == 120u8 &&
+           jpeg[payload_off + 2u64] == 105u8 && jpeg[payload_off + 3u64] == 102u8 &&
+           jpeg[payload_off + 4u64] == 0u8 && jpeg[payload_off + 5u64] == 0u8 {
+            let tiff_start = payload_off + 6u64
+            let tiff_len = payload_len - 6u64
+            let out: Vec<u8> = Vec.with_capacity<u8>(tiff_len)
+            for i in 0u64..tiff_len { out.push(jpeg[tiff_start + i]) }
+            return out
+        }
+        pos += seg_len
+    }
+    fail .ExifNotFound
+}
+
+pub fn parse_jpeg_exif(jpeg: [u8]) -> ExifData fails { ExifError } {
+    let tiff = extract_jpeg_exif(jpeg)?
+    parse_tiff_exif(tiff.view_of())?
+}
+
+// Losslessly strips APP1 (0xFFE1 EXIF/XMP), APP2 (0xFFE2 ICC/FPXR), and COM (0xFFFE)
+// segments before SOS (0xFFDA), keeping SOI, APP0/JFIF, DQT, SOF, DHT, and scan bytes intact.
+pub fn strip_jpeg_exif_metadata(jpeg: [u8]) -> Vec<u8> fails { ExifError } {
+    if jpeg.len() < 4u64 || jpeg[0u64] != 0xffu8 || jpeg[1u64] != 0xd8u8 {
+        fail .NotJpeg
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(jpeg.len())
+    out.push(0xffu8)
+    out.push(0xd8u8)
+    let pos: u64 = 2u64
+    while pos < jpeg.len() {
+        let seg_start = pos
+        if jpeg[pos] != 0xffu8 { fail .NotJpeg }
+        while pos < jpeg.len() && jpeg[pos] == 0xffu8 { pos += 1u64 }
+        if pos >= jpeg.len() { break }
+        let marker = jpeg[pos]
+        pos += 1u64
+        if marker == 0xdau8 {
+            // SOS: copy remaining compressed entropy-coded stream verbatim.
+            for i in seg_start..jpeg.len() { out.push(jpeg[i]) }
+            return out
+        }
+        if marker == 0xd9u8 {
+            out.push(0xffu8)
+            out.push(0xd9u8)
+            return out
+        }
+        if marker == 0x01u8 || (marker >= 0xd0u8 && marker <= 0xd7u8) {
+            for i in seg_start..pos { out.push(jpeg[i]) }
+            continue
+        }
+        let seg_len = rd_u16_be(jpeg, pos)?.to_u64()
+        if seg_len < 2u64 || jpeg.len() - pos < seg_len { fail .Truncated }
+        let seg_end = pos + seg_len
+        if marker != 0xe1u8 && marker != 0xe2u8 && marker != 0xfeu8 {
+            for i in seg_start..seg_end { out.push(jpeg[i]) }
+        }
+        pos = seg_end
+    }
+    out
+}
+
+// Applies EXIF orientation (1..=8) to an RGBA8 pixel buffer, returning (pixels, out_w, out_h).
+pub fn apply_exif_orientation_rgba8(pixels: [u8], w: u64, h: u64, orient: u8) -> (Vec<u8>, u64, u64) fails { ExifError } {
+    if w == 0u64 || h == 0u64 || w > 16384u64 || h > 16384u64 { fail .InvalidDimensions }
+    if pixels.len() != w * h * 4u64 { fail .InvalidDimensions }
+    let tr = orientation_transform(orient)
+    let out_w = if tr.swaps_dims { h } else { w }
+    let out_h = if tr.swaps_dims { w } else { h }
+    let out: Vec<u8> = Vec.filled<u8>(pixels.len(), 0u8)
+
+    for sy in 0u64..h {
+        for sx in 0u64..w {
+            let dx: u64 = sx
+            let dy: u64 = sy
+            if orient == 2u8 {
+                dx = w - 1u64 - sx
+            } else if orient == 3u8 {
+                dx = w - 1u64 - sx
+                dy = h - 1u64 - sy
+            } else if orient == 4u8 {
+                dy = h - 1u64 - sy
+            } else if orient == 5u8 {
+                dx = sy
+                dy = sx
+            } else if orient == 6u8 {
+                dx = h - 1u64 - sy
+                dy = sx
+            } else if orient == 7u8 {
+                dx = h - 1u64 - sy
+                dy = w - 1u64 - sx
+            } else if orient == 8u8 {
+                dx = sy
+                dy = w - 1u64 - sx
+            }
+            let si = (sy * w + sx) * 4u64
+            let di = (dy * out_w + dx) * 4u64
+            out[di] = pixels[si]
+            out[di + 1u64] = pixels[si + 1u64]
+            out[di + 2u64] = pixels[si + 2u64]
+            out[di + 3u64] = pixels[si + 3u64]
+        }
+    }
+    (out, out_w, out_h)
+}
