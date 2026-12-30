@@ -1,0 +1,359 @@
+namespace fireblood_gecko_ogg
+
+// Complete Pure-Blood Ogg container framing, sync, CRC verification, lacing
+// packetization/depacketization, and Opus/Vorbis header extraction.
+// Ported from Gecko engine/media/libogg/src/ogg_framing.c.
+
+pub const OGG_FLAG_CONTINUED: u8 = 0x01u8
+pub const OGG_FLAG_BOS: u8 = 0x02u8
+pub const OGG_FLAG_EOS: u8 = 0x04u8
+
+@derive(Copy, Eq)
+pub struct OggPage {
+    pub version: u8
+    pub header_type: u8
+    pub continued: bool
+    pub bos: bool
+    pub eos: bool
+    pub granulepos: i64
+    pub serialno: u32
+    pub pageno: u32
+    pub crc: u32
+    pub page_segments: u8
+    pub header_start: u64
+    pub header_len: u64
+    pub body_start: u64
+    pub body_len: u64
+}
+
+pub struct OggPacket {
+    pub data: Vec<u8>
+    pub bos: bool
+    pub eos: bool
+    pub granulepos: i64
+    pub packetno: i64
+}
+
+@derive(Copy, Eq)
+pub enum OggCodec {
+    Opus
+    Vorbis
+    Theora
+    Flac
+    Speex
+    Unknown
+}
+
+@derive(Copy, Eq)
+pub struct OpusHead {
+    pub version: u8
+    pub channel_count: u8
+    pub pre_skip: u16
+    pub input_sample_rate: u32
+    pub output_gain: i16
+    pub mapping_family: u8
+}
+
+@derive(Copy, Eq)
+pub struct VorbisIdent {
+    pub version: u32
+    pub channels: u8
+    pub sample_rate: u32
+    pub bitrate_nominal: i32
+    pub blocksize_0: u8
+    pub blocksize_1: u8
+}
+
+priv fn read_u16_le(data: [u8], pos: u64) -> u16 {
+    data[pos].to_u16() | (data[pos + 1].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(data: [u8], pos: u64) -> u32 {
+    data[pos].to_u32()
+    | (data[pos + 1].to_u32() << 8u32)
+    | (data[pos + 2].to_u32() << 16u32)
+    | (data[pos + 3].to_u32() << 24u32)
+}
+
+priv fn read_u64_le(data: [u8], pos: u64) -> u64 {
+    read_u32_le(data, pos).to_u64() | (read_u32_le(data, pos + 4).to_u64() << 32u32)
+}
+
+priv fn is_oggs_at(data: [u8], pos: u64) -> bool {
+    pos + 4 <= data.len()
+    && data[pos] == 0x4Fu8     // 'O'
+    && data[pos + 1] == 0x67u8 // 'g'
+    && data[pos + 2] == 0x67u8 // 'g'
+    && data[pos + 3] == 0x53u8 // 'S'
+}
+
+// Scans from `start` for the next valid CRC-verified OggS page.
+// Returns (page, skipped_bytes_before_page).
+pub fn sync_next_page(data: [u8], start: u64, crc_table: OggCrcTable) -> (OggPage, u64) fails { OggError } {
+    let pos = start
+    let skipped: u64 = 0
+    while pos + 27 <= data.len() {
+        if !is_oggs_at(data, pos) {
+            pos += 1
+            skipped += 1
+            continue
+        }
+        let version = data[pos + 4]
+        if version != 0u8 {
+            fail .BadVersion { offset: pos + 4, version }
+        }
+        let segs = data[pos + 26]
+        let header_len = 27 + segs.to_u64()
+        if pos + header_len > data.len() {
+            fail .Truncated { offset: pos, msg: "truncated Ogg page segment table" }
+        }
+        let body_len: u64 = 0
+        for i in 0..segs.to_u64() {
+            body_len += data[pos + 27 + i].to_u64()
+        }
+        let body_start = pos + header_len
+        if body_start + body_len > data.len() {
+            fail .Truncated { offset: body_start, msg: "truncated Ogg page body" }
+        }
+        let expected_crc = read_u32_le(data, pos + 22)
+        let actual_crc = crc_table.page_crc(data, pos, header_len, body_start, body_len)
+        if expected_crc != actual_crc {
+            fail .BadCrc { offset: pos, expected: expected_crc, actual: actual_crc }
+        }
+        let htype = data[pos + 5]
+        let page = OggPage {
+            version,
+            header_type: htype,
+            continued: (htype & OGG_FLAG_CONTINUED) != 0u8,
+            bos: (htype & OGG_FLAG_BOS) != 0u8,
+            eos: (htype & OGG_FLAG_EOS) != 0u8,
+            granulepos: read_u64_le(data, pos + 6).to_i64(),
+            serialno: read_u32_le(data, pos + 14),
+            pageno: read_u32_le(data, pos + 18),
+            crc: expected_crc,
+            page_segments: segs,
+            header_start: pos,
+            header_len,
+            body_start,
+            body_len,
+        }
+        return (page, skipped)
+    }
+    fail .BadCapture { offset: pos, msg: "no OggS capture pattern found" }
+}
+
+// Parses and CRC-verifies all pages in an Ogg byte stream.
+pub fn parse_all_pages(data: [u8], crc_table: OggCrcTable) -> Vec<OggPage> fails { OggError } {
+    let pages: Vec<OggPage> = []
+    let pos: u64 = 0
+    while pos < data.len() {
+        let (page, _) = sync_next_page(data, pos, crc_table)?
+        pos = page.body_start + page.body_len
+        pages.push(page)
+    }
+    pages
+}
+
+// --- OggStreamState: packet reassembly across lacing segments & continued pages ---
+
+pub struct OggStreamState {
+    pub serialno: u32
+    pub pending: Vec<u8>
+    pub pending_bos: bool
+    pub packetno: i64
+    pub last_granulepos: i64
+    pub out_queue: Vec<OggPacket>
+    pub read_idx: u64
+    pub bos_emitted: bool
+    pub eos_seen: bool
+}
+
+pub fn OggStreamState.new(serialno: u32) -> OggStreamState {
+    OggStreamState {
+        serialno,
+        pending: [],
+        pending_bos: false,
+        packetno: 0i64,
+        last_granulepos: -1i64,
+        out_queue: [],
+        read_idx: 0,
+        bos_emitted: false,
+        eos_seen: false,
+    }
+}
+
+pub fn OggStreamState.pagein(mut val: OggStreamState, data: [u8], page: OggPage) fails { OggError } {
+    if page.serialno != val.serialno {
+        fail .SerialMismatch { expected: val.serialno, actual: page.serialno }
+    }
+    if !page.continued && val.pending.len() > 0 {
+        // Discontinuity dropped an incomplete continued packet
+        val.pending.clear()
+    }
+    let body_pos = page.body_start
+    let seg_count = page.page_segments.to_u64()
+    if seg_count == 0 {
+        if page.eos {
+            val.eos_seen = true
+        }
+        return
+    }
+    let is_first_pkt_in_page = true
+    for i in 0..seg_count {
+        let seg_len = data[page.header_start + 27 + i].to_u64()
+        if is_first_pkt_in_page && val.pending.len() == 0 {
+            val.pending_bos = page.bos && !val.bos_emitted
+        }
+        for k in 0..seg_len {
+            val.pending.push(data[body_pos + k])
+        }
+        body_pos += seg_len
+        if seg_len < 255 {
+            // Packet completes at this lacing segment (including 0-byte nil packets!)
+            let is_last_seg = i + 1 == seg_count
+            let pkt = OggPacket {
+                data: val.pending.clone(),
+                bos: val.pending_bos,
+                eos: page.eos && is_last_seg,
+                granulepos: if is_last_seg { page.granulepos } else { -1i64 },
+                packetno: val.packetno,
+            }
+            if val.pending_bos {
+                val.bos_emitted = true
+            }
+            val.pending.clear()
+            val.pending_bos = false
+            val.packetno += 1i64
+            val.out_queue.push(pkt)
+            is_first_pkt_in_page = false
+        }
+    }
+    val.last_granulepos = page.granulepos
+    if page.eos {
+        val.eos_seen = true
+    }
+}
+
+pub fn OggStreamState.packetout(mut val: OggStreamState) -> Option<OggPacket> {
+    if val.read_idx >= val.out_queue.len() {
+        return .None
+    }
+    let pkt = val.out_queue[val.read_idx].clone()
+    val.read_idx += 1
+    .Some(pkt)
+}
+
+// Encodes a single Ogg page with valid lacing table and exact CRC-32 checksum.
+pub fn encode_ogg_page(
+    serialno: u32,
+    pageno: u32,
+    granulepos: i64,
+    header_type: u8,
+    packets: [Vec<u8>],
+    crc_table: OggCrcTable,
+) -> Vec<u8> {
+    let lacing: Vec<u8> = []
+    let body_len: u64 = 0
+    for i in 0..packets.len() {
+        let plen = packets[i].len()
+        body_len += plen
+        let rem = plen
+        while rem >= 255 {
+            lacing.push(255u8)
+            rem -= 255
+        }
+        lacing.push(rem.to_u8())
+    }
+    let header_len = 27 + lacing.len()
+    let out: Vec<u8> = Vec.with_capacity(header_len + body_len)
+    out.push(0x4Fu8) // 'O'
+    out.push(0x67u8) // 'g'
+    out.push(0x67u8) // 'g'
+    out.push(0x53u8) // 'S'
+    out.push(0u8)    // version 0
+    out.push(header_type)
+    let gp = granulepos.to_u64()
+    for b in 0..8 {
+        out.push(((gp >> (b * 8).to_u32()) & 0xFFu64).to_u8())
+    }
+    for b in 0..4 {
+        out.push(((serialno >> (b * 8).to_u32()) & 0xFFu32).to_u8())
+    }
+    for b in 0..4 {
+        out.push(((pageno >> (b * 8).to_u32()) & 0xFFu32).to_u8())
+    }
+    // CRC placeholder (bytes 22..26)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(lacing.len().to_u8())
+    for i in 0..lacing.len() {
+        out.push(lacing[i])
+    }
+    for i in 0..packets.len() {
+        let p = packets[i].view_of()
+        for k in 0..p.len() {
+            out.push(p[k])
+        }
+    }
+    let crc = crc_table.page_crc(out.view_of(), 0, header_len, header_len, body_len)
+    out[22] = (crc & 0xFFu32).to_u8()
+    out[23] = ((crc >> 8u32) & 0xFFu32).to_u8()
+    out[24] = ((crc >> 16u32) & 0xFFu32).to_u8()
+    out[25] = ((crc >> 24u32) & 0xFFu32).to_u8()
+    out
+}
+
+// --- Codec BOS Header Detection & Extraction ---
+
+priv fn starts_with_ascii(data: [u8], prefix: str) -> bool {
+    if data.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if data[i] != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn detect_codec(bos_packet: [u8]) -> OggCodec {
+    if starts_with_ascii(bos_packet, "OpusHead") { return .Opus }
+    if bos_packet.len() >= 7 && bos_packet[0] == 1u8 && starts_with_ascii(bos_packet[1..7], "vorbis") { return .Vorbis }
+    if bos_packet.len() >= 7 && bos_packet[0] == 0x80u8 && starts_with_ascii(bos_packet[1..7], "theora") { return .Theora }
+    if bos_packet.len() >= 5 && bos_packet[0] == 0x7Fu8 && starts_with_ascii(bos_packet[1..5], "FLAC") { return .Flac }
+    if starts_with_ascii(bos_packet, "Speex   ") { return .Speex }
+    .Unknown
+}
+
+pub fn parse_opus_head(pkt: [u8]) -> OpusHead fails { OggError } {
+    if pkt.len() < 19 || !starts_with_ascii(pkt, "OpusHead") {
+        fail .InvalidPacket { msg: "invalid OpusHead packet" }
+    }
+    let gain_raw = read_u16_le(pkt, 16)
+    OpusHead {
+        version: pkt[8],
+        channel_count: pkt[9],
+        pre_skip: read_u16_le(pkt, 10),
+        input_sample_rate: read_u32_le(pkt, 12),
+        output_gain: gain_raw.to_i16(),
+        mapping_family: pkt[18],
+    }
+}
+
+pub fn parse_vorbis_ident(pkt: [u8]) -> VorbisIdent fails { OggError } {
+    if pkt.len() < 30 || pkt[0] != 1u8 || !starts_with_ascii(pkt[1..7], "vorbis") {
+        fail .InvalidPacket { msg: "invalid Vorbis identification packet" }
+    }
+    let bs = pkt[28]
+    VorbisIdent {
+        version: read_u32_le(pkt, 7),
+        channels: pkt[11],
+        sample_rate: read_u32_le(pkt, 12),
+        bitrate_nominal: read_u32_le(pkt, 20).to_i32(),
+        blocksize_0: bs & 0x0Fu8,
+        blocksize_1: (bs >> 4u8) & 0x0Fu8,
+    }
+}

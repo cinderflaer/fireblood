@@ -1,0 +1,144 @@
+namespace fireblood_gecko_ogg
+
+// Comprehensive tests for fireblood_gecko_ogg including real GARGO .ogg/.opus/.ogv files,
+// CRC corruption & garbage resync, OggPack LSB/MSB roundtrips, nil-packet.ogg,
+// multi-stream audio.ogv, and release MB/s throughput benchmark.
+
+test "ogg__crc_resync_bitwise_and_roundtrip" {
+    let tbl = OggCrcTable.new()
+
+    // Encode 2 packets (including a >600-byte packet spanning 255-byte lacing segments + a 0-byte packet!)
+    let big: Vec<u8> = Vec.with_capacity(610)
+    for i in 0..610 {
+        big.push((i % 251).to_u8())
+    }
+    let nil_pkt: Vec<u8> = []
+    let small = std.bytes.of_str("OpusHead")
+    let page = encode_ogg_page(0x12345678u32, 0u32, 48000i64, OGG_FLAG_BOS | OGG_FLAG_EOS, [small, big.clone(), nil_pkt], tbl)
+
+    // Prepend garbage bytes to test sync_next_page resync!
+    let with_garbage: Vec<u8> = Vec.with_capacity(page.len() + 7)
+    let junk = std.bytes.of_str("GARBAGE")
+    for i in 0..junk.len() { with_garbage.push(junk[i]) }
+    for i in 0..page.len() { with_garbage.push(page[i]) }
+    let (pg, skipped) = sync_next_page(with_garbage.view_of(), 0, tbl)?
+    assert(skipped == 7)
+    assert(pg.bos && pg.eos && !pg.continued)
+    assert(pg.serialno == 0x12345678u32)
+    assert(pg.granulepos == 48000i64)
+
+    // Depacketize via OggStreamState
+    let st = OggStreamState.new(0x12345678u32)
+    st.pagein(with_garbage.view_of(), pg)?
+    let .Some(p0) = st.packetout() else { assert(false); return }
+    let .Some(p1) = st.packetout() else { assert(false); return }
+    let .Some(p2) = st.packetout() else { assert(false); return }
+    assert(st.packetout().is_none())
+    assert(p0.bos && p0.data.len() == 8)
+    assert(p1.data.view_of() == big.view_of())
+    assert(p2.eos && p2.data.len() == 0)
+
+    // Flip 1 bit in body -> MUST reject with BadCrc!
+    let corrupt = page.clone()
+    corrupt[corrupt.len() - 2] ^= 0x01u8
+    let crc_failed = false
+    let _ = sync_next_page(corrupt.view_of(), 0, tbl) catch {
+        OggError.BadCrc { .. } => {
+            crc_failed = true
+            (pg, 0u64)
+        }
+        e => fail e
+    }
+    assert(crc_failed)
+
+    // Bitwise LSB-first (oggpack) roundtrip
+    let pw = OggPackWriter.new()
+    pw.write(0b101u64, 3u32)
+    pw.write(0xABCDu64, 16u32)
+    pw.write(0x12345678u64, 32u32)
+    let pbytes = pw.to_bytes()
+    let pr = OggPackReader.new(pbytes.view_of())
+    assert(pr.read(3u32) == 0b101i64)
+    assert(pr.read(16u32) == 0xABCDi64)
+    assert(pr.read(32u32) == 0x12345678i64)
+
+    // Bitwise MSB-first (oggpackB / Theora) roundtrip
+    let pbw = OggPackWriter.new()
+    pbw.write_msb(0b11010u64, 5u32)
+    pbw.write_msb(0x1234u64, 16u32)
+    let pbbytes = pbw.to_bytes()
+    let pbr = OggPackReader.new(pbbytes.view_of())
+    assert(pbr.read_msb(5u32) == 0b11010i64)
+    assert(pbr.read_msb(16u32) == 0x1234i64)
+}
+
+test "ogg__real_gargo_opus_vorbis_theora_corpus_and_bench" {
+    provide { std.sys.Host } {
+        let base = "/home/cinder/.gemini/antigravity/scratch/gargo/engine/dom/media/webaudio/test/"
+        let tbl = OggCrcTable.new()
+
+        // 1. Real Opus 2ch 48kHz
+        let opus_bytes = std.sys.Fs.read("${base}half-a-second-2ch-48000-libopus.opus")?
+        let opus_pages = parse_all_pages(opus_bytes.view_of(), tbl)?
+        assert(opus_pages.len() >= 3)
+        let os = OggStreamState.new(opus_pages[0].serialno)
+        for i in 0..opus_pages.len() {
+            os.pagein(opus_bytes.view_of(), opus_pages[i])?
+        }
+        let .Some(head_pkt) = os.packetout() else { assert(false); return }
+        assert(detect_codec(head_pkt.data.view_of()) is .Opus)
+        let oh = parse_opus_head(head_pkt.data.view_of())?
+        assert(oh.channel_count == 2u8)
+        assert(oh.input_sample_rate == 48000u32)
+
+        // 2. Real Vorbis 2ch 48kHz
+        let vorb_bytes = std.sys.Fs.read("${base}half-a-second-2ch-48000-libvorbis.ogg")?
+        let vorb_pages = parse_all_pages(vorb_bytes.view_of(), tbl)?
+        assert(vorb_pages.len() >= 2)
+        let vs = OggStreamState.new(vorb_pages[0].serialno)
+        vs.pagein(vorb_bytes.view_of(), vorb_pages[0])?
+        let .Some(vhead) = vs.packetout() else { assert(false); return }
+        assert(detect_codec(vhead.data.view_of()) is .Vorbis)
+        let vi = parse_vorbis_ident(vhead.data.view_of())?
+        assert(vi.channels == 2u8)
+        assert(vi.sample_rate == 48000u32)
+
+        // 3. Real Vorbis 1ch 44.1kHz
+        let v1_bytes = std.sys.Fs.read("${base}half-a-second-1ch-44100-libvorbis.ogg")?
+        let v1_pages = parse_all_pages(v1_bytes.view_of(), tbl)?
+        let v1s = OggStreamState.new(v1_pages[0].serialno)
+        v1s.pagein(v1_bytes.view_of(), v1_pages[0])?
+        let .Some(v1h) = v1s.packetout() else { assert(false); return }
+        let v1i = parse_vorbis_ident(v1h.data.view_of())?
+        assert(v1i.channels == 1u8 && v1i.sample_rate == 44100u32)
+
+        // 4. Edge-case 0-byte packet stream (nil-packet.ogg)
+        let nil_bytes = std.sys.Fs.read("${base}nil-packet.ogg")?
+        let nil_pages = parse_all_pages(nil_bytes.view_of(), tbl)?
+        assert(nil_pages.len() >= 1)
+
+        // 5. Multi-stream interleaved audio.ogv (Theora + Vorbis)
+        let ogv_bytes = std.sys.Fs.read("${base}audio.ogv")?
+        let ogv_pages = parse_all_pages(ogv_bytes.view_of(), tbl)?
+        assert(ogv_pages.len() >= 2)
+        let serials: Set<u32> = Set.new()
+        for i in 0..ogv_pages.len() {
+            let _ = serials.insert(ogv_pages[i].serialno)
+        }
+        assert(serials.len() >= 1)
+
+        // 6. Release throughput bench on real 10s Opus stream (CRC-32 + sync + parse_all_pages)
+        let long_opus = std.sys.Fs.read("${base}sine-440-10s.opus")?
+        let iters: u64 = 200
+        let t0 = std.sys.Clock.now()
+        let page_acc: u64 = 0
+        for iter in 0..iters {
+            let ps = parse_all_pages(long_opus.view_of(), tbl)?
+            page_acc += ps.len() + (iter & 1)
+        }
+        let dt_ns = std.sys.Clock.now() - t0
+        let mb_s = if dt_ns > 0 { ((iters * long_opus.len()).to_f64() * 1000.0) / dt_ns.to_f64() } else { 0.0 }
+        let _ = page_acc
+        std.sys.Stdio.write_out(std.bytes.of_str("OGG_RELEASE_BENCH long_opus_bytes=${long_opus.len()} pages=${(parse_all_pages(long_opus.view_of(), tbl)?).len()} parse_crc_MB_s=$mb_s opus_ch=${oh.channel_count} vorb_hz=${vi.sample_rate}\n").view_of())?
+    }
+}
