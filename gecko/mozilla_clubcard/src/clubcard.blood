@@ -1,0 +1,400 @@
+namespace fireblood_gecko_mozilla_clubcard
+
+// Pure-Blood Mozilla Firefox 135+/164 CRLite Ribbon-Filter (W=64 GF(2)) & Clubcard verifier.
+// Clean-room zero-unsafe port matching clubcard + clubcard-crlite semantics.
+
+pub const RIBBON_W: u64 = 64u64
+pub const MAX_COVERAGE_ENTRIES: u64 = 256u64
+pub const MAX_ISSUER_BUCKETS: u64 = 1024u64
+pub const MAX_FILTER_WORDS: u64 = 262144u64
+pub const MAX_EXCEPTIONS: u64 = 16384u64
+pub const MAX_SERIAL_BYTES: u64 = 255u64
+pub const CLUBCARD_VERSION: u8 = 1u8
+
+@derive(Copy, Eq)
+pub enum ClubcardError {
+    Truncated
+    TrailingBytes
+    BadMagic
+    UnsupportedVersion
+    InvalidLength
+    LimitExceeded
+    SingularSystem
+    LengthMismatch
+}
+
+@derive(Copy, Eq)
+pub enum CRLiteStatus {
+    Revoked
+    Good
+    NotCovered
+}
+
+pub struct RibbonFilter {
+    pub m: u64          // number of rows (bits in solution vector)
+    pub salt: u64       // hash seed chosen during elimination
+    pub words: Vec<u64> // packed solution bits, len = ceil(m / 64)
+}
+
+@derive(Copy)
+pub struct CoverageEntry {
+    pub log_id: [u8; 32]
+    pub min_ts: u64
+    pub max_ts: u64
+}
+
+pub struct IssuerBucket {
+    pub issuer_spki_hash: [u8; 32]
+    pub inverted: bool
+    pub filter: RibbonFilter
+    pub exceptions: Vec<Vec<u8>>
+}
+
+pub struct CRLiteClubcard {
+    pub coverage: Vec<CoverageEntry>
+    pub issuers: Vec<IssuerBucket>
+}
+
+priv fn read_u16_be(b: [u8], pos: u64) -> u16 fails { ClubcardError } {
+    if pos + 2u64 > b.len() { fail .Truncated }
+    (b[pos].to_u16() << 8u16) | b[pos + 1u64].to_u16()
+}
+
+priv fn read_u32_be(b: [u8], pos: u64) -> u32 fails { ClubcardError } {
+    if pos + 4u64 > b.len() { fail .Truncated }
+    (b[pos].to_u32() << 24u32)
+        | (b[pos + 1u64].to_u32() << 16u32)
+        | (b[pos + 2u64].to_u32() << 8u32)
+        | b[pos + 3u64].to_u32()
+}
+
+priv fn read_u64_be(b: [u8], pos: u64) -> u64 fails { ClubcardError } {
+    if pos + 8u64 > b.len() { fail .Truncated }
+    (read_u32_be(b, pos)?.to_u64() << 32u64) | read_u32_be(b, pos + 4u64)?.to_u64()
+}
+
+priv fn eq_bytes32(a: [u8; 32], b: [u8; 32]) -> bool {
+    let diff: u8 = 0u8
+    for i in 0u64..32u64 { diff = diff | (a[i] ^ b[i]) }
+    diff == 0u8
+}
+
+priv fn hash_row(key: [u8], salt: u64, m: u64) -> (u64, u64) {
+    let b = std.bytes.Bytes.with_capacity(8u64 + key.len())
+    b.push_u64_be(salt)
+    b.push_bytes(key)
+    let input = std.bytes.Bytes.into_vec(move b)
+    let digest = std.crypto.sha256(input.view_of())
+    let h0: u64 = 0u64
+    let h1: u64 = 0u64
+    for i in 0u64..8u64 {
+        h0 = (h0 << 8u64) | digest[i].to_u64()
+        h1 = (h1 << 8u64) | digest[8u64 + i].to_u64()
+    }
+    let span = if m > RIBBON_W { m - RIBBON_W + 1u64 } else { 1u64 }
+    let start = h0 % span
+    let coeffs = h1 | 1u64 // always set bit 0 so every row is non-zero
+    (start, coeffs)
+}
+
+@overflow(wrap)
+priv fn parity64(x_in: u64) -> u8 {
+    let x = x_in
+    x = x ^ (x >> 32u64)
+    x = x ^ (x >> 16u64)
+    x = x ^ (x >> 8u64)
+    x = x ^ (x >> 4u64)
+    x = x ^ (x >> 2u64)
+    x = x ^ (x >> 1u64)
+    (x & 1u64).to_u8()
+}
+
+priv fn ctz64(x_in: u64) -> u64 {
+    let x = x_in
+    let n: u64 = 0u64
+    while n < 64u64 && (x & 1u64) == 0u64 {
+        x = x >> 1u64
+        n += 1u64
+    }
+    n
+}
+
+priv fn get_solution_bit(words: [u64], row: u64) -> u8 {
+    ((words[row >> 6u64] >> (row & 63u64)) & 1u64).to_u8()
+}
+
+priv fn set_solution_bit(mut words: Vec<u64>, row: u64, bit: u8) {
+    if bit != 0u8 {
+        let wi = row >> 6u64
+        words[wi] = words[wi] | (1u64 << (row & 63u64))
+    }
+}
+
+priv fn extract_window64(words: [u64], start: u64, m: u64) -> u64 {
+    let wi = start >> 6u64
+    let bo = start & 63u64
+    let lo = words[wi] >> bo
+    if bo == 0u64 || wi + 1u64 >= words.len() {
+        return lo
+    }
+    let _ = m
+    lo | (words[wi + 1u64] << (64u64 - bo))
+}
+
+priv fn try_build_ribbon(keys: [Vec<u8>], values: [u8], m: u64, salt: u64) -> Option<RibbonFilter> {
+    let row_coeffs: Vec<u64> = Vec.filled<u64>(m, 0u64)
+    let row_rhs: Vec<u8> = Vec.filled<u8>(m, 0u8)
+
+    for k_idx in 0u64..keys.len() {
+        let (start, coeffs) = hash_row(keys[k_idx].view_of(), salt, m)
+        let rhs = values[k_idx] & 1u8
+        let s = start
+        let c = coeffs
+        while c != 0u64 {
+            let lead = ctz64(c)
+            s += lead
+            c = c >> lead
+            if s >= m { return .None }
+            let existing = row_coeffs[s]
+            if existing == 0u64 {
+                row_coeffs[s] = c
+                row_rhs[s] = rhs
+                break
+            }
+            c = c ^ existing
+            rhs = rhs ^ row_rhs[s]
+        }
+        // If c reduced to 0 with non-zero rhs, system is inconsistent.
+        if c == 0u64 && rhs != 0u8 {
+            return .None
+        }
+    }
+
+    // Back-substitution from row m-1 down to 0.
+    let nwords = (m + 63u64) >> 6u64
+    let words: Vec<u64> = Vec.filled<u64>(nwords, 0u64)
+    let ri = m
+    while ri > 0u64 {
+        ri -= 1u64
+        let c = row_coeffs[ri]
+        if c == 0u64 { continue }
+        let rhs = row_rhs[ri]
+        // Evaluate dot product of remaining bits (skip bit 0 which is variable `ri`).
+        let w = extract_window64(words.view_of(), ri, m)
+        let dot = parity64(w & (c & 0xFFFFFFFFFFFFFFFEu64))
+        let val = rhs ^ dot
+        set_solution_bit(mut words, ri, val)
+    }
+    .Some(RibbonFilter { m: m, salt: salt, words: words })
+}
+
+@overflow(wrap)
+priv fn mix_ribbon_salt(attempt: u64) -> u64 {
+    0x517cc1b727220a95u64 ^ (attempt * 0x9e3779b97f4a7c15u64)
+}
+
+pub fn build_ribbon_filter(keys: [Vec<u8>], values: [u8]) -> RibbonFilter fails { ClubcardError } {
+    if keys.len() != values.len() { fail .LengthMismatch }
+    if keys.is_empty() {
+        return RibbonFilter { m: RIBBON_W, salt: 0u64, words: [0u64] }
+    }
+    let n = keys.len()
+    let base_m = (n * 135u64) / 100u64 + 64u64
+    let m = if base_m < RIBBON_W { RIBBON_W } else { base_m }
+    for attempt in 0u64..8u64 {
+        let try_m = m + (attempt / 2u64) * ((n / 5u64) + 32u64)
+        let nwords = (try_m + 63u64) >> 6u64
+        if nwords > MAX_FILTER_WORDS { fail .LimitExceeded }
+        let salt = mix_ribbon_salt(attempt)
+        if try_build_ribbon(keys, values, try_m, salt) is .Some(f) {
+            return f
+        }
+    }
+    fail .SingularSystem
+}
+
+pub fn query_ribbon_filter(f: RibbonFilter, key: [u8]) -> u8 {
+    let (start, coeffs) = hash_row(key, f.salt, f.m)
+    let w = extract_window64(f.words.view_of(), start, f.m)
+    parity64(w & coeffs)
+}
+
+priv fn build_issuer_bucket(
+    issuer_spki_hash: [u8; 32],
+    revoked: [Vec<u8>],
+    good: [Vec<u8>],
+    inverted: bool,
+) -> IssuerBucket fails { ClubcardError } {
+    let total = revoked.len() + good.len()
+    let keys: Vec<Vec<u8>> = Vec.with_capacity(total)
+    let vals: Vec<u8> = Vec.with_capacity(total)
+    for i in 0u64..revoked.len() {
+        keys.push(revoked[i].clone())
+        vals.push(if inverted { 0u8 } else { 1u8 })
+    }
+    for i in 0u64..good.len() {
+        keys.push(good[i].clone())
+        vals.push(if inverted { 1u8 } else { 0u8 })
+    }
+    let filter = build_ribbon_filter(keys.view_of(), vals.view_of())?
+    // Verify zero exceptions needed; record any mismatched keys if ever present.
+    let exceptions: Vec<Vec<u8>> = []
+    for i in 0u64..keys.len() {
+        if query_ribbon_filter(filter, keys[i].view_of()) != vals[i] {
+            exceptions.push(keys[i].clone())
+        }
+    }
+    IssuerBucket {
+        issuer_spki_hash: issuer_spki_hash,
+        inverted: inverted,
+        filter: filter,
+        exceptions: exceptions,
+    }
+}
+
+pub fn build_crlite_clubcard(
+    coverage: [CoverageEntry],
+    issuer_spki_hash: [u8; 32],
+    revoked: [Vec<u8>],
+    good: [Vec<u8>],
+    inverted: bool,
+) -> CRLiteClubcard fails { ClubcardError } {
+    if coverage.len() > MAX_COVERAGE_ENTRIES { fail .LimitExceeded }
+    let cov: Vec<CoverageEntry> = Vec.with_capacity(coverage.len())
+    for i in 0u64..coverage.len() { cov.push(coverage[i]) }
+    let bucket = build_issuer_bucket(issuer_spki_hash, revoked, good, inverted)?
+    CRLiteClubcard { coverage: cov, issuers: [bucket] }
+}
+
+priv fn serial_in_exceptions(excs: [Vec<u8>], serial: [u8]) -> bool {
+    for i in 0u64..excs.len() {
+        if excs[i].view_of() == serial { return true }
+    }
+    false
+}
+
+pub fn crlite_query(
+    cc: CRLiteClubcard,
+    issuer_spki_hash: [u8; 32],
+    serial: [u8],
+    log_id: [u8; 32],
+    timestamp: u64,
+) -> CRLiteStatus {
+    let covered = for i in 0u64..cc.coverage.len() {
+        let c = cc.coverage[i]
+        if eq_bytes32(c.log_id, log_id) && timestamp >= c.min_ts && timestamp <= c.max_ts {
+            break true
+        }
+    } else {
+        false
+    }
+    if !covered { return CRLiteStatus.NotCovered }
+
+    for i in 0u64..cc.issuers.len() {
+        let b = cc.issuers[i]
+        if eq_bytes32(b.issuer_spki_hash, issuer_spki_hash) {
+            let bit = query_ribbon_filter(b.filter, serial)
+            let is_exc = serial_in_exceptions(b.exceptions.view_of(), serial)
+            let raw_member = (bit != 0u8) != is_exc
+            let is_revoked = if b.inverted { !raw_member } else { raw_member }
+            return if is_revoked { CRLiteStatus.Revoked } else { CRLiteStatus.Good }
+        }
+    }
+    CRLiteStatus.NotCovered
+}
+
+pub fn encode_crlite_clubcard(cc: CRLiteClubcard) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    // Header: "CCRD" + version (1B)
+    out.push_str("CCRD")
+    out.push_byte(CLUBCARD_VERSION)
+    out.push_u16_be(cc.coverage.len().to_u16())
+    for i in 0u64..cc.coverage.len() {
+        let c = cc.coverage[i]
+        out.push_bytes(c.log_id)
+        out.push_u64_be(c.min_ts)
+        out.push_u64_be(c.max_ts)
+    }
+    out.push_u16_be(cc.issuers.len().to_u16())
+    for i in 0u64..cc.issuers.len() {
+        let b = cc.issuers[i]
+        out.push_bytes(b.issuer_spki_hash)
+        out.push_byte(if b.inverted { 1u8 } else { 0u8 })
+        out.push_u32_be(b.filter.m.to_u32())
+        out.push_u64_be(b.filter.salt)
+        out.push_u32_be(b.filter.words.len().to_u32())
+        for w in 0u64..b.filter.words.len() {
+            out.push_u64_be(b.filter.words[w])
+        }
+        out.push_u16_be(b.exceptions.len().to_u16())
+        for e in 0u64..b.exceptions.len() {
+            let ex = b.exceptions[e].view_of()
+            out.push_byte(ex.len().to_u8())
+            out.push_bytes(ex)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_crlite_clubcard(bytes: [u8]) -> CRLiteClubcard fails { ClubcardError } {
+    if bytes.len() < 7u64 { fail .Truncated }
+    if bytes[0u64] != 67u8 || bytes[1u64] != 67u8 || bytes[2u64] != 82u8 || bytes[3u64] != 68u8 {
+        fail .BadMagic
+    }
+    if bytes[4u64] != CLUBCARD_VERSION { fail .UnsupportedVersion }
+    let cov_cnt = read_u16_be(bytes, 5u64)?.to_u64()
+    if cov_cnt > MAX_COVERAGE_ENTRIES { fail .LimitExceeded }
+    let pos: u64 = 7u64
+    let coverage: Vec<CoverageEntry> = Vec.with_capacity(cov_cnt)
+    for _ in 0u64..cov_cnt {
+        if pos + 48u64 > bytes.len() { fail .Truncated }
+        let lid: [u8; 32] = [0u8; 32]
+        for j in 0u64..32u64 { lid[j] = bytes[pos + j] }
+        let min_ts = read_u64_be(bytes, pos + 32u64)?
+        let max_ts = read_u64_be(bytes, pos + 40u64)?
+        coverage.push(CoverageEntry { log_id: lid, min_ts: min_ts, max_ts: max_ts })
+        pos += 48u64
+    }
+    let iss_cnt = read_u16_be(bytes, pos)?.to_u64()
+    pos += 2u64
+    if iss_cnt > MAX_ISSUER_BUCKETS { fail .LimitExceeded }
+    let issuers: Vec<IssuerBucket> = Vec.with_capacity(iss_cnt)
+    for _ in 0u64..iss_cnt {
+        if pos + 49u64 > bytes.len() { fail .Truncated }
+        let spki: [u8; 32] = [0u8; 32]
+        for j in 0u64..32u64 { spki[j] = bytes[pos + j] }
+        let inv_b = bytes[pos + 32u64]
+        if inv_b > 1u8 { fail .InvalidLength }
+        let m = read_u32_be(bytes, pos + 33u64)?.to_u64()
+        let salt = read_u64_be(bytes, pos + 37u64)?
+        let nwords = read_u32_be(bytes, pos + 45u64)?.to_u64()
+        pos += 49u64
+        if m == 0u64 || nwords == 0u64 || nwords > MAX_FILTER_WORDS { fail .LimitExceeded }
+        if ((m + 63u64) >> 6u64) != nwords { fail .InvalidLength }
+        let words: Vec<u64> = Vec.with_capacity(nwords)
+        for _ in 0u64..nwords {
+            words.push(read_u64_be(bytes, pos)?)
+            pos += 8u64
+        }
+        let exc_cnt = read_u16_be(bytes, pos)?.to_u64()
+        pos += 2u64
+        if exc_cnt > MAX_EXCEPTIONS { fail .LimitExceeded }
+        let excs: Vec<Vec<u8>> = Vec.with_capacity(exc_cnt)
+        for _ in 0u64..exc_cnt {
+            if pos >= bytes.len() { fail .Truncated }
+            let slen = bytes[pos].to_u64()
+            pos += 1u64
+            if slen > MAX_SERIAL_BYTES || pos + slen > bytes.len() { fail .Truncated }
+            excs.push(bytes[pos..pos + slen].to_vec())
+            pos += slen
+        }
+        issuers.push(IssuerBucket {
+            issuer_spki_hash: spki,
+            inverted: inv_b == 1u8,
+            filter: RibbonFilter { m: m, salt: salt, words: words },
+            exceptions: excs,
+        })
+    }
+    if pos != bytes.len() { fail .TrailingBytes }
+    CRLiteClubcard { coverage: coverage, issuers: issuers }
+}
