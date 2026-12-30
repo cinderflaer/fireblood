@@ -1,0 +1,835 @@
+namespace fireblood_gecko_sql_parser
+
+// Recursive-descent / precedence-climbing SQLite & ANSI SQL AST parser.
+// Zero unsafe; enforces MAX_DEPTH recursion guard.
+
+pub struct CaseWhen {
+    pub cond: Expr
+    pub result: Expr
+}
+
+pub enum Expr {
+    Literal { text: str }
+    Param { name: str }
+    Column { table: Option<str>, name: str }
+    Star
+    Unary { op: str, expr: Expr }
+    Binary { op: str, left: Expr, right: Expr }
+    Call { name: str, distinct: bool, args: Vec<Expr> }
+    IsNull { expr: Expr, negated: bool }
+    InList { expr: Expr, negated: bool, values: Vec<Expr> }
+    Between { expr: Expr, negated: bool, low: Expr, high: Expr }
+    Like { expr: Expr, negated: bool, pattern: Expr }
+    Case { operand: Option<Expr>, whens: Vec<CaseWhen>, else_expr: Option<Expr> }
+    Cast { expr: Expr, type_name: str }
+}
+
+pub struct SelectItem {
+    pub expr: Expr
+    pub alias: Option<str>
+}
+
+pub struct JoinClause {
+    pub kind: str
+    pub table: str
+    pub alias: Option<str>
+    pub on_expr: Option<Expr>
+}
+
+pub struct FromClause {
+    pub table: str
+    pub alias: Option<str>
+    pub joins: Vec<JoinClause>
+}
+
+pub struct OrderItem {
+    pub expr: Expr
+    pub desc: bool
+}
+
+pub struct Assignment {
+    pub column: str
+    pub value: Expr
+}
+
+pub struct ColumnDef {
+    pub name: str
+    pub type_name: Option<str>
+    pub constraints: Vec<str>
+}
+
+pub enum Stmt {
+    Select {
+        distinct: bool,
+        columns: Vec<SelectItem>,
+        from: Option<FromClause>,
+        where_clause: Option<Expr>,
+        group_by: Vec<Expr>,
+        having: Option<Expr>,
+        order_by: Vec<OrderItem>,
+        limit: Option<Expr>,
+        offset: Option<Expr>
+    }
+    Insert {
+        conflict: Option<str>,
+        table: str,
+        columns: Vec<str>,
+        rows: Vec<Vec<Expr>>
+    }
+    Update {
+        conflict: Option<str>,
+        table: str,
+        assignments: Vec<Assignment>,
+        where_clause: Option<Expr>
+    }
+    Delete {
+        table: str,
+        where_clause: Option<Expr>
+    }
+    CreateTable {
+        if_not_exists: bool,
+        name: str,
+        columns: Vec<ColumnDef>,
+        table_constraints: Vec<str>
+    }
+    CreateIndex {
+        unique: bool,
+        if_not_exists: bool,
+        name: str,
+        table: str,
+        columns: Vec<str>
+    }
+    Drop {
+        kind: str,
+        if_exists: bool,
+        name: str
+    }
+    Begin { mode: Option<str> }
+    Commit
+    Rollback
+    Pragma { name: str, value: Option<str> }
+}
+
+priv struct Parser {
+    pub tokens: Vec<Token>
+    pub pos: u64
+    pub depth: u64
+}
+
+priv fn peek_kind(p: Parser) -> Option<TokenKind> {
+    if p.pos < p.tokens.len() { .Some(p.tokens[p.pos].kind) } else { .None }
+}
+
+priv fn peek_is_kw(p: Parser, kw: str) -> bool {
+    if p.pos < p.tokens.len() && p.tokens[p.pos].kind == .Ident {
+        upper_ascii(p.tokens[p.pos].text) == kw
+    } else {
+        false
+    }
+}
+
+priv fn consume_kw(mut p: Parser, kw: str) -> bool {
+    if peek_is_kw(p, kw) {
+        p.pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn expect_kw(mut p: Parser, kw: str) fails { SqlError } {
+    if !consume_kw(mut p, kw) {
+        fail .UnexpectedToken
+    }
+}
+
+priv fn consume_kind(mut p: Parser, kind: TokenKind) -> bool {
+    if peek_kind(p) == .Some(kind) {
+        p.pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn expect_kind(mut p: Parser, kind: TokenKind) -> Token fails { SqlError } {
+    if p.pos >= p.tokens.len() {
+        fail .UnexpectedEof
+    }
+    if p.tokens[p.pos].kind != kind {
+        fail .UnexpectedToken
+    }
+    let tok = Token {
+        kind: p.tokens[p.pos].kind,
+        text: p.tokens[p.pos].text.clone(),
+        start: p.tokens[p.pos].start,
+        end: p.tokens[p.pos].end,
+    }
+    p.pos += 1u64
+    tok
+}
+
+priv fn expect_ident(mut p: Parser) -> str fails { SqlError } {
+    let t = expect_kind(mut p, .Ident)?
+    t.text
+}
+
+priv fn is_clause_kw(s: str) -> bool {
+    let u = upper_ascii(s)
+    u == "FROM" || u == "WHERE" || u == "GROUP" || u == "HAVING" ||
+    u == "ORDER" || u == "LIMIT" || u == "OFFSET" || u == "JOIN" ||
+    u == "INNER" || u == "LEFT" || u == "RIGHT" || u == "CROSS" ||
+    u == "ON" || u == "VALUES" || u == "SET" || u == "UNION"
+}
+
+priv fn enter_depth(mut p: Parser) fails { SqlError } {
+    p.depth += 1u64
+    if p.depth > MAX_DEPTH {
+        fail .DepthExceeded
+    }
+}
+
+priv fn leave_depth(mut p: Parser) {
+    if p.depth > 0u64 {
+        p.depth -= 1u64
+    }
+}
+
+priv fn parse_optional_alias(mut p: Parser) -> Option<str> fails { SqlError } {
+    if consume_kw(mut p, "AS") {
+        return .Some(expect_ident(mut p)?)
+    }
+    if p.pos < p.tokens.len() && p.tokens[p.pos].kind == .Ident {
+        if !is_clause_kw(p.tokens[p.pos].text) {
+            let name = p.tokens[p.pos].text.clone()
+            p.pos += 1u64
+            return .Some(name)
+        }
+    }
+    .None
+}
+
+priv fn parse_expr(mut p: Parser) -> Expr fails { SqlError } {
+    enter_depth(mut p)?
+    let e = parse_or(mut p)?
+    leave_depth(mut p)
+    e
+}
+
+priv fn parse_or(mut p: Parser) -> Expr fails { SqlError } {
+    let left = parse_and(mut p)?
+    while consume_kw(mut p, "OR") {
+        let right = parse_and(mut p)?
+        left = .Binary { op: "OR", left: left, right: right }
+    }
+    left
+}
+
+priv fn parse_and(mut p: Parser) -> Expr fails { SqlError } {
+    let left = parse_not(mut p)?
+    while consume_kw(mut p, "AND") {
+        let right = parse_not(mut p)?
+        left = .Binary { op: "AND", left: left, right: right }
+    }
+    left
+}
+
+priv fn parse_not(mut p: Parser) -> Expr fails { SqlError } {
+    if consume_kw(mut p, "NOT") {
+        let inner = parse_not(mut p)?
+        return .Unary { op: "NOT", expr: inner }
+    }
+    parse_comparison(mut p)?
+}
+
+priv fn parse_comparison(mut p: Parser) -> Expr fails { SqlError } {
+    let left = parse_bitwise(mut p)?
+    loop {
+        if peek_is_kw(p, "IS") {
+            p.pos += 1u64
+            let neg = consume_kw(mut p, "NOT")
+            if consume_kw(mut p, "NULL") {
+                left = .IsNull { expr: left, negated: neg }
+            } else {
+                let right = parse_bitwise(mut p)?
+                left = .Binary { op: if neg { "IS NOT" } else { "IS" }, left: left, right: right }
+            }
+            continue
+        }
+        let neg = false
+        if peek_is_kw(p, "NOT") && p.pos + 1u64 < p.tokens.len() {
+            let nxt = upper_ascii(p.tokens[p.pos + 1u64].text)
+            if nxt == "IN" || nxt == "LIKE" || nxt == "BETWEEN" {
+                p.pos += 1u64
+                neg = true
+            }
+        }
+        if consume_kw(mut p, "IN") {
+            expect_kind(mut p, .LParen)?
+            let vals: Vec<Expr> = []
+            if !consume_kind(mut p, .RParen) {
+                loop {
+                    vals.push(parse_expr(mut p)?)
+                    if !consume_kind(mut p, .Comma) {
+                        break
+                    }
+                }
+                expect_kind(mut p, .RParen)?
+            }
+            left = .InList { expr: left, negated: neg, values: vals }
+            continue
+        }
+        if consume_kw(mut p, "BETWEEN") {
+            let lo = parse_bitwise(mut p)?
+            expect_kw(mut p, "AND")?
+            let hi = parse_bitwise(mut p)?
+            left = .Between { expr: left, negated: neg, low: lo, high: hi }
+            continue
+        }
+        if consume_kw(mut p, "LIKE") {
+            let pat = parse_bitwise(mut p)?
+            left = .Like { expr: left, negated: neg, pattern: pat }
+            continue
+        }
+        if neg {
+            fail .UnexpectedToken
+        }
+        if consume_kind(mut p, .Eq) { left = .Binary { op: "=", left: left, right: parse_bitwise(mut p)? } }
+        else if consume_kind(mut p, .Neq) { left = .Binary { op: "!=", left: left, right: parse_bitwise(mut p)? } }
+        else if consume_kind(mut p, .Lt) { left = .Binary { op: "<", left: left, right: parse_bitwise(mut p)? } }
+        else if consume_kind(mut p, .Le) { left = .Binary { op: "<=", left: left, right: parse_bitwise(mut p)? } }
+        else if consume_kind(mut p, .Gt) { left = .Binary { op: ">", left: left, right: parse_bitwise(mut p)? } }
+        else if consume_kind(mut p, .Ge) { left = .Binary { op: ">=", left: left, right: parse_bitwise(mut p)? } }
+        else { break }
+    }
+    left
+}
+
+priv fn parse_bitwise(mut p: Parser) -> Expr fails { SqlError } {
+    let left = parse_add(mut p)?
+    loop {
+        if consume_kind(mut p, .BitOr) {
+            left = .Binary { op: "|", left: left, right: parse_add(mut p)? }
+        } else if consume_kind(mut p, .BitAnd) {
+            left = .Binary { op: "&", left: left, right: parse_add(mut p)? }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_add(mut p: Parser) -> Expr fails { SqlError } {
+    let left = parse_mul(mut p)?
+    loop {
+        if consume_kind(mut p, .Plus) {
+            left = .Binary { op: "+", left: left, right: parse_mul(mut p)? }
+        } else if consume_kind(mut p, .Minus) {
+            left = .Binary { op: "-", left: left, right: parse_mul(mut p)? }
+        } else if consume_kind(mut p, .Concat) {
+            left = .Binary { op: "||", left: left, right: parse_mul(mut p)? }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_mul(mut p: Parser) -> Expr fails { SqlError } {
+    let left = parse_unary(mut p)?
+    loop {
+        if consume_kind(mut p, .Star) {
+            left = .Binary { op: "*", left: left, right: parse_unary(mut p)? }
+        } else if consume_kind(mut p, .Slash) {
+            left = .Binary { op: "/", left: left, right: parse_unary(mut p)? }
+        } else if consume_kind(mut p, .Percent) {
+            left = .Binary { op: "%", left: left, right: parse_unary(mut p)? }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_unary(mut p: Parser) -> Expr fails { SqlError } {
+    if consume_kind(mut p, .Minus) {
+        return .Unary { op: "-", expr: parse_unary(mut p)? }
+    }
+    if consume_kind(mut p, .Plus) {
+        return .Unary { op: "+", expr: parse_unary(mut p)? }
+    }
+    if consume_kind(mut p, .BitNot) {
+        return .Unary { op: "~", expr: parse_unary(mut p)? }
+    }
+    parse_primary(mut p)?
+}
+
+priv fn parse_primary(mut p: Parser) -> Expr fails { SqlError } {
+    if p.pos >= p.tokens.len() {
+        fail .UnexpectedEof
+    }
+    let kind = p.tokens[p.pos].kind
+    if kind == .Star {
+        p.pos += 1u64
+        return .Star
+    }
+    if kind == .IntLit || kind == .FloatLit || kind == .StringLit || kind == .BlobLit {
+        let txt = p.tokens[p.pos].text.clone()
+        p.pos += 1u64
+        return .Literal { text: txt }
+    }
+    if kind == .Param {
+        let name = p.tokens[p.pos].text.clone()
+        p.pos += 1u64
+        return .Param { name: name }
+    }
+    if kind == .LParen {
+        p.pos += 1u64
+        let e = parse_expr(mut p)?
+        expect_kind(mut p, .RParen)?
+        return e
+    }
+    if kind == .Ident {
+        let raw = p.tokens[p.pos].text.clone()
+        let up = upper_ascii(raw)
+        if up == "NULL" || up == "TRUE" || up == "FALSE" {
+            p.pos += 1u64
+            return .Literal { text: up }
+        }
+        if up == "CASE" {
+            p.pos += 1u64
+            let operand: Option<Expr> = if !peek_is_kw(p, "WHEN") {
+                .Some(parse_expr(mut p)?)
+            } else {
+                .None
+            }
+            let whens: Vec<CaseWhen> = []
+            while consume_kw(mut p, "WHEN") {
+                let cond = parse_expr(mut p)?
+                expect_kw(mut p, "THEN")?
+                let res = parse_expr(mut p)?
+                whens.push(CaseWhen { cond: cond, result: res })
+            }
+            let else_e: Option<Expr> = if consume_kw(mut p, "ELSE") {
+                .Some(parse_expr(mut p)?)
+            } else {
+                .None
+            }
+            expect_kw(mut p, "END")?
+            return .Case { operand: operand, whens: whens, else_expr: else_e }
+        }
+        if up == "CAST" && p.pos + 1u64 < p.tokens.len() && p.tokens[p.pos + 1u64].kind == .LParen {
+            p.pos += 2u64
+            let inner = parse_expr(mut p)?
+            expect_kw(mut p, "AS")?
+            let tname = expect_ident(mut p)?
+            expect_kind(mut p, .RParen)?
+            return .Cast { expr: inner, type_name: tname }
+        }
+        p.pos += 1u64
+        if consume_kind(mut p, .LParen) {
+            let distinct = consume_kw(mut p, "DISTINCT")
+            let args: Vec<Expr> = []
+            if !consume_kind(mut p, .RParen) {
+                loop {
+                    args.push(parse_expr(mut p)?)
+                    if !consume_kind(mut p, .Comma) {
+                        break
+                    }
+                }
+                expect_kind(mut p, .RParen)?
+            }
+            return .Call { name: raw, distinct: distinct, args: args }
+        }
+        if consume_kind(mut p, .Dot) {
+            if consume_kind(mut p, .Star) {
+                return .Column { table: .Some(raw), name: "*" }
+            }
+            let col = expect_ident(mut p)?
+            return .Column { table: .Some(raw), name: col }
+        }
+        if is_clause_kw(raw) {
+            fail .UnexpectedToken
+        }
+        return .Column { table: .None, name: raw }
+    }
+    fail .UnexpectedToken
+}
+
+priv fn parse_select(mut p: Parser) -> Stmt fails { SqlError } {
+    expect_kw(mut p, "SELECT")?
+    let distinct = consume_kw(mut p, "DISTINCT")
+    let _all = if !distinct { consume_kw(mut p, "ALL") } else { false }
+    let cols: Vec<SelectItem> = []
+    loop {
+        let e = parse_expr(mut p)?
+        let alias = parse_optional_alias(mut p)?
+        cols.push(SelectItem { expr: e, alias: alias })
+        if !consume_kind(mut p, .Comma) {
+            break
+        }
+    }
+    let from: Option<FromClause> = if consume_kw(mut p, "FROM") {
+        let tbl = expect_ident(mut p)?
+        let talias = parse_optional_alias(mut p)?
+        let joins: Vec<JoinClause> = []
+        loop {
+            let jkind: Option<str> = if consume_kw(mut p, "INNER") {
+                expect_kw(mut p, "JOIN")?
+                .Some("INNER")
+            } else if consume_kw(mut p, "LEFT") {
+                let _o = consume_kw(mut p, "OUTER")
+                expect_kw(mut p, "JOIN")?
+                .Some("LEFT")
+            } else if consume_kw(mut p, "CROSS") {
+                expect_kw(mut p, "JOIN")?
+                .Some("CROSS")
+            } else if consume_kw(mut p, "JOIN") {
+                .Some("INNER")
+            } else {
+                .None
+            }
+            let .Some(jk) = jkind else { break }
+            let jtbl = expect_ident(mut p)?
+            let jalias = parse_optional_alias(mut p)?
+            let on_e: Option<Expr> = if consume_kw(mut p, "ON") {
+                .Some(parse_expr(mut p)?)
+            } else {
+                .None
+            }
+            joins.push(JoinClause { kind: jk, table: jtbl, alias: jalias, on_expr: on_e })
+        }
+        .Some(FromClause { table: tbl, alias: talias, joins: joins })
+    } else {
+        .None
+    }
+    let where_c: Option<Expr> = if consume_kw(mut p, "WHERE") {
+        .Some(parse_expr(mut p)?)
+    } else {
+        .None
+    }
+    let group_by: Vec<Expr> = []
+    let having: Option<Expr> = .None
+    if consume_kw(mut p, "GROUP") {
+        expect_kw(mut p, "BY")?
+        loop {
+            group_by.push(parse_expr(mut p)?)
+            if !consume_kind(mut p, .Comma) {
+                break
+            }
+        }
+        if consume_kw(mut p, "HAVING") {
+            having = .Some(parse_expr(mut p)?)
+        }
+    }
+    let order_by: Vec<OrderItem> = []
+    if consume_kw(mut p, "ORDER") {
+        expect_kw(mut p, "BY")?
+        loop {
+            let e = parse_expr(mut p)?
+            let desc = if consume_kw(mut p, "DESC") {
+                true
+            } else {
+                let _a = consume_kw(mut p, "ASC")
+                false
+            }
+            order_by.push(OrderItem { expr: e, desc: desc })
+            if !consume_kind(mut p, .Comma) {
+                break
+            }
+        }
+    }
+    let limit: Option<Expr> = .None
+    let offset: Option<Expr> = .None
+    if consume_kw(mut p, "LIMIT") {
+        limit = .Some(parse_expr(mut p)?)
+        if consume_kw(mut p, "OFFSET") {
+            offset = .Some(parse_expr(mut p)?)
+        }
+    }
+    .Select {
+        distinct: distinct,
+        columns: cols,
+        from: from,
+        where_clause: where_c,
+        group_by: group_by,
+        having: having,
+        order_by: order_by,
+        limit: limit,
+        offset: offset,
+    }
+}
+
+priv fn parse_optional_conflict(mut p: Parser) -> Option<str> fails { SqlError } {
+    if consume_kw(mut p, "OR") {
+        .Some(upper_ascii(expect_ident(mut p)?))
+    } else {
+        .None
+    }
+}
+
+priv fn parse_insert(mut p: Parser) -> Stmt fails { SqlError } {
+    expect_kw(mut p, "INSERT")?
+    let conflict = parse_optional_conflict(mut p)?
+    expect_kw(mut p, "INTO")?
+    let table = expect_ident(mut p)?
+    let cols: Vec<str> = []
+    if consume_kind(mut p, .LParen) {
+        if !consume_kind(mut p, .RParen) {
+            loop {
+                cols.push(expect_ident(mut p)?)
+                if !consume_kind(mut p, .Comma) {
+                    break
+                }
+            }
+            expect_kind(mut p, .RParen)?
+        }
+    }
+    expect_kw(mut p, "VALUES")?
+    let rows: Vec<Vec<Expr>> = []
+    loop {
+        expect_kind(mut p, .LParen)?
+        let row: Vec<Expr> = []
+        loop {
+            row.push(parse_expr(mut p)?)
+            if !consume_kind(mut p, .Comma) {
+                break
+            }
+        }
+        expect_kind(mut p, .RParen)?
+        rows.push(row)
+        if !consume_kind(mut p, .Comma) {
+            break
+        }
+    }
+    .Insert { conflict: conflict, table: table, columns: cols, rows: rows }
+}
+
+priv fn parse_update(mut p: Parser) -> Stmt fails { SqlError } {
+    expect_kw(mut p, "UPDATE")?
+    let conflict = parse_optional_conflict(mut p)?
+    let table = expect_ident(mut p)?
+    expect_kw(mut p, "SET")?
+    let assigns: Vec<Assignment> = []
+    loop {
+        let col = expect_ident(mut p)?
+        expect_kind(mut p, .Eq)?
+        let val = parse_expr(mut p)?
+        assigns.push(Assignment { column: col, value: val })
+        if !consume_kind(mut p, .Comma) {
+            break
+        }
+    }
+    let where_c: Option<Expr> = if consume_kw(mut p, "WHERE") {
+        .Some(parse_expr(mut p)?)
+    } else {
+        .None
+    }
+    .Update { conflict: conflict, table: table, assignments: assigns, where_clause: where_c }
+}
+
+priv fn parse_delete(mut p: Parser) -> Stmt fails { SqlError } {
+    expect_kw(mut p, "DELETE")?
+    expect_kw(mut p, "FROM")?
+    let table = expect_ident(mut p)?
+    let where_c: Option<Expr> = if consume_kw(mut p, "WHERE") {
+        .Some(parse_expr(mut p)?)
+    } else {
+        .None
+    }
+    .Delete { table: table, where_clause: where_c }
+}
+
+priv fn collect_balanced_clause(mut p: Parser) -> str fails { SqlError } {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    let depth: u64 = 0u64
+    let first = true
+    while p.pos < p.tokens.len() {
+        let k = p.tokens[p.pos].kind
+        if depth == 0u64 && (k == .Comma || k == .RParen) {
+            break
+        }
+        if k == .LParen { depth += 1u64 }
+        else if k == .RParen {
+            if depth == 0u64 { break }
+            depth -= 1u64
+        }
+        if !first { out.push_byte(32u8) }
+        out.push_str(p.tokens[p.pos].text)
+        first = false
+        p.pos += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => { fail .InvalidToken } }
+}
+
+priv fn is_table_constraint_kw(s: str) -> bool {
+    let u = upper_ascii(s)
+    u == "CONSTRAINT" || u == "PRIMARY" || u == "UNIQUE" || u == "CHECK" || u == "FOREIGN"
+}
+
+priv fn parse_create(mut p: Parser) -> Stmt fails { SqlError } {
+    expect_kw(mut p, "CREATE")?
+    let unique = consume_kw(mut p, "UNIQUE")
+    if consume_kw(mut p, "TABLE") {
+        let ine = false
+        if consume_kw(mut p, "IF") {
+            expect_kw(mut p, "NOT")?
+            expect_kw(mut p, "EXISTS")?
+            ine = true
+        }
+        let name = expect_ident(mut p)?
+        expect_kind(mut p, .LParen)?
+        let cols: Vec<ColumnDef> = []
+        let tcs: Vec<str> = []
+        if !consume_kind(mut p, .RParen) {
+            loop {
+                if p.pos < p.tokens.len() && p.tokens[p.pos].kind == .Ident && is_table_constraint_kw(p.tokens[p.pos].text) {
+                    tcs.push(collect_balanced_clause(mut p)?)
+                } else {
+                    let cname = expect_ident(mut p)?
+                    let tname: Option<str> = .None
+                    let constraints: Vec<str> = []
+                    if p.pos < p.tokens.len() && p.tokens[p.pos].kind == .Ident {
+                        let up = upper_ascii(p.tokens[p.pos].text)
+                        if up != "PRIMARY" && up != "NOT" && up != "UNIQUE" && up != "DEFAULT" && up != "CHECK" && up != "REFERENCES" && up != "COLLATE" {
+                            tname = .Some(p.tokens[p.pos].text.clone())
+                            p.pos += 1u64
+                        }
+                    }
+                    let rem = collect_balanced_clause(mut p)?
+                    if !rem.is_empty() {
+                        constraints.push(rem)
+                    }
+                    cols.push(ColumnDef { name: cname, type_name: tname, constraints: constraints })
+                }
+                if !consume_kind(mut p, .Comma) {
+                    break
+                }
+            }
+            expect_kind(mut p, .RParen)?
+        }
+        return .CreateTable { if_not_exists: ine, name: name, columns: cols, table_constraints: tcs }
+    }
+    if consume_kw(mut p, "INDEX") {
+        let ine = false
+        if consume_kw(mut p, "IF") {
+            expect_kw(mut p, "NOT")?
+            expect_kw(mut p, "EXISTS")?
+            ine = true
+        }
+        let name = expect_ident(mut p)?
+        expect_kw(mut p, "ON")?
+        let table = expect_ident(mut p)?
+        expect_kind(mut p, .LParen)?
+        let cols: Vec<str> = []
+        loop {
+            cols.push(expect_ident(mut p)?)
+            let _asc = consume_kw(mut p, "ASC")
+            let _desc = consume_kw(mut p, "DESC")
+            if !consume_kind(mut p, .Comma) {
+                break
+            }
+        }
+        expect_kind(mut p, .RParen)?
+        return .CreateIndex { unique: unique, if_not_exists: ine, name: name, table: table, columns: cols }
+    }
+    fail .UnexpectedToken
+}
+
+priv fn parse_stmt(mut p: Parser) -> Stmt fails { SqlError } {
+    if p.pos >= p.tokens.len() {
+        fail .UnexpectedEof
+    }
+    if peek_is_kw(p, "SELECT") { return parse_select(mut p)? }
+    if peek_is_kw(p, "INSERT") { return parse_insert(mut p)? }
+    if peek_is_kw(p, "UPDATE") { return parse_update(mut p)? }
+    if peek_is_kw(p, "DELETE") { return parse_delete(mut p)? }
+    if peek_is_kw(p, "CREATE") { return parse_create(mut p)? }
+    if consume_kw(mut p, "DROP") {
+        let kind = upper_ascii(expect_ident(mut p)?)
+        let if_exists = false
+        if consume_kw(mut p, "IF") {
+            expect_kw(mut p, "EXISTS")?
+            if_exists = true
+        }
+        let name = expect_ident(mut p)?
+        return .Drop { kind: kind, if_exists: if_exists, name: name }
+    }
+    if consume_kw(mut p, "BEGIN") {
+        let mode: Option<str> = if peek_is_kw(p, "DEFERRED") || peek_is_kw(p, "IMMEDIATE") || peek_is_kw(p, "EXCLUSIVE") {
+            let m = upper_ascii(expect_ident(mut p)?)
+            let _t = consume_kw(mut p, "TRANSACTION")
+            .Some(m)
+        } else {
+            let _t = consume_kw(mut p, "TRANSACTION")
+            .None
+        }
+        return .Begin { mode: mode }
+    }
+    if consume_kw(mut p, "COMMIT") || consume_kw(mut p, "END") {
+        let _t = consume_kw(mut p, "TRANSACTION")
+        return .Commit
+    }
+    if consume_kw(mut p, "ROLLBACK") {
+        let _t = consume_kw(mut p, "TRANSACTION")
+        return .Rollback
+    }
+    if consume_kw(mut p, "PRAGMA") {
+        let name = expect_ident(mut p)?
+        let val: Option<str> = if consume_kind(mut p, .Eq) {
+            if p.pos < p.tokens.len() {
+                let v = p.tokens[p.pos].text.clone()
+                p.pos += 1u64
+                .Some(v)
+            } else {
+                fail .UnexpectedEof
+            }
+        } else if consume_kind(mut p, .LParen) {
+            let v = if p.pos < p.tokens.len() {
+                let t = p.tokens[p.pos].text.clone()
+                p.pos += 1u64
+                t
+            } else {
+                fail .UnexpectedEof
+            }
+            expect_kind(mut p, .RParen)?
+            .Some(v)
+        } else {
+            .None
+        }
+        return .Pragma { name: name, value: val }
+    }
+    fail .UnexpectedToken
+}
+
+pub fn parse_sql(sql: str) -> Vec<Stmt> fails { SqlError } {
+    let toks = tokenize(sql)?
+    if toks.is_empty() {
+        fail .EmptyInput
+    }
+    let p = Parser { tokens: toks, pos: 0u64, depth: 0u64 }
+    let stmts: Vec<Stmt> = []
+    while p.pos < p.tokens.len() {
+        while consume_kind(mut p, .Semicolon) {}
+        if p.pos >= p.tokens.len() {
+            break
+        }
+        stmts.push(parse_stmt(mut p)?)
+        if p.pos < p.tokens.len() && !consume_kind(mut p, .Semicolon) {
+            fail .UnexpectedToken
+        }
+    }
+    if stmts.is_empty() {
+        fail .EmptyInput
+    }
+    stmts
+}
+
+pub fn parse_single_stmt(sql: str) -> Stmt fails { SqlError } {
+    let stmts = parse_sql(sql)?
+    if stmts.len() != 1u64 {
+        fail .UnexpectedToken
+    }
+    let .Some(s) = stmts.get_cloned(0u64) else { fail .EmptyInput }
+    s
+}

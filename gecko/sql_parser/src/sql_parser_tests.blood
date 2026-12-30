@@ -1,0 +1,148 @@
+namespace fireblood_gecko_sql_parser
+
+test "real GARGO moz_places and moz_cookies schemas and index" {
+    let places_sql = """
+    CREATE TABLE moz_places (
+      id INTEGER PRIMARY KEY,
+      url LONGVARCHAR,
+      title LONGVARCHAR,
+      rev_host LONGVARCHAR,
+      visit_count INTEGER DEFAULT 0,
+      hidden INTEGER DEFAULT 0 NOT NULL,
+      typed INTEGER DEFAULT 0 NOT NULL,
+      frecency INTEGER DEFAULT -1 NOT NULL,
+      last_visit_date INTEGER,
+      guid TEXT,
+      foreign_count INTEGER DEFAULT 0 NOT NULL,
+      url_hash INTEGER DEFAULT 0 NOT NULL,
+      description TEXT,
+      preview_image_url TEXT,
+      site_name TEXT,
+      origin_id INTEGER REFERENCES moz_origins(id),
+      recalc_frecency INTEGER NOT NULL DEFAULT 0,
+      alt_frecency INTEGER,
+      recalc_alt_frecency INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE moz_cookies (
+      id INTEGER PRIMARY KEY,
+      baseDomain TEXT,
+      originAttributes TEXT NOT NULL DEFAULT '',
+      name TEXT,
+      value TEXT,
+      host TEXT,
+      path TEXT,
+      expiry INTEGER,
+      lastAccessed INTEGER,
+      creationTime INTEGER,
+      isSecure INTEGER,
+      isHttpOnly INTEGER,
+      CONSTRAINT moz_uniqueid UNIQUE (name, host, path, originAttributes)
+    );
+    CREATE INDEX moz_basedomain ON moz_cookies (baseDomain, originAttributes);
+    """
+    let r = try { parse_sql(places_sql)? }
+    assert(r.is_ok())
+    let stmts = r.ok() ?? []
+    assert(stmts.len() == 3u64)
+    match stmts[0u64] {
+        .CreateTable { name, columns, .. } => {
+            assert(name == "moz_places" && columns.len() == 19u64)
+            assert(columns[0u64].name == "id" && columns[15u64].name == "origin_id")
+        },
+        _ => assert(false),
+    }
+    match stmts[1u64] {
+        .CreateTable { name, columns, table_constraints, .. } => {
+            assert(name == "moz_cookies" && columns.len() == 12u64 && table_constraints.len() == 1u64)
+        },
+        _ => assert(false),
+    }
+    match stmts[2u64] {
+        .CreateIndex { name, table, columns, .. } => {
+            assert(name == "moz_basedomain" && table == "moz_cookies" && columns.len() == 2u64)
+        },
+        _ => assert(false),
+    }
+}
+
+test "complex select, joins, dml, transactions, pragma, bind params, and precedence" {
+    let q = """
+    -- Fetch top visited pages
+    SELECT DISTINCT p.url, CASE WHEN p.frecency > 100 THEN 'hot' ELSE 'cold' END AS tier,
+           CAST(p.visit_count AS TEXT) AS vc
+    FROM moz_places p
+    LEFT JOIN moz_historyvisits v ON v.place_id = p.id
+    WHERE p.hidden = 0
+      AND p.url LIKE :prefix
+      AND p.visit_count BETWEEN 1 AND ?2
+      AND p.site_name IS NOT NULL
+      AND p.origin_id IN (@o1, $$o2, ?)
+    GROUP BY p.url
+    HAVING COUNT(*) >= 1
+    ORDER BY p.frecency DESC
+    LIMIT 20 OFFSET 0;
+    INSERT OR REPLACE INTO moz_places (url, title, guid) VALUES ('https://it''s.ok', X'deadbeef', :g);
+    UPDATE moz_places SET visit_count = visit_count + 1 * 2 WHERE id = :id;
+    DELETE FROM moz_cookies WHERE expiry < :now;
+    BEGIN IMMEDIATE;
+    COMMIT;
+    ROLLBACK;
+    PRAGMA foreign_keys = ON;
+    DROP INDEX IF EXISTS moz_basedomain;
+    """
+    let r = try { parse_sql(q)? }
+    assert(r.is_ok())
+    let stmts = r.ok() ?? []
+    assert(stmts.len() == 9u64)
+    match stmts[0u64] {
+        .Select { distinct, columns, from, limit, offset, .. } => {
+            assert(distinct && columns.len() == 3u64 && limit.is_some() && offset.is_some())
+            assert(from.is_some())
+        },
+        _ => assert(false),
+    }
+    match stmts[1u64] {
+        .Insert { conflict, table, columns, rows } => {
+            assert(conflict == .Some("REPLACE") && table == "moz_places" && columns.len() == 3u64 && rows.len() == 1u64)
+        },
+        _ => assert(false),
+    }
+    // Check precedence: `1 + 2 * 3` must parse as Binary("+", 1, Binary("*", 2, 3))
+    let p_stmt = (try { parse_single_stmt("SELECT 1 + 2 * 3")? }).ok()
+    assert(p_stmt.is_some())
+    if p_stmt is .Some(.Select { columns, .. }) {
+        match columns[0u64].expr {
+            .Binary { op, right, .. } => {
+                assert(op == "+")
+                match right {
+                    .Binary { op: rop, .. } => assert(rop == "*"),
+                    _ => assert(false),
+                }
+            },
+            _ => assert(false),
+        }
+    }
+    // Bind param extraction
+    let params = (try { extract_bind_params("SELECT * FROM \"t\" WHERE [a] = ? AND `b` = ?1 AND c = :x AND d = @y AND e = $$z /* ignore :nope */")? }).ok() ?? []
+    assert(params.len() == 5u64)
+    assert(params[0u64] == "?" && params[1u64] == "?1" && params[2u64] == ":x" && params[3u64] == "@y" && params[4u64] == "$$z")
+}
+
+test "syntax errors, unclosed quotes/comments, invalid blobs, and depth bomb rejections" {
+    assert((try { parse_sql("   -- only comment\n")? }).err() == .Some(.EmptyInput))
+    assert((try { tokenize("SELECT 'unclosed")? }).err() == .Some(.UnterminatedString))
+    assert((try { tokenize("SELECT /* unclosed")? }).err() == .Some(.UnterminatedComment))
+    assert((try { tokenize("SELECT \"unclosed")? }).err() == .Some(.UnterminatedIdent))
+    assert((try { tokenize("SELECT X'abc'")? }).err() == .Some(.InvalidBlobLiteral))
+    assert((try { parse_sql("SELECT FROM WHERE")? }).err() == .Some(.UnexpectedToken))
+    // Depth bomb (> 64 nested parens)
+    let deep = std.bytes.Bytes.with_capacity(160u64)
+    deep.push_str("SELECT ")
+    for _i in 0u64..70u64 { deep.push_byte(40u8) }
+    deep.push_byte(49u8)
+    for _i in 0u64..70u64 { deep.push_byte(41u8) }
+    let deep_res = try { deep.to_str()? }
+    assert(deep_res.is_ok())
+    let deep_sql = deep_res.ok() ?? "SELECT 1"
+    assert((try { parse_sql(deep_sql)? }).err() == .Some(.DepthExceeded))
+}
