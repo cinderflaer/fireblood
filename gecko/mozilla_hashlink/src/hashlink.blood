@@ -1,0 +1,782 @@
+// Pure-Blood port of `hashlink` (`engine/third_party/rust/hashlink/`):
+// O(1) open-addressing doubly-linked hash maps (`LinkedHashMap` u64->i64 and
+// `StrLinkedHashMap` str->str) with flat entry arena + freelist, plus bounded
+// `LruCache` (auto-evicting front, promoting hits to back). Zero unsafe.
+
+const HL_NONE: u32 = 0xffffffffu32;
+const HL_TOMB: u32 = 0xfffffffeu32;
+const HL_INIT_BUCKETS: u64 = 16u64;
+
+@overflow(wrap)
+fn hl_hash_u64(k: u64) -> u64 {
+    let x = k ^ (k >> 30u64);
+    let y = x * 0xbf58476d1ce4e5b9u64;
+    let z = y ^ (y >> 27u64);
+    let w = z * 0x94d049bb133111ebu64;
+    w ^ (w >> 31u64)
+}
+
+@overflow(wrap)
+fn hl_fnv_step(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 0x100000001b3u64
+}
+
+fn hl_hash_str(s: str) -> u64 {
+    let bs = std.bytes.of_str(s);
+    let h: u64 = 0xcbf29ce484222325u64;
+    let i: u64 = 0u64;
+    while i < bs.len() {
+        h = hl_fnv_step(h, bs[i]);
+        i = i + 1u64;
+    }
+    h
+}
+
+fn hl_next_pow2(n: u64) -> u64 {
+    let p: u64 = HL_INIT_BUCKETS;
+    while p < n {
+        p = p << 1u64;
+    }
+    p
+}
+
+// ---- LinkedHashMap (u64 -> i64) ----
+
+@derive(Copy, Eq)
+struct HlEntry {
+    key: u64,
+    val: i64,
+    prev: u32,
+    next: u32,
+    alive: bool,
+}
+
+pub struct LinkedHashMap {
+    buckets: Vec<u32>,
+    entries: Vec<HlEntry>,
+    head: u32,
+    tail: u32,
+    free_head: u32,
+    len: u64,
+    tombs: u64,
+}
+
+pub fn lhm_with_capacity(cap: u64) -> LinkedHashMap {
+    let bcap = hl_next_pow2((cap * 4u64) / 3u64 + 1u64);
+    LinkedHashMap {
+        buckets: Vec.filled(bcap, HL_NONE),
+        entries: Vec.with_capacity(cap),
+        head: HL_NONE,
+        tail: HL_NONE,
+        free_head: HL_NONE,
+        len: 0u64,
+        tombs: 0u64,
+    }
+}
+
+pub fn lhm_new() -> LinkedHashMap {
+    lhm_with_capacity(0u64)
+}
+
+pub fn lhm_len(m: LinkedHashMap) -> u64 {
+    m.len
+}
+
+pub fn lhm_is_empty(m: LinkedHashMap) -> bool {
+    m.len == 0u64
+}
+
+pub fn lhm_clear(mut m: LinkedHashMap) {
+    let bcap = m.buckets.len();
+    let i: u64 = 0u64;
+    while i < bcap {
+        m.buckets[i] = HL_NONE;
+        i = i + 1u64;
+    }
+    m.entries.clear();
+    m.head = HL_NONE;
+    m.tail = HL_NONE;
+    m.free_head = HL_NONE;
+    m.len = 0u64;
+    m.tombs = 0u64;
+}
+
+fn hl_find_slot(m: LinkedHashMap, key: u64) -> (bool, u64) {
+    let mask = m.buckets.len() - 1u64;
+    let idx = hl_hash_u64(key) & mask;
+    let first_tomb: u64 = 0xffffffffffffffffu64;
+    let steps: u64 = 0u64;
+    while steps <= mask {
+        let b = m.buckets[idx];
+        if b == HL_NONE {
+            return if first_tomb != 0xffffffffffffffffu64 {
+                (false, first_tomb)
+            } else {
+                (false, idx)
+            };
+        }
+        if b == HL_TOMB {
+            if first_tomb == 0xffffffffffffffffu64 {
+                first_tomb = idx;
+            }
+        } else if m.entries[b.to_u64()].key == key {
+            return (true, idx);
+        }
+        idx = (idx + 1u64) & mask;
+        steps = steps + 1u64;
+    }
+    (false, first_tomb)
+}
+
+fn hl_rehash(mut m: LinkedHashMap, new_bcap: u64) {
+    let nb: Vec<u32> = Vec.filled(new_bcap, HL_NONE);
+    let mask = new_bcap - 1u64;
+    let cur = m.head;
+    while cur != HL_NONE {
+        let ci = cur.to_u64();
+        let slot = hl_hash_u64(m.entries[ci].key) & mask;
+        while nb[slot] != HL_NONE {
+            slot = (slot + 1u64) & mask;
+        }
+        nb[slot] = cur;
+        cur = m.entries[ci].next;
+    }
+    m.buckets = nb;
+    m.tombs = 0u64;
+}
+
+fn hl_maybe_grow(mut m: LinkedHashMap) {
+    let bcap = m.buckets.len();
+    if (m.len + m.tombs + 1u64) * 4u64 >= bcap * 3u64 {
+        let next_cap = if m.len * 2u64 >= bcap { bcap << 1u64 } else { bcap };
+        hl_rehash(mut m, next_cap);
+    }
+}
+
+fn hl_unlink(mut m: LinkedHashMap, idx: u32) {
+    let i = idx.to_u64();
+    let prev = m.entries[i].prev;
+    let next = m.entries[i].next;
+    if prev != HL_NONE {
+        m.entries[prev.to_u64()].next = next;
+    } else {
+        m.head = next;
+    }
+    if next != HL_NONE {
+        m.entries[next.to_u64()].prev = prev;
+    } else {
+        m.tail = prev;
+    }
+    m.entries[i].prev = HL_NONE;
+    m.entries[i].next = HL_NONE;
+}
+
+fn hl_push_back(mut m: LinkedHashMap, idx: u32) {
+    let i = idx.to_u64();
+    m.entries[i].prev = m.tail;
+    m.entries[i].next = HL_NONE;
+    if m.tail != HL_NONE {
+        m.entries[m.tail.to_u64()].next = idx;
+    } else {
+        m.head = idx;
+    }
+    m.tail = idx;
+}
+
+fn hl_push_front(mut m: LinkedHashMap, idx: u32) {
+    let i = idx.to_u64();
+    m.entries[i].prev = HL_NONE;
+    m.entries[i].next = m.head;
+    if m.head != HL_NONE {
+        m.entries[m.head.to_u64()].prev = idx;
+    } else {
+        m.tail = idx;
+    }
+    m.head = idx;
+}
+
+fn hl_alloc_entry(mut m: LinkedHashMap, key: u64, val: i64) -> u32 {
+    if m.free_head != HL_NONE {
+        let idx = m.free_head;
+        let i = idx.to_u64();
+        m.free_head = m.entries[i].next;
+        m.entries[i] = HlEntry {
+            key,
+            val,
+            prev: HL_NONE,
+            next: HL_NONE,
+            alive: true,
+        };
+        idx
+    } else {
+        let idx = m.entries.len().to_u32();
+        m.entries.push(HlEntry {
+            key,
+            val,
+            prev: HL_NONE,
+            next: HL_NONE,
+            alive: true,
+        });
+        idx
+    }
+}
+
+fn hl_free_entry(mut m: LinkedHashMap, idx: u32) {
+    let i = idx.to_u64();
+    m.entries[i].alive = false;
+    m.entries[i].prev = HL_NONE;
+    m.entries[i].next = m.free_head;
+    m.free_head = idx;
+}
+
+pub fn lhm_insert(mut m: LinkedHashMap, key: u64, val: i64) -> Option<i64> {
+    let (found, slot) = hl_find_slot(m, key);
+    if found {
+        let ei = m.buckets[slot];
+        let old = m.entries[ei.to_u64()].val;
+        m.entries[ei.to_u64()].val = val;
+        if ei != m.tail {
+            hl_unlink(mut m, ei);
+            hl_push_back(mut m, ei);
+        }
+        return .Some(old);
+    }
+    hl_maybe_grow(mut m);
+    let (_f2, ins_slot) = hl_find_slot(m, key);
+    if m.buckets[ins_slot] == HL_TOMB {
+        m.tombs = m.tombs - 1u64;
+    }
+    let ei = hl_alloc_entry(mut m, key, val);
+    m.buckets[ins_slot] = ei;
+    hl_push_back(mut m, ei);
+    m.len = m.len + 1u64;
+    .None
+}
+
+pub fn lhm_get(m: LinkedHashMap, key: u64) -> Option<i64> {
+    let (found, slot) = hl_find_slot(m, key);
+    if found {
+        .Some(m.entries[m.buckets[slot].to_u64()].val)
+    } else {
+        .None
+    }
+}
+
+pub fn lhm_remove(mut m: LinkedHashMap, key: u64) -> Option<i64> {
+    let (found, slot) = hl_find_slot(m, key);
+    if !found {
+        return .None;
+    }
+    let ei = m.buckets[slot];
+    let val = m.entries[ei.to_u64()].val;
+    m.buckets[slot] = HL_TOMB;
+    m.tombs = m.tombs + 1u64;
+    hl_unlink(mut m, ei);
+    hl_free_entry(mut m, ei);
+    m.len = m.len - 1u64;
+    .Some(val)
+}
+
+pub fn lhm_front(m: LinkedHashMap) -> Option<(u64, i64)> {
+    if m.head == HL_NONE {
+        .None
+    } else {
+        let e = m.entries[m.head.to_u64()];
+        .Some((e.key, e.val))
+    }
+}
+
+pub fn lhm_back(m: LinkedHashMap) -> Option<(u64, i64)> {
+    if m.tail == HL_NONE {
+        .None
+    } else {
+        let e = m.entries[m.tail.to_u64()];
+        .Some((e.key, e.val))
+    }
+}
+
+pub fn lhm_pop_front(mut m: LinkedHashMap) -> Option<(u64, i64)> {
+    if m.head == HL_NONE {
+        return .None;
+    }
+    let e = m.entries[m.head.to_u64()];
+    let _ = lhm_remove(mut m, e.key);
+    .Some((e.key, e.val))
+}
+
+pub fn lhm_pop_back(mut m: LinkedHashMap) -> Option<(u64, i64)> {
+    if m.tail == HL_NONE {
+        return .None;
+    }
+    let e = m.entries[m.tail.to_u64()];
+    let _ = lhm_remove(mut m, e.key);
+    .Some((e.key, e.val))
+}
+
+pub fn lhm_to_back(mut m: LinkedHashMap, key: u64) -> bool {
+    let (found, slot) = hl_find_slot(m, key);
+    if !found {
+        return false;
+    }
+    let ei = m.buckets[slot];
+    if ei != m.tail {
+        hl_unlink(mut m, ei);
+        hl_push_back(mut m, ei);
+    }
+    true
+}
+
+pub fn lhm_to_front(mut m: LinkedHashMap, key: u64) -> bool {
+    let (found, slot) = hl_find_slot(m, key);
+    if !found {
+        return false;
+    }
+    let ei = m.buckets[slot];
+    if ei != m.head {
+        hl_unlink(mut m, ei);
+        hl_push_front(mut m, ei);
+    }
+    true
+}
+
+pub fn lhm_iter_order(m: LinkedHashMap) -> Vec<(u64, i64)> {
+    let out: Vec<(u64, i64)> = Vec.with_capacity(m.len);
+    let cur = m.head;
+    let guard: u64 = 0u64;
+    while cur != HL_NONE && guard <= m.len {
+        let e = m.entries[cur.to_u64()];
+        out.push((e.key, e.val));
+        cur = e.next;
+        guard = guard + 1u64;
+    }
+    out
+}
+
+pub fn lhm_validate_invariants(m: LinkedHashMap) -> bool {
+    let alive_count: u64 = 0u64;
+    let i: u64 = 0u64;
+    while i < m.entries.len() {
+        if m.entries[i].alive {
+            alive_count = alive_count + 1u64;
+            let (found, slot) = hl_find_slot(m, m.entries[i].key);
+            if !found || m.buckets[slot].to_u64() != i {
+                return false;
+            }
+        }
+        i = i + 1u64;
+    }
+    if alive_count != m.len {
+        return false;
+    }
+    // Verify doubly-linked list forward & backward symmetry.
+    let fwd: u64 = 0u64;
+    let cur = m.head;
+    let prev = HL_NONE;
+    while cur != HL_NONE {
+        if fwd >= m.len { return false; }
+        let e = m.entries[cur.to_u64()];
+        if !e.alive || e.prev != prev { return false; }
+        prev = cur;
+        cur = e.next;
+        fwd = fwd + 1u64;
+    }
+    if fwd != m.len || prev != m.tail {
+        return false;
+    }
+    // Verify freelist accounts for every dead slot without cycles.
+    let dead: u64 = 0u64;
+    let fcur = m.free_head;
+    while fcur != HL_NONE {
+        if dead > m.entries.len() { return false; }
+        let fe = m.entries[fcur.to_u64()];
+        if fe.alive { return false; }
+        fcur = fe.next;
+        dead = dead + 1u64;
+    }
+    if alive_count + dead != m.entries.len() {
+        return false;
+    }
+    // Verify bucket tombstone count matches.
+    let tomb_seen: u64 = 0u64;
+    let occ_seen: u64 = 0u64;
+    let bi: u64 = 0u64;
+    while bi < m.buckets.len() {
+        let b = m.buckets[bi];
+        if b == HL_TOMB {
+            tomb_seen = tomb_seen + 1u64;
+        } else if b != HL_NONE {
+            occ_seen = occ_seen + 1u64;
+        }
+        bi = bi + 1u64;
+    }
+    tomb_seen == m.tombs && occ_seen == m.len
+}
+
+// ---- Bounded LruCache (u64 -> i64) ----
+
+pub struct LruCache {
+    map: LinkedHashMap,
+    cap: u64,
+}
+
+pub fn hl_lru_with_capacity(cap: u64) -> LruCache {
+    assert(cap > 0u64);
+    LruCache {
+        map: lhm_with_capacity(cap),
+        cap,
+    }
+}
+
+pub fn hl_lru_len(c: LruCache) -> u64 {
+    lhm_len(c.map)
+}
+
+pub fn hl_lru_cap(c: LruCache) -> u64 {
+    c.cap
+}
+
+pub fn hl_lru_is_empty(c: LruCache) -> bool {
+    lhm_is_empty(c.map)
+}
+
+pub fn hl_lru_clear(mut c: LruCache) {
+    lhm_clear(mut c.map);
+}
+
+pub fn hl_lru_insert(mut c: LruCache, key: u64, val: i64) -> Option<(u64, i64)> {
+    let (found, slot) = hl_find_slot(c.map, key);
+    if found {
+        let ei = c.map.buckets[slot];
+        c.map.entries[ei.to_u64()].val = val;
+        if ei != c.map.tail {
+            hl_unlink(mut c.map, ei);
+            hl_push_back(mut c.map, ei);
+        }
+        return .None;
+    }
+    let evicted: Option<(u64, i64)> = if c.map.len >= c.cap {
+        lhm_pop_front(mut c.map)
+    } else {
+        .None
+    };
+    let _ = lhm_insert(mut c.map, key, val);
+    evicted
+}
+
+pub fn hl_lru_get(mut c: LruCache, key: u64) -> Option<i64> {
+    let (found, slot) = hl_find_slot(c.map, key);
+    if !found {
+        return .None;
+    }
+    let ei = c.map.buckets[slot];
+    let val = c.map.entries[ei.to_u64()].val;
+    if ei != c.map.tail {
+        hl_unlink(mut c.map, ei);
+        hl_push_back(mut c.map, ei);
+    }
+    .Some(val)
+}
+
+pub fn hl_lru_remove(mut c: LruCache, key: u64) -> Option<i64> {
+    lhm_remove(mut c.map, key)
+}
+
+pub fn hl_lru_validate_invariants(c: LruCache) -> bool {
+    c.map.len <= c.cap && lhm_validate_invariants(c.map)
+}
+
+// ---- StrLinkedHashMap (str -> str) ----
+
+struct HlStrEntry {
+    key: str,
+    val: str,
+    prev: u32,
+    next: u32,
+    alive: bool,
+}
+
+pub struct StrLinkedHashMap {
+    buckets: Vec<u32>,
+    entries: Vec<HlStrEntry>,
+    head: u32,
+    tail: u32,
+    free_head: u32,
+    len: u64,
+    tombs: u64,
+}
+
+pub fn slhm_new() -> StrLinkedHashMap {
+    StrLinkedHashMap {
+        buckets: Vec.filled(HL_INIT_BUCKETS, HL_NONE),
+        entries: Vec.new(),
+        head: HL_NONE,
+        tail: HL_NONE,
+        free_head: HL_NONE,
+        len: 0u64,
+        tombs: 0u64,
+    }
+}
+
+pub fn slhm_len(m: StrLinkedHashMap) -> u64 {
+    m.len
+}
+
+pub fn slhm_is_empty(m: StrLinkedHashMap) -> bool {
+    m.len == 0u64
+}
+
+pub fn slhm_clear(mut m: StrLinkedHashMap) {
+    let i: u64 = 0u64;
+    while i < m.buckets.len() {
+        m.buckets[i] = HL_NONE;
+        i = i + 1u64;
+    }
+    m.entries.clear();
+    m.head = HL_NONE;
+    m.tail = HL_NONE;
+    m.free_head = HL_NONE;
+    m.len = 0u64;
+    m.tombs = 0u64;
+}
+
+fn hl_str_find_slot(m: StrLinkedHashMap, key: str) -> (bool, u64) {
+    let mask = m.buckets.len() - 1u64;
+    let idx = hl_hash_str(key) & mask;
+    let first_tomb: u64 = 0xffffffffffffffffu64;
+    let steps: u64 = 0u64;
+    while steps <= mask {
+        let b = m.buckets[idx];
+        if b == HL_NONE {
+            return if first_tomb != 0xffffffffffffffffu64 {
+                (false, first_tomb)
+            } else {
+                (false, idx)
+            };
+        }
+        if b == HL_TOMB {
+            if first_tomb == 0xffffffffffffffffu64 {
+                first_tomb = idx;
+            }
+        } else if m.entries[b.to_u64()].key == key {
+            return (true, idx);
+        }
+        idx = (idx + 1u64) & mask;
+        steps = steps + 1u64;
+    }
+    (false, first_tomb)
+}
+
+fn hl_str_rehash(mut m: StrLinkedHashMap, new_bcap: u64) {
+    let nb: Vec<u32> = Vec.filled(new_bcap, HL_NONE);
+    let mask = new_bcap - 1u64;
+    let cur = m.head;
+    while cur != HL_NONE {
+        let ci = cur.to_u64();
+        let slot = hl_hash_str(m.entries[ci].key) & mask;
+        while nb[slot] != HL_NONE {
+            slot = (slot + 1u64) & mask;
+        }
+        nb[slot] = cur;
+        cur = m.entries[ci].next;
+    }
+    m.buckets = nb;
+    m.tombs = 0u64;
+}
+
+fn hl_str_unlink(mut m: StrLinkedHashMap, idx: u32) {
+    let i = idx.to_u64();
+    let prev = m.entries[i].prev;
+    let next = m.entries[i].next;
+    if prev != HL_NONE {
+        m.entries[prev.to_u64()].next = next;
+    } else {
+        m.head = next;
+    }
+    if next != HL_NONE {
+        m.entries[next.to_u64()].prev = prev;
+    } else {
+        m.tail = prev;
+    }
+    m.entries[i].prev = HL_NONE;
+    m.entries[i].next = HL_NONE;
+}
+
+fn hl_str_push_back(mut m: StrLinkedHashMap, idx: u32) {
+    let i = idx.to_u64();
+    m.entries[i].prev = m.tail;
+    m.entries[i].next = HL_NONE;
+    if m.tail != HL_NONE {
+        m.entries[m.tail.to_u64()].next = idx;
+    } else {
+        m.head = idx;
+    }
+    m.tail = idx;
+}
+
+fn hl_str_push_front(mut m: StrLinkedHashMap, idx: u32) {
+    let i = idx.to_u64();
+    m.entries[i].prev = HL_NONE;
+    m.entries[i].next = m.head;
+    if m.head != HL_NONE {
+        m.entries[m.head.to_u64()].prev = idx;
+    } else {
+        m.tail = idx;
+    }
+    m.head = idx;
+}
+
+pub fn slhm_insert(mut m: StrLinkedHashMap, key: str, val: str) -> Option<str> {
+    let (found, slot) = hl_str_find_slot(m, key);
+    if found {
+        let ei = m.buckets[slot];
+        let old = m.entries[ei.to_u64()].val.clone();
+        m.entries[ei.to_u64()].val = val.clone();
+        if ei != m.tail {
+            hl_str_unlink(mut m, ei);
+            hl_str_push_back(mut m, ei);
+        }
+        return .Some(old);
+    }
+    let bcap = m.buckets.len();
+    if (m.len + m.tombs + 1u64) * 4u64 >= bcap * 3u64 {
+        let next_cap = if m.len * 2u64 >= bcap { bcap << 1u64 } else { bcap };
+        hl_str_rehash(mut m, next_cap);
+    }
+    let (_f2, ins_slot) = hl_str_find_slot(m, key);
+    if m.buckets[ins_slot] == HL_TOMB {
+        m.tombs = m.tombs - 1u64;
+    }
+    let ei: u32 = if m.free_head != HL_NONE {
+        let idx = m.free_head;
+        let i = idx.to_u64();
+        m.free_head = m.entries[i].next;
+        m.entries[i] = HlStrEntry {
+            key: key.clone(),
+            val: val.clone(),
+            prev: HL_NONE,
+            next: HL_NONE,
+            alive: true,
+        };
+        idx
+    } else {
+        let idx = m.entries.len().to_u32();
+        m.entries.push(HlStrEntry {
+            key: key.clone(),
+            val: val.clone(),
+            prev: HL_NONE,
+            next: HL_NONE,
+            alive: true,
+        });
+        idx
+    };
+    m.buckets[ins_slot] = ei;
+    hl_str_push_back(mut m, ei);
+    m.len = m.len + 1u64;
+    .None
+}
+
+pub fn slhm_get(m: StrLinkedHashMap, key: str) -> Option<str> {
+    let (found, slot) = hl_str_find_slot(m, key);
+    if found {
+        .Some(m.entries[m.buckets[slot].to_u64()].val.clone())
+    } else {
+        .None
+    }
+}
+
+pub fn slhm_remove(mut m: StrLinkedHashMap, key: str) -> Option<str> {
+    let (found, slot) = hl_str_find_slot(m, key);
+    if !found {
+        return .None;
+    }
+    let ei = m.buckets[slot];
+    let i = ei.to_u64();
+    let old = m.entries[i].val.clone();
+    m.buckets[slot] = HL_TOMB;
+    m.tombs = m.tombs + 1u64;
+    hl_str_unlink(mut m, ei);
+    m.entries[i].alive = false;
+    m.entries[i].next = m.free_head;
+    m.free_head = ei;
+    m.len = m.len - 1u64;
+    .Some(old)
+}
+
+pub fn slhm_front(m: StrLinkedHashMap) -> Option<(str, str)> {
+    if m.head == HL_NONE {
+        .None
+    } else {
+        let e = m.entries[m.head.to_u64()];
+        .Some((e.key.clone(), e.val.clone()))
+    }
+}
+
+pub fn slhm_back(m: StrLinkedHashMap) -> Option<(str, str)> {
+    if m.tail == HL_NONE {
+        .None
+    } else {
+        let e = m.entries[m.tail.to_u64()];
+        .Some((e.key.clone(), e.val.clone()))
+    }
+}
+
+pub fn slhm_pop_front(mut m: StrLinkedHashMap) -> Option<(str, str)> {
+    if m.head == HL_NONE {
+        return .None;
+    }
+    let e = m.entries[m.head.to_u64()];
+    let k = e.key.clone();
+    let v = e.val.clone();
+    let _ = slhm_remove(mut m, k);
+    .Some((k, v))
+}
+
+pub fn slhm_pop_back(mut m: StrLinkedHashMap) -> Option<(str, str)> {
+    if m.tail == HL_NONE {
+        return .None;
+    }
+    let e = m.entries[m.tail.to_u64()];
+    let k = e.key.clone();
+    let v = e.val.clone();
+    let _ = slhm_remove(mut m, k);
+    .Some((k, v))
+}
+
+pub fn slhm_to_back(mut m: StrLinkedHashMap, key: str) -> bool {
+    let (found, slot) = hl_str_find_slot(m, key);
+    if !found {
+        return false;
+    }
+    let ei = m.buckets[slot];
+    if ei != m.tail {
+        hl_str_unlink(mut m, ei);
+        hl_str_push_back(mut m, ei);
+    }
+    true
+}
+
+pub fn slhm_to_front(mut m: StrLinkedHashMap, key: str) -> bool {
+    let (found, slot) = hl_str_find_slot(m, key);
+    if !found {
+        return false;
+    }
+    let ei = m.buckets[slot];
+    if ei != m.head {
+        hl_str_unlink(mut m, ei);
+        hl_str_push_front(mut m, ei);
+    }
+    true
+}
+
+pub fn slhm_iter_order(m: StrLinkedHashMap) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(m.len);
+    let cur = m.head;
+    let guard: u64 = 0u64;
+    while cur != HL_NONE && guard <= m.len {
+        let e = m.entries[cur.to_u64()];
+        out.push((e.key.clone(), e.val.clone()));
+        cur = e.next;
+        guard = guard + 1u64;
+    }
+    out
+}
