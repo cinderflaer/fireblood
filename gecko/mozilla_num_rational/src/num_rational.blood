@@ -1,0 +1,453 @@
+// Pure-Blood port of `num-rational` (`Ratio<i64>`):
+// canonical reduced rational arithmetic `Ratio64 { numer: i64, denom: i64 }`
+// (`denom > 0`, `gcd(|numer|, denom) == 1`), GCD cross-cancelling checked ops,
+// exact 128-bit ordering, rounding (`floor`/`ceil`/`trunc`/`round`/`fract`),
+// and continued-fraction `nr_from_f64_approx`. Zero unsafe.
+
+const NR_I64_MAX_U64: u64 = 0x7fffffffffffffffu64;
+const NR_I64_MIN_MAG: u64 = 0x8000000000000000u64;
+
+@derive(Copy, Eq)
+pub struct Ratio64 {
+    pub numer: i64,
+    pub denom: i64,
+}
+
+fn nr_abs_u64(x: i64) -> u64 {
+    if x >= 0i64 {
+        x.to_u64()
+    } else if x == -9223372036854775808i64 {
+        NR_I64_MIN_MAG
+    } else {
+        (-x).to_u64()
+    }
+}
+
+fn nr_neg_i64_from_mag(mag: u64, is_neg: bool) -> Option<i64> {
+    if is_neg {
+        if mag > NR_I64_MIN_MAG {
+            .None
+        } else if mag == NR_I64_MIN_MAG {
+            .Some(-9223372036854775808i64)
+        } else {
+            .Some(-(mag.to_i64()))
+        }
+    } else {
+        if mag > NR_I64_MAX_U64 {
+            .None
+        } else {
+            .Some(mag.to_i64())
+        }
+    }
+}
+
+fn nr_ctz_u64(x: u64) -> u64 {
+    if x == 0u64 { return 64u64; }
+    let n: u64 = 0u64;
+    let v = x;
+    if (v & 0xffffffffu64) == 0u64 { n = n + 32u64; v = v >> 32u64; }
+    if (v & 0xffffu64) == 0u64 { n = n + 16u64; v = v >> 16u64; }
+    if (v & 0xffu64) == 0u64 { n = n + 8u64; v = v >> 8u64; }
+    if (v & 0xfu64) == 0u64 { n = n + 4u64; v = v >> 4u64; }
+    if (v & 0x3u64) == 0u64 { n = n + 2u64; v = v >> 2u64; }
+    if (v & 0x1u64) == 0u64 { n = n + 1u64; }
+    n
+}
+
+// Binary Stein GCD (zero overflow across full u64 domain).
+pub fn nr_gcd_u64(a_in: u64, b_in: u64) -> u64 {
+    if a_in == 0u64 { return b_in; }
+    if b_in == 0u64 { return a_in; }
+    let shift = nr_ctz_u64(a_in | b_in);
+    let a = a_in >> nr_ctz_u64(a_in);
+    let b = b_in;
+    while true {
+        b = b >> nr_ctz_u64(b);
+        if a > b {
+            let tmp = a;
+            a = b;
+            b = tmp;
+        }
+        b = b - a;
+        if b == 0u64 {
+            return a << shift;
+        }
+    }
+    a << shift
+}
+
+@overflow(wrap)
+fn nr_mul_u64_full(a: u64, b: u64) -> (u64, u64) {
+    let al = a & 0xffffffffu64;
+    let ah = a >> 32u64;
+    let bl = b & 0xffffffffu64;
+    let bh = b >> 32u64;
+    let p0 = al * bl;
+    let p1 = al * bh;
+    let p2 = ah * bl;
+    let p3 = ah * bh;
+    let mid = (p0 >> 32u64) + (p1 & 0xffffffffu64) + (p2 & 0xffffffffu64);
+    let lo = (p0 & 0xffffffffu64) | (mid << 32u64);
+    let hi = p3 + (p1 >> 32u64) + (p2 >> 32u64) + (mid >> 32u64);
+    (lo, hi)
+}
+
+fn nr_checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 {
+        return .Some(0u64);
+    }
+    let (lo, hi) = nr_mul_u64_full(a, b);
+    if hi != 0u64 { .None } else { .Some(lo) }
+}
+
+// 128-bit signed add helper for (s1, hi1, lo1) + (s2, hi2, lo2) -> Option<(is_neg, mag_u64)>.
+@overflow(wrap)
+fn nr_add_u128(h1: u64, l1: u64, h2: u64, l2: u64) -> (u64, u64, bool) {
+    let lo = l1 + l2;
+    let carry = if lo < l1 { 1u64 } else { 0u64 };
+    let hi = h1 + h2 + carry;
+    let ovf = hi < h1 || (carry == 1u64 && hi == h1);
+    (hi, lo, ovf)
+}
+
+@overflow(wrap)
+fn nr_sub_u128(h1: u64, l1: u64, h2: u64, l2: u64) -> (u64, u64) {
+    let borrow = if l1 < l2 { 1u64 } else { 0u64 };
+    let lo = l1 - l2;
+    let hi = h1 - h2 - borrow;
+    (hi, lo)
+}
+
+fn nr_cmp_u128(h1: u64, l1: u64, h2: u64, l2: u64) -> i32 {
+    if h1 != h2 {
+        if h1 < h2 { -1i32 } else { 1i32 }
+    } else if l1 != l2 {
+        if l1 < l2 { -1i32 } else { 1i32 }
+    } else {
+        0i32
+    }
+}
+
+// ---- Constructors ----
+
+pub fn nr_zero() -> Ratio64 { Ratio64 { numer: 0i64, denom: 1i64 } }
+pub fn nr_one() -> Ratio64 { Ratio64 { numer: 1i64, denom: 1i64 } }
+pub fn nr_from_int(n: i64) -> Ratio64 { Ratio64 { numer: n, denom: 1i64 } }
+
+pub fn nr_try_new(numer: i64, denom: i64) -> Option<Ratio64> {
+    if denom == 0i64 {
+        return .None;
+    }
+    if numer == 0i64 {
+        return .Some(nr_zero());
+    }
+    let neg = (numer < 0i64) != (denom < 0i64);
+    let mn = nr_abs_u64(numer);
+    let md = nr_abs_u64(denom);
+    let g = nr_gcd_u64(mn, md);
+    let rn = mn / g;
+    let rd = md / g;
+    if rd > NR_I64_MAX_U64 {
+        return .None;
+    }
+    let .Some(out_n) = nr_neg_i64_from_mag(rn, neg) else {
+        return .None;
+    };
+    .Some(Ratio64 { numer: out_n, denom: rd.to_i64() })
+}
+
+// ---- Checked Arithmetic (GCD cross-cancellation + 128-bit exactness) ----
+
+pub fn nr_checked_neg(r: Ratio64) -> Option<Ratio64> {
+    if r.numer == -9223372036854775808i64 {
+        .None
+    } else {
+        .Some(Ratio64 { numer: -r.numer, denom: r.denom })
+    }
+}
+
+pub fn nr_checked_abs(r: Ratio64) -> Option<Ratio64> {
+    if r.numer >= 0i64 {
+        .Some(r)
+    } else {
+        nr_checked_neg(r)
+    }
+}
+
+pub fn nr_checked_recip(r: Ratio64) -> Option<Ratio64> {
+    if r.numer == 0i64 {
+        .None
+    } else {
+        nr_try_new(r.denom, r.numer)
+    }
+}
+
+pub fn nr_checked_mul(a: Ratio64, b: Ratio64) -> Option<Ratio64> {
+    if a.numer == 0i64 || b.numer == 0i64 {
+        return .Some(nr_zero());
+    }
+    let neg = (a.numer < 0i64) != (b.numer < 0i64);
+    let an = nr_abs_u64(a.numer);
+    let ad = a.denom.to_u64();
+    let bn = nr_abs_u64(b.numer);
+    let bd = b.denom.to_u64();
+    // Cross-cancel before multiplying!
+    let g1 = nr_gcd_u64(an, bd);
+    let g2 = nr_gcd_u64(bn, ad);
+    let .Some(rn) = nr_checked_mul_u64(an / g1, bn / g2) else { return .None; };
+    let .Some(rd) = nr_checked_mul_u64(ad / g2, bd / g1) else { return .None; };
+    if rd > NR_I64_MAX_U64 {
+        return .None;
+    }
+    let .Some(out_n) = nr_neg_i64_from_mag(rn, neg) else { return .None; };
+    .Some(Ratio64 { numer: out_n, denom: rd.to_i64() })
+}
+
+pub fn nr_checked_div(a: Ratio64, b: Ratio64) -> Option<Ratio64> {
+    let .Some(rec) = nr_checked_recip(b) else { return .None; };
+    nr_checked_mul(a, rec)
+}
+
+pub fn nr_checked_add(a: Ratio64, b: Ratio64) -> Option<Ratio64> {
+    if a.numer == 0i64 { return .Some(b); }
+    if b.numer == 0i64 { return .Some(a); }
+    let ad = a.denom.to_u64();
+    let bd = b.denom.to_u64();
+    let g = nr_gcd_u64(ad, bd);
+    let da = ad / g;
+    let db = bd / g;
+    let (l1, h1) = nr_mul_u64_full(nr_abs_u64(a.numer), db);
+    let (l2, h2) = nr_mul_u64_full(nr_abs_u64(b.numer), da);
+    let s1 = a.numer < 0i64;
+    let s2 = b.numer < 0i64;
+    let res_neg = false;
+    let rh: u64 = 0u64;
+    let rl: u64 = 0u64;
+    if s1 == s2 {
+        let (hh, ll, ovf) = nr_add_u128(h1, l1, h2, l2);
+        if ovf { return .None; }
+        rh = hh; rl = ll; res_neg = s1;
+    } else {
+        let c = nr_cmp_u128(h1, l1, h2, l2);
+        if c == 0i32 {
+            return .Some(nr_zero());
+        } else if c > 0i32 {
+            let (hh, ll) = nr_sub_u128(h1, l1, h2, l2);
+            rh = hh; rl = ll; res_neg = s1;
+        } else {
+            let (hh, ll) = nr_sub_u128(h2, l2, h1, l1);
+            rh = hh; rl = ll; res_neg = s2;
+        }
+    }
+    // Result fits in i64 magnitude only if rh == 0 (or reducible by factor dividing g).
+    if rh != 0u64 {
+        return .None;
+    }
+    if rl == 0u64 {
+        return .Some(nr_zero());
+    }
+    let g2 = nr_gcd_u64(rl, g);
+    let rn = rl / g2;
+    let .Some(rd) = nr_checked_mul_u64(da, bd / g2) else { return .None; };
+    if rd > NR_I64_MAX_U64 {
+        return .None;
+    }
+    let .Some(out_n) = nr_neg_i64_from_mag(rn, res_neg) else { return .None; };
+    .Some(Ratio64 { numer: out_n, denom: rd.to_i64() })
+}
+
+pub fn nr_checked_sub(a: Ratio64, b: Ratio64) -> Option<Ratio64> {
+    if b.numer == 0i64 {
+        return .Some(a);
+    }
+    if b.numer == -9223372036854775808i64 {
+        // Handle subtracting i64::MIN / d cleanly via magnitude flip into add.
+        let ad = a.denom.to_u64();
+        let bd = b.denom.to_u64();
+        let g = nr_gcd_u64(ad, bd);
+        let da = ad / g;
+        let db = bd / g;
+        let (l1, h1) = nr_mul_u64_full(nr_abs_u64(a.numer), db);
+        let (l2, h2) = nr_mul_u64_full(NR_I64_MIN_MAG, da);
+        let s1 = a.numer < 0i64;
+        let res_neg = false;
+        let rh: u64 = 0u64;
+        let rl: u64 = 0u64;
+        if !s1 {
+            let (hh, ll, ovf) = nr_add_u128(h1, l1, h2, l2);
+            if ovf { return .None; }
+            rh = hh; rl = ll; res_neg = false;
+        } else {
+            let c = nr_cmp_u128(h1, l1, h2, l2);
+            if c == 0i32 { return .Some(nr_zero()); }
+            if c > 0i32 {
+                let (hh, ll) = nr_sub_u128(h1, l1, h2, l2);
+                rh = hh; rl = ll; res_neg = true;
+            } else {
+                let (hh, ll) = nr_sub_u128(h2, l2, h1, l1);
+                rh = hh; rl = ll; res_neg = false;
+            }
+        }
+        if rh != 0u64 { return .None; }
+        let g2 = nr_gcd_u64(rl, g);
+        let rn = rl / g2;
+        let .Some(rd) = nr_checked_mul_u64(da, bd / g2) else { return .None; };
+        if rd > NR_I64_MAX_U64 { return .None; }
+        let .Some(out_n) = nr_neg_i64_from_mag(rn, res_neg) else { return .None; };
+        return .Some(Ratio64 { numer: out_n, denom: rd.to_i64() });
+    }
+    nr_checked_add(a, Ratio64 { numer: -b.numer, denom: b.denom })
+}
+
+// ---- Exact Ordering & Predicates ----
+
+pub fn nr_is_integer(r: Ratio64) -> bool {
+    r.denom == 1i64
+}
+
+pub fn nr_eq(a: Ratio64, b: Ratio64) -> bool {
+    a.numer == b.numer && a.denom == b.denom
+}
+
+pub fn nr_cmp(a: Ratio64, b: Ratio64) -> i32 {
+    let sa = a.numer < 0i64;
+    let sb = b.numer < 0i64;
+    if sa != sb {
+        return if sa { -1i32 } else { 1i32 };
+    }
+    let (l1, h1) = nr_mul_u64_full(nr_abs_u64(a.numer), b.denom.to_u64());
+    let (l2, h2) = nr_mul_u64_full(nr_abs_u64(b.numer), a.denom.to_u64());
+    let c = nr_cmp_u128(h1, l1, h2, l2);
+    if sa { -c } else { c }
+}
+
+// ---- Rounding & Conversion ----
+
+pub fn nr_trunc(r: Ratio64) -> Ratio64 {
+    Ratio64 { numer: r.numer / r.denom, denom: 1i64 }
+}
+
+pub fn nr_fract(r: Ratio64) -> Ratio64 {
+    Ratio64 { numer: r.numer % r.denom, denom: r.denom }
+}
+
+pub fn nr_floor(r: Ratio64) -> Ratio64 {
+    let q = r.numer / r.denom;
+    let rem = r.numer % r.denom;
+    if rem < 0i64 {
+        Ratio64 { numer: q - 1i64, denom: 1i64 }
+    } else {
+        Ratio64 { numer: q, denom: 1i64 }
+    }
+}
+
+pub fn nr_ceil(r: Ratio64) -> Ratio64 {
+    let q = r.numer / r.denom;
+    let rem = r.numer % r.denom;
+    if rem > 0i64 {
+        Ratio64 { numer: q + 1i64, denom: 1i64 }
+    } else {
+        Ratio64 { numer: q, denom: 1i64 }
+    }
+}
+
+// Round half away from zero (matches Rust `num_rational::Ratio::round`).
+pub fn nr_round(r: Ratio64) -> Ratio64 {
+    let q = r.numer / r.denom;
+    let rem = nr_abs_u64(r.numer % r.denom);
+    let d = r.denom.to_u64();
+    // Compare 2 * rem >= d without overflow: rem >= d - rem.
+    if rem >= (d - rem) {
+        if r.numer < 0i64 {
+            Ratio64 { numer: q - 1i64, denom: 1i64 }
+        } else {
+            Ratio64 { numer: q + 1i64, denom: 1i64 }
+        }
+    } else {
+        Ratio64 { numer: q, denom: 1i64 }
+    }
+}
+
+pub fn nr_to_f64(r: Ratio64) -> f64 {
+    r.numer.to_f64() / r.denom.to_f64()
+}
+
+// Continued-fraction best rational approximation with denominator <= max_denom.
+pub fn nr_from_f64_approx(x: f64, max_denom: i64) -> Option<Ratio64> {
+    if max_denom <= 0i64 {
+        return .None;
+    }
+    let bits = std.f64.to_bits(x);
+    let exp_bits = (bits >> 52u64) & 0x7ffu64;
+    if exp_bits == 0x7ffu64 {
+        return .None; // NaN or Inf
+    }
+    let neg = x < 0.0;
+    let val = if neg { -x } else { x };
+    if val == 0.0 {
+        return .Some(nr_zero());
+    }
+    if val > NR_I64_MAX_U64.to_f64() {
+        return .None;
+    }
+
+    let p0: u64 = 0u64;
+    let q0: u64 = 1u64;
+    let p1: u64 = 1u64;
+    let q1: u64 = 0u64;
+    let md = max_denom.to_u64();
+    let rem = val;
+
+    let iter: u64 = 0u64;
+    while iter < 64u64 {
+        let a_f = rem.floor();
+        if a_f > NR_I64_MAX_U64.to_f64() {
+            break;
+        }
+        let a = a_f.to_u64();
+        let next_q = match nr_checked_mul_u64(a, q1) {
+            .Some(aq) => if aq > md - q0 { md + 1u64 } else { aq + q0 },
+            .None => md + 1u64,
+        };
+        if next_q > md {
+            // Check best allowed semiconvergent `k = (md - q0) / q1` if better than p1/q1.
+            if q1 > 0u64 && md > q0 {
+                let k = (md - q0) / q1;
+                if k > 0u64 {
+                    if nr_checked_mul_u64(k, p1) is .Some(kp) {
+                        if kp <= NR_I64_MAX_U64 - p0 {
+                            let sp = kp + p0;
+                            let sq = k * q1 + q0;
+                            let err_s = (val - sp.to_f64() / sq.to_f64()).abs();
+                            let err_p = (val - p1.to_f64() / q1.to_f64()).abs();
+                            if err_s < err_p {
+                                p1 = sp;
+                                q1 = sq;
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        let .Some(ap) = nr_checked_mul_u64(a, p1) else { break; };
+        if ap > NR_I64_MAX_U64 - p0 {
+            break;
+        }
+        let next_p = ap + p0;
+        p0 = p1; q0 = q1;
+        p1 = next_p; q1 = next_q;
+        let frac = rem - a_f;
+        if frac == 0.0 || (val - p1.to_f64() / q1.to_f64()).abs() <= 1e-15 * val {
+            break;
+        }
+        rem = 1.0 / frac;
+        iter = iter + 1u64;
+    }
+
+    if q1 == 0u64 || q1 > NR_I64_MAX_U64 {
+        return .None;
+    }
+    let .Some(out_n) = nr_neg_i64_from_mag(p1, neg) else { return .None; };
+    nr_try_new(out_n, q1.to_i64())
+}
