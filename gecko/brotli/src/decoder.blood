@@ -1,0 +1,538 @@
+namespace fireblood_gecko_brotli
+
+// Pure-Blood RFC 7932 Brotli decompressor (MIT, clean-room port of GARGO dec/decode.c).
+
+priv fn decode_window_bits(mut br: BitReader, src: [u8]) -> u32 fails { BrotliError } {
+    if br_read_bits(mut br, src, 1u32)? == 0u32 {
+        return 16u32
+    }
+    let n3 = br_read_bits(mut br, src, 3u32)?
+    if n3 != 0u32 {
+        return 17u32 + n3
+    }
+    let n3b = br_read_bits(mut br, src, 3u32)?
+    if n3b == 1u32 {
+        // Large window marker / reserved invalid in RFC 7932.
+        fail BrotliError.InvalidHeader
+    }
+    if n3b != 0u32 {
+        return 8u32 + n3b
+    }
+    17u32
+}
+
+priv fn decode_var_len_uint8(mut br: BitReader, src: [u8]) -> u64 fails { BrotliError } {
+    if br_read_bits(mut br, src, 1u32)? == 0u32 {
+        return 0
+    }
+    let n = br_read_bits(mut br, src, 3u32)?
+    if n == 0u32 {
+        return 1
+    }
+    let extra = br_read_bits(mut br, src, n)?.to_u64()
+    (1 << n.to_u64()) + extra
+}
+
+priv fn read_block_len(table: HuffTable, mut br: BitReader, src: [u8]) -> u64 fails { BrotliError } {
+    let code = huff_read(table, mut br, src)?.to_u64()
+    if code >= 26 {
+        fail BrotliError.Corrupt
+    }
+    let nbits = block_len_nbits(code)
+    let off = block_len_offset(code).to_u64()
+    let extra = br_read_bits(mut br, src, nbits)?.to_u64()
+    off + extra
+}
+
+priv fn inverse_mtf(mut v: Vec<u8>) {
+    let mtf: Vec<u8> = Vec.filled(256, 0u8)
+    for i in 0..256 {
+        mtf[i] = i.to_u8()
+    }
+    for i in 0..v.len() {
+        let idx = v[i].to_u64()
+        let val = mtf[idx]
+        v[i] = val
+        let j = idx
+        while j > 0 {
+            mtf[j] = mtf[j - 1]
+            j -= 1
+        }
+        mtf[0] = val
+    }
+}
+
+priv struct ContextMapResult {
+    map: Vec<u8>,
+    num_htrees: u64,
+}
+
+priv fn decode_context_map(
+    mut br: BitReader,
+    src: [u8],
+    map_size: u64,
+) -> ContextMapResult fails { BrotliError } {
+    let num_htrees = decode_var_len_uint8(mut br, src)? + 1
+    let map: Vec<u8> = Vec.filled(map_size, 0u8)
+    if num_htrees <= 1 {
+        return ContextMapResult { map: map, num_htrees: 1 }
+    }
+    let use_rle = br_read_bits(mut br, src, 1u32)?
+    let max_rle: u32 = if use_rle != 0u32 {
+        br_read_bits(mut br, src, 4u32)? + 1u32
+    } else {
+        0u32
+    }
+    let alpha = num_htrees + max_rle.to_u64()
+    let htree = read_huffman_code(mut br, src, alpha)?
+    let idx: u64 = 0
+    while idx < map_size {
+        let code = huff_read(htree, mut br, src)?
+        if code == 0u32 {
+            map[idx] = 0u8
+            idx += 1
+        } else if code > max_rle {
+            let val = code - max_rle
+            if val.to_u64() >= num_htrees {
+                fail BrotliError.InvalidContext
+            }
+            map[idx] = val.to_u8()
+            idx += 1
+        } else {
+            let reps = (1 << code.to_u64()) + br_read_bits(mut br, src, code)?.to_u64()
+            if idx + reps > map_size {
+                fail BrotliError.InvalidContext
+            }
+            for _ in 0..reps {
+                map[idx] = 0u8
+                idx += 1
+            }
+        }
+    }
+    let use_mtf = br_read_bits(mut br, src, 1u32)?
+    if use_mtf != 0u32 {
+        inverse_mtf(mut map)
+    }
+    ContextMapResult { map: map, num_htrees: num_htrees }
+}
+
+priv struct BlockTypeState {
+    num_types: u64,
+    cur_type: u64,
+    prev_type: u64,
+    remaining: u64,
+    type_tree: HuffTable,
+    len_tree: HuffTable,
+}
+
+priv fn read_block_type_state(
+    mut br: BitReader,
+    src: [u8],
+) -> BlockTypeState fails { BrotliError } {
+    let ntypes = decode_var_len_uint8(mut br, src)? + 1
+    if ntypes >= 2 {
+        let tt = read_huffman_code(mut br, src, ntypes + 2)?
+        let lt = read_huffman_code(mut br, src, 26)?
+        let blen = read_block_len(lt, mut br, src)?
+        return BlockTypeState {
+            num_types: ntypes,
+            cur_type: 0,
+            prev_type: 1,
+            remaining: blen,
+            type_tree: tt,
+            len_tree: lt,
+        }
+    }
+    BlockTypeState {
+        num_types: 1,
+        cur_type: 0,
+        prev_type: 0,
+        remaining: 0xFFFFFFFF,
+        type_tree: huff_single(0u32),
+        len_tree: huff_single(0u32),
+    }
+}
+
+priv fn switch_block_type(mut st: BlockTypeState, mut br: BitReader, src: [u8]) fails { BrotliError } {
+    if st.num_types < 2 {
+        st.remaining = 0xFFFFFFFF
+        return
+    }
+    let sym = huff_read(st.type_tree, mut br, src)?.to_u64()
+    let next_type: u64 = if sym == 0 {
+        st.prev_type
+    } else if sym == 1 {
+        let t = st.cur_type + 1
+        if t == st.num_types { 0 } else { t }
+    } else {
+        sym - 2
+    }
+    if next_type >= st.num_types {
+        fail BrotliError.Corrupt
+    }
+    st.prev_type = st.cur_type
+    st.cur_type = next_type
+    st.remaining = read_block_len(st.len_tree, mut br, src)?
+}
+
+priv struct DistLut {
+    extra_bits: Vec<u8>,
+    offsets: Vec<u64>,
+}
+
+priv fn build_dist_lut(npostfix: u32, ndirect: u64, alphabet_size: u64) -> DistLut {
+    let eb: Vec<u8> = Vec.filled(alphabet_size, 0u8)
+    let offs: Vec<u64> = Vec.filled(alphabet_size, 0)
+    let postfix: u64 = 1 << npostfix.to_u64()
+    let i: u64 = 16
+    for j in 0..ndirect {
+        if i >= alphabet_size { break }
+        eb[i] = 0u8
+        offs[i] = j + 1
+        i += 1
+    }
+    let bits: u32 = 1u32
+    let half: u64 = 0
+    while i < alphabet_size {
+        let base = ndirect + ((((2 + half) << bits.to_u64()) - 4) << npostfix.to_u64()) + 1
+        for j in 0..postfix {
+            if i >= alphabet_size { break }
+            eb[i] = bits.to_u8()
+            offs[i] = base + j
+            i += 1
+        }
+        bits += half.to_u32()
+        half = half ^ 1
+    }
+    DistLut { extra_bits: eb, offsets: offs }
+}
+
+priv fn short_code_delta(code: u64) -> i64 {
+    let base = if code < 10 { code - 4 } else { code - 10 }
+    let nib = (0x605142u64 >> (4 * base)) & 0xFu64
+    nib.to_i64() - 3
+}
+
+pub struct BrotliTables {
+    pub static_dict: Vec<u8>,
+    pub prefix_suffix: Vec<u8>,
+    pub ps_map: Vec<u16>,
+    pub transforms_data: Vec<u8>,
+    pub context_lookup: Vec<u8>,
+    pub cmd_lut: Vec<CmdLutEntry>,
+}
+
+pub fn load_brotli_tables() -> BrotliTables {
+    BrotliTables {
+        static_dict: load_static_dict(),
+        prefix_suffix: load_prefix_suffix(),
+        ps_map: prefix_suffix_map(),
+        transforms_data: load_transforms_data(),
+        context_lookup: load_context_lookup(),
+        cmd_lut: load_cmd_lut(),
+    }
+}
+
+/// Decompress a complete RFC 7932 Brotli stream using preloaded static tables.
+pub fn decompress_with_tables(
+    src: [u8],
+    max_output: u64,
+    tables: BrotliTables,
+) -> Vec<u8> fails { BrotliError } {
+    if src.len() == 0 {
+        fail BrotliError.Truncated
+    }
+    let br = bit_reader_new(src.len())
+    let wbits = decode_window_bits(mut br, src)?
+    let max_backward: u64 = (1 << wbits.to_u64()) - 16
+
+    let out: Vec<u8> = []
+    let dist_rb: Vec<u64> = [16, 15, 11, 4]
+    let dist_rb_idx: u64 = 0
+
+    let is_last: bool = false
+    while !is_last {
+        let last_bit = br_read_bits(mut br, src, 1u32)?
+        is_last = last_bit != 0u32
+        let is_empty: bool = false
+        if is_last {
+            is_empty = br_read_bits(mut br, src, 1u32)? != 0u32
+        }
+        if is_empty {
+            break
+        }
+
+        let mnibbles_code = br_read_bits(mut br, src, 2u32)?
+        if mnibbles_code == 3u32 {
+            // Metadata meta-block (RFC 7932 §9.2).
+            let reserved = br_read_bits(mut br, src, 1u32)?
+            if reserved != 0u32 {
+                fail BrotliError.InvalidHeader
+            }
+            let mskipbytes = br_read_bits(mut br, src, 2u32)?
+            if mskipbytes == 0u32 {
+                br_align_to_byte(mut br)?
+                continue
+            }
+            let mlen_minus1: u64 = 0
+            for i in 0..mskipbytes.to_u64() {
+                let b = br_read_bits(mut br, src, 8u32)?.to_u64()
+                if i + 1 == mskipbytes.to_u64() && mskipbytes > 1u32 && b == 0 {
+                    fail BrotliError.InvalidHeader
+                }
+                mlen_minus1 = mlen_minus1 | (b << (i * 8))
+            }
+            br_skip_bytes(mut br, mlen_minus1 + 1)?
+            continue
+        }
+
+        let mnibbles = mnibbles_code + 4u32
+        let mlen_minus1: u64 = 0
+        for i in 0..mnibbles.to_u64() {
+            let nib = br_read_bits(mut br, src, 4u32)?.to_u64()
+            if i + 1 == mnibbles.to_u64() && mnibbles > 4u32 && nib == 0 {
+                fail BrotliError.InvalidHeader
+            }
+            mlen_minus1 = mlen_minus1 | (nib << (i * 4))
+        }
+        let meta_len = mlen_minus1 + 1
+
+        let is_uncompressed: bool = false
+        if !is_last {
+            is_uncompressed = br_read_bits(mut br, src, 1u32)? != 0u32
+        }
+        if is_uncompressed {
+            if out.len() + meta_len > max_output {
+                fail BrotliError.OutputTooLarge
+            }
+            br_copy_bytes(mut br, src, meta_len, mut out)?
+            continue
+        }
+
+        // Compressed meta-block.
+        let lit_bt = read_block_type_state(mut br, src)?
+        let cmd_bt = read_block_type_state(mut br, src)?
+        let dst_bt = read_block_type_state(mut br, src)?
+
+        let npostfix = br_read_bits(mut br, src, 2u32)?
+        let ndirect_raw = br_read_bits(mut br, src, 4u32)?.to_u64()
+        let ndirect = ndirect_raw << npostfix.to_u64()
+        let dist_alpha = 16 + ndirect + (48 << npostfix.to_u64())
+        let dist_lut = build_dist_lut(npostfix, ndirect, dist_alpha)
+
+        let ctx_modes: Vec<u8> = Vec.filled(lit_bt.num_types, 0u8)
+        for i in 0..lit_bt.num_types {
+            ctx_modes[i] = br_read_bits(mut br, src, 2u32)?.to_u8()
+        }
+
+        let lit_cmap = decode_context_map(mut br, src, lit_bt.num_types * 64)?
+        let dst_cmap = decode_context_map(mut br, src, dst_bt.num_types * 4)?
+
+        let lit_trees: Vec<HuffTable> = Vec.with_capacity(lit_cmap.num_htrees)
+        for _ in 0..lit_cmap.num_htrees {
+            lit_trees.push(read_huffman_code(mut br, src, 256)?)
+        }
+        let cmd_trees: Vec<HuffTable> = Vec.with_capacity(cmd_bt.num_types)
+        for _ in 0..cmd_bt.num_types {
+            cmd_trees.push(read_huffman_code(mut br, src, 704)?)
+        }
+        let dst_trees: Vec<HuffTable> = Vec.with_capacity(dst_cmap.num_htrees)
+        for _ in 0..dst_cmap.num_htrees {
+            dst_trees.push(read_huffman_code(mut br, src, dist_alpha)?)
+        }
+
+        let remaining: i64 = meta_len.to_i64()
+        while remaining > 0 {
+            if cmd_bt.remaining == 0 {
+                switch_block_type(mut cmd_bt, mut br, src)?
+            }
+            cmd_bt.remaining -= 1
+            let cmd_sym = huff_read(cmd_trees[cmd_bt.cur_type], mut br, src)?.to_u64()
+            if cmd_sym >= 704 {
+                fail BrotliError.Corrupt
+            }
+            let cmd = tables.cmd_lut[cmd_sym]
+            let insert_len = cmd.insert_offset.to_u64()
+                + br_read_bits(mut br, src, cmd.insert_extra.to_u32())?.to_u64()
+            let copy_len = cmd.copy_offset.to_u64()
+                + br_read_bits(mut br, src, cmd.copy_extra.to_u32())?.to_u64()
+
+            if out.len() + insert_len > max_output {
+                fail BrotliError.OutputTooLarge
+            }
+            if insert_len.to_i64() > remaining {
+                fail BrotliError.Corrupt
+            }
+
+            // Decode literals using literal context modeling (LSB6/MSB6/UTF8/SIGNED).
+            for _ in 0..insert_len {
+                if lit_bt.remaining == 0 {
+                    switch_block_type(mut lit_bt, mut br, src)?
+                }
+                lit_bt.remaining -= 1
+                let olen = out.len()
+                let p1: u64 = if olen >= 1 { out[olen - 1].to_u64() } else { 0 }
+                let p2: u64 = if olen >= 2 { out[olen - 2].to_u64() } else { 0 }
+                let mode = ctx_modes[lit_bt.cur_type].to_u64()
+                let lut_base = mode * 512
+                let ctx_id = (tables.context_lookup[lut_base + p1]
+                    | tables.context_lookup[lut_base + 256 + p2]).to_u64()
+                let htree_idx = lit_cmap.map[lit_bt.cur_type * 64 + ctx_id].to_u64()
+                let lit = huff_read(lit_trees[htree_idx], mut br, src)?
+                out.push(lit.to_u8())
+            }
+            remaining -= insert_len.to_i64()
+            if remaining == 0 {
+                break
+            }
+
+            // Decode distance.
+            let dist: u64 = 0
+            let push_rb: bool = false
+            if cmd.distance_code == 0i8 {
+                dist = dist_rb[(dist_rb_idx + 3) & 3]
+                push_rb = false
+            } else {
+                if dst_bt.remaining == 0 {
+                    switch_block_type(mut dst_bt, mut br, src)?
+                }
+                dst_bt.remaining -= 1
+                let dctx = cmd.context.to_u64()
+                let dhtree_idx = dst_cmap.map[dst_bt.cur_type * 4 + dctx].to_u64()
+                let dcode = huff_read(dst_trees[dhtree_idx], mut br, src)?.to_u64()
+                if dcode >= dist_alpha {
+                    fail BrotliError.InvalidDistance
+                }
+                if dcode < 16 {
+                    if dcode <= 3 {
+                        let slot = (dist_rb_idx + 3 - dcode) & 3
+                        dist = dist_rb[slot]
+                        push_rb = dcode != 0
+                    } else {
+                        let slot = if dcode < 10 {
+                            (dist_rb_idx + 3) & 3
+                        } else {
+                            (dist_rb_idx + 2) & 3
+                        }
+                        let base_d = dist_rb[slot].to_i64()
+                        let cand = base_d + short_code_delta(dcode)
+                        if cand <= 0 {
+                            fail BrotliError.InvalidDistance
+                        }
+                        dist = cand.to_u64()
+                        push_rb = true
+                    }
+                } else {
+                    let extra_bits = dist_lut.extra_bits[dcode].to_u32()
+                    let extra = br_read_bits(mut br, src, extra_bits)?.to_u64()
+                    dist = dist_lut.offsets[dcode] + (extra << npostfix.to_u64())
+                    push_rb = true
+                }
+            }
+
+            let cur_pos = out.len()
+            let max_dist = if cur_pos < max_backward { cur_pos } else { max_backward }
+            if dist == 0 {
+                fail BrotliError.InvalidDistance
+            }
+
+            if dist <= max_dist {
+                // LZ77 back-reference copy (supports overlapping runs).
+                if cur_pos + copy_len > max_output {
+                    fail BrotliError.OutputTooLarge
+                }
+                if copy_len.to_i64() > remaining {
+                    fail BrotliError.Corrupt
+                }
+                if push_rb {
+                    dist_rb[dist_rb_idx & 3] = dist
+                    dist_rb_idx += 1
+                }
+                for _ in 0..copy_len {
+                    let src_idx = out.len() - dist
+                    out.push(out[src_idx])
+                }
+                remaining -= copy_len.to_i64()
+            } else {
+                // RFC 7932 Appendix A/B static dictionary word + transform.
+                if copy_len < 4 || copy_len > 24 {
+                    fail BrotliError.InvalidDistance
+                }
+                let shift = dict_size_bits_by_len(copy_len)
+                if shift == 0u32 {
+                    fail BrotliError.InvalidDistance
+                }
+                let address = dist - max_dist - 1
+                let mask: u64 = (1 << shift.to_u64()) - 1
+                let word_idx = address & mask
+                let transform_idx = address >> shift.to_u64()
+                if transform_idx >= BROTLI_NUM_TRANSFORMS {
+                    fail BrotliError.InvalidDistance
+                }
+                let word_off = dict_offset_by_len(copy_len) + word_idx * copy_len
+                if word_off + copy_len > BROTLI_DICT_SIZE {
+                    fail BrotliError.InvalidDistance
+                }
+                let before_len = out.len()
+                // Worst-case transform expands word by at most prefix + suffix (< 32 bytes).
+                if before_len + copy_len + 32 > max_output {
+                    // Check exact expanded length after staging only if near cap.
+                    let staged: Vec<u8> = []
+                    transform_dict_word(
+                        tables.static_dict,
+                        word_off,
+                        copy_len,
+                        transform_idx,
+                        tables.prefix_suffix,
+                        tables.ps_map,
+                        tables.transforms_data,
+                        mut staged,
+                    )
+                    if before_len + staged.len() > max_output {
+                        fail BrotliError.OutputTooLarge
+                    }
+                    for k in 0..staged.len() {
+                        out.push(staged[k])
+                    }
+                } else {
+                    transform_dict_word(
+                        tables.static_dict,
+                        word_off,
+                        copy_len,
+                        transform_idx,
+                        tables.prefix_suffix,
+                        tables.ps_map,
+                        tables.transforms_data,
+                        mut out,
+                    )
+                }
+                let emitted = out.len() - before_len
+                if emitted.to_i64() > remaining {
+                    fail BrotliError.Corrupt
+                }
+                remaining -= emitted.to_i64()
+            }
+        }
+    }
+
+    // Verify trailing padding bits in final byte are zero and no unconsumed trailing bytes remain.
+    let pad = br.bit_count & 7u32
+    if pad != 0u32 {
+        let mask = (1u64 << pad.to_u64()) - 1u64
+        if (br.val & mask) != 0u64 {
+            fail BrotliError.Corrupt
+        }
+        br.val = br.val >> pad.to_u64()
+        br.bit_count -= pad
+    }
+    if br.bit_count != 0u32 || br.pos != br.end {
+        fail BrotliError.Corrupt
+    }
+    out
+}
+
+/// Convenience one-shot decompressor (loads RFC 7932 static tables on call).
+pub fn decompress(src: [u8], max_output: u64) -> Vec<u8> fails { BrotliError } {
+    let tables = load_brotli_tables()
+    decompress_with_tables(src, max_output, tables)?
+}
