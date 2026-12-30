@@ -1,0 +1,637 @@
+namespace fireblood_gecko_sourcemap_vlq
+
+// ECMA-426 Source Map v3 parser, indexed `sections[]` merger, canonical
+// `mappings` encoder, O(log N) binary-search lookup & stack-frame remapper.
+
+@derive(Copy, Eq, std.Show)
+pub enum Bias {
+    GreatestLowerBound,
+    LeastUpperBound,
+}
+
+@derive(Copy, Eq, std.Show)
+pub struct Mapping {
+    pub gen_line: u64
+    pub gen_col: u64
+    pub has_source: bool
+    pub source_idx: u64
+    pub orig_line: u64
+    pub orig_col: u64
+    pub has_name: bool
+    pub name_idx: u64
+}
+
+pub struct OriginalPosition {
+    pub source: str
+    pub source_idx: u64
+    pub line: u64
+    pub column: u64
+    pub name: Option<str>
+    pub ignored: bool
+}
+
+@derive(Copy, Eq, std.Show)
+pub struct GeneratedPosition {
+    pub line: u64
+    pub column: u64
+}
+
+pub struct StackFrame {
+    pub url: str
+    pub line: u64
+    pub column: u64
+    pub function_name: Option<str>
+}
+
+pub struct SourceMap {
+    pub version: u64
+    pub file: Option<str>
+    pub source_root: str
+    pub sources: Vec<str>
+    pub sources_content: Vec<Option<str>>
+    pub names: Vec<str>
+    pub ignore_list: Vec<u64>
+    pub mappings: Vec<Mapping>
+    orig_order: Vec<u64>   // indices into `mappings` sorted by (source_idx, orig_line, orig_col)
+}
+
+priv fn cmp_gen(a: Mapping, b: Mapping) -> i64 {
+    if a.gen_line < b.gen_line { return -1i64 }
+    if a.gen_line > b.gen_line { return 1i64 }
+    if a.gen_col < b.gen_col { return -1i64 }
+    if a.gen_col > b.gen_col { return 1i64 }
+    0i64
+}
+
+priv fn cmp_orig(a: Mapping, b: Mapping) -> i64 {
+    if a.source_idx < b.source_idx { return -1i64 }
+    if a.source_idx > b.source_idx { return 1i64 }
+    if a.orig_line < b.orig_line { return -1i64 }
+    if a.orig_line > b.orig_line { return 1i64 }
+    if a.orig_col < b.orig_col { return -1i64 }
+    if a.orig_col > b.orig_col { return 1i64 }
+    0i64
+}
+
+priv fn is_gen_sorted(mappings: [Mapping]) -> bool {
+    for i in 1..mappings.len() {
+        if cmp_gen(mappings[i - 1], mappings[i]) > 0i64 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sort_mappings_gen(mut mappings: Vec<Mapping>) {
+    if is_gen_sorted(mappings) { return }
+    mappings.sort_by { a, b =>
+        let c = cmp_gen(a, b)
+        if c < 0i64 { .Less } else if c > 0i64 { .Greater } else { .Equal }
+    }
+}
+
+priv fn build_orig_order(mappings: [Mapping]) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity(mappings.len())
+    for i in 0..mappings.len() {
+        if mappings[i].has_source {
+            order.push(i)
+        }
+    }
+    order.sort_by { ia, ib =>
+        let c = cmp_orig(mappings[ia], mappings[ib])
+        if c < 0i64 { .Less } else if c > 0i64 { .Greater } else { .Equal }
+    }
+    order
+}
+
+priv fn join_source_root(root: str, src: str) -> str {
+    if root.is_empty() { return src.clone() }
+    if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("webpack://") || src.starts_with("/") {
+        return src.clone()
+    }
+    if root.ends_with("/") {
+        "${root}${src}"
+    } else {
+        "${root}/${src}"
+    }
+}
+
+priv fn checked_add_delta(cur: i64, delta: i64, max_bound: u64) -> Result<i64, SourceMapError> {
+    let next = cur + delta
+    if next < 0i64 { return .Err(.IndexOutOfBounds) }
+    if max_bound > 0u64 && next.to_u64() >= max_bound {
+        return .Err(.IndexOutOfBounds)
+    }
+    .Ok(next)
+}
+
+priv fn decode_mappings_into(
+    mappings_str: str,
+    line_offset: u64,
+    col_offset: u64,
+    src_offset: u64,
+    name_offset: u64,
+    num_sources: u64,
+    num_names: u64,
+    mut out: Vec<Mapping>,
+) -> Result<(), SourceMapError> {
+    let n = mappings_str.len()
+    if n == 0u64 { return .Ok(()) }
+
+    let gen_line = line_offset
+    let gen_col: i64 = col_offset.to_i64()
+    let prev_src: i64 = 0i64
+    let prev_orig_line: i64 = 0i64
+    let prev_orig_col: i64 = 0i64
+    let prev_name: i64 = 0i64
+
+    let p: u64 = 0u64
+    let first_line = true
+    while p <= n {
+        // Find end of current segment (',' or ';' or end).
+        let seg_start = p
+        while p < n && mappings_str.byte(p) != ',' && mappings_str.byte(p) != ';' {
+            p += 1u64
+        }
+        let seg_end = p
+        if seg_end > seg_start {
+            let fields = vlq_decode_segment(mappings_str, seg_start, seg_end)?
+            let flen = fields.len()
+            if flen != 1u64 && flen != 4u64 && flen != 5u64 {
+                return .Err(.InvalidSegmentLength)
+            }
+            let base_col = if first_line { col_offset.to_i64() } else { 0i64 }
+            if flen == 1u64 {
+                gen_col = gen_col + fields[0]
+                if gen_col < 0i64 { return .Err(.IndexOutOfBounds) }
+                let _ = base_col
+                out.push(Mapping {
+                    gen_line: gen_line,
+                    gen_col: gen_col.to_u64(),
+                    has_source: false,
+                    source_idx: 0u64,
+                    orig_line: 0u64,
+                    orig_col: 0u64,
+                    has_name: false,
+                    name_idx: 0u64,
+                })
+            } else {
+                gen_col = gen_col + fields[0]
+                if gen_col < 0i64 { return .Err(.IndexOutOfBounds) }
+                prev_src = checked_add_delta(prev_src, fields[1], num_sources)?
+                prev_orig_line = checked_add_delta(prev_orig_line, fields[2], 0u64)?
+                prev_orig_col = checked_add_delta(prev_orig_col, fields[3], 0u64)?
+                let has_name = flen == 5u64
+                let name_idx: u64 = 0u64
+                if has_name {
+                    prev_name = checked_add_delta(prev_name, fields[4], num_names)?
+                    name_idx = name_offset + prev_name.to_u64()
+                }
+                out.push(Mapping {
+                    gen_line: gen_line,
+                    gen_col: gen_col.to_u64(),
+                    has_source: true,
+                    source_idx: src_offset + prev_src.to_u64(),
+                    orig_line: prev_orig_line.to_u64(),
+                    orig_col: prev_orig_col.to_u64(),
+                    has_name: has_name,
+                    name_idx: name_idx,
+                })
+            }
+        }
+        if p >= n { break }
+        if mappings_str.byte(p) == ';' {
+            gen_line += 1u64
+            gen_col = 0i64
+            first_line = false
+        }
+        p += 1u64
+    }
+    .Ok(())
+}
+
+priv fn parse_str_array(val: fireblood_gecko_serde_json.Value) -> Result<Vec<str>, SourceMapError> {
+    match val {
+        .Array(items) => {
+            let out: Vec<str> = Vec.with_capacity(items.len())
+            for it in items {
+                match it.as_str() {
+                    .Some(s) => out.push(s.clone()),
+                    .None => return .Err(.InvalidField),
+                }
+            }
+            .Ok(out)
+        }
+        _ => .Err(.InvalidField),
+    }
+}
+
+priv fn parse_opt_str_array(val: fireblood_gecko_serde_json.Value) -> Result<Vec<Option<str>>, SourceMapError> {
+    match val {
+        .Array(items) => {
+            let out: Vec<Option<str>> = Vec.with_capacity(items.len())
+            for it in items {
+                if it.is_null() {
+                    out.push(.None)
+                } else {
+                    match it.as_str() {
+                        .Some(s) => out.push(.Some(s.clone())),
+                        .None => return .Err(.InvalidField),
+                    }
+                }
+            }
+            .Ok(out)
+        }
+        _ => .Err(.InvalidField),
+    }
+}
+
+priv fn parse_u64_array(val: fireblood_gecko_serde_json.Value) -> Result<Vec<u64>, SourceMapError> {
+    match val {
+        .Array(items) => {
+            let out: Vec<u64> = Vec.with_capacity(items.len())
+            for it in items {
+                match it.as_u64() {
+                    .Some(v) => out.push(v),
+                    .None => return .Err(.InvalidField),
+                }
+            }
+            .Ok(out)
+        }
+        _ => .Err(.InvalidField),
+    }
+}
+
+priv fn merge_single_map(
+    obj: fireblood_gecko_serde_json.Value,
+    line_offset: u64,
+    col_offset: u64,
+    mut sources: Vec<str>,
+    mut sources_content: Vec<Option<str>>,
+    mut names: Vec<str>,
+    mut ignore_list: Vec<u64>,
+    mut mappings: Vec<Mapping>,
+) -> Result<(Option<str>, str), SourceMapError> {
+    let ver = match fireblood_gecko_serde_json.value_get_cloned(obj, "version") {
+        .Some(v) => v.as_u64() ?? return .Err(.InvalidVersion),
+        .None => return .Err(.InvalidVersion),
+    }
+    if ver != 3u64 { return .Err(.InvalidVersion) }
+
+    let file_opt: Option<str> = match fireblood_gecko_serde_json.value_get_cloned(obj, "file") {
+        .Some(v) => if v.is_null() { .None } else { v.as_str() },
+        .None => .None,
+    }
+    let source_root: str = match fireblood_gecko_serde_json.value_get_cloned(obj, "sourceRoot") {
+        .Some(v) => if v.is_null() { "" } else { v.as_str() ?? "" },
+        .None => "",
+    }
+
+    let src_offset = sources.len()
+    let local_sources: Vec<str> = match fireblood_gecko_serde_json.value_get_cloned(obj, "sources") {
+        .Some(v) => parse_str_array(v)?,
+        .None => Vec.new(),
+    }
+    let local_src_count = local_sources.len()
+    for s in local_sources {
+        sources.push(join_source_root(source_root, s))
+    }
+
+    match fireblood_gecko_serde_json.value_get_cloned(obj, "sourcesContent") {
+        .Some(v) => {
+            let sc = parse_opt_str_array(v)?
+            for item in sc {
+                sources_content.push(item.clone())
+            }
+            while sources_content.len() < sources.len() {
+                sources_content.push(.None)
+            }
+        }
+        .None => {
+            while sources_content.len() < sources.len() {
+                sources_content.push(.None)
+            }
+        }
+    }
+
+    let name_offset = names.len()
+    let local_names: Vec<str> = match fireblood_gecko_serde_json.value_get_cloned(obj, "names") {
+        .Some(v) => parse_str_array(v)?,
+        .None => Vec.new(),
+    }
+    let local_name_count = local_names.len()
+    for nm in local_names {
+        names.push(nm.clone())
+    }
+
+    match fireblood_gecko_serde_json.value_get_cloned(obj, "ignoreList") {
+        .Some(v) => {
+            let ig = parse_u64_array(v)?
+            for idx in ig {
+                ignore_list.push(src_offset + idx)
+            }
+        }
+        .None => {}
+    }
+
+    let mappings_str = match fireblood_gecko_serde_json.value_get_cloned(obj, "mappings") {
+        .Some(v) => v.as_str() ?? return .Err(.MissingMappings),
+        .None => return .Err(.MissingMappings),
+    }
+
+    decode_mappings_into(
+        mappings_str,
+        line_offset,
+        col_offset,
+        src_offset,
+        name_offset,
+        local_src_count,
+        local_name_count,
+        mut mappings,
+    )?
+
+    .Ok((file_opt, source_root))
+}
+
+/// Parses an ECMA-426 Source Map v3 JSON string (standard or indexed `sections[]`).
+pub fn parse_source_map(json: str) -> Result<SourceMap, SourceMapError> {
+    let root = match fireblood_gecko_serde_json.from_str(json) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.InvalidJson),
+    }
+    let ver = match fireblood_gecko_serde_json.value_get_cloned(root, "version") {
+        .Some(v) => v.as_u64() ?? return .Err(.InvalidVersion),
+        .None => return .Err(.InvalidVersion),
+    }
+    if ver != 3u64 { return .Err(.InvalidVersion) }
+
+    let sources: Vec<str> = Vec.new()
+    let sources_content: Vec<Option<str>> = Vec.new()
+    let names: Vec<str> = Vec.new()
+    let ignore_list: Vec<u64> = Vec.new()
+    let mappings: Vec<Mapping> = Vec.new()
+
+    let file_opt: Option<str> = match fireblood_gecko_serde_json.value_get_cloned(root, "file") {
+        .Some(v) => if v.is_null() { .None } else { v.as_str() },
+        .None => .None,
+    }
+    let source_root: str = ""
+
+    match fireblood_gecko_serde_json.value_get_cloned(root, "sections") {
+        .Some(sec_val) => {
+            match sec_val {
+                .Array(sections) => {
+                    for sec in sections {
+                        let off = match fireblood_gecko_serde_json.value_get_cloned(sec, "offset") {
+                            .Some(o) => o,
+                            .None => return .Err(.InvalidField),
+                        }
+                        let off_line = match fireblood_gecko_serde_json.value_get_cloned(off, "line") {
+                            .Some(v) => v.as_u64() ?? return .Err(.InvalidField),
+                            .None => return .Err(.InvalidField),
+                        }
+                        let off_col = match fireblood_gecko_serde_json.value_get_cloned(off, "column") {
+                            .Some(v) => v.as_u64() ?? return .Err(.InvalidField),
+                            .None => return .Err(.InvalidField),
+                        }
+                        let map_obj = match fireblood_gecko_serde_json.value_get_cloned(sec, "map") {
+                            .Some(m) => m,
+                            .None => return .Err(.InvalidField),
+                        }
+                        let _ = merge_single_map(
+                            map_obj,
+                            off_line,
+                            off_col,
+                            mut sources,
+                            mut sources_content,
+                            mut names,
+                            mut ignore_list,
+                            mut mappings,
+                        )?
+                    }
+                }
+                _ => return .Err(.InvalidField),
+            }
+        }
+        .None => {
+            let (f, sr) = merge_single_map(
+                root,
+                0u64,
+                0u64,
+                mut sources,
+                mut sources_content,
+                mut names,
+                mut ignore_list,
+                mut mappings,
+            )?
+            file_opt = f
+            source_root = sr
+        }
+    }
+
+    sort_mappings_gen(mut mappings)
+    let orig_order = build_orig_order(mappings)
+    .Ok(SourceMap {
+        version: ver,
+        file: file_opt,
+        source_root: source_root,
+        sources: sources,
+        sources_content: sources_content,
+        names: names,
+        ignore_list: ignore_list,
+        mappings: mappings,
+        orig_order: orig_order,
+    })
+}
+
+/// Encodes sorted `Mapping` entries into a canonical ECMA-426 delta-encoded `mappings` string.
+pub fn encode_mappings(mappings: [Mapping]) -> Result<str, SourceMapError> {
+    if mappings.is_empty() { return .Ok("") }
+    let out = std.bytes.Bytes.new()
+    let prev_gen_line: u64 = 0u64
+    let prev_gen_col: i64 = 0i64
+    let prev_src: i64 = 0i64
+    let prev_orig_line: i64 = 0i64
+    let prev_orig_col: i64 = 0i64
+    let prev_name: i64 = 0i64
+    let need_comma = false
+
+    for i in 0..mappings.len() {
+        let m = mappings[i]
+        while prev_gen_line < m.gen_line {
+            out.push_byte(';')
+            prev_gen_line += 1u64
+            prev_gen_col = 0i64
+            need_comma = false
+        }
+        if need_comma {
+            out.push_byte(',')
+        }
+        let d_col = m.gen_col.to_i64() - prev_gen_col
+        prev_gen_col = m.gen_col.to_i64()
+        vlq_encode_i32(d_col, mut out)?
+        if m.has_source {
+            let d_src = m.source_idx.to_i64() - prev_src
+            let d_oline = m.orig_line.to_i64() - prev_orig_line
+            let d_ocol = m.orig_col.to_i64() - prev_orig_col
+            prev_src = m.source_idx.to_i64()
+            prev_orig_line = m.orig_line.to_i64()
+            prev_orig_col = m.orig_col.to_i64()
+            vlq_encode_i32(d_src, mut out)?
+            vlq_encode_i32(d_oline, mut out)?
+            vlq_encode_i32(d_ocol, mut out)?
+            if m.has_name {
+                let d_name = m.name_idx.to_i64() - prev_name
+                prev_name = m.name_idx.to_i64()
+                vlq_encode_i32(d_name, mut out)?
+            }
+        }
+        need_comma = true
+    }
+
+    let txt = out.to_str() catch { std.Malformed { .. } => return .Err(.InvalidVlq) }
+    .Ok(txt)
+}
+
+pub fn SourceMap.is_ignored_source(sm: SourceMap, source_idx: u64) -> bool {
+    for i in 0..sm.ignore_list.len() {
+        if sm.ignore_list[i] == source_idx { return true }
+    }
+    false
+}
+
+/// O(log N) binary search mapping generated `(line, column)` (0-based) to original source position.
+pub fn SourceMap.original_position_for(
+    sm: SourceMap,
+    gen_line: u64,
+    gen_col: u64,
+    bias: Bias,
+) -> Option<OriginalPosition> {
+    let n = sm.mappings.len()
+    if n == 0u64 { return .None }
+    let target = Mapping {
+        gen_line: gen_line,
+        gen_col: gen_col,
+        has_source: false,
+        source_idx: 0u64,
+        orig_line: 0u64,
+        orig_col: 0u64,
+        has_name: false,
+        name_idx: 0u64,
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let c = cmp_gen(sm.mappings[mid], target)
+        if c < 0i64 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let idx: u64 = 0u64
+    if lo < n && cmp_gen(sm.mappings[lo], target) == 0i64 {
+        idx = lo
+    } else if bias == .GreatestLowerBound {
+        if lo == 0u64 { return .None }
+        idx = lo - 1u64
+    } else {
+        if lo >= n { return .None }
+        idx = lo
+    }
+    let m = sm.mappings[idx]
+    if !m.has_source || m.source_idx >= sm.sources.len() { return .None }
+    let name_opt: Option<str> = if m.has_name && m.name_idx < sm.names.len() {
+        .Some(sm.names[m.name_idx].clone())
+    } else {
+        .None
+    }
+    .Some(OriginalPosition {
+        source: sm.sources[m.source_idx].clone(),
+        source_idx: m.source_idx,
+        line: m.orig_line,
+        column: m.orig_col,
+        name: name_opt,
+        ignored: sm.is_ignored_source(m.source_idx),
+    })
+}
+
+/// O(log N) binary search mapping original `(source, line, column)` (0-based) to generated position.
+pub fn SourceMap.generated_position_for(
+    sm: SourceMap,
+    source: str,
+    orig_line: u64,
+    orig_col: u64,
+    bias: Bias,
+) -> Option<GeneratedPosition> {
+    let found_idx: Option<u64> = for i in 0..sm.sources.len() {
+        if sm.sources[i] == source {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(src_idx) = found_idx else { return .None }
+    let n = sm.orig_order.len()
+    if n == 0u64 { return .None }
+
+    let target = Mapping {
+        gen_line: 0u64,
+        gen_col: 0u64,
+        has_source: true,
+        source_idx: src_idx,
+        orig_line: orig_line,
+        orig_col: orig_col,
+        has_name: false,
+        name_idx: 0u64,
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let c = cmp_orig(sm.mappings[sm.orig_order[mid]], target)
+        if c < 0i64 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let pos: u64 = 0u64
+    if lo < n && cmp_orig(sm.mappings[sm.orig_order[lo]], target) == 0i64 {
+        pos = lo
+    } else if bias == .GreatestLowerBound {
+        if lo == 0u64 { return .None }
+        pos = lo - 1u64
+    } else {
+        if lo >= n { return .None }
+        pos = lo
+    }
+    let m = sm.mappings[sm.orig_order[pos]]
+    if m.source_idx != src_idx { return .None }
+    .Some(GeneratedPosition { line: m.gen_line, column: m.gen_col })
+}
+
+/// Remaps a generated stack frame into its original source location when present.
+pub fn SourceMap.remap_stack_frame(sm: SourceMap, frame: StackFrame) -> StackFrame {
+    match sm.original_position_for(frame.line, frame.column, .GreatestLowerBound) {
+        .Some(orig) => {
+            let fn_name: Option<str> = match orig.name {
+                .Some(nm) => .Some(nm),
+                .None => frame.function_name.clone(),
+            }
+            StackFrame {
+                url: orig.source,
+                line: orig.line,
+                column: orig.column,
+                function_name: fn_name,
+            }
+        }
+        .None => StackFrame {
+            url: frame.url.clone(),
+            line: frame.line,
+            column: frame.column,
+            function_name: frame.function_name.clone(),
+        }
+    }
+}
