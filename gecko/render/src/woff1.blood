@@ -1,0 +1,249 @@
+namespace fireblood_gecko_render
+
+// Pure-Blood W3C WOFF File Format 1.0 (`wOFF`) decoder and SFNT reconstructor.
+// Clean-room MIT implementation from the W3C WOFF 1.0 specification.
+// Reuses `fireblood_gecko_img.inflate_zlib` for RFC 1950 table decompression.
+
+priv const WOFF1_SIGNATURE: u32 = 0x774F_4646u32
+priv const WOFF1_HEADER_SIZE: u64 = 44
+priv const WOFF1_DIR_ENTRY_SIZE: u64 = 20
+priv const WOFF1_MAX_TABLES: u64 = 512
+priv const WOFF1_MAX_TABLE_BYTES: u64 = 33554432
+priv const WOFF1_MAX_SFNT_BYTES: u64 = 33554432
+
+pub struct Woff1TableEntry {
+    pub tag: str
+    pub offset: u64
+    pub comp_length: u64
+    pub orig_length: u64
+    pub orig_checksum: u32
+}
+
+pub struct Woff1Header {
+    pub flavor: u32
+    pub length: u64
+    pub num_tables: u64
+    pub reserved: u16
+    pub total_sfnt_size: u64
+    pub major_version: u16
+    pub minor_version: u16
+    pub meta_offset: u64
+    pub meta_length: u64
+    pub meta_orig_length: u64
+    pub priv_offset: u64
+    pub priv_length: u64
+    pub tables: Vec<Woff1TableEntry>
+}
+
+priv fn w1_u16_be(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8) | b[off + 1].to_u16()
+}
+
+priv fn w1_u32_be(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24)
+        | (b[off + 1].to_u32() << 16)
+        | (b[off + 2].to_u32() << 8)
+        | b[off + 3].to_u32()
+}
+
+priv fn w1_ascii_lower_byte(c: u8) -> u8 {
+    if (c >= 65u8 && c <= 90u8) { c + 32u8 } else { c }
+}
+
+priv fn w1_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(w1_ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() catch { Malformed { .. } => s.clone() }
+}
+
+priv fn w1_tag_from_bytes(b: [u8], off: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(4)
+    for i in 0..4 {
+        let ch = b[off + i]
+        out.push_byte(if (ch >= 32u8 && ch <= 126u8) { ch } else { 63u8 })
+    }
+    out.to_str() catch { Malformed { .. } => "????" }
+}
+
+priv fn w1_valid_flavor(flavor: u32) -> bool {
+    // TrueType 1.0 (0x00010000), 'true' (0x74727565), or OpenType CFF 'OTTO' (0x4F54544F).
+    flavor == 0x0001_0000u32 || flavor == 0x7472_7565u32 || flavor == 0x4F54_544Fu32
+}
+
+priv fn w1_pad4(n: u64) -> u64 {
+    (n + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+}
+
+priv fn w1_search_params(num_tables: u64) -> (u16, u16, u16) {
+    let max_pow2: u64 = 1
+    let sel: u16 = 0
+    while (max_pow2 * 2 <= num_tables) {
+        max_pow2 *= 2
+        sel += 1u16
+    }
+    let search_range = (max_pow2 * 16).to_u16()
+    let range_shift = ((num_tables * 16) - max_pow2 * 16).to_u16()
+    (search_range, sel, range_shift)
+}
+
+/// Returns true if `bytes` starts with the WOFF 1.0 magic signature (`"wOFF"`).
+pub fn is_woff1_bytes(bytes: [u8]) -> bool {
+    bytes.len() >= 4 && w1_u32_be(bytes, 0) == WOFF1_SIGNATURE
+}
+
+/// Returns true if `uri` is a CSS `data:` URI declaring a WOFF 1.0 MIME type.
+pub fn is_woff1_data_uri(uri: str) -> bool {
+    let low = w1_ascii_lower(uri.trim())
+    low.starts_with("data:font/woff;")
+        || low.starts_with("data:font/woff,")
+        || low.starts_with("data:application/font-woff;")
+        || low.starts_with("data:application/font-woff,")
+        || low.starts_with("data:application/x-font-woff;")
+        || low.starts_with("data:application/x-font-woff,")
+}
+
+/// Parses and validates a WOFF 1.0 header and table directory per W3C WOFF 1.0 §3–§4.
+pub fn parse_woff1_header(bytes: [u8]) -> Option<Woff1Header> {
+    if (bytes.len() < WOFF1_HEADER_SIZE) {
+        return .None
+    }
+    if (w1_u32_be(bytes, 0) != WOFF1_SIGNATURE) {
+        return .None
+    }
+    let flavor = w1_u32_be(bytes, 4)
+    if (!w1_valid_flavor(flavor)) {
+        return .None
+    }
+    let length = w1_u32_be(bytes, 8).to_u64()
+    let num_tables = w1_u16_be(bytes, 12).to_u64()
+    let reserved = w1_u16_be(bytes, 14)
+    let total_sfnt_size = w1_u32_be(bytes, 16).to_u64()
+    let major_version = w1_u16_be(bytes, 20)
+    let minor_version = w1_u16_be(bytes, 22)
+    let meta_offset = w1_u32_be(bytes, 24).to_u64()
+    let meta_length = w1_u32_be(bytes, 28).to_u64()
+    let meta_orig_length = w1_u32_be(bytes, 32).to_u64()
+    let priv_offset = w1_u32_be(bytes, 36).to_u64()
+    let priv_length = w1_u32_be(bytes, 40).to_u64()
+
+    if (reserved != 0u16 || num_tables == 0 || num_tables > WOFF1_MAX_TABLES) {
+        return .None
+    }
+    if (length < WOFF1_HEADER_SIZE || length > bytes.len()) {
+        return .None
+    }
+    let dir_end = WOFF1_HEADER_SIZE + num_tables * WOFF1_DIR_ENTRY_SIZE
+    if (dir_end > length) {
+        return .None
+    }
+    if (total_sfnt_size > WOFF1_MAX_SFNT_BYTES) {
+        return .None
+    }
+
+    let tables: Vec<Woff1TableEntry> = Vec.with_capacity(num_tables)
+    for i in 0..num_tables {
+        let rec = WOFF1_HEADER_SIZE + i * WOFF1_DIR_ENTRY_SIZE
+        let tag = w1_tag_from_bytes(bytes, rec)
+        let offset = w1_u32_be(bytes, rec + 4).to_u64()
+        let comp_len = w1_u32_be(bytes, rec + 8).to_u64()
+        let orig_len = w1_u32_be(bytes, rec + 12).to_u64()
+        let orig_cs = w1_u32_be(bytes, rec + 16)
+        if (orig_len > WOFF1_MAX_TABLE_BYTES || comp_len > orig_len) {
+            return .None
+        }
+        if (offset < dir_end || offset > length || comp_len > length - offset) {
+            return .None
+        }
+        tables.push(Woff1TableEntry {
+            tag: move tag,
+            offset: offset,
+            comp_length: comp_len,
+            orig_length: orig_len,
+            orig_checksum: orig_cs,
+        })
+    }
+
+    .Some(Woff1Header {
+        flavor: flavor,
+        length: length,
+        num_tables: num_tables,
+        reserved: reserved,
+        total_sfnt_size: total_sfnt_size,
+        major_version: major_version,
+        minor_version: minor_version,
+        meta_offset: meta_offset,
+        meta_length: meta_length,
+        meta_orig_length: meta_orig_length,
+        priv_offset: priv_offset,
+        priv_length: priv_length,
+        tables: move tables,
+    })
+}
+
+/// Decodes a WOFF 1.0 buffer into a standalone 4-byte-aligned OpenType/TrueType SFNT buffer.
+pub fn decode_woff1_to_sfnt(bytes: [u8]) -> Option<Vec<u8>> {
+    let .Some(hdr) = parse_woff1_header(bytes) else { return .None }
+    let num = hdr.num_tables
+    let dir_size = 12 + num * 16
+    let total_out = dir_size
+    for i in 0..num {
+        let padded = w1_pad4(hdr.tables[i].orig_length)
+        if (padded > WOFF1_MAX_SFNT_BYTES || total_out > WOFF1_MAX_SFNT_BYTES - padded) {
+            return .None
+        }
+        total_out += padded
+    }
+
+    let (search_range, entry_sel, range_shift) = w1_search_params(num)
+    let out = std.bytes.Bytes.with_capacity(total_out)
+    // 12-byte SFNT offset table.
+    out.push_u32_be(hdr.flavor)
+    out.push_u16_be(num.to_u16())
+    out.push_u16_be(search_range)
+    out.push_u16_be(entry_sel)
+    out.push_u16_be(range_shift)
+
+    // 16-byte SFNT table directory records (preserving WOFF1 tag order, which is sorted).
+    let cursor = dir_size
+    for i in 0..num {
+        let te = hdr.tables[i]
+        let raw_tag = bytes[WOFF1_HEADER_SIZE + i * WOFF1_DIR_ENTRY_SIZE..WOFF1_HEADER_SIZE + i * WOFF1_DIR_ENTRY_SIZE + 4]
+        out.push_bytes(raw_tag)
+        out.push_u32_be(te.orig_checksum)
+        out.push_u32_be(cursor.to_u32())
+        out.push_u32_be(te.orig_length.to_u32())
+        cursor += w1_pad4(te.orig_length)
+    }
+
+    // Decompress or copy each table payload with 4-byte zero padding.
+    for i in 0..num {
+        let te = hdr.tables[i]
+        let src = bytes[te.offset..te.offset + te.comp_length]
+        if (te.comp_length == te.orig_length) {
+            out.push_bytes(src)
+        } else {
+            let inflated = match fireblood_gecko_img.inflate_zlib(src, te.orig_length) {
+                .Ok(v) => v
+                .Err(_) => return .None
+            }
+            if (inflated.len() != te.orig_length) {
+                return .None
+            }
+            out.push_bytes(inflated.view_of())
+        }
+        let pad = w1_pad4(te.orig_length) - te.orig_length
+        for _ in 0..pad {
+            out.push_byte(0u8)
+        }
+    }
+
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Decodes a WOFF 1.0 buffer and parses the resulting SFNT into a `TtfFont`.
+pub fn woff1_to_ttf_font(bytes: [u8]) -> Option<TtfFont> {
+    let .Some(sfnt) = decode_woff1_to_sfnt(bytes) else { return .None }
+    ttf_parse(sfnt.view_of())
+}

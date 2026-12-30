@@ -1,0 +1,1080 @@
+namespace fireblood_gecko_render
+
+// Pure-Blood OpenType 1.9 Variable Fonts support:
+// - `fvar` (Font Variations Table): design axes & named instances
+// - `avar` (Axis Variations Table): piecewise-linear coordinate remapping
+// - `HVAR` (Horizontal Metrics Variations Table): Item Variation Store + DeltaSetIndexMap
+// - `gvar` (Glyph Variations Table): tuple scalars, packed points/deltas, and IUP interpolation
+// Clean-room MIT implementation from the OpenType 1.9 specification.
+
+priv const MAX_VAR_AXES: u64 = 64
+priv const MAX_VAR_INSTANCES: u64 = 512
+priv const MAX_VAR_REGIONS: u64 = 1024
+priv const MAX_VAR_SUBTABLES: u64 = 64
+priv const MAX_GVAR_TUPLES: u64 = 4096
+priv const MAX_GVAR_POINTS: u64 = 4096
+
+// Tuple header flags (OpenType `gvar` specification).
+priv const GVAR_EMBEDDED_PEAK_TUPLE: u16 = 0x8000u16
+priv const GVAR_INTERMEDIATE_REGION: u16 = 0x4000u16
+priv const GVAR_PRIVATE_POINT_NUMBERS: u16 = 0x2000u16
+priv const GVAR_TUPLE_INDEX_MASK: u16 = 0x0FFFu16
+
+// Packed delta control flags (OpenType `gvar` specification).
+priv const GVAR_DELTAS_ARE_ZERO: u8 = 0x80u8
+priv const GVAR_DELTAS_ARE_WORDS: u8 = 0x40u8
+priv const GVAR_DELTA_RUN_COUNT_MASK: u8 = 0x3Fu8
+
+// ItemVariationData wordDeltaCount flag (OpenType `IVS` specification).
+priv const IVS_LONG_WORDS: u16 = 0x8000u16
+priv const IVS_WORD_COUNT_MASK: u16 = 0x7FFFu16
+
+pub struct VarAxis {
+    pub tag: str
+    pub min_value: f64
+    pub default_value: f64
+    pub max_value: f64
+    pub flags: u16
+    pub name_id: u16
+}
+
+pub struct VarInstance {
+    pub subfamily_name_id: u16
+    pub flags: u16
+    pub coords: Vec<f64>
+    pub ps_name_id: u16
+}
+
+pub struct FvarTable {
+    pub axes: Vec<VarAxis>
+    pub instances: Vec<VarInstance>
+}
+
+@derive(Copy)
+pub struct AvarSegment {
+    pub from_coord: f64
+    pub to_coord: f64
+}
+
+pub struct AvarAxisMap {
+    pub segments: Vec<AvarSegment>
+}
+
+@derive(Copy)
+pub struct VarRegionAxis {
+    pub start: f64
+    pub peak: f64
+    pub end: f64
+}
+
+pub struct VarRegion {
+    pub axes: Vec<VarRegionAxis>
+}
+
+pub struct IvsSubtable {
+    pub item_count: u64
+    pub word_delta_count: u64
+    pub long_words: bool
+    pub region_indices: Vec<u16>
+    pub row_size: u64
+    pub data_off: u64
+    pub table_end: u64
+}
+
+pub struct ItemVariationStore {
+    pub regions: Vec<VarRegion>
+    pub subtables: Vec<IvsSubtable>
+}
+
+@derive(Copy)
+pub struct DeltaSetIndexMap {
+    pub format: u8
+    pub map_count: u64
+    pub entry_size: u64
+    pub inner_bits: u64
+    pub inner_mask: u32
+    pub data_off: u64
+    pub table_end: u64
+}
+
+pub struct HvarTable {
+    pub ivs: ItemVariationStore
+    pub has_adv_map: bool
+    pub adv_map: DeltaSetIndexMap
+}
+
+@derive(Copy)
+pub struct GvarTable {
+    pub table_off: u64
+    pub table_end: u64
+    pub axis_count: u64
+    pub shared_tuple_count: u64
+    pub shared_tuples_off: u64
+    pub glyph_count: u64
+    pub long_offsets: bool
+    pub glyph_var_data_off: u64
+}
+
+priv fn vf_u16(d: [u8], off: u64) -> u16 {
+    if (off + 2 > d.len()) { return 0u16 }
+    (d[off].to_u16() << 8) | d[off + 1].to_u16()
+}
+
+priv fn vf_i16(d: [u8], off: u64) -> i64 {
+    let u = vf_u16(d, off).to_i64()
+    if (u >= 32768) { u - 65536 } else { u }
+}
+
+priv fn vf_u32(d: [u8], off: u64) -> u32 {
+    if (off + 4 > d.len()) { return 0u32 }
+    (d[off].to_u32() << 24)
+        | (d[off + 1].to_u32() << 16)
+        | (d[off + 2].to_u32() << 8)
+        | d[off + 3].to_u32()
+}
+
+priv fn vf_i32(d: [u8], off: u64) -> i64 {
+    let u = vf_u32(d, off).to_i64()
+    if (u >= 2147483648) { u - 4294967296 } else { u }
+}
+
+priv fn vf_i8(b: u8) -> i64 {
+    let u = b.to_i64()
+    if (u >= 128) { u - 256 } else { u }
+}
+
+priv fn vf_fixed16(d: [u8], off: u64) -> f64 {
+    vf_i32(d, off).to_f64() / 65536.0
+}
+
+priv fn vf_f2dot14(d: [u8], off: u64) -> f64 {
+    vf_i16(d, off).to_f64() / 16384.0
+}
+
+priv fn vf_tag(d: [u8], off: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(4)
+    for i in 0..4 {
+        let ch = if (off + i < d.len()) { d[off + i] } else { 63u8 }
+        out.push_byte(if (ch >= 32u8 && ch <= 126u8) { ch } else { 63u8 })
+    }
+    out.to_str() catch { Malformed { .. } => "????" }
+}
+
+/// Parses an OpenType `fvar` (Font Variations) table.
+pub fn parse_fvar(d: [u8], off: u64, len: u64) -> Option<FvarTable> {
+    if (len < 16 || off > d.len() || len > d.len() - off) {
+        return .None
+    }
+    let end = off + len
+    let major = vf_u16(d, off)
+    let minor = vf_u16(d, off + 2)
+    if (major != 1u16 || minor != 0u16) {
+        return .None
+    }
+    let axes_off = off + vf_u16(d, off + 4).to_u64()
+    let axis_count = vf_u16(d, off + 8).to_u64()
+    let axis_size = vf_u16(d, off + 10).to_u64()
+    let inst_count = vf_u16(d, off + 12).to_u64()
+    let inst_size = vf_u16(d, off + 14).to_u64()
+
+    if (axis_count == 0 || axis_count > MAX_VAR_AXES || axis_size < 20) {
+        return .None
+    }
+    if (axes_off < off + 16 || axes_off > end || axis_count * axis_size > end - axes_off) {
+        return .None
+    }
+
+    let axes: Vec<VarAxis> = Vec.with_capacity(axis_count)
+    for i in 0..axis_count {
+        let rec = axes_off + i * axis_size
+        let tag = vf_tag(d, rec)
+        let min_v = vf_fixed16(d, rec + 4)
+        let def_v = vf_fixed16(d, rec + 8)
+        let max_v = vf_fixed16(d, rec + 12)
+        let flags = vf_u16(d, rec + 16)
+        let name_id = vf_u16(d, rec + 18)
+        axes.push(VarAxis {
+            tag: move tag,
+            min_value: min_v,
+            default_value: def_v,
+            max_value: max_v,
+            flags: flags,
+            name_id: name_id,
+        })
+    }
+
+    let instances: Vec<VarInstance> = []
+    let min_inst_size = 4 + axis_count * 4
+    let inst_base = axes_off + axis_count * axis_size
+    if (inst_count > 0 && inst_count <= MAX_VAR_INSTANCES && inst_size >= min_inst_size && inst_base <= end) {
+        let avail = end - inst_base
+        let safe_count = if (inst_count * inst_size <= avail) { inst_count } else { avail / inst_size }
+        for i in 0..safe_count {
+            let rec = inst_base + i * inst_size
+            let sub_id = vf_u16(d, rec)
+            let iflags = vf_u16(d, rec + 2)
+            let coords: Vec<f64> = Vec.with_capacity(axis_count)
+            for a in 0..axis_count {
+                coords.push(vf_fixed16(d, rec + 4 + a * 4))
+            }
+            let ps_id: u16 = if (inst_size >= min_inst_size + 2) {
+                vf_u16(d, rec + min_inst_size)
+            } else {
+                0u16
+            }
+            instances.push(VarInstance {
+                subfamily_name_id: sub_id,
+                flags: iflags,
+                coords: move coords,
+                ps_name_id: ps_id,
+            })
+        }
+    }
+
+    .Some(FvarTable {
+        axes: move axes,
+        instances: move instances,
+    })
+}
+
+/// Parses an OpenType `avar` (Axis Variations) v1 table for piecewise-linear axis remapping.
+pub fn parse_avar(d: [u8], off: u64, len: u64, expected_axes: u64) -> Option<Vec<AvarAxisMap>> {
+    if (len < 8 || off > d.len() || len > d.len() - off) {
+        return .None
+    }
+    let end = off + len
+    let major = vf_u16(d, off)
+    if (major != 1u16) {
+        return .None
+    }
+    let axis_count = vf_u16(d, off + 6).to_u64()
+    if (axis_count != expected_axes || axis_count > MAX_VAR_AXES) {
+        return .None
+    }
+    let pos = off + 8
+    let maps: Vec<AvarAxisMap> = Vec.with_capacity(axis_count)
+    for _ in 0..axis_count {
+        if (pos + 2 > end) { return .None }
+        let pair_count = vf_u16(d, pos).to_u64()
+        pos += 2
+        if (pair_count > 1024 || pair_count * 4 > end - pos) {
+            return .None
+        }
+        let segs: Vec<AvarSegment> = Vec.with_capacity(pair_count)
+        for _ in 0..pair_count {
+            let from_c = vf_f2dot14(d, pos)
+            let to_c = vf_f2dot14(d, pos + 2)
+            pos += 4
+            segs.push(AvarSegment { from_coord: from_c, to_coord: to_c })
+        }
+        maps.push(AvarAxisMap { segments: move segs })
+    }
+    .Some(move maps)
+}
+
+/// Normalizes a user-space coordinate against a `fvar` axis into `[-1.0, 1.0]`.
+pub fn normalize_axis_value(axis: VarAxis, user_val: f64) -> f64 {
+    let v = if (user_val < axis.min_value) {
+        axis.min_value
+    } else if (user_val > axis.max_value) {
+        axis.max_value
+    } else {
+        user_val
+    }
+    if (v == axis.default_value) {
+        return 0.0
+    }
+    if (v < axis.default_value) {
+        let span = axis.default_value - axis.min_value
+        if (span <= 0.0) { 0.0 } else { (v - axis.default_value) / span }
+    } else {
+        let span = axis.max_value - axis.default_value
+        if (span <= 0.0) { 0.0 } else { (v - axis.default_value) / span }
+    }
+}
+
+/// Applies an `avar` piecewise-linear segment map to a normalized coordinate in `[-1.0, 1.0]`.
+pub fn apply_avar_coord(seg_map: AvarAxisMap, coord: f64) -> f64 {
+    let n = seg_map.segments.len()
+    if (n < 2) {
+        return coord
+    }
+    if (coord <= seg_map.segments[0].from_coord) {
+        return seg_map.segments[0].to_coord
+    }
+    for i in 1..n {
+        let prev = seg_map.segments[i - 1]
+        let cur = seg_map.segments[i]
+        if (coord <= cur.from_coord) {
+            let span = cur.from_coord - prev.from_coord
+            if (span <= 0.0) { return cur.to_coord }
+            let t = (coord - prev.from_coord) / span
+            return prev.to_coord + (cur.to_coord - prev.to_coord) * t
+        }
+    }
+    seg_map.segments[n - 1].to_coord
+}
+
+/// Resolves normalized `[-1.0, 1.0]` axis coordinates for CSS `font-weight`, `font-stretch`, and italic.
+pub fn resolve_var_coords(
+    fvar: FvarTable,
+    avar_maps: [AvarAxisMap],
+    weight: f64,
+    width_pct: f64,
+    italic: bool,
+) -> Vec<f64> {
+    let n = fvar.axes.len()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ax = fvar.axes[i]
+        let uv = if (ax.tag == "wght") {
+            weight
+        } else if (ax.tag == "wdth") {
+            width_pct
+        } else if (ax.tag == "ital") {
+            if (italic) { 1.0 } else { 0.0 }
+        } else {
+            ax.default_value
+        }
+        let nc = normalize_axis_value(ax, uv)
+        let mapped = if (i < avar_maps.len()) {
+            apply_avar_coord(avar_maps[i], nc)
+        } else {
+            nc
+        }
+        out.push(mapped)
+    }
+    out
+}
+
+/// Returns true if all coordinates in `coords` are zero (default font instance).
+pub fn var_coords_are_default(coords: [f64]) -> bool {
+    for i in 0..coords.len() {
+        let c = coords[i]
+        if (c > 0.0001 || c < -0.0001) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn region_axis_scalar(start: f64, peak: f64, end: f64, coord: f64) -> f64 {
+    if (start > peak || peak > end) {
+        return 1.0
+    }
+    if (start < 0.0 && end > 0.0 && peak != 0.0) {
+        return 1.0
+    }
+    if (peak == 0.0) {
+        return 1.0
+    }
+    if (coord < start || coord > end) {
+        return 0.0
+    }
+    if (coord == peak) {
+        return 1.0
+    }
+    if (coord < peak) {
+        let span = peak - start
+        if (span == 0.0) { 0.0 } else { (coord - start) / span }
+    } else {
+        let span = end - peak
+        if (span == 0.0) { 0.0 } else { (end - coord) / span }
+    }
+}
+
+priv fn region_scalar(reg: VarRegion, coords: [f64]) -> f64 {
+    let scalar: f64 = 1.0
+    let n = if (reg.axes.len() < coords.len()) { reg.axes.len() } else { coords.len() }
+    for i in 0..n {
+        let a = reg.axes[i]
+        let s = region_axis_scalar(a.start, a.peak, a.end, coords[i])
+        if (s == 0.0) {
+            return 0.0
+        }
+        scalar *= s
+    }
+    scalar
+}
+
+/// Parses an OpenType ItemVariationStore (`IVS`) starting at `ivs_off`.
+pub fn parse_ivs(d: [u8], ivs_off: u64, limit: u64) -> Option<ItemVariationStore> {
+    if (ivs_off > limit || limit > d.len() || limit - ivs_off < 8) {
+        return .None
+    }
+    let fmt = vf_u16(d, ivs_off)
+    if (fmt != 1u16) {
+        return .None
+    }
+    let reg_list_rel = vf_u32(d, ivs_off + 2).to_u64()
+    let data_count = vf_u16(d, ivs_off + 6).to_u64()
+    if (data_count > MAX_VAR_SUBTABLES || 8 + data_count * 4 > limit - ivs_off) {
+        return .None
+    }
+
+    // Parse VariationRegionList.
+    let reg_off = ivs_off + reg_list_rel
+    if (reg_list_rel > limit - ivs_off || limit - reg_off < 4) {
+        return .None
+    }
+    let axis_count = vf_u16(d, reg_off).to_u64()
+    let region_count = vf_u16(d, reg_off + 2).to_u64()
+    if (axis_count > MAX_VAR_AXES || region_count > MAX_VAR_REGIONS) {
+        return .None
+    }
+    let reg_bytes = axis_count * 6
+    if (region_count * reg_bytes > limit - (reg_off + 4)) {
+        return .None
+    }
+    let regions: Vec<VarRegion> = Vec.with_capacity(region_count)
+    let rp = reg_off + 4
+    for _ in 0..region_count {
+        let r_axes: Vec<VarRegionAxis> = Vec.with_capacity(axis_count)
+        for _ in 0..axis_count {
+            let s = vf_f2dot14(d, rp)
+            let p = vf_f2dot14(d, rp + 2)
+            let e = vf_f2dot14(d, rp + 4)
+            rp += 6
+            r_axes.push(VarRegionAxis { start: s, peak: p, end: e })
+        }
+        regions.push(VarRegion { axes: move r_axes })
+    }
+
+    // Parse ItemVariationData subtables.
+    let subtables: Vec<IvsSubtable> = Vec.with_capacity(data_count)
+    for si in 0..data_count {
+        let rel = vf_u32(d, ivs_off + 8 + si * 4).to_u64()
+        if (rel == 0 || rel > limit - ivs_off) {
+            subtables.push(IvsSubtable {
+                item_count: 0,
+                word_delta_count: 0,
+                long_words: false,
+                region_indices: [],
+                row_size: 0,
+                data_off: 0,
+                table_end: limit,
+            })
+            continue
+        }
+        let sd_off = ivs_off + rel
+        if (limit - sd_off < 6) { return .None }
+        let item_count = vf_u16(d, sd_off).to_u64()
+        let raw_wdc = vf_u16(d, sd_off + 2)
+        let long_words = (raw_wdc & IVS_LONG_WORDS) != 0u16
+        let wdc = (raw_wdc & IVS_WORD_COUNT_MASK).to_u64()
+        let ri_count = vf_u16(d, sd_off + 4).to_u64()
+        if (ri_count > region_count || wdc > ri_count || 6 + ri_count * 2 > limit - sd_off) {
+            return .None
+        }
+        let r_indices: Vec<u16> = Vec.with_capacity(ri_count)
+        for ri in 0..ri_count {
+            let idx = vf_u16(d, sd_off + 6 + ri * 2)
+            if (idx.to_u64() >= region_count) { return .None }
+            r_indices.push(idx)
+        }
+        let short_count = ri_count - wdc
+        let row_size = if (long_words) {
+            wdc * 4 + short_count * 2
+        } else {
+            wdc * 2 + short_count
+        }
+        let data_off = sd_off + 6 + ri_count * 2
+        if (row_size > 0 && item_count > (limit - data_off) / row_size) {
+            return .None
+        }
+        subtables.push(IvsSubtable {
+            item_count: item_count,
+            word_delta_count: wdc,
+            long_words: long_words,
+            region_indices: move r_indices,
+            row_size: row_size,
+            data_off: data_off,
+            table_end: limit,
+        })
+    }
+
+    .Some(ItemVariationStore {
+        regions: move regions,
+        subtables: move subtables,
+    })
+}
+
+/// Evaluates an ItemVariationStore delta at `(outer, inner)` for normalized `coords`.
+pub fn ivs_delta(d: [u8], ivs: ItemVariationStore, outer: u64, inner: u64, coords: [f64]) -> f64 {
+    if (outer >= ivs.subtables.len()) {
+        return 0.0
+    }
+    let st = ivs.subtables[outer]
+    if (inner >= st.item_count || st.row_size == 0) {
+        return 0.0
+    }
+    let p = st.data_off + inner * st.row_size
+    if (p + st.row_size > st.table_end || p + st.row_size > d.len()) {
+        return 0.0
+    }
+    let total: f64 = 0.0
+    let ri_len = st.region_indices.len()
+    for i in 0..ri_len {
+        let raw_delta: i64 = if (i < st.word_delta_count) {
+            if (st.long_words) {
+                let v = vf_i32(d, p)
+                p += 4
+                v
+            } else {
+                let v = vf_i16(d, p)
+                p += 2
+                v
+            }
+        } else if (st.long_words) {
+            let v = vf_i16(d, p)
+            p += 2
+            v
+        } else {
+            let v = vf_i8(d[p])
+            p += 1
+            v
+        }
+        if (raw_delta == 0) { continue }
+        let reg_idx = st.region_indices[i].to_u64()
+        if (reg_idx < ivs.regions.len()) {
+            let sc = region_scalar(ivs.regions[reg_idx], coords)
+            if (sc != 0.0) {
+                total += raw_delta.to_f64() * sc
+            }
+        }
+    }
+    total
+}
+
+priv fn parse_delta_set_map(d: [u8], map_off: u64, limit: u64) -> Option<DeltaSetIndexMap> {
+    if (map_off > limit || limit > d.len() || limit - map_off < 4) {
+        return .None
+    }
+    let fmt = d[map_off]
+    let entry_fmt = d[map_off + 1]
+    let inner_bits = ((entry_fmt & 0x0Fu8).to_u64()) + 1
+    let entry_size = (((entry_fmt >> 4) & 0x03u8).to_u64()) + 1
+    if (inner_bits >= 32) {
+        return .None
+    }
+    let inner_mask = ((1u32 << inner_bits.to_u32()) - 1u32)
+    let map_count: u64 = 0
+    let data_off: u64 = 0
+    if (fmt == 0u8) {
+        map_count = vf_u16(d, map_off + 2).to_u64()
+        data_off = map_off + 4
+    } else if (fmt == 1u8) {
+        if (limit - map_off < 6) { return .None }
+        map_count = vf_u32(d, map_off + 2).to_u64()
+        data_off = map_off + 6
+    } else {
+        return .None
+    }
+    if (map_count > 0 && map_count > (limit - data_off) / entry_size) {
+        return .None
+    }
+    .Some(DeltaSetIndexMap {
+        format: fmt,
+        map_count: map_count,
+        entry_size: entry_size,
+        inner_bits: inner_bits,
+        inner_mask: inner_mask,
+        data_off: data_off,
+        table_end: limit,
+    })
+}
+
+priv fn lookup_delta_set_map(d: [u8], map: DeltaSetIndexMap, gid: u64) -> (u64, u64) {
+    if (map.map_count == 0) {
+        return (0, gid)
+    }
+    let idx = if (gid < map.map_count) { gid } else { map.map_count - 1 }
+    let off = map.data_off + idx * map.entry_size
+    if (off + map.entry_size > map.table_end || off + map.entry_size > d.len()) {
+        return (0, 0)
+    }
+    let packed: u32 = 0u32
+    for i in 0..map.entry_size {
+        packed = (packed << 8) | d[off + i].to_u32()
+    }
+    let outer = (packed >> map.inner_bits.to_u32()).to_u64()
+    let inner = (packed & map.inner_mask).to_u64()
+    (outer, inner)
+}
+
+/// Parses an OpenType `HVAR` (Horizontal Metrics Variations) table.
+pub fn parse_hvar(d: [u8], off: u64, len: u64) -> Option<HvarTable> {
+    if (len < 20 || off > d.len() || len > d.len() - off) {
+        return .None
+    }
+    let end = off + len
+    let major = vf_u16(d, off)
+    let minor = vf_u16(d, off + 2)
+    if (major != 1u16 || minor != 0u16) {
+        return .None
+    }
+    let ivs_rel = vf_u32(d, off + 4).to_u64()
+    let adv_map_rel = vf_u32(d, off + 8).to_u64()
+    if (ivs_rel == 0 || ivs_rel > len) {
+        return .None
+    }
+    let .Some(ivs) = parse_ivs(d, off + ivs_rel, end) else { return .None }
+    let empty_map = DeltaSetIndexMap {
+        format: 0u8,
+        map_count: 0,
+        entry_size: 1,
+        inner_bits: 1,
+        inner_mask: 1u32,
+        data_off: 0,
+        table_end: end,
+    }
+    let has_adv_map = false
+    let adv_map = empty_map
+    if (adv_map_rel != 0) {
+        let .Some(parsed_map) = parse_delta_set_map(d, off + adv_map_rel, end) else {
+            return .None
+        }
+        has_adv_map = true
+        adv_map = parsed_map
+    }
+    .Some(HvarTable {
+        ivs: move ivs,
+        has_adv_map: has_adv_map,
+        adv_map: adv_map,
+    })
+}
+
+/// Computes the `HVAR` advance-width delta in font design units for `glyph_id`.
+pub fn hvar_advance_delta(d: [u8], hvar: HvarTable, glyph_id: u16, coords: [f64]) -> f64 {
+    let gid = glyph_id.to_u64()
+    let (outer, inner) = if (hvar.has_adv_map) {
+        lookup_delta_set_map(d, hvar.adv_map, gid)
+    } else {
+        (0u64, gid)
+    }
+    ivs_delta(d, hvar.ivs, outer, inner, coords)
+}
+
+/// Parses an OpenType `gvar` (Glyph Variations) header.
+pub fn parse_gvar(d: [u8], off: u64, len: u64) -> Option<GvarTable> {
+    if (len < 20 || off > d.len() || len > d.len() - off) {
+        return .None
+    }
+    let end = off + len
+    let major = vf_u16(d, off)
+    let minor = vf_u16(d, off + 2)
+    if (major != 1u16 || minor != 0u16) {
+        return .None
+    }
+    let axis_count = vf_u16(d, off + 4).to_u64()
+    let shared_count = vf_u16(d, off + 6).to_u64()
+    let shared_rel = vf_u32(d, off + 8).to_u64()
+    let glyph_count = vf_u16(d, off + 12).to_u64()
+    let flags = vf_u16(d, off + 14)
+    let gvd_rel = vf_u32(d, off + 16).to_u64()
+    let long_offsets = (flags & 1u16) != 0u16
+
+    if (axis_count == 0 || axis_count > MAX_VAR_AXES || shared_count > MAX_GVAR_TUPLES) {
+        return .None
+    }
+    let off_entry_sz: u64 = if (long_offsets) { 4 } else { 2 }
+    if (20 + (glyph_count + 1) * off_entry_sz > len) {
+        return .None
+    }
+    if (shared_rel > len || gvd_rel > len) {
+        return .None
+    }
+    if (shared_count > 0 && shared_count * axis_count * 2 > len - shared_rel) {
+        return .None
+    }
+    .Some(GvarTable {
+        table_off: off,
+        table_end: end,
+        axis_count: axis_count,
+        shared_tuple_count: shared_count,
+        shared_tuples_off: off + shared_rel,
+        glyph_count: glyph_count,
+        long_offsets: long_offsets,
+        glyph_var_data_off: off + gvd_rel,
+    })
+}
+
+priv fn gvar_glyph_data_range(d: [u8], gvar: GvarTable, gid: u64) -> Option<(u64, u64)> {
+    if (gid >= gvar.glyph_count) {
+        return .None
+    }
+    let arr = gvar.table_off + 20
+    let rel0: u64 = 0
+    let rel1: u64 = 0
+    if (gvar.long_offsets) {
+        rel0 = vf_u32(d, arr + gid * 4).to_u64()
+        rel1 = vf_u32(d, arr + (gid + 1) * 4).to_u64()
+    } else {
+        rel0 = vf_u16(d, arr + gid * 2).to_u64() * 2
+        rel1 = vf_u16(d, arr + (gid + 1) * 2).to_u64() * 2
+    }
+    if (rel1 <= rel0) {
+        return .None
+    }
+    let s = gvar.glyph_var_data_off + rel0
+    let e = gvar.glyph_var_data_off + rel1
+    if (s < gvar.glyph_var_data_off || e > gvar.table_end || e > d.len()) {
+        return .None
+    }
+    .Some((s, e))
+}
+
+// Reads OpenType packed point numbers. Returns `(all_points, points, next_pos)`.
+priv fn gvar_read_packed_points(d: [u8], start_pos: u64, limit: u64) -> Option<(bool, Vec<u64>, u64)> {
+    let pos = start_pos
+    if (pos >= limit) {
+        return .None
+    }
+    let b0 = d[pos]
+    pos += 1
+    let count: u64 = 0
+    if (b0 == 0u8) {
+        return .Some((true, [], pos))
+    }
+    if ((b0 & 0x80u8) != 0u8) {
+        if (pos >= limit) { return .None }
+        count = ((b0 & 0x7Fu8).to_u64() << 8) | d[pos].to_u64()
+        pos += 1
+    } else {
+        count = b0.to_u64()
+    }
+    if (count > MAX_GVAR_POINTS) {
+        return .None
+    }
+    let pts: Vec<u64> = Vec.with_capacity(count)
+    let cur: u64 = 0
+    while (pts.len() < count) {
+        if (pos >= limit) { return .None }
+        let ctrl = d[pos]
+        pos += 1
+        let is_words = (ctrl & 0x80u8) != 0u8
+        let run_len = (ctrl & 0x7Fu8).to_u64() + 1
+        for _ in 0..run_len {
+            if (pts.len() >= count) { break }
+            if (is_words) {
+                if (pos + 2 > limit) { return .None }
+                cur += vf_u16(d, pos).to_u64()
+                pos += 2
+            } else {
+                if (pos >= limit) { return .None }
+                cur += d[pos].to_u64()
+                pos += 1
+            }
+            pts.push(cur)
+        }
+    }
+    .Some((false, move pts, pos))
+}
+
+// Reads `count` OpenType packed deltas. Returns `(deltas, next_pos)`.
+priv fn gvar_read_packed_deltas(d: [u8], start_pos: u64, limit: u64, count: u64) -> Option<(Vec<i64>, u64)> {
+    let pos = start_pos
+    let out: Vec<i64> = Vec.with_capacity(count)
+    while (out.len() < count) {
+        if (pos >= limit) { return .None }
+        let ctrl = d[pos]
+        pos += 1
+        let run_len = (ctrl & GVAR_DELTA_RUN_COUNT_MASK).to_u64() + 1
+        if ((ctrl & GVAR_DELTAS_ARE_ZERO) != 0u8) {
+            for _ in 0..run_len {
+                if (out.len() < count) { out.push(0) }
+            }
+        } else if ((ctrl & GVAR_DELTAS_ARE_WORDS) != 0u8) {
+            for _ in 0..run_len {
+                if (out.len() >= count) { break }
+                if (pos + 2 > limit) { return .None }
+                out.push(vf_i16(d, pos))
+                pos += 2
+            }
+        } else {
+            for _ in 0..run_len {
+                if (out.len() >= count) { break }
+                if (pos >= limit) { return .None }
+                out.push(vf_i8(d[pos]))
+                pos += 1
+            }
+        }
+    }
+    .Some((move out, pos))
+}
+
+// Computes the scalar weight of a `gvar` tuple for normalized `coords`.
+priv fn gvar_tuple_scalar(
+    coords: [f64],
+    peak: [f64],
+    has_inter: bool,
+    inter_start: [f64],
+    inter_end: [f64],
+) -> f64 {
+    let scalar: f64 = 1.0
+    let n = if (peak.len() < coords.len()) { peak.len() } else { coords.len() }
+    for i in 0..n {
+        let p = peak[i]
+        let c = coords[i]
+        if (p == 0.0) { continue }
+        if (c == 0.0) { return 0.0 }
+        if (!has_inter) {
+            if ((p > 0.0 && c < 0.0) || (p < 0.0 && c > 0.0)) {
+                return 0.0
+            }
+            if ((p > 0.0 && c > p) || (p < 0.0 && c < p)) {
+                return 0.0
+            }
+            scalar *= c / p
+        } else {
+            let s = inter_start[i]
+            let e = inter_end[i]
+            if (s > p || p > e) { continue }
+            if (s < 0.0 && e > 0.0 && p != 0.0) { continue }
+            if (c < s || c > e) { return 0.0 }
+            if (c == p) { continue }
+            if (c < p) {
+                let span = p - s
+                if (span == 0.0) { return 0.0 }
+                scalar *= (c - s) / span
+            } else {
+                let span = e - p
+                if (span == 0.0) { return 0.0 }
+                scalar *= (e - c) / span
+            }
+        }
+    }
+    scalar
+}
+
+// Interpolates untouched points along one axis for one contour (OpenType `gvar` IUP).
+priv fn gvar_iup_contour_axis(
+    orig: [f64],
+    touched: [bool],
+    mut deltas: Vec<f64>,
+    first: u64,
+    last: u64,
+) {
+    if (last < first || last >= orig.len()) {
+        return
+    }
+    let count = last - first + 1
+    if (count < 2) {
+        return
+    }
+    // Collect touched point indices within this contour.
+    let t_idx: Vec<u64> = []
+    for i in first..=last {
+        if (touched[i]) {
+            t_idx.push(i)
+        }
+    }
+    let nt = t_idx.len()
+    if (nt == 0) {
+        return
+    }
+    if (nt == 1) {
+        let td = deltas[t_idx[0]]
+        for i in first..=last {
+            if (!touched[i]) {
+                deltas[i] = td
+            }
+        }
+        return
+    }
+    // Interpolate each open interval (t_idx[k], t_idx[(k+1) % nt]) wrapping around the contour.
+    for k in 0..nt {
+        let i0 = t_idx[k]
+        let i1 = t_idx[(k + 1) % nt]
+        let c0 = orig[i0]
+        let c1 = orig[i1]
+        let d0 = deltas[i0]
+        let d1 = deltas[i1]
+        let lo_c = if (c0 < c1) { c0 } else { c1 }
+        let hi_c = if (c0 > c1) { c0 } else { c1 }
+        let lo_d = if (c0 < c1) { d0 } else { d1 }
+        let hi_d = if (c0 > c1) { d0 } else { d1 }
+        let p = if (i0 == last) { first } else { i0 + 1 }
+        while (p != i1) {
+            let cp = orig[p]
+            if (c0 == c1) {
+                deltas[p] = if (d0 == d1) { d0 } else { 0.0 }
+            } else if (cp <= lo_c) {
+                deltas[p] = lo_d
+            } else if (cp >= hi_c) {
+                deltas[p] = hi_d
+            } else {
+                let span = c1 - c0
+                deltas[p] = d0 + (d1 - d0) * ((cp - c0) / span)
+            }
+            p = if (p == last) { first } else { p + 1 }
+        }
+    }
+}
+
+/// Applies `gvar` simple-glyph variation deltas (including IUP) onto `xs_f` and `ys_f`.
+pub fn gvar_apply_simple_deltas(
+    d: [u8],
+    gvar: GvarTable,
+    glyph_id: u16,
+    coords: [f64],
+    end_pts: [u64],
+    mut xs_f: Vec<f64>,
+    mut ys_f: Vec<f64>,
+) {
+    let n_pts = xs_f.len()
+    if (n_pts == 0 || n_pts != ys_f.len() || coords.is_empty() || end_pts.is_empty()) {
+        return
+    }
+    let .Some((gd_start, gd_end)) = gvar_glyph_data_range(d, gvar, glyph_id.to_u64()) else {
+        return
+    }
+    if (gd_end - gd_start < 4) {
+        return
+    }
+    let raw_tcount = vf_u16(d, gd_start)
+    let has_shared_pts = (raw_tcount & 0x8000u16) != 0u16
+    let tuple_count = (raw_tcount & 0x0FFFu16).to_u64()
+    if (tuple_count == 0 || tuple_count > MAX_GVAR_TUPLES) {
+        return
+    }
+    let data_rel = vf_u16(d, gd_start + 2).to_u64()
+    let data_pos = gd_start + data_rel
+    if (data_pos > gd_end) {
+        return
+    }
+
+    // Read shared point numbers if present.
+    let shared_all = true
+    let shared_pts: Vec<u64> = []
+    if (has_shared_pts) {
+        let .Some((sa, sp, next_p)) = gvar_read_packed_points(d, data_pos, gd_end) else {
+            return
+        }
+        shared_all = sa
+        shared_pts = move sp
+        data_pos = next_p
+    }
+
+    // Copy base coordinates for IUP reference interpolation.
+    let orig_x: Vec<f64> = Vec.with_capacity(n_pts)
+    let orig_y: Vec<f64> = Vec.with_capacity(n_pts)
+    for i in 0..n_pts {
+        orig_x.push(xs_f[i])
+        orig_y.push(ys_f[i])
+    }
+
+    let hdr_pos = gd_start + 4
+    let ax_n = gvar.axis_count
+    for _ in 0..tuple_count {
+        if (hdr_pos + 4 > gd_end) {
+            return
+        }
+        let var_data_sz = vf_u16(d, hdr_pos).to_u64()
+        let tuple_idx = vf_u16(d, hdr_pos + 2)
+        hdr_pos += 4
+
+        let peak: Vec<f64> = Vec.with_capacity(ax_n)
+        if ((tuple_idx & GVAR_EMBEDDED_PEAK_TUPLE) != 0u16) {
+            if (hdr_pos + ax_n * 2 > gd_end) { return }
+            for _ in 0..ax_n {
+                peak.push(vf_f2dot14(d, hdr_pos))
+                hdr_pos += 2
+            }
+        } else {
+            let st_idx = (tuple_idx & GVAR_TUPLE_INDEX_MASK).to_u64()
+            if (st_idx >= gvar.shared_tuple_count) { return }
+            let st_off = gvar.shared_tuples_off + st_idx * ax_n * 2
+            if (st_off + ax_n * 2 > gvar.table_end || st_off + ax_n * 2 > d.len()) { return }
+            for a in 0..ax_n {
+                peak.push(vf_f2dot14(d, st_off + a * 2))
+            }
+        }
+
+        let has_inter = (tuple_idx & GVAR_INTERMEDIATE_REGION) != 0u16
+        let inter_start: Vec<f64> = []
+        let inter_end: Vec<f64> = []
+        if (has_inter) {
+            if (hdr_pos + ax_n * 4 > gd_end) { return }
+            for _ in 0..ax_n {
+                inter_start.push(vf_f2dot14(d, hdr_pos))
+                hdr_pos += 2
+            }
+            for _ in 0..ax_n {
+                inter_end.push(vf_f2dot14(d, hdr_pos))
+                hdr_pos += 2
+            }
+        }
+
+        let tuple_end = data_pos + var_data_sz
+        if (tuple_end > gd_end) {
+            return
+        }
+        let scalar = gvar_tuple_scalar(coords, peak.view_of(), has_inter, inter_start.view_of(), inter_end.view_of())
+        if (scalar == 0.0) {
+            data_pos = tuple_end
+            continue
+        }
+
+        let cur_pos = data_pos
+        let all_pts = shared_all
+        let pts_list: Vec<u64> = []
+        if ((tuple_idx & GVAR_PRIVATE_POINT_NUMBERS) != 0u16) {
+            let .Some((pa, pp, np)) = gvar_read_packed_points(d, cur_pos, tuple_end) else {
+                data_pos = tuple_end
+                continue
+            }
+            all_pts = pa
+            pts_list = move pp
+            cur_pos = np
+        } else if (!shared_all) {
+            for k in 0..shared_pts.len() {
+                pts_list.push(shared_pts[k])
+            }
+        }
+
+        let delta_count: u64 = if (all_pts) { n_pts } else { pts_list.len() }
+        let .Some((dx_raw, p1)) = gvar_read_packed_deltas(d, cur_pos, tuple_end, delta_count) else {
+            data_pos = tuple_end
+            continue
+        }
+        let .Some((dy_raw, _)) = gvar_read_packed_deltas(d, p1, tuple_end, delta_count) else {
+            data_pos = tuple_end
+            continue
+        }
+
+        if (all_pts) {
+            for i in 0..n_pts {
+                xs_f[i] += dx_raw[i].to_f64() * scalar
+                ys_f[i] += dy_raw[i].to_f64() * scalar
+            }
+        } else {
+            let dx_buf: Vec<f64> = Vec.filled(n_pts, 0.0)
+            let dy_buf: Vec<f64> = Vec.filled(n_pts, 0.0)
+            let touched: Vec<bool> = Vec.filled(n_pts, false)
+            for k in 0..pts_list.len() {
+                let pi = pts_list[k]
+                if (pi < n_pts) {
+                    dx_buf[pi] = dx_raw[k].to_f64()
+                    dy_buf[pi] = dy_raw[k].to_f64()
+                    touched[pi] = true
+                }
+            }
+            // IUP per contour for untouched points.
+            let first: u64 = 0
+            for c in 0..end_pts.len() {
+                let last = end_pts[c]
+                if (last < first || last >= n_pts) { break }
+                gvar_iup_contour_axis(orig_x.view_of(), touched.view_of(), mut dx_buf, first, last)
+                gvar_iup_contour_axis(orig_y.view_of(), touched.view_of(), mut dy_buf, first, last)
+                first = last + 1
+            }
+            for i in 0..n_pts {
+                xs_f[i] += dx_buf[i] * scalar
+                ys_f[i] += dy_buf[i] * scalar
+            }
+        }
+
+        data_pos = tuple_end
+    }
+}
