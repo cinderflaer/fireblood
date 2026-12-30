@@ -1,0 +1,97 @@
+namespace fireblood_gecko_url_classifier
+
+test "Safe Browsing v4 URL canonicalization and suffix/prefix vectors" {
+    // Official Google Safe Browsing v4 canonicalization test vectors
+    assert(canonicalize_url("http://host/%25%32%35")?.full == "host/%25")
+    assert(canonicalize_url("http://host/%25%32%35%25%32%35")?.full == "host/%25%25")
+    assert(canonicalize_url("http://host/%2525252525252525")?.full == "host/%25")
+    assert(canonicalize_url("http://www.google.com/blah/..")?.full == "www.google.com/")
+    assert(canonicalize_url("http://www.google.com/foo/bar/../baz//qux/./")?.full == "www.google.com/foo/baz/qux/")
+    assert(canonicalize_url("http://...www.EVIL..com.../a/b#frag")?.full == "www.evil.com/a/b")
+    assert(canonicalize_url("http://example.com/a\tb\rc\n/d")?.full == "example.com/abc/d")
+    // IPv4 hex, octal, and integer normalization
+    assert(canonicalize_url("http://0x7f.0.0.1/path")?.full == "127.0.0.1/path")
+    assert(canonicalize_url("http://0177.0.0.1/")?.full == "127.0.0.1/")
+    assert(canonicalize_url("http://3279880203/blah")?.full == "195.127.0.11/blah")
+    // Re-escaping spaces, `#` (encoded %23), `%`
+    assert(canonicalize_url("http://evil.com/a b%20c")?.full == "evil.com/a%20b%20c")
+    assert(canonicalize_url("http://example.com/p?a=1&b=2#ignore")?.full == "example.com/p?a=1&b=2")
+    assert(canonicalize_url("http://0x7f.0.0.1/")?.is_ipv4)
+
+    // Suffix/prefix expression generation: max 5 hosts x max 6 paths
+    let exprs = suffix_prefix_expressions("http://a.b.c.d.e.f.com/1/2/3/4/5?q=1")?
+    assert(exprs.len() == 30)
+    assert(exprs[0] == "a.b.c.d.e.f.com/1/2/3/4/5?q=1")
+    // IPv4 does not split host suffixes
+    let ip_exprs = suffix_prefix_expressions("http://1.2.3.4/a/b")?
+    assert(ip_exprs.len() == 3)
+}
+
+test "Rice-Golomb delta DB, SHA-256 lookup, tracker rules, and rejections" {
+    // Rice-Golomb encode/decode roundtrip (sorted u32 values)
+    let vals: Vec<u32> = [100u32, 105u32, 200u32, 1000u32, 1001u32, 50000u32]
+    let enc = encode_rice_delta(vals, 4u8)?
+    let dec = decode_rice_delta(enc)?
+    assert(dec.len() == vals.len())
+    for i in 0..vals.len() {
+        assert(dec[i] == vals[i])
+    }
+
+    // Reject invalid Rice parameter k < 2 or k > 28 -> InvalidRiceParameter (2)
+    let e_k: i32 = 0
+    let _ = encode_rice_delta(vals, 1u8) catch { e => { e_k = classifier_error_code(e); RiceDeltaEncoding { first_value: 0u32, rice_parameter: 0u8, num_entries: 0u32, encoded_data: [] } } }
+    assert(e_k == 2)
+
+    // Reject truncated bitstream -> TruncatedBitstream (3)
+    let trunc_enc = RiceDeltaEncoding { first_value: 10u32, rice_parameter: 4u8, num_entries: 5u32, encoded_data: [0xFFu8] }
+    let e_tr: i32 = 0
+    let _: Vec<u32> = decode_rice_delta(trunc_enc) catch { e => { e_tr = classifier_error_code(e); [] } }
+    assert(e_tr == 3)
+
+    // SHA-256 4-byte prefix binary-search + full-hash verify
+    let h_bad = hash_expr_sha256("evil.example/phish/")
+    let h_other = hash_expr_sha256("malware.test/")
+    let db = build_prefix_db([h_bad, h_other])
+    assert(check_url_against_db(db, "http://sub.EVIL.example/phish/login.html?u=1#x")?)
+    assert(!check_url_against_db(db, "https://safe.example/phish/login.html")?)
+
+    // Disconnect.me / EasyList tracker matching + `@@` exception precedence
+    let rules: Vec<TrackerRule> = []
+    if parse_tracker_rule("||tracker.example^") is .Some(r1) { rules.push(r1) }
+    if parse_tracker_rule("@@||safe.tracker.example^") is .Some(r2) { rules.push(r2) }
+    assert(match_tracker_rules(rules, "https://cdn.tracker.example/beacon.js")? == TrackerAction.Block)
+    assert(match_tracker_rules(rules, "https://safe.tracker.example/ok.js")? == TrackerAction.ExceptionAllow)
+    assert(match_tracker_rules(rules, "https://nottracker.example/app.js")? == TrackerAction.Allow)
+
+    // Invalid empty URL -> InvalidUrl (1)
+    let e_url: i32 = 0
+    let _ = canonicalize_url("   #onlyfrag") catch { e => { e_url = classifier_error_code(e); CanonicalUrl { host: "", path: "", query: "", has_query: false, is_ipv4: false, full: "" } } }
+    assert(e_url == 1)
+}
+
+test "URL classifier release throughput bench" {
+    let hashes: Vec<[u8; 32]> = []
+    for i in 0..512 {
+        hashes.push(hash_expr_sha256("blocked-$i.example/"))
+    }
+    hashes.push(hash_expr_sha256("evil.test/login/"))
+    let db = build_prefix_db(hashes)
+    let u_bad = "http://sub.evil.test/login/index.html?x=1#top"
+    let u_ok = "https://docs.example.org/guide/getting-started/index.html"
+    let iters: u64 = 10000
+    let sink: u64 = 0
+    provide { std.sys.Host } {
+        let t0 = std.sys.Clock.now()
+        for i in 0..iters {
+            let u = if (i & 1) == 0 { u_bad } else { u_ok }
+            if check_url_against_db(db, u)? {
+                sink += 1
+            }
+        }
+        let t1 = std.sys.Clock.now()
+        let dt_ns = if t1 > t0 { t1 - t0 } else { 1 }
+        let ops_s = (iters * 1000000000) / dt_ns
+        let _ = std.sys.Stdio.write_out("BENCH url_classifier_check iters=$iters dt_ns=$dt_ns ops_s=$ops_s sink=$sink\n")?
+        assert(sink == iters / 2)
+    }
+}

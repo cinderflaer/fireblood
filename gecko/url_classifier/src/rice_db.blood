@@ -1,0 +1,278 @@
+namespace fireblood_gecko_url_classifier
+
+// Safe Browsing v4 Rice-Golomb delta bitstream codec, SHA-256 prefix DB lookup, and tracker rule matcher.
+
+/// Encode a sorted list of `u32` values into Safe Browsing v4 `RiceDeltaEncoding` (LSB-first bitstream).
+pub fn encode_rice_delta(values: [u32], k: u8) -> RiceDeltaEncoding fails { ClassifierError } {
+    if values.len() == 0 {
+        fail ClassifierError.InvalidRiceParameter
+    }
+    if k < 2u8 || k > 28u8 {
+        fail ClassifierError.InvalidRiceParameter
+    }
+    let first = values[0]
+    if values.len() == 1 {
+        return RiceDeltaEncoding { first_value: first, rice_parameter: k, num_entries: 0u32, encoded_data: [] }
+    }
+    let buf: Vec<u8> = []
+    let cur_byte: u8 = 0u8
+    let bit_pos: u64 = 0
+    let k_u64 = k.to_u64()
+    let mask = (1u64 << k_u64) - 1u64
+
+    for i in 1..values.len() {
+        if values[i] < values[i - 1] {
+            fail ClassifierError.IntegerOverflow
+        }
+        let delta = (values[i] - values[i - 1]).to_u64()
+        let q = delta >> k_u64
+        let r = delta & mask
+        // Unary quotient: `q` 1-bits followed by a single 0-bit
+        for _ in 0..q {
+            cur_byte = cur_byte | (1u8 << bit_pos.to_u8())
+            bit_pos += 1
+            if bit_pos == 8 {
+                buf.push(cur_byte)
+                cur_byte = 0u8
+                bit_pos = 0
+            }
+        }
+        // Terminating 0-bit
+        bit_pos += 1
+        if bit_pos == 8 {
+            buf.push(cur_byte)
+            cur_byte = 0u8
+            bit_pos = 0
+        }
+        // `k`-bit remainder LSB-first
+        for bi in 0..k_u64 {
+            if ((r >> bi) & 1u64) == 1u64 {
+                cur_byte = cur_byte | (1u8 << bit_pos.to_u8())
+            }
+            bit_pos += 1
+            if bit_pos == 8 {
+                buf.push(cur_byte)
+                cur_byte = 0u8
+                bit_pos = 0
+            }
+        }
+    }
+    if bit_pos > 0 {
+        buf.push(cur_byte)
+    }
+    RiceDeltaEncoding {
+        first_value: first,
+        rice_parameter: k,
+        num_entries: (values.len() - 1).to_u32(),
+        encoded_data: buf,
+    }
+}
+
+/// Decode a Safe Browsing v4 `RiceDeltaEncoding` back into a sorted `Vec<u32>`.
+pub fn decode_rice_delta(enc: RiceDeltaEncoding) -> Vec<u32> fails { ClassifierError } {
+    if enc.num_entries.to_u64() > CLASSIFIER_MAX_RICE_ENTRIES {
+        fail ClassifierError.TooManyEntries
+    }
+    let out: Vec<u32> = [enc.first_value]
+    if enc.num_entries == 0u32 {
+        return out
+    }
+    if enc.rice_parameter < 2u8 || enc.rice_parameter > 28u8 {
+        fail ClassifierError.InvalidRiceParameter
+    }
+    let k_u64 = enc.rice_parameter.to_u64()
+    let byte_idx: u64 = 0
+    let bit_pos: u64 = 0
+    let total_bytes = enc.encoded_data.len()
+    let prev = enc.first_value.to_u64()
+
+    for _ in 0..enc.num_entries.to_u64() {
+        // Read unary quotient (count 1-bits until 0-bit)
+        let q: u64 = 0
+        loop {
+            if byte_idx >= total_bytes {
+                fail ClassifierError.TruncatedBitstream
+            }
+            let bit = (enc.encoded_data[byte_idx] >> bit_pos.to_u8()) & 1u8
+            bit_pos += 1
+            if bit_pos == 8 {
+                bit_pos = 0
+                byte_idx += 1
+            }
+            if bit == 0u8 { break }
+            q += 1
+            if q > 0xFFFFFFFFu64 {
+                fail ClassifierError.IntegerOverflow
+            }
+        }
+        // Read k-bit remainder LSB-first
+        let r: u64 = 0
+        for bi in 0..k_u64 {
+            if byte_idx >= total_bytes {
+                fail ClassifierError.TruncatedBitstream
+            }
+            let bit = ((enc.encoded_data[byte_idx] >> bit_pos.to_u8()) & 1u8).to_u64()
+            r = r | (bit << bi)
+            bit_pos += 1
+            if bit_pos == 8 {
+                bit_pos = 0
+                byte_idx += 1
+            }
+        }
+        let delta = (q << k_u64) | r
+        let next = prev + delta
+        if next > 0xFFFFFFFFu64 {
+            fail ClassifierError.IntegerOverflow
+        }
+        prev = next
+        out.push(next.to_u32())
+    }
+    out
+}
+
+pub fn hash_expr_sha256(expr: str) -> [u8; 32] {
+    std.crypto.sha256(std.bytes.of_str(expr))
+}
+
+pub fn prefix_from_hash(h: [u8; 32]) -> u32 {
+    ((h[0].to_u32()) << 24) | ((h[1].to_u32()) << 16) | ((h[2].to_u32()) << 8) | (h[3].to_u32())
+}
+
+pub fn build_prefix_db(hashes: Vec<[u8; 32]>) -> PrefixDb {
+    let prefixes: Vec<u32> = []
+    for i in 0..hashes.len() {
+        prefixes.push(prefix_from_hash(hashes[i]))
+    }
+    prefixes.sort()
+    PrefixDb { prefixes: prefixes, full_hashes: hashes.clone() }
+}
+
+/// O(log N) binary search for a 4-byte SHA-256 prefix.
+pub fn db_contains_prefix(db: PrefixDb, prefix: u32) -> bool {
+    let lo: u64 = 0
+    let hi = db.prefixes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let v = db.prefixes[mid]
+        if v == prefix { return true }
+        if v < prefix { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+pub fn db_verify_full_hash(db: PrefixDb, candidate: [u8; 32]) -> bool {
+    for i in 0..db.full_hashes.len() {
+        if std.crypto.ct_eq(db.full_hashes[i], candidate) {
+            return true
+        }
+    }
+    false
+}
+
+/// Check a URL against a Safe Browsing v4 prefix + full-hash database.
+/// Returns `true` when any suffix/prefix expression hits a prefix AND full SHA-256 hash.
+pub fn check_url_against_db(db: PrefixDb, input: str) -> bool fails { ClassifierError } {
+    let exprs = suffix_prefix_expressions(input)?
+    for i in 0..exprs.len() {
+        let h = hash_expr_sha256(exprs[i])
+        let pfx = prefix_from_hash(h)
+        if db_contains_prefix(db, pfx) && db_verify_full_hash(db, h) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn str_ascii_lower(s: str) -> str {
+    let alpha = "abcdefghijklmnopqrstuvwxyz"
+    let out = ""
+    let run_start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 0x41u8 && b <= 0x5Au8 {
+            if i > run_start { out.push(s[run_start..i]) }
+            let idx = (b - 0x41u8).to_u64()
+            out.push(alpha[idx..idx + 1])
+            run_start = i + 1
+        }
+    }
+    if run_start < s.len() { out.push(s[run_start..s.len()]) }
+    out
+}
+
+/// Parse an EasyList / Disconnect.me domain-suffix rule (`||tracker.com^`, `@@||ok.tracker.com^`, etc.).
+pub fn parse_tracker_rule(raw: str) -> Option<TrackerRule> {
+    let s = raw.trim()
+    if s.len() == 0 || s.starts_with("!") || s.starts_with("[") {
+        return .None
+    }
+    let is_exc = false
+    if s.starts_with("@@") {
+        is_exc = true
+        s = s[2..s.len()].clone()
+    }
+    let is_anchor = false
+    if s.starts_with("||") {
+        is_anchor = true
+        s = s[2..s.len()].clone()
+    }
+    // Split domain vs optional path pattern at `/` or `^`
+    let dom_end = s.len()
+    let has_path = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0x2Fu8 || b == 0x5Eu8 {
+            dom_end = i
+            has_path = b == 0x2Fu8
+            break
+        }
+    }
+    let domain = str_ascii_lower(s[0..dom_end])
+    if domain.len() == 0 {
+        return .None
+    }
+    let path_pat = if has_path {
+        let pe = s.len()
+        if pe > dom_end && s.byte(pe - 1) == 0x5Eu8 { pe -= 1 }
+        s[dom_end..pe].clone()
+    } else {
+        ""
+    }
+    .Some(TrackerRule {
+        is_exception: is_exc,
+        domain: domain,
+        path_pattern: path_pat,
+        is_domain_anchor: is_anchor,
+    })
+}
+
+priv fn host_matches_domain_suffix(host: str, domain: str) -> bool {
+    if host == domain { return true }
+    if host.len() <= domain.len() { return false }
+    let offset = host.len() - domain.len()
+    if host.byte(offset - 1) != 0x2Eu8 { return false }
+    host[offset..host.len()] == domain
+}
+
+/// Evaluate a URL against tracker block/exception rules (`@@` exceptions always win).
+pub fn match_tracker_rules(rules: [TrackerRule], input: str) -> TrackerAction fails { ClassifierError } {
+    let cu = canonicalize_url(input)?
+    let blocked = false
+    for i in 0..rules.len() {
+        let matched_dom = if rules[i].is_domain_anchor {
+            host_matches_domain_suffix(cu.host, rules[i].domain)
+        } else {
+            cu.host == rules[i].domain
+        }
+        if matched_dom {
+            let matched_path = rules[i].path_pattern.len() == 0 || cu.path.starts_with(rules[i].path_pattern)
+            if matched_path {
+                if rules[i].is_exception {
+                    return TrackerAction.ExceptionAllow
+                }
+                blocked = true
+            }
+        }
+    }
+    if blocked { TrackerAction.Block } else { TrackerAction.Allow }
+}
