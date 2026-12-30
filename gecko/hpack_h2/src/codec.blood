@@ -1,0 +1,283 @@
+namespace fireblood_gecko_hpack_h2
+
+// RFC 7541 prefix integers, dynamic FIFO table, encoder, and decoder.
+
+pub fn encode_prefix_int(val: u64, prefix_bits: u32, first_byte_mask: u8, mut out: Vec<u8>) {
+    let max_prefix: u64 = (1u64 << prefix_bits.to_u64()) - 1u64
+    if val < max_prefix {
+        out.push(first_byte_mask | val.to_u8())
+        return
+    }
+    out.push(first_byte_mask | max_prefix.to_u8())
+    let rem = val - max_prefix
+    while rem >= 128u64 {
+        out.push(((rem & 0x7fu64) | 0x80u64).to_u8())
+        rem = rem >> 7u64
+    }
+    out.push(rem.to_u8())
+}
+
+pub fn decode_prefix_int(data: [u8], pos: u64, prefix_bits: u32) -> Result<(u64, u64), HpackError> {
+    if pos >= data.len() {
+        return .Err(.Truncated)
+    }
+    let max_prefix: u64 = (1u64 << prefix_bits.to_u64()) - 1u64
+    let val = data[pos].to_u64() & max_prefix
+    let p = pos + 1u64
+    if val < max_prefix {
+        return .Ok((val, p))
+    }
+    let shift: u64 = 0u64
+    loop {
+        if p >= data.len() { return .Err(.Truncated) }
+        let b = data[p].to_u64()
+        p += 1u64
+        if shift >= 63u64 { return .Err(.IntegerOverflow) }
+        let chunk = b & 0x7fu64
+        if shift > 56u64 && chunk > ((1u64 << (63u64 - shift)) - 1u64) {
+            return .Err(.IntegerOverflow)
+        }
+        let add = chunk << shift
+        if val > std.u64.MAX - add {
+            return .Err(.IntegerOverflow)
+        }
+        val += add
+        shift += 7u64
+        if (b & 0x80u64) == 0u64 {
+            break
+        }
+    }
+    .Ok((val, p))
+}
+
+pub fn encode_string(s: str, use_huffman: bool, mut out: Vec<u8>) {
+    let raw = std.bytes.of_str(s)
+    if use_huffman {
+        let enc: Vec<u8> = Vec.with_capacity(raw.len())
+        huffman_encode(raw.view_of(), mut enc)
+        if enc.len() < raw.len() {
+            encode_prefix_int(enc.len(), 7u32, 0x80u8, mut out)
+            for b in enc { out.push(b) }
+            return
+        }
+    }
+    encode_prefix_int(raw.len(), 7u32, 0x00u8, mut out)
+    for b in raw { out.push(b) }
+}
+
+pub fn decode_string(data: [u8], pos: u64, max_bytes: u64) -> Result<(str, u64), HpackError> {
+    if pos >= data.len() { return .Err(.Truncated) }
+    let is_huff = (data[pos] & 0x80u8) != 0u8
+    let (len, start) = decode_prefix_int(data, pos, 7u32)?
+    if len > data.len() || start > data.len() - len {
+        return .Err(.Truncated)
+    }
+    if len > max_bytes {
+        return .Err(.StringTooLong)
+    }
+    let slice = data[start..start + len]
+    let raw: Vec<u8> = if is_huff {
+        huffman_decode(slice, max_bytes)?
+    } else {
+        let v: Vec<u8> = Vec.with_capacity(len)
+        for b in slice { v.push(b) }
+        v
+    }
+    let text = try {
+        std.text.from_utf8(raw)?
+    } catch {
+        std.Malformed { .. } => return .Err(.InvalidUtf8)
+    }
+    .Ok((text, start + len))
+}
+
+// Dynamic table stored newest-first (index 0 == HPACK index 62).
+pub struct DynamicTable {
+    pub entries: Vec<(str, str)>
+    pub current_size: u64
+    pub max_size: u64
+    pub allowed_max_size: u64
+}
+
+pub fn dyn_table_new(max_size: u64) -> DynamicTable {
+    DynamicTable {
+        entries: []
+        current_size: 0u64
+        max_size
+        allowed_max_size: max_size
+    }
+}
+
+pub fn dyn_table_evict(mut dt: DynamicTable) {
+    while dt.current_size > dt.max_size && !dt.entries.is_empty() {
+        let last_idx = dt.entries.len() - 1u64
+        let (k, v) = dt.entries[last_idx]
+        let esz = header_entry_size(k, v)
+        if dt.current_size >= esz {
+            dt.current_size -= esz
+        } else {
+            dt.current_size = 0u64
+        }
+        try { let _ = dt.entries.pop()? } catch { NotFound { .. } => break }
+    }
+}
+
+pub fn dyn_table_insert(mut dt: DynamicTable, name: str, value: str) {
+    let esz = header_entry_size(name, value)
+    if esz > dt.max_size {
+        dt.entries.clear()
+        dt.current_size = 0u64
+        return
+    }
+    while dt.current_size + esz > dt.max_size && !dt.entries.is_empty() {
+        let last_idx = dt.entries.len() - 1u64
+        let (k, v) = dt.entries[last_idx]
+        let lsz = header_entry_size(k, v)
+        if dt.current_size >= lsz { dt.current_size -= lsz } else { dt.current_size = 0u64 }
+        try { let _ = dt.entries.pop()? } catch { NotFound { .. } => break }
+    }
+    // Prepend newest entry at index 0.
+    let next: Vec<(str, str)> = Vec.with_capacity(dt.entries.len() + 1u64)
+    next.push((name.clone(), value.clone()))
+    for i in 0..dt.entries.len() {
+        let (ek, ev) = dt.entries[i]
+        next.push((ek.clone(), ev.clone()))
+    }
+    dt.entries = next
+    dt.current_size += esz
+}
+
+pub fn dyn_table_set_max(mut dt: DynamicTable, new_max: u64) -> Result<(), HpackError> {
+    if new_max > dt.allowed_max_size {
+        return .Err(.InvalidTableSizeUpdate)
+    }
+    dt.max_size = new_max
+    dyn_table_evict(mut dt)
+    .Ok(())
+}
+
+pub fn lookup_index(dt: DynamicTable, idx: u64) -> Result<(str, str), HpackError> {
+    if idx == 0u64 { return .Err(.InvalidIndex) }
+    if idx <= STATIC_TABLE_LEN {
+        let .Some((k, v)) = static_table_entry(idx) else { return .Err(.InvalidIndex) }
+        return .Ok((k, v))
+    }
+    let di = idx - STATIC_TABLE_LEN - 1u64
+    if di >= dt.entries.len() { return .Err(.InvalidIndex) }
+    let (k, v) = dt.entries[di]
+    .Ok((k.clone(), v.clone()))
+}
+
+priv fn find_best_match(dt: DynamicTable, name: str, value: str) -> (Option<u64>, Option<u64>) {
+    let name_match: Option<u64> = .None
+    for i in 1..=STATIC_TABLE_LEN {
+        if static_table_entry(i) is .Some((sk, sv)) {
+            if sk == name {
+                if sv == value { return (.Some(i), .Some(i)) }
+                if name_match is .None { name_match = .Some(i) }
+            }
+        }
+    }
+    for j in 0..dt.entries.len() {
+        let (dk, dv) = dt.entries[j]
+        let idx = STATIC_TABLE_LEN + 1u64 + j
+        if dk == name {
+            if dv == value { return (.Some(idx), .Some(idx)) }
+            if name_match is .None { name_match = .Some(idx) }
+        }
+    }
+    (.None, name_match)
+}
+
+pub fn hpack_encode_headers(
+    mut dt: DynamicTable
+    headers: [HeaderField]
+    use_huffman: bool
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(headers.len() * 16u64)
+    for h in headers {
+        let (exact, name_only) = find_best_match(dt, h.name, h.value)
+        if !h.never_index {
+            if exact is .Some(idx) {
+                encode_prefix_int(idx, 7u32, 0x80u8, mut out)
+                continue
+            }
+        }
+        let (prefix_bits, mask) = if h.never_index { (4u32, 0x10u8) } else { (6u32, 0x40u8) }
+        if name_only is .Some(nidx) {
+            encode_prefix_int(nidx, prefix_bits, mask, mut out)
+        } else {
+            out.push(mask)
+            encode_string(h.name, use_huffman, mut out)
+        }
+        encode_string(h.value, use_huffman, mut out)
+        if !h.never_index {
+            dyn_table_insert(mut dt, h.name, h.value)
+        }
+    }
+    out
+}
+
+pub fn hpack_decode_headers(
+    mut dt: DynamicTable
+    block: [u8]
+    max_headers: u64
+    max_string_bytes: u64
+) -> Result<Vec<HeaderField>, HpackError> {
+    let out: Vec<HeaderField> = []
+    let pos: u64 = 0u64
+    let n = block.len()
+    let seen_header = false
+
+    while pos < n {
+        let b = block[pos]
+        if (b & 0x80u8) != 0u8 {
+            // Indexed Header Field (RFC 7541 §6.1).
+            seen_header = true
+            let (idx, next) = decode_prefix_int(block, pos, 7u32)?
+            let (name, value) = lookup_index(dt, idx)?
+            if out.len() >= max_headers { return .Err(.TooManyHeaders) }
+            out.push(HeaderField { name, value, never_index: false })
+            pos = next
+        } else if (b & 0x40u8) != 0u8 {
+            // Literal Header Field with Incremental Indexing (RFC 7541 §6.2.1).
+            seen_header = true
+            let (idx, p1) = decode_prefix_int(block, pos, 6u32)?
+            let (name, p2) = if idx == 0u64 {
+                decode_string(block, p1, max_string_bytes)?
+            } else {
+                let (kn, _) = lookup_index(dt, idx)?
+                (kn, p1)
+            }
+            let (value, p3) = decode_string(block, p2, max_string_bytes)?
+            if out.len() >= max_headers { return .Err(.TooManyHeaders) }
+            dyn_table_insert(mut dt, name, value)
+            out.push(HeaderField { name, value, never_index: false })
+            pos = p3
+        } else if (b & 0x20u8) != 0u8 {
+            // Dynamic Table Size Update (RFC 7541 §6.3) — strictly only at block start!
+            if seen_header {
+                return .Err(.TableSizeUpdateMidBlock)
+            }
+            let (new_max, next) = decode_prefix_int(block, pos, 5u32)?
+            dyn_table_set_max(mut dt, new_max)?
+            pos = next
+        } else {
+            // Literal without Indexing (§6.2.2) or Never Indexed (§6.2.3).
+            seen_header = true
+            let never = (b & 0x10u8) != 0u8
+            let (idx, p1) = decode_prefix_int(block, pos, 4u32)?
+            let (name, p2) = if idx == 0u64 {
+                decode_string(block, p1, max_string_bytes)?
+            } else {
+                let (kn, _) = lookup_index(dt, idx)?
+                (kn, p1)
+            }
+            let (value, p3) = decode_string(block, p2, max_string_bytes)?
+            if out.len() >= max_headers { return .Err(.TooManyHeaders) }
+            out.push(HeaderField { name, value, never_index: never })
+            pos = p3
+        }
+    }
+    .Ok(out)
+}
