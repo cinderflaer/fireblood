@@ -1,0 +1,244 @@
+namespace fireblood_gecko_socks_proxy
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 0x41 && b <= 0x5A {
+            out.push(b + 32)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+priv fn strip_trailing_dot(s: str) -> str {
+    let len = s.len()
+    if len > 0 && s.byte(len - 1) == 0x2E {
+        return s[0..len - 1].clone()
+    }
+    s.clone()
+}
+
+/// Returns true if `host` is a Tor `.onion` hidden service address (must ALWAYS be proxied).
+pub fn is_onion_host(host: str) -> bool {
+    let h = strip_trailing_dot(ascii_lower_str(host.trim()))
+    h == "onion" || h.ends_with(".onion")
+}
+
+/// Strict IPv4 literal parser.
+pub fn parse_ipv4(s: str) -> Option<[u8; 4]> {
+    let parts = s.split(".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let out: [u8; 4] = [0, 0, 0, 0]
+    for i in 0..4u64 {
+        let p = parts[i]
+        if p.len() == 0 || p.len() > 3 {
+            return .None
+        }
+        let val: u32 = 0
+        for j in 0..p.len() {
+            let b = p.byte(j)
+            if b < 0x30 || b > 0x39 { return .None }
+            val = val * 10 + (b - 0x30).to_u32()
+        }
+        if val > 255 { return .None }
+        out[i] = val.to_u8()
+    }
+    .Some(out)
+}
+
+priv fn parse_hex_group(s: str) -> Option<u16> {
+    if s.len() == 0 || s.len() > 4 {
+        return .None
+    }
+    let val: u32 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d: u32 = if b >= 0x30 && b <= 0x39 { (b - 0x30).to_u32() }
+            else if b >= 0x61 && b <= 0x66 { (b - 0x61 + 10).to_u32() }
+            else if b >= 0x41 && b <= 0x46 { (b - 0x41 + 10).to_u32() }
+            else { return .None }
+        val = (val << 4) | d
+    }
+    .Some(val.to_u16())
+}
+
+/// IPv6 literal parser supporting `::` compression and optional `[...]` brackets.
+pub fn parse_ipv6(raw: str) -> Option<[u8; 16]> {
+    let s = raw.trim()
+    if s.starts_with("[") && s.ends_with("]") && s.len() >= 2 {
+        s = s[1..s.len() - 1].clone()
+    }
+    if !s.contains(":") {
+        return .None
+    }
+    let groups: Vec<u16> = []
+    if s.contains("::") {
+        let halves = s.split("::")
+        if halves.len() != 2 {
+            return .None
+        }
+        let left_g: Vec<u16> = []
+        if halves[0].len() > 0 {
+            for p in halves[0].split(":") {
+                let .Some(g) = parse_hex_group(p) else { return .None }
+                left_g.push(g)
+            }
+        }
+        let right_g: Vec<u16> = []
+        if halves[1].len() > 0 {
+            for p in halves[1].split(":") {
+                let .Some(g) = parse_hex_group(p) else { return .None }
+                right_g.push(g)
+            }
+        }
+        if left_g.len() + right_g.len() >= 8 {
+            return .None
+        }
+        let zeros = 8 - left_g.len() - right_g.len()
+        for g in left_g { groups.push(g) }
+        for _ in 0..zeros { groups.push(0) }
+        for g in right_g { groups.push(g) }
+    } else {
+        let parts = s.split(":")
+        if parts.len() != 8 {
+            return .None
+        }
+        for p in parts {
+            let .Some(g) = parse_hex_group(p) else { return .None }
+            groups.push(g)
+        }
+    }
+    if groups.len() != 8 {
+        return .None
+    }
+    let out: [u8; 16] = [0; 16]
+    for i in 0..8u64 {
+        out[i * 2] = ((groups[i] >> 8) & 0xFF).to_u8()
+        out[i * 2 + 1] = (groups[i] & 0xFF).to_u8()
+    }
+    .Some(out)
+}
+
+priv fn prefix_match(a: [u8], b: [u8], bits: u32) -> bool {
+    let full_bytes = (bits / 8).to_u64()
+    let rem_bits = bits % 8
+    for i in 0..full_bytes {
+        if a[i] != b[i] { return false }
+    }
+    if rem_bits > 0 {
+        let mask = ((0xFFu32 << (8 - rem_bits)) & 0xFF).to_u8()
+        if (a[full_bytes] & mask) != (b[full_bytes] & mask) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_u32_strict(s: str) -> Option<u32> {
+    if s.len() == 0 || s.len() > 5 { return .None }
+    let v: u32 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x30 || b > 0x39 { return .None }
+        v = v * 10 + (b - 0x30).to_u32()
+    }
+    .Some(v)
+}
+
+priv fn strip_port_from_rule(rule: str) -> (str, Option<u16>) {
+    if rule.starts_with("[") {
+        let close = rule.find("]") catch { NotFound => return (rule.clone(), .None) }
+        let host = rule[1..close].clone()
+        if close + 1 < rule.len() && rule.byte(close + 1) == 0x3A {
+            let pstr = rule[close + 2..rule.len()].clone()
+            if parse_u32_strict(pstr) is .Some(pv) && pv <= 65535 {
+                return (host, .Some(pv.to_u16()))
+            }
+        }
+        return (host, .None)
+    }
+    // Only split host:port if there is a single ':' (so bare IPv6 literals stay intact).
+    let parts = rule.split(":")
+    if parts.len() == 2 {
+        if parse_u32_strict(parts[1]) is .Some(pv) && pv <= 65535 {
+            return (parts[0].clone(), .Some(pv.to_u16()))
+        }
+    }
+    (rule.clone(), .None)
+}
+
+/// Evaluates whether `(host, port)` should bypass the proxy per `no_proxy` rules.
+/// Security invariant: Tor `.onion` addresses NEVER bypass the proxy, even for `NO_PROXY=*`.
+pub fn should_bypass_proxy(no_proxy: str, host: str, port: u16) -> bool {
+    let h = strip_trailing_dot(ascii_lower_str(host.trim()))
+    if h.starts_with("[") && h.ends_with("]") && h.len() >= 2 {
+        h = h[1..h.len() - 1].clone()
+    }
+    if h.len() == 0 || is_onion_host(h) {
+        return false
+    }
+    let h_v4 = parse_ipv4(h)
+    let h_v6 = parse_ipv6(h)
+
+    for raw_entry in no_proxy.split(",") {
+        let entry = ascii_lower_str(raw_entry.trim())
+        if entry.len() == 0 {
+            continue
+        }
+        if entry == "*" {
+            return true
+        }
+        // CIDR check: `addr/prefix`
+        if entry.contains("/") {
+            let cparts = entry.split("/")
+            if cparts.len() == 2 {
+                if parse_u32_strict(cparts[1]) is .Some(plen) {
+                    if h_v4 is .Some(hv4) && parse_ipv4(cparts[0]) is .Some(rv4) && plen <= 32 {
+                        let a: [u8] = hv4
+                        let b: [u8] = rv4
+                        if prefix_match(a, b, plen) { return true }
+                    }
+                    if h_v6 is .Some(hv6) && parse_ipv6(cparts[0]) is .Some(rv6) && plen <= 128 {
+                        let a: [u8] = hv6
+                        let b: [u8] = rv6
+                        if prefix_match(a, b, plen) { return true }
+                    }
+                }
+            }
+            continue
+        }
+
+        let (rhost_raw, rport) = strip_port_from_rule(entry)
+        if rport is .Some(rp) && rp != port {
+            continue
+        }
+        let rhost = strip_trailing_dot(rhost_raw)
+        if rhost.len() == 0 {
+            continue
+        }
+        // Exact IP equality (normalizes IPv6 compressed vs expanded forms).
+        if h_v6 is .Some(hv6) && parse_ipv6(rhost) is .Some(rv6) && hv6 == rv6 {
+            return true
+        }
+        if h == rhost {
+            return true
+        }
+        // Domain suffix matching (leading dot `.example.com` or bare `example.com`).
+        let bare = if rhost.starts_with(".") { rhost[1..rhost.len()].clone() } else { rhost.clone() }
+        if bare.len() > 0 && h_v4.is_none() && h_v6.is_none() {
+            if h == bare {
+                return true
+            }
+            let dot_suffix = ".$bare"
+            if h.ends_with(dot_suffix) {
+                return true
+            }
+        }
+    }
+    false
+}
