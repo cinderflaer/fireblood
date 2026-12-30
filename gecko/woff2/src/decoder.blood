@@ -1,0 +1,202 @@
+namespace fireblood_gecko_woff2
+
+// Full W3C WOFF2 -> SFNT (TTF/OTF) decoder composing `fireblood_gecko_brotli`.
+// Rebuilds offset table, reconstructed `glyf`/`loca`/`hmtx`, per-table
+// checksums, 4-byte padding, and `head.checkSumAdjustment` (`0xB1B0AFBA`).
+
+priv fn store_offset_table(mut out: Vec<u8>, flavor: u32, num_tables: u16) {
+    push_u32_be(mut out, flavor)
+    push_u16_be(mut out, num_tables)
+    let max_pow2: u16 = 0u16
+    while (1u32 << (max_pow2.to_u32() + 1u32)) <= num_tables.to_u32() {
+        max_pow2 += 1u16
+    }
+    let search_range: u16 = ((1u32 << max_pow2.to_u32()) << 4u32).to_u16()
+    let range_shift: u16 = ((num_tables.to_u32() << 4u32) - search_range.to_u32()).to_u16()
+    push_u16_be(mut out, search_range)
+    push_u16_be(mut out, max_pow2)
+    push_u16_be(mut out, range_shift)
+}
+
+priv fn find_table_idx(tables: [Woff2Table], tag: u32) -> Option<u64> {
+    for i in 0..tables.len() {
+        if tables[i].tag == tag {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn wrapping_add_u32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn wrapping_sub_u32(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+pub fn woff2_decompress_with_tables(
+    src: [u8]
+    max_output: u64
+    brotli_tables: fireblood_gecko_brotli.BrotliTables
+) -> Result<Vec<u8>, Woff2Error> {
+    let hdr = woff2_parse_header(src)?
+    if hdr.uncompressed_size > max_output {
+        return .Err(.OutputTooLarge)
+    }
+    let comp_slice = src[hdr.compressed_offset..hdr.compressed_offset + hdr.compressed_length]
+    let raw = try {
+        fireblood_gecko_brotli.decompress_with_tables(comp_slice, max_output, brotli_tables)?
+    } catch {
+        fireblood_gecko_brotli.BrotliError.InvalidHeader
+        | fireblood_gecko_brotli.BrotliError.Truncated
+        | fireblood_gecko_brotli.BrotliError.Corrupt
+        | fireblood_gecko_brotli.BrotliError.OutputTooLarge
+        | fireblood_gecko_brotli.BrotliError.InvalidHuffman
+        | fireblood_gecko_brotli.BrotliError.InvalidContext
+        | fireblood_gecko_brotli.BrotliError.InvalidDistance => return .Err(.BrotliFailed)
+    }
+    if raw.len() != hdr.uncompressed_size {
+        return .Err(.UncompressedSizeMismatch)
+    }
+
+    let ntab = hdr.tables.len()
+    let out: Vec<u8> = []
+    store_offset_table(mut out, hdr.flavor, hdr.num_tables)
+
+    // Reserve directory entries (sorted table tags match WOFF2 spec; fill zeros now).
+    let entry_offsets: Vec<u64> = []
+    for t in hdr.tables {
+        entry_offsets.push(out.len())
+        push_u32_be(mut out, t.tag)
+        push_u32_be(mut out, 0u32) // checksum
+        push_u32_be(mut out, 0u32) // offset
+        push_u32_be(mut out, 0u32) // length
+    }
+
+    // Track font checksum starting with header.
+    let font_checksum: u32 = compute_ulong_sum(out.view_of(), 0u64, out.len())
+    let head_dst_off: Option<u64> = .None
+    let cached_glyf: Option<GlyfResult> = .None
+    let loca_dst_off: u64 = 0u64
+    let loca_dst_len: u64 = 0u64
+    let loca_checksum: u32 = 0u32
+    let num_hmetrics: u16 = 0u16
+
+    for i in 0..ntab {
+        let t = hdr.tables[i]
+        if t.src_offset + t.src_length > raw.len() {
+            return .Err(.Truncated)
+        }
+        if t.tag == TAG_HHEA && t.src_length >= 36u64 {
+            let hc = cursor_new(t.src_offset + 34u64, t.src_offset + t.src_length)
+            num_hmetrics = read_u16_be(raw.view_of(), mut hc)?
+        }
+
+        let dst_off = out.len()
+        let dst_len: u64 = 0u64
+        let t_checksum: u32 = 0u32
+
+        if !t.is_transformed {
+            if t.tag == TAG_HEAD {
+                if t.src_length < 12u64 {
+                    return .Err(.Truncated)
+                }
+                head_dst_off = .Some(dst_off)
+                for k in 0..t.src_length {
+                    if k >= 8u64 && k < 12u64 {
+                        out.push(0u8)
+                    } else {
+                        out.push(raw[t.src_offset + k])
+                    }
+                }
+            } else {
+                for k in 0..t.src_length {
+                    out.push(raw[t.src_offset + k])
+                }
+            }
+            dst_len = t.src_length
+            t_checksum = compute_ulong_sum(out.view_of(), dst_off, dst_len)
+        } else if t.tag == TAG_GLYF {
+            let loca_idx_opt = find_table_idx(hdr.tables.view_of(), TAG_LOCA)
+            let .Some(loca_idx) = loca_idx_opt else {
+                return .Err(.InvalidLoca)
+            }
+            let loca_t = hdr.tables[loca_idx]
+            let gres = reconstruct_glyf_and_loca(raw.view_of(), t.src_offset, t.src_length, loca_t.dst_length)?
+            dst_len = gres.glyf_bytes.len()
+            t_checksum = compute_ulong_sum(gres.glyf_bytes.view_of(), 0u64, dst_len)
+            for b in gres.glyf_bytes {
+                out.push(b)
+            }
+            while (out.len() & 3u64) != 0u64 {
+                out.push(0u8)
+            }
+            loca_dst_off = out.len()
+            loca_dst_len = gres.loca_bytes.len()
+            loca_checksum = compute_ulong_sum(gres.loca_bytes.view_of(), 0u64, loca_dst_len)
+            for b in gres.loca_bytes {
+                out.push(b)
+            }
+            cached_glyf = .Some(gres)
+        } else if t.tag == TAG_LOCA {
+            if cached_glyf.is_none() {
+                return .Err(.InvalidLoca)
+            }
+            dst_off = loca_dst_off
+            dst_len = loca_dst_len
+            t_checksum = loca_checksum
+        } else if t.tag == TAG_HMTX {
+            let .Some(gres) = cached_glyf else {
+                return .Err(.InvalidHmtx)
+            }
+            let hmtx = reconstruct_hmtx(
+                raw.view_of()
+                t.src_offset
+                t.src_length
+                gres.num_glyphs
+                num_hmetrics
+                gres.x_mins.view_of()
+            )?
+            dst_len = hmtx.len()
+            t_checksum = compute_ulong_sum(hmtx.view_of(), 0u64, dst_len)
+            for b in hmtx {
+                out.push(b)
+            }
+        } else {
+            return .Err(.UnknownTransform)
+        }
+
+        if t.tag != TAG_LOCA || !t.is_transformed {
+            while (out.len() & 3u64) != 0u64 {
+                out.push(0u8)
+            }
+        }
+
+        let eoff = entry_offsets[i]
+        store_u32_be(mut out, eoff + 4u64, t_checksum)
+        store_u32_be(mut out, eoff + 8u64, dst_off.to_u32())
+        store_u32_be(mut out, eoff + 12u64, dst_len.to_u32())
+
+        font_checksum = wrapping_add_u32(font_checksum, t_checksum)
+        font_checksum = wrapping_add_u32(font_checksum, compute_ulong_sum(out.view_of(), eoff + 4u64, 12u64))
+    }
+
+    if head_dst_off is .Some(hoff) {
+        let adj = wrapping_sub_u32(WOFF2_CHECKSUM_MAGIC, font_checksum)
+        store_u32_be(mut out, hoff + 8u64, adj)
+    }
+
+    .Ok(out)
+}
+
+pub fn woff2_decompress(src: [u8], max_output: u64) -> Result<Vec<u8>, Woff2Error> {
+    let tables = fireblood_gecko_brotli.load_brotli_tables()
+    woff2_decompress_with_tables(src, max_output, tables)
+}
+
+pub fn woff2_verify_sfnt_checksum(sfnt: [u8]) -> bool {
+    compute_ulong_sum(sfnt, 0u64, sfnt.len()) == WOFF2_CHECKSUM_MAGIC
+}

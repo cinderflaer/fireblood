@@ -1,0 +1,413 @@
+namespace fireblood_gecko_woff2
+
+// W3C WOFF2 transformed `glyf`, `loca`, and `hmtx` reconstruction.
+// Clean-room Pure-Blood port mirroring GARGO `engine/modules/woff2/src/woff2_dec.cc`.
+
+priv const K_GLYF_ON_CURVE: u8 = 1u8
+priv const K_GLYF_X_SHORT: u8 = 2u8
+priv const K_GLYF_Y_SHORT: u8 = 4u8
+priv const K_GLYF_REPEAT: u8 = 8u8
+priv const K_GLYF_THIS_X_SAME: u8 = 16u8
+priv const K_GLYF_THIS_Y_SAME: u8 = 32u8
+priv const K_OVERLAP_SIMPLE: u8 = 64u8
+
+priv const FLAG_ARG_WORDS: u16 = 1u16
+priv const FLAG_SCALE: u16 = 8u16
+priv const FLAG_MORE_COMPONENTS: u16 = 32u16
+priv const FLAG_XY_SCALE: u16 = 64u16
+priv const FLAG_TWO_BY_TWO: u16 = 128u16
+priv const FLAG_INSTRUCTIONS: u16 = 256u16
+priv const FLAG_OVERLAP_SIMPLE_BITMAP: u16 = 1u16
+
+@derive(Copy, Eq)
+priv struct GlyfPoint {
+    x: i32
+    y: i32
+    on_curve: bool
+}
+
+priv fn with_sign(flag: u8, baseval: i32) -> i32 {
+    if (flag & 1u8) != 0u8 { baseval } else { -baseval }
+}
+
+priv fn triplet_decode(
+    flags: [u8]
+    data: [u8]
+    mut c: Cursor
+    n_points: u64
+    mut out_pts: Vec<GlyfPoint>
+) -> Result<(), Woff2Error> {
+    let x: i32 = 0i32
+    let y: i32 = 0i32
+    out_pts.clear()
+    for i in 0..n_points {
+        if i >= flags.len() {
+            return .Err(.InvalidGlyf)
+        }
+        let raw_flag = flags[i]
+        let on_curve = (raw_flag >> 7u8) == 0u8
+        let flag = raw_flag & 0x7fu8
+        let dx: i32 = 0i32
+        let dy: i32 = 0i32
+        if flag < 10u8 {
+            let b = read_u8(data, mut c)?.to_i32()
+            dx = 0i32
+            dy = with_sign(flag, ((flag & 14u8).to_i32() << 7i32) + b)
+        } else if flag < 20u8 {
+            let b = read_u8(data, mut c)?.to_i32()
+            dx = with_sign(flag, (((flag - 10u8) & 14u8).to_i32() << 7i32) + b)
+            dy = 0i32
+        } else if flag < 84u8 {
+            let b0 = (flag - 20u8).to_i32()
+            let b1 = read_u8(data, mut c)?.to_i32()
+            dx = with_sign(flag, 1i32 + (b0 & 0x30i32) + (b1 >> 4i32))
+            dy = with_sign(flag >> 1u8, 1i32 + ((b0 & 0x0ci32) << 2i32) + (b1 & 0x0fi32))
+        } else if flag < 120u8 {
+            let b0 = (flag - 84u8).to_i32()
+            let b1 = read_u8(data, mut c)?.to_i32()
+            let b2 = read_u8(data, mut c)?.to_i32()
+            dx = with_sign(flag, 1i32 + ((b0 / 12i32) << 8i32) + b1)
+            dy = with_sign(flag >> 1u8, 1i32 + (((b0 % 12i32) >> 2i32) << 8i32) + b2)
+        } else if flag < 124u8 {
+            let b1 = read_u8(data, mut c)?.to_i32()
+            let b2 = read_u8(data, mut c)?.to_i32()
+            let b3 = read_u8(data, mut c)?.to_i32()
+            dx = with_sign(flag, (b1 << 4i32) + (b2 >> 4i32))
+            dy = with_sign(flag >> 1u8, ((b2 & 0x0fi32) << 8i32) + b3)
+        } else {
+            let b1 = read_u8(data, mut c)?.to_i32()
+            let b2 = read_u8(data, mut c)?.to_i32()
+            let b3 = read_u8(data, mut c)?.to_i32()
+            let b4 = read_u8(data, mut c)?.to_i32()
+            dx = with_sign(flag, (b1 << 8i32) + b2)
+            dy = with_sign(flag >> 1u8, (b3 << 8i32) + b4)
+        }
+        x += dx
+        y += dy
+        out_pts.push(GlyfPoint { x, y, on_curve })
+    }
+    .Ok(())
+}
+
+priv fn compute_bbox(pts: [GlyfPoint]) -> (i16, i16, i16, i16) {
+    if pts.is_empty() {
+        return (0i16, 0i16, 0i16, 0i16)
+    }
+    let xmin = pts[0].x
+    let xmax = pts[0].x
+    let ymin = pts[0].y
+    let ymax = pts[0].y
+    for i in 1..pts.len() {
+        let px = pts[i].x
+        let py = pts[i].y
+        if px < xmin { xmin = px }
+        if px > xmax { xmax = px }
+        if py < ymin { ymin = py }
+        if py > ymax { ymax = py }
+    }
+    (xmin.to_i16(), ymin.to_i16(), xmax.to_i16(), ymax.to_i16())
+}
+
+priv fn push_simple_points(
+    pts: [GlyfPoint]
+    has_overlap_bit: bool
+    mut dst: Vec<u8>
+) {
+    let last_flag: i32 = -1i32
+    let repeat_count: u8 = 0u8
+    let last_x: i32 = 0i32
+    let last_y: i32 = 0i32
+    let xs: Vec<u8> = []
+    let ys: Vec<u8> = []
+
+    for i in 0..pts.len() {
+        let pt = pts[i]
+        let flag: u8 = if pt.on_curve { K_GLYF_ON_CURVE } else { 0u8 }
+        if has_overlap_bit && i == 0u64 {
+            flag = flag | K_OVERLAP_SIMPLE
+        }
+        let dx = pt.x - last_x
+        let dy = pt.y - last_y
+        if dx == 0i32 {
+            flag = flag | K_GLYF_THIS_X_SAME
+        } else if dx > -256i32 && dx < 256i32 {
+            flag = flag | K_GLYF_X_SHORT | if dx > 0i32 { K_GLYF_THIS_X_SAME } else { 0u8 }
+            let adx = if dx < 0i32 { -dx } else { dx }
+            xs.push(adx.to_u8())
+        } else {
+            let u = dx.to_i16().to_u16()
+            push_u16_be(mut xs, u)
+        }
+        if dy == 0i32 {
+            flag = flag | K_GLYF_THIS_Y_SAME
+        } else if dy > -256i32 && dy < 256i32 {
+            flag = flag | K_GLYF_Y_SHORT | if dy > 0i32 { K_GLYF_THIS_Y_SAME } else { 0u8 }
+            let ady = if dy < 0i32 { -dy } else { dy }
+            ys.push(ady.to_u8())
+        } else {
+            let u = dy.to_i16().to_u16()
+            push_u16_be(mut ys, u)
+        }
+        if flag.to_i32() == last_flag && repeat_count != 255u8 {
+            let li = dst.len() - 1u64
+            dst[li] = dst[li] | K_GLYF_REPEAT
+            repeat_count += 1u8
+        } else {
+            if repeat_count != 0u8 {
+                dst.push(repeat_count)
+                repeat_count = 0u8
+            }
+            dst.push(flag)
+        }
+        last_x = pt.x
+        last_y = pt.y
+        last_flag = flag.to_i32()
+    }
+    if repeat_count != 0u8 {
+        dst.push(repeat_count)
+    }
+    for b in xs { dst.push(b) }
+    for b in ys { dst.push(b) }
+}
+
+priv fn composite_byte_len(data: [u8], mut c: Cursor) -> Result<(u64, u64, bool), Woff2Error> {
+    let start = c.pos
+    let have_insns = false
+    let flags: u16 = FLAG_MORE_COMPONENTS
+    while (flags & FLAG_MORE_COMPONENTS) != 0u16 {
+        flags = read_u16_be(data, mut c)?
+        if (flags & FLAG_INSTRUCTIONS) != 0u16 {
+            have_insns = true
+        }
+        let arg_sz: u64 = 2u64
+        if (flags & FLAG_ARG_WORDS) != 0u16 { arg_sz += 4u64 } else { arg_sz += 2u64 }
+        if (flags & FLAG_SCALE) != 0u16 {
+            arg_sz += 2u64
+        } else if (flags & FLAG_XY_SCALE) != 0u16 {
+            arg_sz += 4u64
+        } else if (flags & FLAG_TWO_BY_TWO) != 0u16 {
+            arg_sz += 8u64
+        }
+        skip_bytes(mut c, arg_sz)?
+    }
+    .Ok((start, c.pos - start, have_insns))
+}
+
+pub struct GlyfResult {
+    pub glyf_bytes: Vec<u8>
+    pub loca_bytes: Vec<u8>
+    pub num_glyphs: u16
+    pub index_format: u16
+    pub x_mins: Vec<i16>
+}
+
+pub fn reconstruct_glyf_and_loca(
+    data: [u8]
+    glyf_off: u64
+    glyf_len: u64
+    expected_loca_len: u64
+) -> Result<GlyfResult, Woff2Error> {
+    let glyf_end = glyf_off + glyf_len
+    if glyf_len < 36u64 || glyf_end > data.len() {
+        return .Err(.InvalidGlyf)
+    }
+    let hdr = cursor_new(glyf_off, glyf_end)
+    let _version = read_u16_be(data, mut hdr)?
+    let gflags = read_u16_be(data, mut hdr)?
+    let has_overlap_bitmap = (gflags & FLAG_OVERLAP_SIMPLE_BITMAP) != 0u16
+    let num_glyphs = read_u16_be(data, mut hdr)?
+    let index_format = read_u16_be(data, mut hdr)?
+
+    let want_loca: u64 = (if index_format != 0u16 { 4u64 } else { 2u64 }) * (num_glyphs.to_u64() + 1u64)
+    if expected_loca_len != want_loca {
+        return .Err(.InvalidLoca)
+    }
+
+    let sub_starts: Vec<u64> = []
+    let sub_ends: Vec<u64> = []
+    let cur_off = glyf_off + 36u64
+    for _ in 0..7u64 {
+        let ssz = read_u32_be(data, mut hdr)?.to_u64()
+        if cur_off + ssz > glyf_end {
+            return .Err(.InvalidGlyf)
+        }
+        sub_starts.push(cur_off)
+        sub_ends.push(cur_off + ssz)
+        cur_off += ssz
+    }
+
+    let overlap_off = cur_off
+    if has_overlap_bitmap {
+        let ob_len = (num_glyphs.to_u64() + 7u64) >> 3u64
+        if overlap_off + ob_len > glyf_end {
+            return .Err(.InvalidGlyf)
+        }
+    }
+
+    let n_contour_c = cursor_new(sub_starts[0], sub_ends[0])
+    let n_points_c = cursor_new(sub_starts[1], sub_ends[1])
+    let flag_c = cursor_new(sub_starts[2], sub_ends[2])
+    let glyph_c = cursor_new(sub_starts[3], sub_ends[3])
+    let comp_c = cursor_new(sub_starts[4], sub_ends[4])
+    let bbox_c = cursor_new(sub_starts[5], sub_ends[5])
+    let insn_c = cursor_new(sub_starts[6], sub_ends[6])
+
+    let bitmap_len = ((num_glyphs.to_u64() + 31u64) >> 5u64) << 2u64
+    let bbox_bitmap_start = bbox_c.pos
+    skip_bytes(mut bbox_c, bitmap_len)?
+
+    let glyf_bytes: Vec<u8> = []
+    let loca_vals: Vec<u32> = []
+    let x_mins: Vec<i16> = []
+    let pts: Vec<GlyfPoint> = []
+    let contour_pts: Vec<u32> = []
+
+    for i in 0..num_glyphs.to_u64() {
+        loca_vals.push(glyf_bytes.len().to_u32())
+        let have_bbox = (data[bbox_bitmap_start + (i >> 3u64)] & (0x80u8 >> (i & 7u64).to_u8())) != 0u8
+        let n_contours = read_u16_be(data, mut n_contour_c)?
+        let g_start = glyf_bytes.len()
+
+        if n_contours == 0xffffu16 {
+            if !have_bbox {
+                return .Err(.InvalidGlyf)
+            }
+            let (cs, clen, have_insns) = composite_byte_len(data, mut comp_c)?
+            let insn_len: u32 = if have_insns {
+                read_255_ushort(data, mut glyph_c)?
+            } else {
+                0u32
+            }
+            push_u16_be(mut glyf_bytes, n_contours)
+            for k in 0..8u64 {
+                glyf_bytes.push(read_u8(data, mut bbox_c)?)
+            }
+            for k in 0..clen {
+                glyf_bytes.push(data[cs + k])
+            }
+            if have_insns {
+                push_u16_be(mut glyf_bytes, insn_len.to_u16())
+                for _ in 0..insn_len.to_u64() {
+                    glyf_bytes.push(read_u8(data, mut insn_c)?)
+                }
+            }
+            let xmin = (glyf_bytes[g_start + 2u64].to_u16() << 8u16) | glyf_bytes[g_start + 3u64].to_u16()
+            x_mins.push(xmin.to_i16())
+        } else if n_contours > 0u16 {
+            contour_pts.clear()
+            let total_pts: u64 = 0u64
+            for _ in 0..n_contours.to_u64() {
+                let np = read_255_ushort(data, mut n_points_c)?
+                contour_pts.push(np)
+                total_pts += np.to_u64()
+            }
+            if flag_c.pos + total_pts > flag_c.end {
+                return .Err(.InvalidGlyf)
+            }
+            let fstart = flag_c.pos
+            flag_c.pos += total_pts
+            triplet_decode(data[fstart..fstart + total_pts], data, mut glyph_c, total_pts, mut pts)?
+            let insn_len = read_255_ushort(data, mut glyph_c)?
+
+            push_u16_be(mut glyf_bytes, n_contours)
+            if have_bbox {
+                for _ in 0..8u64 {
+                    glyf_bytes.push(read_u8(data, mut bbox_c)?)
+                }
+            } else {
+                let (x0, y0, x1, y1) = compute_bbox(pts.view_of())
+                push_u16_be(mut glyf_bytes, x0.to_u16())
+                push_u16_be(mut glyf_bytes, y0.to_u16())
+                push_u16_be(mut glyf_bytes, x1.to_u16())
+                push_u16_be(mut glyf_bytes, y1.to_u16())
+            }
+            let end_pt: i32 = -1i32
+            for np in contour_pts {
+                end_pt += np.to_i32()
+                if end_pt >= 65536i32 {
+                    return .Err(.InvalidGlyf)
+                }
+                push_u16_be(mut glyf_bytes, end_pt.to_u16())
+            }
+            push_u16_be(mut glyf_bytes, insn_len.to_u16())
+            for _ in 0..insn_len.to_u64() {
+                glyf_bytes.push(read_u8(data, mut insn_c)?)
+            }
+            let has_ov = has_overlap_bitmap
+                && (data[overlap_off + (i >> 3u64)] & (0x80u8 >> (i & 7u64).to_u8())) != 0u8
+            push_simple_points(pts.view_of(), has_ov, mut glyf_bytes)
+            let xmin = (glyf_bytes[g_start + 2u64].to_u16() << 8u16) | glyf_bytes[g_start + 3u64].to_u16()
+            x_mins.push(xmin.to_i16())
+        } else {
+            if have_bbox {
+                return .Err(.InvalidGlyf)
+            }
+            x_mins.push(0i16)
+        }
+        while (glyf_bytes.len() & 3u64) != 0u64 {
+            glyf_bytes.push(0u8)
+        }
+    }
+    loca_vals.push(glyf_bytes.len().to_u32())
+
+    let loca_bytes: Vec<u8> = []
+    for lv in loca_vals {
+        if index_format != 0u16 {
+            push_u32_be(mut loca_bytes, lv)
+        } else {
+            push_u16_be(mut loca_bytes, (lv >> 1u32).to_u16())
+        }
+    }
+
+    .Ok(GlyfResult { glyf_bytes, loca_bytes, num_glyphs, index_format, x_mins })
+}
+
+pub fn reconstruct_hmtx(
+    data: [u8]
+    off: u64
+    len: u64
+    num_glyphs: u16
+    num_hmetrics: u16
+    x_mins: [i16]
+) -> Result<Vec<u8>, Woff2Error> {
+    let c = cursor_new(off, off + len)
+    let flags = read_u8(data, mut c)?
+    if (flags & 0xfcu8) != 0u8 {
+        return .Err(.InvalidHmtx)
+    }
+    let has_prop_lsbs = (flags & 1u8) == 0u8
+    let has_mono_lsbs = (flags & 2u8) == 0u8
+    if has_prop_lsbs && has_mono_lsbs {
+        return .Err(.InvalidHmtx)
+    }
+    if num_hmetrics < 1u16 || num_hmetrics > num_glyphs || x_mins.len() != num_glyphs.to_u64() {
+        return .Err(.InvalidHmtx)
+    }
+    let advs: Vec<u16> = []
+    for _ in 0..num_hmetrics.to_u64() {
+        advs.push(read_u16_be(data, mut c)?)
+    }
+    let lsbs: Vec<i16> = []
+    for i in 0..num_hmetrics.to_u64() {
+        if has_prop_lsbs {
+            lsbs.push(read_i16_be(data, mut c)?)
+        } else {
+            lsbs.push(x_mins[i])
+        }
+    }
+    for i in num_hmetrics.to_u64()..num_glyphs.to_u64() {
+        if has_mono_lsbs {
+            lsbs.push(read_i16_be(data, mut c)?)
+        } else {
+            lsbs.push(x_mins[i])
+        }
+    }
+    let out: Vec<u8> = []
+    for i in 0..num_glyphs.to_u64() {
+        if i < num_hmetrics.to_u64() {
+            push_u16_be(mut out, advs[i])
+        }
+        push_u16_be(mut out, lsbs[i].to_u16())
+    }
+    .Ok(out)
+}
