@@ -1,0 +1,430 @@
+namespace fireblood_gecko_dns_svcb_https
+
+// Pure-Blood RFC 9460 DNS SVCB (type 64) & HTTPS (type 65) RDATA codec.
+// Clean-room zero-unsafe replacement for GARGO engine/netwerk/dns/HTTPSSVC.cpp.
+
+pub const RR_TYPE_SVCB: u16 = 64u16
+pub const RR_TYPE_HTTPS: u16 = 65u16
+
+pub const KEY_MANDATORY: u16 = 0u16
+pub const KEY_ALPN: u16 = 1u16
+pub const KEY_NO_DEFAULT_ALPN: u16 = 2u16
+pub const KEY_PORT: u16 = 3u16
+pub const KEY_IPV4HINT: u16 = 4u16
+pub const KEY_ECH: u16 = 5u16
+pub const KEY_IPV6HINT: u16 = 6u16
+pub const KEY_DOHPATH: u16 = 7u16
+
+pub const MAX_PARAMS: u64 = 64u64
+pub const MAX_ALPN_PROTOCOLS: u64 = 32u64
+pub const MAX_HINTS: u64 = 64u64
+pub const MAX_DOMAIN_WIRE_LEN: u64 = 255u64
+pub const MAX_LABEL_LEN: u64 = 63u64
+
+@derive(Copy)
+pub enum SvcbError {
+    Truncated
+    TrailingBytes
+    InvalidTargetName
+    CompressionNotAllowed
+    AliasWithParams
+    UnsortedOrDuplicateKey
+    InvalidMandatory
+    UnknownMandatoryKey
+    InvalidAlpn
+    NonEmptyNoDefaultAlpn
+    InvalidPort
+    InvalidIpv4Hint
+    InvalidIpv6Hint
+    InvalidDohPath
+    LimitExceeded
+    EncodeOverflow
+}
+
+pub struct SvcParam {
+    pub key: u16
+    pub value: Vec<u8>
+}
+
+pub struct SvcbRecord {
+    pub priority: u16
+    pub target_name: str
+    pub mandatory: Vec<u16>
+    pub alpn: Vec<str>
+    pub no_default_alpn: bool
+    pub port: Option<u16>
+    pub ipv4_hints: Vec<[u8; 4]>
+    pub ech: Option<Vec<u8>>
+    pub ipv6_hints: Vec<[u8; 16]>
+    pub doh_path: Option<str>
+    pub params: Vec<SvcParam>
+}
+
+pub struct EndpointSelection {
+    pub record_index: u64
+    pub priority: u16
+    pub target_name: str
+    pub port: Option<u16>
+    pub has_h3: bool
+    pub has_ech: bool
+    pub ipv4_hints: Vec<[u8; 4]>
+    pub ipv6_hints: Vec<[u8; 16]>
+    pub ech: Option<Vec<u8>>
+}
+
+priv fn read_u16_be(b: [u8], pos: u64) -> u16 fails { SvcbError } {
+    if pos + 2u64 > b.len() { fail .Truncated }
+    (b[pos].to_u16() << 8u16) | b[pos + 1u64].to_u16()
+}
+
+priv fn is_known_key(key: u16) -> bool {
+    key >= KEY_ALPN && key <= KEY_DOHPATH
+}
+
+priv fn decode_target_name(rdata: [u8], start: u64) -> (str, u64) fails { SvcbError } {
+    let pos: u64 = start
+    let wire_len: u64 = 0u64
+    let out = std.bytes.Bytes.new()
+    let labels: u64 = 0u64
+    while true {
+        if pos >= rdata.len() { fail .Truncated }
+        let len_byte = rdata[pos]
+        if len_byte == 0u8 {
+            wire_len += 1u64
+            if wire_len > MAX_DOMAIN_WIRE_LEN { fail .InvalidTargetName }
+            pos += 1u64
+            break
+        }
+        if (len_byte & 0xC0u8) != 0u8 {
+            fail .CompressionNotAllowed
+        }
+        let llen = len_byte.to_u64()
+        if llen > MAX_LABEL_LEN { fail .InvalidTargetName }
+        wire_len += 1u64 + llen
+        if wire_len > MAX_DOMAIN_WIRE_LEN { fail .InvalidTargetName }
+        pos += 1u64
+        if pos + llen > rdata.len() { fail .Truncated }
+        if labels > 0u64 {
+            out.push_byte(46u8)
+        }
+        for i in 0u64..llen {
+            let c = rdata[pos + i]
+            if c == 0u8 || c == 46u8 { fail .InvalidTargetName }
+            out.push_byte(c)
+        }
+        pos += llen
+        labels += 1u64
+    }
+    if labels == 0u64 {
+        return (".", pos)
+    }
+    let name = out.to_str() catch { std.Malformed { .. } => { fail .InvalidTargetName } }
+    (name, pos)
+}
+
+priv fn encode_target_name(name: str, mut out: std.bytes.Bytes) fails { SvcbError } {
+    if name == "." {
+        out.push_byte(0u8)
+        return
+    }
+    if name.is_empty() { fail .InvalidTargetName }
+    let trimmed = if name.ends_with(".") {
+        name[0u64..name.len() - 1u64]
+    } else {
+        name[0u64..name.len()]
+    }
+    if trimmed.is_empty() {
+        out.push_byte(0u8)
+        return
+    }
+    let nb = std.bytes.of_str(trimmed)
+    let wire_len: u64 = 0u64
+    let i: u64 = 0u64
+    let n = nb.len()
+    while i < n {
+        let start = i
+        while i < n && nb[i] != 46u8 {
+            if nb[i] == 0u8 { fail .InvalidTargetName }
+            i += 1u64
+        }
+        let llen = i - start
+        if llen == 0u64 || llen > MAX_LABEL_LEN { fail .InvalidTargetName }
+        wire_len += 1u64 + llen
+        if wire_len >= MAX_DOMAIN_WIRE_LEN { fail .InvalidTargetName }
+        out.push_byte(llen.to_u8())
+        for j in start..i {
+            out.push_byte(nb[j])
+        }
+        if i < n {
+            i += 1u64
+            if i == n { break }
+        }
+    }
+    out.push_byte(0u8)
+}
+
+priv fn parse_mandatory_val(val: [u8]) -> Vec<u16> fails { SvcbError } {
+    if val.is_empty() || (val.len() % 2u64) != 0u64 {
+        fail .InvalidMandatory
+    }
+    let keys: Vec<u16> = Vec.with_capacity(val.len() / 2u64)
+    let i: u64 = 0u64
+    let has_prev: bool = false
+    let prev: u16 = 0u16
+    while i < val.len() {
+        let k = read_u16_be(val, i)?
+        if k == KEY_MANDATORY { fail .InvalidMandatory }
+        if has_prev && k <= prev { fail .UnsortedOrDuplicateKey }
+        keys.push(k)
+        has_prev = true
+        prev = k
+        i += 2u64
+    }
+    keys
+}
+
+priv fn parse_alpn_val(val: [u8]) -> Vec<str> fails { SvcbError } {
+    if val.is_empty() { fail .InvalidAlpn }
+    let protos: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos < val.len() {
+        if protos.len() >= MAX_ALPN_PROTOCOLS { fail .LimitExceeded }
+        let plen = val[pos].to_u64()
+        pos += 1u64
+        if plen == 0u64 || pos + plen > val.len() { fail .InvalidAlpn }
+        let s = std.text.from_utf8_slice(val[pos..pos + plen]) catch {
+            std.Malformed { .. } => { fail .InvalidAlpn }
+        }
+        protos.push(s)
+        pos += plen
+    }
+    protos
+}
+
+priv fn parse_ipv4_hints(val: [u8]) -> Vec<[u8; 4]> fails { SvcbError } {
+    if val.is_empty() || (val.len() % 4u64) != 0u64 { fail .InvalidIpv4Hint }
+    let cnt = val.len() / 4u64
+    if cnt > MAX_HINTS { fail .LimitExceeded }
+    let out: Vec<[u8; 4]> = Vec.with_capacity(cnt)
+    for i in 0u64..cnt {
+        let off = i * 4u64
+        let addr: [u8; 4] = [val[off], val[off + 1u64], val[off + 2u64], val[off + 3u64]]
+        out.push(addr)
+    }
+    out
+}
+
+priv fn parse_ipv6_hints(val: [u8]) -> Vec<[u8; 16]> fails { SvcbError } {
+    if val.is_empty() || (val.len() % 16u64) != 0u64 { fail .InvalidIpv6Hint }
+    let cnt = val.len() / 16u64
+    if cnt > MAX_HINTS { fail .LimitExceeded }
+    let out: Vec<[u8; 16]> = Vec.with_capacity(cnt)
+    for i in 0u64..cnt {
+        let off = i * 16u64
+        let addr: [u8; 16] = [0u8; 16]
+        for j in 0u64..16u64 {
+            addr[j] = val[off + j]
+        }
+        out.push(addr)
+    }
+    out
+}
+
+priv fn params_contain_key(params: [SvcParam], key: u16) -> bool {
+    for i in 0u64..params.len() {
+        if params[i].key == key { return true }
+    }
+    false
+}
+
+pub fn parse_svcb_rdata(rdata: [u8]) -> SvcbRecord fails { SvcbError } {
+    if rdata.len() < 3u64 { fail .Truncated }
+    let priority = read_u16_be(rdata, 0u64)?
+    let (target_name, next_pos) = decode_target_name(rdata, 2u64)?
+    let pos = next_pos
+
+    if priority == 0u16 {
+        if pos != rdata.len() { fail .AliasWithParams }
+        return SvcbRecord {
+            priority: 0u16,
+            target_name: target_name,
+            mandatory: [],
+            alpn: [],
+            no_default_alpn: false,
+            port: .None,
+            ipv4_hints: [],
+            ech: .None,
+            ipv6_hints: [],
+            doh_path: .None,
+            params: [],
+        }
+    }
+
+    let mandatory: Vec<u16> = []
+    let alpn: Vec<str> = []
+    let no_default_alpn: bool = false
+    let port: Option<u16> = .None
+    let ipv4_hints: Vec<[u8; 4]> = []
+    let ech: Option<Vec<u8>> = .None
+    let ipv6_hints: Vec<[u8; 16]> = []
+    let doh_path: Option<str> = .None
+    let params: Vec<SvcParam> = []
+
+    let has_prev: bool = false
+    let prev_key: u16 = 0u16
+    while pos < rdata.len() {
+        if params.len() >= MAX_PARAMS { fail .LimitExceeded }
+        let key = read_u16_be(rdata, pos)?
+        let vlen = read_u16_be(rdata, pos + 2u64)?.to_u64()
+        pos += 4u64
+        if pos + vlen > rdata.len() { fail .Truncated }
+        if has_prev && key <= prev_key { fail .UnsortedOrDuplicateKey }
+        has_prev = true
+        prev_key = key
+
+        let val_slice = rdata[pos..pos + vlen]
+        if key == KEY_MANDATORY {
+            mandatory = parse_mandatory_val(val_slice)?
+        } else if key == KEY_ALPN {
+            alpn = parse_alpn_val(val_slice)?
+        } else if key == KEY_NO_DEFAULT_ALPN {
+            if vlen != 0u64 { fail .NonEmptyNoDefaultAlpn }
+            no_default_alpn = true
+        } else if key == KEY_PORT {
+            if vlen != 2u64 { fail .InvalidPort }
+            port = .Some(read_u16_be(val_slice, 0u64)?)
+        } else if key == KEY_IPV4HINT {
+            ipv4_hints = parse_ipv4_hints(val_slice)?
+        } else if key == KEY_ECH {
+            ech = .Some(val_slice.to_vec())
+        } else if key == KEY_IPV6HINT {
+            ipv6_hints = parse_ipv6_hints(val_slice)?
+        } else if key == KEY_DOHPATH {
+            if vlen == 0u64 { fail .InvalidDohPath }
+            let dp = std.text.from_utf8_slice(val_slice) catch {
+                std.Malformed { .. } => { fail .InvalidDohPath }
+            }
+            doh_path = .Some(dp)
+        }
+        params.push(SvcParam { key: key, value: val_slice.to_vec() })
+        pos += vlen
+    }
+
+    // RFC 9460 §8: every mandatory key must be known & present in this record.
+    for i in 0u64..mandatory.len() {
+        let mk = mandatory[i]
+        if !is_known_key(mk) { fail .UnknownMandatoryKey }
+        if !params_contain_key(params.view_of(), mk) { fail .InvalidMandatory }
+    }
+
+    SvcbRecord {
+        priority: priority,
+        target_name: target_name,
+        mandatory: mandatory,
+        alpn: alpn,
+        no_default_alpn: no_default_alpn,
+        port: port,
+        ipv4_hints: ipv4_hints,
+        ech: ech,
+        ipv6_hints: ipv6_hints,
+        doh_path: doh_path,
+        params: params,
+    }
+}
+
+pub fn encode_svcb_rdata(rec: SvcbRecord) -> Vec<u8> fails { SvcbError } {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(rec.priority)
+    encode_target_name(rec.target_name, mut out)?
+    if rec.priority == 0u16 {
+        if !rec.params.is_empty() { fail .AliasWithParams }
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let has_prev: bool = false
+    let prev_key: u16 = 0u16
+    for i in 0u64..rec.params.len() {
+        let k = rec.params[i].key
+        let vlen = rec.params[i].value.len()
+        if has_prev && k <= prev_key { fail .UnsortedOrDuplicateKey }
+        if vlen > 65535u64 { fail .EncodeOverflow }
+        if k == KEY_NO_DEFAULT_ALPN && vlen != 0u64 { fail .NonEmptyNoDefaultAlpn }
+        has_prev = true
+        prev_key = k
+        out.push_u16_be(k)
+        out.push_u16_be(vlen.to_u16())
+        out.push_bytes(rec.params[i].value.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn is_alias_mode(rec: SvcbRecord) -> bool {
+    rec.priority == 0u16
+}
+
+pub fn has_alpn(rec: SvcbRecord, proto: str) -> bool {
+    for i in 0u64..rec.alpn.len() {
+        if rec.alpn[i] == proto { return true }
+    }
+    false
+}
+
+pub fn sort_svcb_by_priority(recs: [SvcbRecord]) -> Vec<SvcbRecord> {
+    let out: Vec<SvcbRecord> = Vec.with_capacity(recs.len())
+    for i in 0u64..recs.len() {
+        out.push(recs[i].clone())
+    }
+    // Stable insertion sort keeps equal-priority wire order intact.
+    for i in 1u64..out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0u64 && out[j - 1u64].priority > cur.priority {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = cur
+    }
+    out
+}
+
+pub fn select_h3_ech_endpoint(recs: [SvcbRecord]) -> Option<EndpointSelection> {
+    let best_idx: Option<u64> = .None
+    let best_rank: u8 = 255u8
+    let best_prio: u16 = 65535u16
+    for i in 0u64..recs.len() {
+        let r = recs[i]
+        if r.priority == 0u16 { continue }
+        let h3 = has_alpn(r, "h3")
+        let has_ech = r.ech.is_some()
+        let rank: u8 = if h3 && has_ech {
+            0u8
+        } else if h3 {
+            1u8
+        } else if has_ech {
+            2u8
+        } else {
+            3u8
+        }
+        let better = match best_idx {
+            .None => true
+            .Some(_) => rank < best_rank || (rank == best_rank && r.priority < best_prio)
+        }
+        if better {
+            best_idx = .Some(i)
+            best_rank = rank
+            best_prio = r.priority
+        }
+    }
+    let .Some(idx) = best_idx else { return .None }
+    let r = recs[idx]
+    .Some(EndpointSelection {
+        record_index: idx,
+        priority: r.priority,
+        target_name: r.target_name.clone(),
+        port: r.port,
+        has_h3: has_alpn(r, "h3"),
+        has_ech: r.ech.is_some(),
+        ipv4_hints: r.ipv4_hints.clone(),
+        ipv6_hints: r.ipv6_hints.clone(),
+        ech: r.ech.clone(),
+    })
+}
