@@ -1,0 +1,407 @@
+namespace fireblood_gecko_mldsa_65
+
+// FIPS 204 ML-DSA-65 sampling, encoding, KeyGen, Sign (deterministic/hedged), and Verify.
+
+priv fn append_bytes(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() { dst.push(src[i]) }
+}
+
+priv fn slice_vec(src: [u8], start: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len { out.push(src[start + i]) }
+    out
+}
+
+/// FIPS 204 Algorithm 30: `RejNTTPoly(rho || s || r)` using `SHAKE128`.
+priv fn rej_ntt_poly(rho: [u8], s: u8, r: u8) -> Vec<u64> {
+    let seed: Vec<u8> = Vec.with_capacity(34)
+    append_bytes(mut seed, rho)
+    seed.push(s)
+    seed.push(r)
+    let buf = fireblood_gecko_sha3_blake2.shake128(seed, 1008)
+    let a: Vec<u64> = Vec.filled(256, 0u64)
+    let j: u64 = 0
+    let pos: u64 = 0
+    while j < 256 {
+        let b0 = buf[pos].to_u64()
+        let b1 = buf[pos + 1].to_u64()
+        let b2 = (buf[pos + 2] & 0x7Fu8).to_u64()
+        pos += 3
+        let cand = b0 | (b1 << 8) | (b2 << 16)
+        if cand < MLDSA_Q {
+            a[j] = cand
+            j += 1
+        }
+    }
+    a
+}
+
+/// FIPS 204 Algorithm 31: `RejBoundedPoly(rho || r_le16)` for `eta = 4`.
+priv fn rej_bounded_poly(rho: [u8], r: u64) -> Vec<u64> {
+    let seed: Vec<u8> = Vec.with_capacity(66)
+    append_bytes(mut seed, rho)
+    seed.push((r & 0xFFu64).to_u8())
+    seed.push(((r >> 8) & 0xFFu64).to_u8())
+    let buf = fireblood_gecko_sha3_blake2.shake256(seed, 544)
+    let a: Vec<u64> = Vec.filled(256, 0u64)
+    let j: u64 = 0
+    let pos: u64 = 0
+    while j < 256 {
+        let byte = buf[pos]
+        pos += 1
+        let z0 = (byte & 0x0Fu8).to_i64()
+        let z1 = (byte >> 4).to_i64()
+        if z0 < 9 {
+            a[j] = mod_q_i64(MLDSA_ETA - z0)
+            j += 1
+        }
+        if z1 < 9 && j < 256 {
+            a[j] = mod_q_i64(MLDSA_ETA - z1)
+            j += 1
+        }
+    }
+    a
+}
+
+/// FIPS 204 Algorithm 29: `SampleInBall(c_tilde)` (`tau = 49`).
+priv fn sample_in_ball(c_tilde: [u8]) -> Vec<u64> {
+    let buf = fireblood_gecko_sha3_blake2.shake256(c_tilde, 272)
+    let c: Vec<u64> = Vec.filled(256, 0u64)
+    let sign_bits: u64 = 0
+    for i in 0..8 {
+        sign_bits = sign_bits | ((buf[i].to_u64()) << (i * 8))
+    }
+    let pos: u64 = 8
+    let b_idx: u64 = 0
+    for i in (256 - MLDSA_TAU)..256 {
+        let j: u64 = 0
+        loop {
+            j = buf[pos].to_u64()
+            pos += 1
+            if j <= i { break }
+        }
+        c[i] = c[j]
+        let sbit = (sign_bits >> b_idx) & 1u64
+        b_idx += 1
+        c[j] = if sbit == 1u64 { MLDSA_Q - 1 } else { 1u64 }
+    }
+    c
+}
+
+/// FIPS 204 Algorithm 34: `ExpandMask(rho_prime, mu)` (`gamma1 = 2^19`, 20 bits/coeff).
+priv fn expand_mask_poly(rho_pp: [u8], nonce: u64) -> Vec<u64> {
+    let seed: Vec<u8> = Vec.with_capacity(66)
+    append_bytes(mut seed, rho_pp)
+    seed.push((nonce & 0xFFu64).to_u8())
+    seed.push(((nonce >> 8) & 0xFFu64).to_u8())
+    let raw = fireblood_gecko_sha3_blake2.shake256(seed, 640)
+    bit_unpack(raw, MLDSA_GAMMA1, 20)
+}
+
+/// FIPS 204 Algorithm 6: `ML-DSA.KeyGen_internal(xi)` (32B seed).
+pub fn mldsa65_keygen_internal(xi: [u8]) -> MlDsaKeyPair65 fails { MlDsaError } {
+    if xi.len() != 32 {
+        fail MlDsaError.InvalidSeedLength
+    }
+    let h_in: Vec<u8> = Vec.with_capacity(34)
+    append_bytes(mut h_in, xi)
+    h_in.push(MLDSA_K.to_u8())
+    h_in.push(MLDSA_L.to_u8())
+    let expanded = fireblood_gecko_sha3_blake2.shake256(h_in, 128)
+    let rho = slice_vec(expanded, 0, 32)
+    let rho_prime = slice_vec(expanded, 32, 64)
+    let key_k = slice_vec(expanded, 96, 32)
+
+    let s1: Vec<Vec<u64>> = []
+    let s1_hat: Vec<Vec<u64>> = []
+    for r in 0..MLDSA_L {
+        let p = rej_bounded_poly(rho_prime, r)
+        s1.push(p.clone())
+        ntt_forward(mut p)
+        s1_hat.push(p)
+    }
+    let s2: Vec<Vec<u64>> = []
+    for r in 0..MLDSA_K {
+        s2.push(rej_bounded_poly(rho_prime, MLDSA_L + r))
+    }
+
+    let pk: Vec<u8> = Vec.with_capacity(MLDSA_PK_LEN)
+    append_bytes(mut pk, rho)
+    let t0_list: Vec<Vec<u64>> = []
+
+    for i in 0..MLDSA_K {
+        let acc = s2[i].clone()
+        ntt_forward(mut acc)
+        for j in 0..MLDSA_L {
+            let aij = rej_ntt_poly(rho, j.to_u8(), i.to_u8())
+            acc = poly_add(acc, poly_mul_ntt(aij, s1_hat[j]))
+        }
+        ntt_inverse(mut acc)
+        let t1: Vec<u64> = Vec.filled(256, 0u64)
+        let t0: Vec<u64> = Vec.filled(256, 0u64)
+        for c_i in 0..256 {
+            let (r1, r0) = power2_round(acc[c_i])
+            t1[c_i] = r1
+            t0[c_i] = mod_q_i64(r0)
+        }
+        append_bytes(mut pk, simple_bit_pack(t1, 10))
+        t0_list.push(t0)
+    }
+
+    let tr = fireblood_gecko_sha3_blake2.shake256(pk, 64)
+    let sk: Vec<u8> = Vec.with_capacity(MLDSA_SK_LEN)
+    append_bytes(mut sk, rho)
+    append_bytes(mut sk, key_k)
+    append_bytes(mut sk, tr)
+    for i in 0..MLDSA_L { append_bytes(mut sk, bit_pack(s1[i], MLDSA_ETA, 4)) }
+    for i in 0..MLDSA_K { append_bytes(mut sk, bit_pack(s2[i], MLDSA_ETA, 4)) }
+    for i in 0..MLDSA_K { append_bytes(mut sk, bit_pack(t0_list[i], 4096, 13)) }
+
+    MlDsaKeyPair65 { pk: pk, sk: sk }
+}
+
+/// FIPS 204 Algorithm 7: `ML-DSA.Sign_internal(sk, M_prime, rnd)`.
+pub fn mldsa65_sign_internal(sk: [u8], m_prime: [u8], rnd: [u8]) -> Vec<u8> fails { MlDsaError } {
+    if sk.len() != MLDSA_SK_LEN {
+        fail MlDsaError.InvalidKeyLength
+    }
+    if rnd.len() != 32 {
+        fail MlDsaError.InvalidSeedLength
+    }
+    let rho = slice_vec(sk, 0, 32)
+    let key_k = slice_vec(sk, 32, 32)
+    let tr = slice_vec(sk, 64, 64)
+    let off: u64 = 128
+
+    let s1_hat: Vec<Vec<u64>> = []
+    for _ in 0..MLDSA_L {
+        let p = bit_unpack(slice_vec(sk, off, 128), MLDSA_ETA, 4)
+        off += 128
+        ntt_forward(mut p)
+        s1_hat.push(p)
+    }
+    let s2_hat: Vec<Vec<u64>> = []
+    for _ in 0..MLDSA_K {
+        let p = bit_unpack(slice_vec(sk, off, 128), MLDSA_ETA, 4)
+        off += 128
+        ntt_forward(mut p)
+        s2_hat.push(p)
+    }
+    let t0_hat: Vec<Vec<u64>> = []
+    for _ in 0..MLDSA_K {
+        let p = bit_unpack(slice_vec(sk, off, 416), 4096, 13)
+        off += 416
+        ntt_forward(mut p)
+        t0_hat.push(p)
+    }
+
+    // Precompute A_hat matrix once across rejection-sampling iterations.
+    let a_hat: Vec<Vec<Vec<u64>>> = []
+    for i in 0..MLDSA_K {
+        let row: Vec<Vec<u64>> = []
+        for j in 0..MLDSA_L {
+            row.push(rej_ntt_poly(rho, j.to_u8(), i.to_u8()))
+        }
+        a_hat.push(row)
+    }
+
+    let mu_in: Vec<u8> = Vec.with_capacity(64 + m_prime.len())
+    append_bytes(mut mu_in, tr)
+    append_bytes(mut mu_in, m_prime)
+    let mu = fireblood_gecko_sha3_blake2.shake256(mu_in, 64)
+
+    let rpp_in: Vec<u8> = Vec.with_capacity(128)
+    append_bytes(mut rpp_in, key_k)
+    append_bytes(mut rpp_in, rnd)
+    append_bytes(mut rpp_in, mu)
+    let rho_pp = fireblood_gecko_sha3_blake2.shake256(rpp_in, 64)
+
+    let kappa: u64 = 0
+    loop {
+        let y: Vec<Vec<u64>> = []
+        let y_hat: Vec<Vec<u64>> = []
+        for r in 0..MLDSA_L {
+            let p = expand_mask_poly(rho_pp, kappa + r)
+            y.push(p.clone())
+            ntt_forward(mut p)
+            y_hat.push(p)
+        }
+        kappa += MLDSA_L
+
+        let w: Vec<Vec<u64>> = []
+        let w1_packed: Vec<u8> = Vec.with_capacity(MLDSA_K * 128)
+        for i in 0..MLDSA_K {
+            let acc: Vec<u64> = Vec.filled(256, 0u64)
+            for j in 0..MLDSA_L {
+                acc = poly_add(acc, poly_mul_ntt(a_hat[i][j], y_hat[j]))
+            }
+            ntt_inverse(mut acc)
+            w.push(acc.clone())
+            let w1: Vec<u64> = Vec.filled(256, 0u64)
+            for ci in 0..256 { w1[ci] = high_bits(acc[ci]) }
+            append_bytes(mut w1_packed, simple_bit_pack(w1, 4))
+        }
+
+        let c_in: Vec<u8> = Vec.with_capacity(64 + w1_packed.len())
+        append_bytes(mut c_in, mu)
+        append_bytes(mut c_in, w1_packed)
+        let c_tilde = fireblood_gecko_sha3_blake2.shake256(c_in, MLDSA_C_TILDE_LEN)
+        let c_hat = sample_in_ball(c_tilde)
+        ntt_forward(mut c_hat)
+
+        let z_list: Vec<Vec<u64>> = []
+        let z_ok = for j in 0..MLDSA_L {
+            let cs1 = poly_mul_ntt(c_hat, s1_hat[j])
+            ntt_inverse(mut cs1)
+            let zj = poly_add(y[j], cs1)
+            if poly_inf_norm(zj) >= MLDSA_GAMMA1 - MLDSA_BETA {
+                break false
+            }
+            z_list.push(zj)
+        } else {
+            true
+        }
+        if !z_ok { continue }
+
+        let r0_ok = true
+        let cs2_list: Vec<Vec<u64>> = []
+        for i in 0..MLDSA_K {
+            let cs2 = poly_mul_ntt(c_hat, s2_hat[i])
+            ntt_inverse(mut cs2)
+            let diff = poly_sub(w[i], cs2)
+            let max_r0: i64 = 0
+            for ci in 0..256 {
+                let rv = abs_i64(low_bits(diff[ci]))
+                if rv > max_r0 { max_r0 = rv }
+            }
+            if max_r0 >= MLDSA_GAMMA2 - MLDSA_BETA {
+                r0_ok = false
+                break
+            }
+            cs2_list.push(cs2)
+        }
+        if !r0_ok { continue }
+
+        let h_ok = true
+        let h_list: Vec<Vec<u8>> = []
+        let h_weight: u64 = 0
+        for i in 0..MLDSA_K {
+            let ct0 = poly_mul_ntt(c_hat, t0_hat[i])
+            ntt_inverse(mut ct0)
+            if poly_inf_norm(ct0) >= MLDSA_GAMMA2 {
+                h_ok = false
+                break
+            }
+            let r_base = poly_add(poly_sub(w[i], cs2_list[i]), ct0)
+            let hi: Vec<u8> = Vec.filled(256, 0u8)
+            for ci in 0..256 {
+                let neg_ct0 = sub_q(0u64, ct0[ci])
+                let bit = make_hint(neg_ct0, r_base[ci])
+                hi[ci] = bit
+                h_weight += bit.to_u64()
+            }
+            if h_weight > MLDSA_OMEGA {
+                h_ok = false
+                break
+            }
+            h_list.push(hi)
+        }
+        if !h_ok { continue }
+
+        let sig: Vec<u8> = Vec.with_capacity(MLDSA_SIG_LEN)
+        append_bytes(mut sig, c_tilde)
+        for j in 0..MLDSA_L { append_bytes(mut sig, bit_pack(z_list[j], MLDSA_GAMMA1, 20)) }
+        append_bytes(mut sig, hint_bit_pack(h_list))
+        return sig
+    }
+}
+
+/// FIPS 204 Algorithm 8: `ML-DSA.Verify_internal(pk, M_prime, sig)`.
+pub fn mldsa65_verify_internal(pk: [u8], m_prime: [u8], sig: [u8]) -> bool fails { MlDsaError } {
+    if pk.len() != MLDSA_PK_LEN {
+        fail MlDsaError.InvalidKeyLength
+    }
+    if sig.len() != MLDSA_SIG_LEN {
+        fail MlDsaError.InvalidSignatureLength
+    }
+    let rho = slice_vec(pk, 0, 32)
+    let t1_hat: Vec<Vec<u64>> = []
+    for i in 0..MLDSA_K {
+        let p = simple_bit_unpack(slice_vec(pk, 32 + i * 320, 320), 10)
+        for ci in 0..256 { p[ci] = (p[ci] << MLDSA_D) % MLDSA_Q }
+        ntt_forward(mut p)
+        t1_hat.push(p)
+    }
+
+    let c_tilde = slice_vec(sig, 0, MLDSA_C_TILDE_LEN)
+    let z_hat: Vec<Vec<u64>> = []
+    let off = MLDSA_C_TILDE_LEN
+    for _ in 0..MLDSA_L {
+        let p = bit_unpack(slice_vec(sig, off, 640), MLDSA_GAMMA1, 20)
+        off += 640
+        if poly_inf_norm(p) >= MLDSA_GAMMA1 - MLDSA_BETA {
+            return false
+        }
+        ntt_forward(mut p)
+        z_hat.push(p)
+    }
+    let .Some(h) = hint_bit_unpack(slice_vec(sig, off, MLDSA_OMEGA + MLDSA_K)) else {
+        return false
+    }
+
+    let tr = fireblood_gecko_sha3_blake2.shake256(pk, 64)
+    let mu_in: Vec<u8> = Vec.with_capacity(64 + m_prime.len())
+    append_bytes(mut mu_in, tr)
+    append_bytes(mut mu_in, m_prime)
+    let mu = fireblood_gecko_sha3_blake2.shake256(mu_in, 64)
+
+    let c_hat = sample_in_ball(c_tilde)
+    ntt_forward(mut c_hat)
+
+    let w1_packed: Vec<u8> = Vec.with_capacity(MLDSA_K * 128)
+    for i in 0..MLDSA_K {
+        let acc: Vec<u64> = Vec.filled(256, 0u64)
+        for j in 0..MLDSA_L {
+            let aij = rej_ntt_poly(rho, j.to_u8(), i.to_u8())
+            acc = poly_add(acc, poly_mul_ntt(aij, z_hat[j]))
+        }
+        let ct1 = poly_mul_ntt(c_hat, t1_hat[i])
+        let w_approx = poly_sub(acc, ct1)
+        ntt_inverse(mut w_approx)
+        let w1p: Vec<u64> = Vec.filled(256, 0u64)
+        for ci in 0..256 {
+            w1p[ci] = use_hint(h[i][ci], w_approx[ci])
+        }
+        append_bytes(mut w1_packed, simple_bit_pack(w1p, 4))
+    }
+
+    let c_in: Vec<u8> = Vec.with_capacity(64 + w1_packed.len())
+    append_bytes(mut c_in, mu)
+    append_bytes(mut c_in, w1_packed)
+    let c_tilde_prime = fireblood_gecko_sha3_blake2.shake256(c_in, MLDSA_C_TILDE_LEN)
+    std.crypto.ct_eq(c_tilde, c_tilde_prime)
+}
+
+priv fn build_pure_m_prime(msg: [u8], ctx: [u8]) -> Vec<u8> fails { MlDsaError } {
+    if ctx.len() > 255 {
+        fail MlDsaError.InvalidContextLength
+    }
+    let out: Vec<u8> = Vec.with_capacity(2 + ctx.len() + msg.len())
+    out.push(0u8)
+    out.push(ctx.len().to_u8())
+    append_bytes(mut out, ctx)
+    append_bytes(mut out, msg)
+    out
+}
+
+/// FIPS 204 §5.2 pure-mode `ML-DSA.Sign(sk, M, ctx)` with explicit 32B `rnd`.
+pub fn mldsa65_sign(sk: [u8], msg: [u8], ctx: [u8], rnd: [u8]) -> Vec<u8> fails { MlDsaError } {
+    let mp = build_pure_m_prime(msg, ctx)?
+    mldsa65_sign_internal(sk, mp, rnd)?
+}
+
+/// FIPS 204 §5.2 pure-mode `ML-DSA.Verify(pk, M, sig, ctx)`.
+pub fn mldsa65_verify(pk: [u8], msg: [u8], sig: [u8], ctx: [u8]) -> bool fails { MlDsaError } {
+    let mp = build_pure_m_prime(msg, ctx)?
+    mldsa65_verify_internal(pk, mp, sig)?
+}
