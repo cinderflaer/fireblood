@@ -1,0 +1,769 @@
+namespace fireblood_gecko_libpng
+
+// Clean-room Pure-Blood PNG + APNG decoder (ISO/IEC 15948 + Mozilla APNG).
+// Reuses workspace fireblood_gecko_miniz (zlib) and fireblood_gecko_crc32fast (CRC-32).
+
+priv fn read_u32_be(data: [u8], off: u64) -> u32 fails { PngError } {
+    if off + 4 > data.len() {
+        fail PngError.Truncated
+    }
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1].to_u32() << 16u32)
+        | (data[off + 2].to_u32() << 8u32)
+        | data[off + 3].to_u32()
+}
+
+priv fn read_u16_be(data: [u8], off: u64) -> u16 fails { PngError } {
+    if off + 2 > data.len() {
+        fail PngError.Truncated
+    }
+    (data[off].to_u16() << 8u16) | data[off + 1].to_u16()
+}
+
+priv fn check_signature(data: [u8]) fails { PngError } {
+    if data.len() < 8 {
+        fail PngError.InvalidSignature
+    }
+    if data[0] != 0x89u8 || data[1] != 0x50u8 || data[2] != 0x4Eu8 || data[3] != 0x47u8
+        || data[4] != 0x0Du8 || data[5] != 0x0Au8 || data[6] != 0x1Au8 || data[7] != 0x0Au8 {
+        fail PngError.InvalidSignature
+    }
+}
+
+priv fn chunk_eq(data: [u8], off: u64, b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    data[off] == b0 && data[off + 1] == b1 && data[off + 2] == b2 && data[off + 3] == b3
+}
+
+priv fn channels_for_color_type(color_type: u8) -> u64 fails { PngError } {
+    match color_type {
+        0u8 => 1
+        2u8 => 3
+        3u8 => 1
+        4u8 => 2
+        6u8 => 4
+        _ => fail PngError.InvalidHeader
+    }
+}
+
+priv fn validate_header(h: PngHeader, limits: PngDecodeLimits) fails { PngError } {
+    if h.width == 0u32 || h.height == 0u32 {
+        fail PngError.InvalidHeader
+    }
+    if h.width > limits.max_width || h.height > limits.max_height {
+        fail PngError.OutputTooLarge
+    }
+    let pixels = h.width.to_u64() * h.height.to_u64()
+    if pixels > limits.max_pixels {
+        fail PngError.OutputTooLarge
+    }
+    if h.compression != 0u8 || h.filter != 0u8 || h.interlace > 1u8 {
+        fail PngError.InvalidHeader
+    }
+    let valid_bd = match h.color_type {
+        0u8 => h.bit_depth == 1u8 || h.bit_depth == 2u8 || h.bit_depth == 4u8 || h.bit_depth == 8u8 || h.bit_depth == 16u8
+        2u8 | 4u8 | 6u8 => h.bit_depth == 8u8 || h.bit_depth == 16u8
+        3u8 => h.bit_depth == 1u8 || h.bit_depth == 2u8 || h.bit_depth == 4u8 || h.bit_depth == 8u8
+        _ => false
+    }
+    if !valid_bd {
+        fail PngError.InvalidHeader
+    }
+}
+
+priv fn parse_ihdr(data: [u8], off: u64, len: u64, limits: PngDecodeLimits) -> PngHeader fails { PngError } {
+    if len != 13 {
+        fail PngError.InvalidHeader
+    }
+    let h = PngHeader {
+        width: read_u32_be(data, off)?,
+        height: read_u32_be(data, off + 4)?,
+        bit_depth: data[off + 8],
+        color_type: data[off + 9],
+        compression: data[off + 10],
+        filter: data[off + 11],
+        interlace: data[off + 12],
+    }
+    validate_header(h, limits)?
+    h
+}
+
+priv fn verify_chunk_crc(data: [u8], type_off: u64, data_off: u64, len: u64) fails { PngError } {
+    let expected = read_u32_be(data, data_off + len)?
+    let h = fireblood_gecko_crc32fast.Hasher.new()
+    h.update(data[type_off..type_off + 4])
+    if len > 0 {
+        h.update(data[data_off..data_off + len])
+    }
+    let actual = h.finalize()
+    if actual != expected {
+        fail PngError.BadCrc
+    }
+}
+
+/// Probe PNG dimensions and header metadata without decompressing pixel data.
+pub fn probe_png(data: [u8]) -> PngHeader fails { PngError } {
+    check_signature(data)?
+    if data.len() < 33 {
+        fail PngError.Truncated
+    }
+    let clen = read_u32_be(data, 8)?.to_u64()
+    if clen != 13 || !chunk_eq(data, 12, 0x49u8, 0x48u8, 0x44u8, 0x52u8) {
+        fail PngError.InvalidHeader
+    }
+    verify_chunk_crc(data, 12, 16, 13)?
+    parse_ihdr(data, 16, 13, default_png_limits())?
+}
+
+priv fn row_byte_len(width: u32, channels: u64, bit_depth: u8) -> u64 {
+    let bits = width.to_u64() * channels * bit_depth.to_u64()
+    (bits + 7) / 8
+}
+
+priv fn filter_bpp(channels: u64, bit_depth: u8) -> u64 {
+    let b = (channels * bit_depth.to_u64() + 7) / 8
+    if b == 0 { 1 } else { b }
+}
+
+priv fn scale_sample_to_u8(val: u32, bit_depth: u8) -> u8 {
+    match bit_depth {
+        1u8 => if val != 0u32 { 255u8 } else { 0u8 }
+        2u8 => (val * 85u32).to_u8()
+        4u8 => (val * 17u32).to_u8()
+        8u8 => val.to_u8()
+        16u8 => (val >> 8u32).to_u8()
+        _ => 0u8
+    }
+}
+
+priv fn read_subbyte_sample(row: [u8], row_off: u64, x: u64, bit_depth: u8) -> u32 {
+    if bit_depth == 8u8 {
+        return row[row_off + x].to_u32()
+    }
+    let ppb: u64 = 8 / bit_depth.to_u64()
+    let byte = row[row_off + x / ppb].to_u32()
+    let shift: u32 = ((ppb - 1 - (x % ppb)) * bit_depth.to_u64()).to_u32()
+    let mask: u32 = (1u32 << bit_depth.to_u32()) - 1u32
+    (byte >> shift) & mask
+}
+
+priv fn write_rgba_pixel(
+    mut out: Vec<u8>,
+    canvas_w: u64,
+    dx: u64,
+    dy: u64,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    let p = (dy * canvas_w + dx) * 4
+    out[p] = r
+    out[p + 1] = g
+    out[p + 2] = b
+    out[p + 3] = a
+}
+
+priv fn expand_scanline_to_rgba(
+    raw: [u8],
+    raw_off: u64,
+    pass_w: u64,
+    x0: u64,
+    x_step: u64,
+    dy: u64,
+    canvas_w: u64,
+    color_type: u8,
+    bit_depth: u8,
+    palette: [u8],
+    trns: [u8],
+    mut out: Vec<u8>,
+) fails { PngError } {
+    if color_type == 0u8 {
+        let has_key = trns.len() >= 2
+        let key: u32 = if has_key {
+            (trns[0].to_u32() << 8u32) | trns[1].to_u32()
+        } else {
+            0xFFFFFFFFu32
+        }
+        if bit_depth == 16u8 {
+            for x in 0..pass_w {
+                let s16 = (raw[raw_off + x * 2].to_u32() << 8u32) | raw[raw_off + x * 2 + 1].to_u32()
+                let g = (s16 >> 8u32).to_u8()
+                let a = if has_key && s16 == key { 0u8 } else { 255u8 }
+                write_rgba_pixel(mut out, canvas_w, x0 + x * x_step, dy, g, g, g, a)
+            }
+        } else {
+            for x in 0..pass_w {
+                let s = read_subbyte_sample(raw, raw_off, x, bit_depth)
+                let g = scale_sample_to_u8(s, bit_depth)
+                let a = if has_key && s == key { 0u8 } else { 255u8 }
+                write_rgba_pixel(mut out, canvas_w, x0 + x * x_step, dy, g, g, g, a)
+            }
+        }
+        return
+    }
+    if color_type == 2u8 {
+        let has_key = trns.len() >= 6
+        let kr: u32 = if has_key { (trns[0].to_u32() << 8u32) | trns[1].to_u32() } else { 0xFFFFFFFFu32 }
+        let kg: u32 = if has_key { (trns[2].to_u32() << 8u32) | trns[3].to_u32() } else { 0xFFFFFFFFu32 }
+        let kb: u32 = if has_key { (trns[4].to_u32() << 8u32) | trns[5].to_u32() } else { 0xFFFFFFFFu32 }
+        if bit_depth == 16u8 {
+            for x in 0..pass_w {
+                let o = raw_off + x * 6
+                let r16 = (raw[o].to_u32() << 8u32) | raw[o + 1].to_u32()
+                let g16 = (raw[o + 2].to_u32() << 8u32) | raw[o + 3].to_u32()
+                let b16 = (raw[o + 4].to_u32() << 8u32) | raw[o + 5].to_u32()
+                let a = if has_key && r16 == kr && g16 == kg && b16 == kb { 0u8 } else { 255u8 }
+                write_rgba_pixel(mut out, canvas_w, x0 + x * x_step, dy, raw[o], raw[o + 2], raw[o + 4], a)
+            }
+        } else {
+            for x in 0..pass_w {
+                let o = raw_off + x * 3
+                let r = raw[o]
+                let g = raw[o + 1]
+                let b = raw[o + 2]
+                let a = if has_key && r.to_u32() == kr && g.to_u32() == kg && b.to_u32() == kb { 0u8 } else { 255u8 }
+                write_rgba_pixel(mut out, canvas_w, x0 + x * x_step, dy, r, g, b, a)
+            }
+        }
+        return
+    }
+    if color_type == 3u8 {
+        let num_entries = palette.len() / 3
+        for x in 0..pass_w {
+            let idx = read_subbyte_sample(raw, raw_off, x, bit_depth).to_u64()
+            if idx >= num_entries {
+                fail PngError.InvalidChunk
+            }
+            let po = idx * 3
+            let a = if idx < trns.len() { trns[idx] } else { 255u8 }
+            write_rgba_pixel(mut out, canvas_w, x0 + x * x_step, dy, palette[po], palette[po + 1], palette[po + 2], a)
+        }
+        return
+    }
+    if color_type == 4u8 {
+        if bit_depth == 16u8 {
+            for x in 0..pass_w {
+                let o = raw_off + x * 4
+                let g = raw[o]
+                let a = raw[o + 2]
+                write_rgba_pixel(mut out, canvas_w, x0 + x * x_step, dy, g, g, g, a)
+            }
+        } else {
+            for x in 0..pass_w {
+                let o = raw_off + x * 2
+                let g = raw[o]
+                let a = raw[o + 1]
+                write_rgba_pixel(mut out, canvas_w, x0 + x * x_step, dy, g, g, g, a)
+            }
+        }
+        return
+    }
+    // color_type == 6 (RGBA)
+    if bit_depth == 16u8 {
+        for x in 0..pass_w {
+            let o = raw_off + x * 8
+            write_rgba_pixel(mut out, canvas_w, x0 + x * x_step, dy, raw[o], raw[o + 2], raw[o + 4], raw[o + 6])
+        }
+    } else if x_step == 1 && x0 == 0 {
+        // Fast non-interlaced RGBA8 row copy.
+        let dst_base = dy * canvas_w * 4
+        let copy_len = pass_w * 4
+        for i in 0..copy_len {
+            out[dst_base + i] = raw[raw_off + i]
+        }
+    } else {
+        for x in 0..pass_w {
+            let o = raw_off + x * 4
+            write_rgba_pixel(mut out, canvas_w, x0 + x * x_step, dy, raw[o], raw[o + 1], raw[o + 2], raw[o + 3])
+        }
+    }
+}
+
+priv fn expected_decompressed_size(w: u32, h: u32, color_type: u8, bit_depth: u8, interlace: u8) -> u64 fails { PngError } {
+    let ch = channels_for_color_type(color_type)?
+    if interlace == 0u8 {
+        return h.to_u64() * (1 + row_byte_len(w, ch, bit_depth))
+    }
+    let total: u64 = 0
+    for p in 0..7 {
+        let x0 = adam7_x0(p)
+        let y0 = adam7_y0(p)
+        let dx = adam7_dx(p)
+        let dy = adam7_dy(p)
+        if w.to_u64() > x0 && h.to_u64() > y0 {
+            let pw = (w.to_u64() - x0 + dx - 1) / dx
+            let ph = (h.to_u64() - y0 + dy - 1) / dy
+            total += ph * (1 + row_byte_len(pw.to_u32(), ch, bit_depth))
+        }
+    }
+    total
+}
+
+priv fn adam7_x0(p: u64) -> u64 {
+    match p { 0 => 0, 1 => 4, 2 => 0, 3 => 2, 4 => 0, 5 => 1, _ => 0 }
+}
+
+priv fn adam7_y0(p: u64) -> u64 {
+    match p { 0 => 0, 1 => 0, 2 => 4, 3 => 0, 4 => 2, 5 => 0, _ => 1 }
+}
+
+priv fn adam7_dx(p: u64) -> u64 {
+    match p { 0 => 8, 1 => 8, 2 => 4, 3 => 4, 4 => 2, 5 => 2, _ => 1 }
+}
+
+priv fn adam7_dy(p: u64) -> u64 {
+    match p { 0 => 8, 1 => 8, 2 => 8, 3 => 4, 4 => 4, 5 => 2, _ => 2 }
+}
+
+priv fn decode_image_data(
+    zlib_data: [u8],
+    w: u32,
+    h: u32,
+    color_type: u8,
+    bit_depth: u8,
+    interlace: u8,
+    palette: [u8],
+    trns: [u8],
+) -> Vec<u8> fails { PngError } {
+    if color_type == 3u8 && palette.len() == 0 {
+        fail PngError.MissingPalette
+    }
+    let ch = channels_for_color_type(color_type)?
+    let bpp = filter_bpp(ch, bit_depth)
+    let expected_raw = expected_decompressed_size(w, h, color_type, bit_depth, interlace)?
+    let raw = zlib_inflate_exact(zlib_data, expected_raw)?
+
+    let canvas_w = w.to_u64()
+    let canvas_h = h.to_u64()
+    let out: Vec<u8> = Vec.filled(canvas_w * canvas_h * 4, 0u8)
+
+    if interlace == 0u8 {
+        let rb = row_byte_len(w, ch, bit_depth)
+        let prev_row: Vec<u8> = Vec.filled(rb, 0u8)
+        let cur_row: Vec<u8> = Vec.filled(rb, 0u8)
+        let src_off: u64 = 0
+        for y in 0..canvas_h {
+            let ftype = raw[src_off]
+            src_off += 1
+            unfilter_row(ftype, raw, src_off, prev_row, 0, y > 0, rb, bpp, mut cur_row, 0)?
+            expand_scanline_to_rgba(
+                cur_row, 0, canvas_w, 0, 1, y, canvas_w,
+                color_type, bit_depth, palette, trns, mut out,
+            )?
+            for i in 0..rb {
+                prev_row[i] = cur_row[i]
+            }
+            src_off += rb
+        }
+        return out
+    }
+
+    // Adam7 interlacing (7 passes).
+    let src_off: u64 = 0
+    for p in 0..7 {
+        let x0 = adam7_x0(p)
+        let y0 = adam7_y0(p)
+        let dx = adam7_dx(p)
+        let dy = adam7_dy(p)
+        if canvas_w <= x0 || canvas_h <= y0 {
+            continue
+        }
+        let pw = (canvas_w - x0 + dx - 1) / dx
+        let ph = (canvas_h - y0 + dy - 1) / dy
+        let rb = row_byte_len(pw.to_u32(), ch, bit_depth)
+        let prev_row: Vec<u8> = Vec.filled(rb, 0u8)
+        let cur_row: Vec<u8> = Vec.filled(rb, 0u8)
+        for py in 0..ph {
+            let ftype = raw[src_off]
+            src_off += 1
+            unfilter_row(ftype, raw, src_off, prev_row, 0, py > 0, rb, bpp, mut cur_row, 0)?
+            expand_scanline_to_rgba(
+                cur_row, 0, pw, x0, dx, y0 + py * dy, canvas_w,
+                color_type, bit_depth, palette, trns, mut out,
+            )?
+            for i in 0..rb {
+                prev_row[i] = cur_row[i]
+            }
+            src_off += rb
+        }
+    }
+    out
+}
+
+/// Decode a standard PNG image into tightly packed RGBA8 pixels.
+pub fn decode_png(data: [u8]) -> PngImage fails { PngError } {
+    decode_png_with_limits(data, default_png_limits())?
+}
+
+/// Decode a standard PNG image with explicit dimension, pixel, and chunk caps.
+pub fn decode_png_with_limits(data: [u8], limits: PngDecodeLimits) -> PngImage fails { PngError } {
+    check_signature(data)?
+    let pos: u64 = 8
+    let saw_ihdr = false
+    let saw_iend = false
+    let header = PngHeader {
+        width: 0u32, height: 0u32, bit_depth: 0u8, color_type: 0u8,
+        compression: 0u8, filter: 0u8, interlace: 0u8,
+    }
+    let meta = empty_metadata()
+    let palette: Vec<u8> = []
+    let trns: Vec<u8> = []
+    let idat: Vec<u8> = []
+
+    while pos < data.len() {
+        if pos + 12 > data.len() {
+            fail PngError.Truncated
+        }
+        let clen_u32 = read_u32_be(data, pos)?
+        if clen_u32 > limits.max_chunk_len {
+            fail PngError.OutputTooLarge
+        }
+        let clen = clen_u32.to_u64()
+        let type_off = pos + 4
+        let data_off = pos + 8
+        if data_off + clen + 4 > data.len() {
+            fail PngError.Truncated
+        }
+        verify_chunk_crc(data, type_off, data_off, clen)?
+
+        if chunk_eq(data, type_off, 0x49u8, 0x48u8, 0x44u8, 0x52u8) {
+            if saw_ihdr || pos != 8 {
+                fail PngError.InvalidHeader
+            }
+            header = parse_ihdr(data, data_off, clen, limits)?
+            saw_ihdr = true
+        } else if !saw_ihdr {
+            fail PngError.InvalidHeader
+        } else if chunk_eq(data, type_off, 0x50u8, 0x4Cu8, 0x54u8, 0x45u8) {
+            if clen == 0 || clen > 768 || (clen % 3) != 0 {
+                fail PngError.InvalidChunk
+            }
+            for i in 0..clen {
+                palette.push(data[data_off + i])
+            }
+        } else if chunk_eq(data, type_off, 0x74u8, 0x52u8, 0x4Eu8, 0x53u8) {
+            for i in 0..clen {
+                trns.push(data[data_off + i])
+            }
+        } else if chunk_eq(data, type_off, 0x49u8, 0x44u8, 0x41u8, 0x54u8) {
+            for i in 0..clen {
+                idat.push(data[data_off + i])
+            }
+        } else if chunk_eq(data, type_off, 0x67u8, 0x41u8, 0x4Du8, 0x41u8) {
+            if clen != 4 { fail PngError.InvalidChunk }
+            meta.gamma = .Some(read_u32_be(data, data_off)?)
+        } else if chunk_eq(data, type_off, 0x73u8, 0x52u8, 0x47u8, 0x42u8) {
+            if clen != 1 { fail PngError.InvalidChunk }
+            meta.srgb_intent = .Some(data[data_off])
+        } else if chunk_eq(data, type_off, 0x63u8, 0x48u8, 0x52u8, 0x4Du8) {
+            if clen != 32 { fail PngError.InvalidChunk }
+            meta.chrm = .Some(PngChrm {
+                white_x: read_u32_be(data, data_off)?,
+                white_y: read_u32_be(data, data_off + 4)?,
+                red_x: read_u32_be(data, data_off + 8)?,
+                red_y: read_u32_be(data, data_off + 12)?,
+                green_x: read_u32_be(data, data_off + 16)?,
+                green_y: read_u32_be(data, data_off + 20)?,
+                blue_x: read_u32_be(data, data_off + 24)?,
+                blue_y: read_u32_be(data, data_off + 28)?,
+            })
+        } else if chunk_eq(data, type_off, 0x70u8, 0x48u8, 0x59u8, 0x73u8) {
+            if clen != 9 { fail PngError.InvalidChunk }
+            meta.phys = .Some(PngPhys {
+                ppu_x: read_u32_be(data, data_off)?,
+                ppu_y: read_u32_be(data, data_off + 4)?,
+                unit: data[data_off + 8],
+            })
+        } else if chunk_eq(data, type_off, 0x61u8, 0x63u8, 0x54u8, 0x4Cu8) {
+            if clen != 8 { fail PngError.InvalidApng }
+            meta.has_actl = true
+            meta.num_frames = read_u32_be(data, data_off)?
+            meta.num_plays = read_u32_be(data, data_off + 4)?
+        } else if chunk_eq(data, type_off, 0x49u8, 0x45u8, 0x4Eu8, 0x44u8) {
+            if clen != 0 { fail PngError.InvalidChunk }
+            saw_iend = true
+            pos = data_off + clen + 4
+            break
+        }
+        pos = data_off + clen + 4
+    }
+
+    if !saw_ihdr || !saw_iend || idat.len() == 0 {
+        fail PngError.Truncated
+    }
+    let rgba = decode_image_data(
+        idat, header.width, header.height, header.color_type, header.bit_depth,
+        header.interlace, palette, trns,
+    )?
+    PngImage { header: header, meta: meta, rgba: rgba }
+}
+
+priv fn parse_fctl(data: [u8], off: u64, len: u64, canvas_w: u32, canvas_h: u32) -> ApngFrameControl fails { PngError } {
+    if len != 26 {
+        fail PngError.InvalidApng
+    }
+    let seq = read_u32_be(data, off)?
+    let w = read_u32_be(data, off + 4)?
+    let h = read_u32_be(data, off + 8)?
+    let xo = read_u32_be(data, off + 12)?
+    let yo = read_u32_be(data, off + 16)?
+    let dn = read_u16_be(data, off + 20)?
+    let dd = read_u16_be(data, off + 22)?
+    let disp = data[off + 24]
+    let blend = data[off + 25]
+    if w == 0u32 || h == 0u32 || disp > 2u8 || blend > 1u8 {
+        fail PngError.InvalidApng
+    }
+    if xo.to_u64() + w.to_u64() > canvas_w.to_u64() || yo.to_u64() + h.to_u64() > canvas_h.to_u64() {
+        fail PngError.InvalidApng
+    }
+    ApngFrameControl {
+        seq: seq, width: w, height: h, x_offset: xo, y_offset: yo,
+        delay_num: dn, delay_den: dd, dispose_op: disp, blend_op: blend,
+    }
+}
+
+priv fn composite_frame(
+    mut canvas: Vec<u8>,
+    canvas_w: u64,
+    frame_rgba: [u8],
+    fc: ApngFrameControl,
+) {
+    let fw = fc.width.to_u64()
+    let fh = fc.height.to_u64()
+    let xo = fc.x_offset.to_u64()
+    let yo = fc.y_offset.to_u64()
+    for y in 0..fh {
+        for x in 0..fw {
+            let si = (y * fw + x) * 4
+            let di = ((yo + y) * canvas_w + (xo + x)) * 4
+            let sr = frame_rgba[si]
+            let sg = frame_rgba[si + 1]
+            let sb = frame_rgba[si + 2]
+            let sa = frame_rgba[si + 3]
+            if fc.blend_op == 0u8 || sa == 255u8 {
+                canvas[di] = sr
+                canvas[di + 1] = sg
+                canvas[di + 2] = sb
+                canvas[di + 3] = sa
+            } else if sa != 0u8 {
+                let da = canvas[di + 3].to_u32()
+                let sa32 = sa.to_u32()
+                let inv_sa = 255u32 - sa32
+                let out_a = sa32 + (da * inv_sa + 127u32) / 255u32
+                if out_a == 0u32 {
+                    canvas[di] = 0u8
+                    canvas[di + 1] = 0u8
+                    canvas[di + 2] = 0u8
+                    canvas[di + 3] = 0u8
+                } else {
+                    let dr = canvas[di].to_u32()
+                    let dg = canvas[di + 1].to_u32()
+                    let db = canvas[di + 2].to_u32()
+                    let num_r = sr.to_u32() * sa32 * 255u32 + dr * da * inv_sa
+                    let num_g = sg.to_u32() * sa32 * 255u32 + dg * da * inv_sa
+                    let num_b = sb.to_u32() * sa32 * 255u32 + db * da * inv_sa
+                    let denom = out_a * 255u32
+                    canvas[di] = ((num_r + denom / 2u32) / denom).to_u8()
+                    canvas[di + 1] = ((num_g + denom / 2u32) / denom).to_u8()
+                    canvas[di + 2] = ((num_b + denom / 2u32) / denom).to_u8()
+                    canvas[di + 3] = out_a.to_u8()
+                }
+            }
+        }
+    }
+}
+
+priv fn clear_region(mut canvas: Vec<u8>, canvas_w: u64, fc: ApngFrameControl) {
+    let fw = fc.width.to_u64()
+    let fh = fc.height.to_u64()
+    let xo = fc.x_offset.to_u64()
+    let yo = fc.y_offset.to_u64()
+    for y in 0..fh {
+        for x in 0..fw {
+            let di = ((yo + y) * canvas_w + (xo + x)) * 4
+            canvas[di] = 0u8
+            canvas[di + 1] = 0u8
+            canvas[di + 2] = 0u8
+            canvas[di + 3] = 0u8
+        }
+    }
+}
+
+priv fn clone_u8_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+/// Decode a PNG or APNG stream into composited RGBA8 animation frames.
+pub fn decode_apng(data: [u8]) -> ApngAnimation fails { PngError } {
+    decode_apng_with_limits(data, default_png_limits())?
+}
+
+/// Decode a PNG or APNG stream with explicit bounds caps.
+pub fn decode_apng_with_limits(data: [u8], limits: PngDecodeLimits) -> ApngAnimation fails { PngError } {
+    check_signature(data)?
+    let pos: u64 = 8
+    let saw_ihdr = false
+    let saw_iend = false
+    let header = PngHeader {
+        width: 0u32, height: 0u32, bit_depth: 0u8, color_type: 0u8,
+        compression: 0u8, filter: 0u8, interlace: 0u8,
+    }
+    let meta = empty_metadata()
+    let palette: Vec<u8> = []
+    let trns: Vec<u8> = []
+    let idat: Vec<u8> = []
+
+    let expected_seq: u32 = 0u32
+    let has_pending_fc = false
+    let pending_fc = ApngFrameControl {
+        seq: 0u32, width: 0u32, height: 0u32, x_offset: 0u32, y_offset: 0u32,
+        delay_num: 0u16, delay_den: 0u16, dispose_op: 0u8, blend_op: 0u8,
+    }
+    let pending_is_idat = false
+    let pending_fdat: Vec<u8> = []
+    let raw_controls: Vec<ApngFrameControl> = []
+    let raw_payloads: Vec<Vec<u8>> = []
+
+    while pos < data.len() {
+        if pos + 12 > data.len() {
+            fail PngError.Truncated
+        }
+        let clen_u32 = read_u32_be(data, pos)?
+        if clen_u32 > limits.max_chunk_len {
+            fail PngError.OutputTooLarge
+        }
+        let clen = clen_u32.to_u64()
+        let type_off = pos + 4
+        let data_off = pos + 8
+        if data_off + clen + 4 > data.len() {
+            fail PngError.Truncated
+        }
+        verify_chunk_crc(data, type_off, data_off, clen)?
+
+        if chunk_eq(data, type_off, 0x49u8, 0x48u8, 0x44u8, 0x52u8) {
+            if saw_ihdr || pos != 8 { fail PngError.InvalidHeader }
+            header = parse_ihdr(data, data_off, clen, limits)?
+            saw_ihdr = true
+        } else if !saw_ihdr {
+            fail PngError.InvalidHeader
+        } else if chunk_eq(data, type_off, 0x50u8, 0x4Cu8, 0x54u8, 0x45u8) {
+            if clen == 0 || clen > 768 || (clen % 3) != 0 { fail PngError.InvalidChunk }
+            for i in 0..clen { palette.push(data[data_off + i]) }
+        } else if chunk_eq(data, type_off, 0x74u8, 0x52u8, 0x4Eu8, 0x53u8) {
+            for i in 0..clen { trns.push(data[data_off + i]) }
+        } else if chunk_eq(data, type_off, 0x61u8, 0x63u8, 0x54u8, 0x4Cu8) {
+            if clen != 8 { fail PngError.InvalidApng }
+            let nf = read_u32_be(data, data_off)?
+            if nf == 0u32 || nf > limits.max_frames {
+                fail PngError.InvalidApng
+            }
+            meta.has_actl = true
+            meta.num_frames = nf
+            meta.num_plays = read_u32_be(data, data_off + 4)?
+        } else if chunk_eq(data, type_off, 0x66u8, 0x63u8, 0x54u8, 0x4Cu8) {
+            if has_pending_fc {
+                if pending_is_idat {
+                    raw_controls.push(pending_fc)
+                    raw_payloads.push(clone_u8_vec(idat))
+                } else {
+                    raw_controls.push(pending_fc)
+                    raw_payloads.push(clone_u8_vec(pending_fdat))
+                    pending_fdat.clear()
+                }
+            }
+            let fc = parse_fctl(data, data_off, clen, header.width, header.height)?
+            if fc.seq != expected_seq {
+                fail PngError.InvalidApng
+            }
+            expected_seq += 1u32
+            pending_fc = fc
+            has_pending_fc = true
+            pending_is_idat = false
+        } else if chunk_eq(data, type_off, 0x49u8, 0x44u8, 0x41u8, 0x54u8) {
+            if has_pending_fc && raw_controls.len() == 0 {
+                pending_is_idat = true
+            }
+            for i in 0..clen { idat.push(data[data_off + i]) }
+        } else if chunk_eq(data, type_off, 0x66u8, 0x64u8, 0x41u8, 0x54u8) {
+            if clen < 4 || !has_pending_fc {
+                fail PngError.InvalidApng
+            }
+            let fseq = read_u32_be(data, data_off)?
+            if fseq != expected_seq {
+                fail PngError.InvalidApng
+            }
+            expected_seq += 1u32
+            for i in 4..clen {
+                pending_fdat.push(data[data_off + i])
+            }
+        } else if chunk_eq(data, type_off, 0x49u8, 0x45u8, 0x4Eu8, 0x44u8) {
+            if clen != 0 { fail PngError.InvalidChunk }
+            saw_iend = true
+            pos = data_off + clen + 4
+            break
+        }
+        pos = data_off + clen + 4
+    }
+
+    if !saw_ihdr || !saw_iend || idat.len() == 0 {
+        fail PngError.Truncated
+    }
+    if has_pending_fc {
+        if pending_is_idat {
+            raw_controls.push(pending_fc)
+            raw_payloads.push(clone_u8_vec(idat))
+        } else {
+            raw_controls.push(pending_fc)
+            raw_payloads.push(clone_u8_vec(pending_fdat))
+        }
+    }
+
+    let default_rgba = decode_image_data(
+        idat, header.width, header.height, header.color_type, header.bit_depth,
+        header.interlace, palette, trns,
+    )?
+
+    if !meta.has_actl || raw_controls.len() == 0 {
+        return ApngAnimation {
+            header: header, meta: meta, default_rgba: default_rgba, frames: [],
+        }
+    }
+
+    let cw = header.width.to_u64()
+    let ch = header.height.to_u64()
+    let canvas: Vec<u8> = Vec.filled(cw * ch * 4, 0u8)
+    let frames: Vec<ApngFrame> = Vec.with_capacity(raw_controls.len())
+    for i in 0..raw_controls.len() {
+        let fc = raw_controls[i]
+        // Per APNG spec: dispose_op PREVIOUS on frame 0 is treated as BACKGROUND.
+        let saved: Vec<u8> = if fc.dispose_op == 2u8 && i > 0 {
+            clone_u8_vec(canvas)
+        } else {
+            []
+        }
+        let frame_rgba = decode_image_data(
+            raw_payloads[i], fc.width, fc.height, header.color_type, header.bit_depth,
+            header.interlace, palette, trns,
+        )?
+        composite_frame(mut canvas, cw, frame_rgba, fc)
+        frames.push(ApngFrame { control: fc, rgba: clone_u8_vec(canvas) })
+        if fc.dispose_op == 1u8 {
+            clear_region(mut canvas, cw, fc)
+        } else if fc.dispose_op == 2u8 {
+            if i > 0 {
+                canvas = saved
+            } else {
+                clear_region(mut canvas, cw, fc)
+            }
+        }
+    }
+
+    ApngAnimation {
+        header: header, meta: meta, default_rgba: default_rgba, frames: frames,
+    }
+}
