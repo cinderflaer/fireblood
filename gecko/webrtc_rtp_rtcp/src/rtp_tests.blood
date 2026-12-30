@@ -1,0 +1,137 @@
+namespace fireblood_gecko_webrtc_rtp_rtcp
+
+test "RFC 7983/5761 demux + RFC 3550/5285 RTP 1B/2B extensions & padding" {
+    let p_stun: [u8; 2] = [0x00, 0x01]
+    let p_dtls: [u8; 2] = [0x16, 0xFE]
+    let p_turn: [u8; 2] = [0x40, 0x00]
+    let p_rtp: [u8; 2] = [0x80, 96]
+    let p_rtcp: [u8; 2] = [0x80, 200]
+    let p_rtcp_m: [u8; 2] = [0x80, 0x80 | 201]
+    assert(classify_dtls_stun_rtp_rtcp(p_stun) == .Stun)
+    assert(classify_dtls_stun_rtp_rtcp(p_dtls) == .Dtls)
+    assert(classify_dtls_stun_rtp_rtcp(p_turn) == .TurnChannel)
+    assert(classify_dtls_stun_rtp_rtcp(p_rtp) == .Rtp)
+    assert(classify_dtls_stun_rtp_rtcp(p_rtcp) == .Rtcp)
+    assert(classify_dtls_stun_rtp_rtcp(p_rtcp_m) == .Rtcp)
+
+    // RFC 5285 1-byte header extension (0xBEDE) + CSRC + padding
+    let ext1 = RtpExtEntry { id: 1, data: [0x80u8] } // audio level
+    let ext2 = RtpExtEntry { id: 3, data: [0x12u8, 0x34u8, 0x56u8] } // abs-send-time
+    let rtp = RtpPacket {
+        marker: true,
+        payload_type: 96,
+        sequence: 1234,
+        timestamp: 90000,
+        ssrc: 0xDEADBEEF,
+        csrcs: [0x11223344],
+        ext_profile: RFC5285_ONE_BYTE_PROFILE,
+        extensions: [ext1, ext2],
+        padding_len: 4,
+        payload: [0xAA, 0xBB, 0xCC, 0xDD],
+    }
+    let wire = build_rtp_packet(rtp)?
+    let dec = parse_rtp_packet(wire)?
+    assert(dec.marker && dec.payload_type == 96 && dec.sequence == 1234 && dec.timestamp == 90000)
+    assert(dec.ssrc == 0xDEADBEEF && dec.csrcs.len() == 1 && dec.csrcs[0] == 0x11223344)
+    assert(dec.ext_profile == RFC5285_ONE_BYTE_PROFILE && dec.extensions.len() == 2)
+    assert(dec.extensions[0].id == 1 && dec.extensions[1].id == 3 && dec.extensions[1].data.len() == 3)
+    assert(dec.padding_len == 4 && dec.payload.len() == 4 && dec.payload[3] == 0xDD)
+
+    // RFC 5285 2-byte header extension (0x1000)
+    let rtp2 = RtpPacket {
+        marker: false, payload_type: 111, sequence: 5, timestamp: 480, ssrc: 7,
+        csrcs: [], ext_profile: RFC5285_TWO_BYTE_PROFILE,
+        extensions: [RtpExtEntry { id: 42, data: [9, 8, 7] }],
+        padding_len: 0, payload: [1, 2],
+    }
+    let d2 = parse_rtp_packet(build_rtp_packet(rtp2)?)?
+    assert(d2.ext_profile == RFC5285_TWO_BYTE_PROFILE && d2.extensions[0].id == 42)
+
+    // Reject bad version and invalid padding length.
+    let bad_ver: [u8; 12] = [0x40, 96, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]
+    let e_v: i32 = 0
+    let _ = parse_rtp_packet(bad_ver) catch { e => { e_v = rtp_error_code(e); rtp2 } }
+    assert(e_v == 2)
+}
+
+test "RTCP compound packet (SR + SDES + NACK + PLI + FIR + REMB + BYE) + wraparound" {
+    let rb = RtcpReportBlock {
+        ssrc: 0x01020304, fraction_lost: 5, cumulative_lost: 42,
+        ext_highest_seq: 1000, jitter: 12, lsr: 0xAABBCCDD, dlsr: 100,
+    }
+    let sr = build_rtcp_sr(RtcpSenderReport {
+        ssrc: 0x11111111, ntp_msw: 100, ntp_lsw: 200, rtp_ts: 9000,
+        packet_count: 50, octet_count: 60000, reports: [rb],
+    })
+    let sdes = build_rtcp_sdes_cname(0x11111111, "user@example")
+    let nack = build_rtcp_nack(0x22222222, 0x11111111, [RtcpNackEntry { pid: 65535, blp: 0x0003 }])
+    let pli = build_rtcp_pli(0x22222222, 0x11111111)
+    let fir = build_rtcp_fir(0x22222222, 0x11111111, 7)
+    let remb = build_rtcp_remb(0x22222222, 2400000, [0x11111111, 0x33333333])
+    let bye = build_rtcp_bye([0x11111111], "done")
+
+    let compound: Vec<u8> = []
+    for b in sr { compound.push(b) }
+    for b in sdes { compound.push(b) }
+    for b in nack { compound.push(b) }
+    for b in pli { compound.push(b) }
+    for b in fir { compound.push(b) }
+    for b in remb { compound.push(b) }
+    for b in bye { compound.push(b) }
+
+    let pkts = parse_rtcp_compound(compound)?
+    assert(pkts.len() == 7)
+    assert(pkts[0] is .Sr(_))
+    assert(pkts[1] is .Sdes(_))
+    if pkts[2] is .Nack(nk) {
+        let missing = nack_expand_missing_seqs(nk.entries[0])
+        assert(missing.len() == 3 && missing[0] == 65535 && missing[1] == 0 && missing[2] == 1)
+    } else {
+        assert(false)
+    }
+    assert(pkts[3] is .Pli(_, _))
+    assert(pkts[4] is .Fir(_, _))
+    if pkts[5] is .Remb(rm) {
+        assert(rm.bitrate_bps > 2399900 && rm.bitrate_bps < 2400100 && rm.ssrcs.len() == 2)
+    } else {
+        assert(false)
+    }
+    if pkts[6] is .Bye(by) {
+        assert(by.reason == "done" && by.ssrcs[0] == 0x11111111)
+    } else {
+        assert(false)
+    }
+}
+
+test "RTP + RTCP compound release benchmark" {
+    let rtp = RtpPacket {
+        marker: true, payload_type: 96, sequence: 100, timestamp: 90000, ssrc: 0x12345678,
+        csrcs: [], ext_profile: RFC5285_ONE_BYTE_PROFILE,
+        extensions: [RtpExtEntry { id: 1, data: [0x80u8] }],
+        padding_len: 0, payload: [1, 2, 3, 4, 5, 6, 7, 8],
+    }
+    let wire = build_rtp_packet(rtp)?
+    let compound: Vec<u8> = []
+    for b in build_rtcp_pli(1, 2) { compound.push(b) }
+    for b in build_rtcp_remb(1, 2000000, [2]) { compound.push(b) }
+    for b in build_rtcp_nack(1, 2, [RtcpNackEntry { pid: 10, blp: 0x5 }]) { compound.push(b) }
+
+    let sink: u64 = 0
+    provide { std.sys.Host } {
+        let t0 = std.sys.Clock.now()
+        for _ in 0..50000 {
+            let p = parse_rtp_packet(wire)?
+            sink += p.sequence.to_u64() + p.extensions.len()
+        }
+        let t1 = std.sys.Clock.now()
+        for _ in 0..20000 {
+            let cs = parse_rtcp_compound(compound)?
+            sink += cs.len()
+        }
+        let t2 = std.sys.Clock.now()
+        let rtp_us = (t1 - t0) / 1000
+        let rtcp_us = (t2 - t1) / 1000
+        assert(sink > 0)
+        let _ = std.sys.Stdio.write_out("BENCH rtp_50k_us=$rtp_us rtcp_20k_us=$rtcp_us sink=$sink\n")?
+    }
+}

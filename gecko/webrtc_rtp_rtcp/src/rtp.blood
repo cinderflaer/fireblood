@@ -1,0 +1,178 @@
+namespace fireblood_gecko_webrtc_rtp_rtcp
+
+/// RFC 7983 §7 + RFC 5761 §4 WebRTC single-port packet demultiplexer.
+pub fn classify_dtls_stun_rtp_rtcp(pkt: [u8]) -> DemuxKind {
+    if pkt.is_empty() { return .Unknown }
+    let b0 = pkt[0]
+    if b0 <= 3 { return .Stun }
+    if b0 >= 20 && b0 <= 63 { return .Dtls }
+    if b0 >= 64 && b0 <= 79 { return .TurnChannel }
+    if b0 >= 128 && b0 <= 191 {
+        if pkt.len() >= 2 {
+            let pt7 = pkt[1] & 0x7F
+            if pt7 >= 64 && pt7 <= 95 { return .Rtcp }
+        }
+        return .Rtp
+    }
+    .Unknown
+}
+
+priv fn parse_ext_one_byte(ext: [u8]) -> Vec<RtpExtEntry> fails { RtpError } {
+    let out: Vec<RtpExtEntry> = []
+    let pos: u64 = 0
+    while pos < ext.len() {
+        let b = ext[pos]
+        if b == 0 {
+            pos += 1
+            continue
+        }
+        let id = (b >> 4) & 0x0F
+        if id == 15 { break } // RFC 5285 §4.2 stop marker
+        let len = (b & 0x0F).to_u64() + 1
+        pos += 1
+        if pos + len > ext.len() { fail .InvalidExtension }
+        let d: Vec<u8> = Vec.with_capacity(len)
+        for i in 0..len { d.push(ext[pos + i]) }
+        pos += len
+        out.push(RtpExtEntry { id: id, data: d })
+    }
+    out
+}
+
+priv fn parse_ext_two_byte(ext: [u8]) -> Vec<RtpExtEntry> fails { RtpError } {
+    let out: Vec<RtpExtEntry> = []
+    let pos: u64 = 0
+    while pos < ext.len() {
+        let id = ext[pos]
+        if id == 0 {
+            pos += 1
+            continue
+        }
+        if pos + 2 > ext.len() { fail .InvalidExtension }
+        let len = ext[pos + 1].to_u64()
+        pos += 2
+        if pos + len > ext.len() { fail .InvalidExtension }
+        let d: Vec<u8> = Vec.with_capacity(len)
+        for i in 0..len { d.push(ext[pos + i]) }
+        pos += len
+        out.push(RtpExtEntry { id: id, data: d })
+    }
+    out
+}
+
+/// Parses an RFC 3550 RTP packet including CSRCs, RFC 5285 1B/2B extensions, and padding check.
+pub fn parse_rtp_packet(pkt: [u8]) -> RtpPacket fails { RtpError } {
+    if pkt.len() < 12 { fail .Truncated }
+    let b0 = pkt[0]
+    let ver = (b0 >> 6) & 3
+    if ver != RTP_VERSION { fail .InvalidVersion }
+    let has_pad = (b0 & 0x20) != 0
+    let has_ext = (b0 & 0x10) != 0
+    let cc = (b0 & 0x0F).to_u64()
+    let b1 = pkt[1]
+    let marker = (b1 & 0x80) != 0
+    let pt = b1 & 0x7F
+    let seq = load_u16_be(pkt, 2)
+    let ts = load_u32_be(pkt, 4)
+    let ssrc = load_u32_be(pkt, 8)
+
+    let pos: u64 = 12
+    if pos + cc * 4 > pkt.len() { fail .Truncated }
+    let csrcs: Vec<u32> = Vec.with_capacity(cc)
+    for _ in 0..cc {
+        csrcs.push(load_u32_be(pkt, pos))
+        pos += 4
+    }
+
+    let ext_profile: u16 = 0
+    let exts: Vec<RtpExtEntry> = []
+    if has_ext {
+        if pos + 4 > pkt.len() { fail .InvalidExtension }
+        ext_profile = load_u16_be(pkt, pos)
+        let ext_words = load_u16_be(pkt, pos + 2).to_u64()
+        let ext_bytes = ext_words * 4
+        pos += 4
+        if pos + ext_bytes > pkt.len() { fail .InvalidExtension }
+        let ext_slice = pkt[pos..(pos + ext_bytes)]
+        if ext_profile == RFC5285_ONE_BYTE_PROFILE {
+            exts = parse_ext_one_byte(ext_slice)?
+        } else if ext_profile == RFC5285_TWO_BYTE_PROFILE {
+            exts = parse_ext_two_byte(ext_slice)?
+        }
+        pos += ext_bytes
+    }
+
+    let end = pkt.len()
+    let pad_len: u8 = 0
+    if has_pad {
+        if end <= pos { fail .InvalidPadding }
+        pad_len = pkt[end - 1]
+        if pad_len == 0 || pad_len.to_u64() > end - pos { fail .InvalidPadding }
+        end -= pad_len.to_u64()
+    }
+
+    let payload: Vec<u8> = Vec.with_capacity(end - pos)
+    for i in pos..end { payload.push(pkt[i]) }
+
+    RtpPacket {
+        marker: marker,
+        payload_type: pt,
+        sequence: seq,
+        timestamp: ts,
+        ssrc: ssrc,
+        csrcs: csrcs,
+        ext_profile: ext_profile,
+        extensions: exts,
+        padding_len: pad_len,
+        payload: payload,
+    }
+}
+
+/// Serializes an `RtpPacket` (incl. RFC 5285 1B/2B header extensions and padding) to wire bytes.
+pub fn build_rtp_packet(p: RtpPacket) -> Vec<u8> fails { RtpError } {
+    if p.csrcs.len() > 15 { fail .TooManyEntries }
+    let has_ext = !p.extensions.is_empty()
+    let has_pad = p.padding_len > 0
+    let b0: u8 = (RTP_VERSION << 6)
+        | (if has_pad { 0x20u8 } else { 0u8 })
+        | (if has_ext { 0x10u8 } else { 0u8 })
+        | p.csrcs.len().to_u8()
+    let b1: u8 = (if p.marker { 0x80u8 } else { 0u8 }) | (p.payload_type & 0x7F)
+    let out: Vec<u8> = Vec.with_capacity(12 + p.csrcs.len() * 4 + p.payload.len() + 32)
+    out.push(b0)
+    out.push(b1)
+    push_u16_be(mut out, p.sequence)
+    push_u32_be(mut out, p.timestamp)
+    push_u32_be(mut out, p.ssrc)
+    for i in 0..p.csrcs.len() { push_u32_be(mut out, p.csrcs[i]) }
+
+    if has_ext {
+        let prof: u16 = if p.ext_profile == RFC5285_TWO_BYTE_PROFILE { RFC5285_TWO_BYTE_PROFILE } else { RFC5285_ONE_BYTE_PROFILE }
+        let ext_buf: Vec<u8> = []
+        for i in 0..p.extensions.len() {
+            let e_id = p.extensions[i].id
+            let e_len = p.extensions[i].data.len()
+            if prof == RFC5285_ONE_BYTE_PROFILE {
+                if e_id == 0 || e_id > 14 || e_len == 0 || e_len > 16 { fail .InvalidExtension }
+                ext_buf.push((e_id << 4) | (e_len - 1).to_u8())
+            } else {
+                if e_id == 0 || e_len > 255 { fail .InvalidExtension }
+                ext_buf.push(e_id)
+                ext_buf.push(e_len.to_u8())
+            }
+            for j in 0..e_len { ext_buf.push(p.extensions[i].data[j]) }
+        }
+        while (ext_buf.len() % 4) != 0 { ext_buf.push(0u8) }
+        push_u16_be(mut out, prof)
+        push_u16_be(mut out, (ext_buf.len() / 4).to_u16())
+        for i in 0..ext_buf.len() { out.push(ext_buf[i]) }
+    }
+
+    for i in 0..p.payload.len() { out.push(p.payload[i]) }
+    if has_pad {
+        let pl = p.padding_len.to_u64()
+        for _ in 0..(pl - 1) { out.push(0u8) }
+        out.push(p.padding_len)
+    }
+    out
+}

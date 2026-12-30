@@ -1,0 +1,274 @@
+namespace fireblood_gecko_webrtc_rtp_rtcp
+
+priv fn read_report_blocks(data: [u8], pos: u64, rc: u64, end: u64) -> Vec<RtcpReportBlock> fails { RtpError } {
+    if pos + rc * 24 > end { fail .Truncated }
+    let out: Vec<RtcpReportBlock> = Vec.with_capacity(rc)
+    for i in 0..rc {
+        let off = pos + i * 24
+        let ssrc = load_u32_be(data, off)
+        let fl = data[off + 4]
+        let lost = (data[off + 5].to_u32() << 16) | (data[off + 6].to_u32() << 8) | data[off + 7].to_u32()
+        let ehs = load_u32_be(data, off + 8)
+        let jit = load_u32_be(data, off + 12)
+        let lsr = load_u32_be(data, off + 16)
+        let dlsr = load_u32_be(data, off + 20)
+        out.push(RtcpReportBlock {
+            ssrc: ssrc,
+            fraction_lost: fl,
+            cumulative_lost: lost,
+            ext_highest_seq: ehs,
+            jitter: jit,
+            lsr: lsr,
+            dlsr: dlsr,
+        })
+    }
+    out
+}
+
+priv fn push_report_block(mut out: Vec<u8>, rb: RtcpReportBlock) {
+    push_u32_be(mut out, rb.ssrc)
+    out.push(rb.fraction_lost)
+    out.push(((rb.cumulative_lost >> 16) & 0xFF).to_u8())
+    out.push(((rb.cumulative_lost >> 8) & 0xFF).to_u8())
+    out.push((rb.cumulative_lost & 0xFF).to_u8())
+    push_u32_be(mut out, rb.ext_highest_seq)
+    push_u32_be(mut out, rb.jitter)
+    push_u32_be(mut out, rb.lsr)
+    push_u32_be(mut out, rb.dlsr)
+}
+
+/// Parses an RFC 3550 / 4585 RTCP compound packet (SR, RR, SDES, BYE, NACK, PLI, FIR, REMB).
+pub fn parse_rtcp_compound(data: [u8]) -> Vec<RtcpPacket> fails { RtpError } {
+    let out: Vec<RtcpPacket> = []
+    let pos: u64 = 0
+    while pos < data.len() {
+        if pos + 4 > data.len() { fail .Truncated }
+        let b0 = data[pos]
+        if ((b0 >> 6) & 3) != RTP_VERSION { fail .InvalidVersion }
+        let fmt = b0 & 0x1F
+        let pt = data[pos + 1]
+        let words = load_u16_be(data, pos + 2).to_u64()
+        let pkt_len = (words + 1) * 4
+        if pos + pkt_len > data.len() { fail .InvalidRtcpLength }
+        let body = pos + 4
+        let end = pos + pkt_len
+
+        if pt == RTCP_PT_SR {
+            if body + 24 > end { fail .Truncated }
+            let sr = RtcpSenderReport {
+                ssrc: load_u32_be(data, body),
+                ntp_msw: load_u32_be(data, body + 4),
+                ntp_lsw: load_u32_be(data, body + 8),
+                rtp_ts: load_u32_be(data, body + 12),
+                packet_count: load_u32_be(data, body + 16),
+                octet_count: load_u32_be(data, body + 20),
+                reports: read_report_blocks(data, body + 24, fmt.to_u64(), end)?,
+            }
+            out.push(.Sr(sr))
+        } else if pt == RTCP_PT_RR {
+            if body + 4 > end { fail .Truncated }
+            let rr = RtcpReceiverReport {
+                ssrc: load_u32_be(data, body),
+                reports: read_report_blocks(data, body + 4, fmt.to_u64(), end)?,
+            }
+            out.push(.Rr(rr))
+        } else if pt == RTCP_PT_SDES {
+            let chunks: Vec<RtcpSdesChunk> = []
+            let cp = body
+            for _ in 0..fmt.to_u64() {
+                if cp + 4 > end { fail .Truncated }
+                let ssrc = load_u32_be(data, cp)
+                cp += 4
+                let items: Vec<RtcpSdesItem> = []
+                while cp < end && data[cp] != 0 {
+                    let itype = data[cp]
+                    if cp + 2 > end { fail .Truncated }
+                    let ilen = data[cp + 1].to_u64()
+                    cp += 2
+                    if cp + ilen > end { fail .Truncated }
+                    let val = std.text.from_utf8_slice(data[cp..(cp + ilen)]) catch { _ => fail .InvalidUtf8 }
+                    cp += ilen
+                    items.push(RtcpSdesItem { item_type: itype, value: val })
+                }
+                if cp < end { cp += 1 }
+                while (cp - body) % 4 != 0 && cp < end { cp += 1 }
+                chunks.push(RtcpSdesChunk { ssrc: ssrc, items: items })
+            }
+            out.push(.Sdes(chunks))
+        } else if pt == RTCP_PT_BYE {
+            let bp = body
+            let ssrcs: Vec<u32> = []
+            for _ in 0..fmt.to_u64() {
+                if bp + 4 > end { fail .Truncated }
+                ssrcs.push(load_u32_be(data, bp))
+                bp += 4
+            }
+            let reason = ""
+            if bp < end {
+                let rlen = data[bp].to_u64()
+                bp += 1
+                if bp + rlen > end { fail .Truncated }
+                reason = std.text.from_utf8_slice(data[bp..(bp + rlen)]) catch { _ => fail .InvalidUtf8 }
+            }
+            out.push(.Bye(RtcpBye { ssrcs: ssrcs, reason: reason }))
+        } else if pt == RTCP_PT_RTPFB && fmt == 1 {
+            if body + 8 > end { fail .Truncated }
+            let s_ssrc = load_u32_be(data, body)
+            let m_ssrc = load_u32_be(data, body + 4)
+            let entries: Vec<RtcpNackEntry> = []
+            let np = body + 8
+            while np + 4 <= end {
+                entries.push(RtcpNackEntry { pid: load_u16_be(data, np), blp: load_u16_be(data, np + 2) })
+                np += 4
+            }
+            out.push(.Nack(RtcpNack { sender_ssrc: s_ssrc, media_ssrc: m_ssrc, entries: entries }))
+        } else if pt == RTCP_PT_PSFB && fmt == 1 {
+            if body + 8 > end { fail .Truncated }
+            out.push(.Pli(load_u32_be(data, body), load_u32_be(data, body + 4)))
+        } else if pt == RTCP_PT_PSFB && fmt == 4 {
+            if body + 8 > end { fail .Truncated }
+            let s_ssrc = load_u32_be(data, body)
+            let entries: Vec<RtcpFirEntry> = []
+            let fp = body + 8
+            while fp + 8 <= end {
+                entries.push(RtcpFirEntry { ssrc: load_u32_be(data, fp), seq_nr: data[fp + 4] })
+                fp += 8
+            }
+            out.push(.Fir(s_ssrc, entries))
+        } else if pt == RTCP_PT_PSFB && fmt == 15 {
+            if body + 16 > end { fail .Truncated }
+            let s_ssrc = load_u32_be(data, body)
+            let m_ssrc = load_u32_be(data, body + 4)
+            if data[body + 8] != 'R' || data[body + 9] != 'E' || data[body + 10] != 'M' || data[body + 11] != 'B' {
+                fail .InvalidRembMagic
+            }
+            let num_ssrc = data[body + 12].to_u64()
+            let br_exp = ((data[body + 13] >> 2) & 0x3F).to_u64()
+            let mant = (((data[body + 13] & 0x03).to_u64()) << 16)
+                | (data[body + 14].to_u64() << 8)
+                | data[body + 15].to_u64()
+            let bps = if br_exp <= 40 { mant << br_exp } else { fail .InvalidRtcpLength }
+            if body + 16 + num_ssrc * 4 > end { fail .Truncated }
+            let ssrcs: Vec<u32> = Vec.with_capacity(num_ssrc)
+            for i in 0..num_ssrc {
+                ssrcs.push(load_u32_be(data, body + 16 + i * 4))
+            }
+            out.push(.Remb(RtcpRemb { sender_ssrc: s_ssrc, media_ssrc: m_ssrc, bitrate_bps: bps, ssrcs: ssrcs }))
+        } else {
+            out.push(.Unknown(pt, fmt))
+        }
+        pos = end
+    }
+    out
+}
+
+priv fn finalize_rtcp(mut out: Vec<u8>, pt: u8, fmt: u8) {
+    while (out.len() % 4) != 0 { out.push(0u8) }
+    out[0] = (RTP_VERSION << 6) | (fmt & 0x1F)
+    out[1] = pt
+    let words = ((out.len() / 4) - 1).to_u16()
+    store_u16_be(mut out, 2, words)
+}
+
+pub fn build_rtcp_sr(sr: RtcpSenderReport) -> Vec<u8> {
+    let out: Vec<u8> = [0, 0, 0, 0]
+    push_u32_be(mut out, sr.ssrc)
+    push_u32_be(mut out, sr.ntp_msw)
+    push_u32_be(mut out, sr.ntp_lsw)
+    push_u32_be(mut out, sr.rtp_ts)
+    push_u32_be(mut out, sr.packet_count)
+    push_u32_be(mut out, sr.octet_count)
+    for i in 0..sr.reports.len() { push_report_block(mut out, sr.reports[i]) }
+    finalize_rtcp(mut out, RTCP_PT_SR, sr.reports.len().to_u8())
+    out
+}
+
+pub fn build_rtcp_sdes_cname(ssrc: u32, cname: str) -> Vec<u8> {
+    let out: Vec<u8> = [0, 0, 0, 0]
+    push_u32_be(mut out, ssrc)
+    out.push(1u8) // CNAME
+    out.push(cname.len().to_u8())
+    for i in 0..cname.len() { out.push(cname.byte(i)) }
+    out.push(0u8) // END
+    finalize_rtcp(mut out, RTCP_PT_SDES, 1u8)
+    out
+}
+
+pub fn build_rtcp_bye(ssrcs: [u32], reason: str) -> Vec<u8> {
+    let out: Vec<u8> = [0, 0, 0, 0]
+    for i in 0..ssrcs.len() { push_u32_be(mut out, ssrcs[i]) }
+    if !reason.is_empty() {
+        out.push(reason.len().to_u8())
+        for i in 0..reason.len() { out.push(reason.byte(i)) }
+    }
+    finalize_rtcp(mut out, RTCP_PT_BYE, ssrcs.len().to_u8())
+    out
+}
+
+pub fn build_rtcp_nack(sender_ssrc: u32, media_ssrc: u32, entries: [RtcpNackEntry]) -> Vec<u8> {
+    let out: Vec<u8> = [0, 0, 0, 0]
+    push_u32_be(mut out, sender_ssrc)
+    push_u32_be(mut out, media_ssrc)
+    for i in 0..entries.len() {
+        push_u16_be(mut out, entries[i].pid)
+        push_u16_be(mut out, entries[i].blp)
+    }
+    finalize_rtcp(mut out, RTCP_PT_RTPFB, 1u8)
+    out
+}
+
+pub fn build_rtcp_pli(sender_ssrc: u32, media_ssrc: u32) -> Vec<u8> {
+    let out: Vec<u8> = [0, 0, 0, 0]
+    push_u32_be(mut out, sender_ssrc)
+    push_u32_be(mut out, media_ssrc)
+    finalize_rtcp(mut out, RTCP_PT_PSFB, 1u8)
+    out
+}
+
+pub fn build_rtcp_fir(sender_ssrc: u32, target_ssrc: u32, seq_nr: u8) -> Vec<u8> {
+    let out: Vec<u8> = [0, 0, 0, 0]
+    push_u32_be(mut out, sender_ssrc)
+    push_u32_be(mut out, 0u32)
+    push_u32_be(mut out, target_ssrc)
+    out.push(seq_nr)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    finalize_rtcp(mut out, RTCP_PT_PSFB, 4u8)
+    out
+}
+
+pub fn build_rtcp_remb(sender_ssrc: u32, bitrate_bps: u64, ssrcs: [u32]) -> Vec<u8> {
+    let mant = bitrate_bps
+    let exp: u8 = 0
+    while mant > 0x3FFFF {
+        mant = mant >> 1
+        exp += 1
+    }
+    let out: Vec<u8> = [0, 0, 0, 0]
+    push_u32_be(mut out, sender_ssrc)
+    push_u32_be(mut out, 0u32)
+    out.push('R')
+    out.push('E')
+    out.push('M')
+    out.push('B')
+    out.push(ssrcs.len().to_u8())
+    out.push((exp << 2) | ((mant >> 16) & 0x03).to_u8())
+    out.push(((mant >> 8) & 0xFF).to_u8())
+    out.push((mant & 0xFF).to_u8())
+    for i in 0..ssrcs.len() { push_u32_be(mut out, ssrcs[i]) }
+    finalize_rtcp(mut out, RTCP_PT_PSFB, 15u8)
+    out
+}
+
+/// Expands a NACK `(pid, blp)` entry into all missing 16-bit RTP sequence numbers (wrapping mod 65536).
+@overflow(wrap)
+pub fn nack_expand_missing_seqs(entry: RtcpNackEntry) -> Vec<u16> {
+    let out: Vec<u16> = [entry.pid]
+    for i in 0..16 {
+        if ((entry.blp >> i.to_u16()) & 1) != 0 {
+            out.push(entry.pid + (i + 1).to_u16())
+        }
+    }
+    out
+}
