@@ -1377,6 +1377,240 @@ priv fn paint_blurred_text_shadow_line(
     }
 }
 
+priv fn paint_node_mask_raw(doc: fireblood_gecko_html5.HtmlDocument, ext: ExternalStyleMap, nid: u32) -> str {
+    if (paint_node_prop_val(doc, ext, nid, "mask-image") is .Some(v)) {
+        return v
+    }
+    if (paint_node_prop_val(doc, ext, nid, "-webkit-mask-image") is .Some(v)) {
+        return v
+    }
+    if (paint_node_prop_val(doc, ext, nid, "mask") is .Some(v)) {
+        return v
+    }
+    if (paint_node_prop_val(doc, ext, nid, "-webkit-mask") is .Some(v)) {
+        return v
+    }
+    ""
+}
+
+priv fn paint_node_mask_prop(doc: fireblood_gecko_html5.HtmlDocument, ext: ExternalStyleMap, nid: u32, prop: str, webkit_prop: str) -> Option<str> {
+    if (paint_node_prop_val(doc, ext, nid, prop) is .Some(v)) {
+        return .Some(v)
+    }
+    paint_node_prop_val(doc, ext, nid, webkit_prop)
+}
+
+priv fn parse_mask_pos_pct(raw: Option<str>, axis: u64) -> i64 {
+    let .Some(s) = raw else { return 50 }
+    let lv = paint_ascii_lower(s.trim())
+    if (lv.is_empty()) { return 50 }
+    let toks = paint_split_ws(lv)
+    if (toks.is_empty()) { return 50 }
+    let tk = if (axis < toks.len()) { toks[axis] } else { "center" }
+    if (tk == "left" || tk == "top") { return 0 }
+    if (tk == "right" || tk == "bottom") { return 100 }
+    if (tk == "center") { return 50 }
+    if (tk.ends_with("%")) {
+        let p = std.num.parse_f64(tk[0u64..(tk.len() - 1u64)].trim()) catch { std.Malformed { .. } => return 50 }
+        return clamp_shadow_i64(round_half_away(p), 0, 100)
+    }
+    50
+}
+
+// CSS Masking L1 §7.4: rasterize `mask-image` (`url(data:...)`, `linear-gradient(...)`,
+// `radial-gradient(...)`) into an alpha mask canvas honoring `mask-size`, `mask-position`,
+// and `mask-repeat`. Returns `.None` when no resolvable mask is present.
+priv fn rasterize_css_mask_canvas(
+    doc: fireblood_gecko_html5.HtmlDocument,
+    ext: ExternalStyleMap,
+    nid: u32,
+    mut fonts: RenderFonts,
+    raw_mask: str,
+    bw: i64,
+    bh: i64,
+    st: ComputedStyle,
+) -> Option<Canvas> {
+    if (bw <= 0 || bh <= 0 || bw * bh > 400_000) {
+        return .None
+    }
+    let lv = paint_ascii_lower(raw_mask.trim())
+    if (lv.is_empty() || lv == "none" || lv.contains("var(")) {
+        return .None
+    }
+    let mask_c = canvas_new(bw.to_u64().to_u32(), bh.to_u64().to_u32(), rgba(0, 0, 0, 0))
+    let mclip = ClipRect { x0: 0, y0: 0, x1: bw, y1: bh, rr: 0, rx0: 0, ry0: 0, ry1: 0, rx1: 0 }
+    if (lv.contains("linear-gradient(") || lv.contains("radial-gradient(") || lv.contains("conic-gradient(") || lv.contains("repeating-linear-gradient(")) {
+        let layers = paint_split_commas(raw_mask)
+        let painted = false
+        let li = layers.len()
+        while (li > 0u64) {
+            li -= 1u64
+            if (paint_is_css_gradient_layer(layers[li])) {
+                let mst = st.clone()
+                mst.opacity = 1.0
+                if (paint_single_css_gradient_layer(mut mask_c, layers[li], ext, 0, 0, bw, bh, 0, mst, mclip, true, true)) {
+                    painted = true
+                }
+            }
+        }
+        if (painted) {
+            return .Some(move mask_c)
+        }
+        return .None
+    }
+    let murl = extract_first_css_url(raw_mask)
+    if (murl.is_empty()) {
+        return .None
+    }
+    let .Some(payload) = fireblood_gecko_img.decode_data_uri(murl) else {
+        return .None
+    }
+    let sz_spec = paint_node_mask_prop(doc, ext, nid, "mask-size", "-webkit-mask-size")
+    let pos_raw = paint_node_mask_prop(doc, ext, nid, "mask-position", "-webkit-mask-position")
+    let rep_raw = paint_node_mask_prop(doc, ext, nid, "mask-repeat", "-webkit-mask-repeat")
+    let pos_x = parse_mask_pos_pct(pos_raw, 0u64)
+    let pos_y = parse_mask_pos_pct(pos_raw, 1u64)
+    let allow_x = true
+    let allow_y = true
+    if (rep_raw is .Some(rs)) {
+        let lrs = paint_ascii_lower(rs.trim())
+        if (lrs == "no-repeat" || lrs == "no-repeat no-repeat") {
+            allow_x = false
+            allow_y = false
+        } else if (lrs == "repeat-x" || lrs == "repeat no-repeat") {
+            allow_x = true
+            allow_y = false
+        } else if (lrs == "repeat-y" || lrs == "no-repeat repeat") {
+            allow_x = false
+            allow_y = true
+        }
+    }
+    let base_sz = if (sz_spec is .Some(ss)) {
+        let lss = paint_ascii_lower(ss.trim())
+        if (lss == "contain") { BackgroundSize.Contain }
+        else if (lss == "cover") { BackgroundSize.Cover }
+        else { BackgroundSize.Auto }
+    } else {
+        BackgroundSize.Auto
+    }
+    if (payload is .Svg(markup)) {
+        let svg_doc = fireblood_gecko_html5.parse_html_fragment(markup)
+        let svgs = fireblood_gecko_html5.query_by_tag(svg_doc, "svg")
+        if (svgs.is_empty()) {
+            return .None
+        }
+        let (sw, sh) = svg_markup_intrinsic_size_f64(markup)
+        let (dx, dy, dw, dh): (i64, i64, i64, i64) = if (sz_spec.is_some() || pos_raw.is_some() || rep_raw.is_some()) {
+            compute_bg_img_rect_with_spec_f64(
+                0, 0, bw, bh,
+                if (sw > 0.0) { sw } else { bw.to_f64() },
+                if (sh > 0.0) { sh } else { bh.to_f64() },
+                base_sz, sz_spec, st.font_size, ext.root_font_px, pos_x, pos_y,
+            )
+        } else {
+            (0i64, 0i64, bw, bh)
+        }
+        if (dw <= 0 || dh <= 0) {
+            return .None
+        }
+        let empty_ext = empty_external_styles()
+        let tx0 = if (allow_x && dw < bw) { dx - ((dx + dw - 1) / dw) * dw } else { dx }
+        let ty0 = if (allow_y && dh < bh) { dy - ((dy + dh - 1) / dh) * dh } else { dy }
+        let ty = ty0
+        let guard: u64 = 0u64
+        while (ty < bh && guard < 256u64) {
+            let tx = tx0
+            while (tx < bw && guard < 256u64) {
+                paint_svg_element_with_styles_fonts_clipped(
+                    mut mask_c, svg_doc, empty_ext, mut fonts, fonts.has_regular, svgs[0],
+                    tx, ty, dw, dh, rgba(255, 255, 255, 255),
+                    0, 0, bw, bh,
+                )
+                guard += 1u64
+                if (!allow_x) { break }
+                tx += dw
+            }
+            if (!allow_y) { break }
+            ty += dh
+        }
+        return .Some(move mask_c)
+    }
+    if (decode_raster_data_uri(payload) is .Some(img)) {
+        let iw_f = img.width.to_u64().to_i64().to_f64()
+        let ih_f = img.height.to_u64().to_i64().to_f64()
+        let (dx, dy, dw, dh): (i64, i64, i64, i64) = if (sz_spec.is_some() || pos_raw.is_some() || rep_raw.is_some()) {
+            compute_bg_img_rect_with_spec_f64(
+                0, 0, bw, bh, iw_f, ih_f, base_sz, sz_spec, st.font_size, ext.root_font_px, pos_x, pos_y,
+            )
+        } else {
+            (0i64, 0i64, bw, bh)
+        }
+        if (dw <= 0 || dh <= 0) {
+            return .None
+        }
+        let scaled = fireblood_gecko_img.resize_rgba(img, dw.to_u32(), dh.to_u32())
+        let tx0 = if (allow_x && dw < bw) { dx - ((dx + dw - 1) / dw) * dw } else { dx }
+        let ty0 = if (allow_y && dh < bh) { dy - ((dy + dh - 1) / dh) * dh } else { dy }
+        let ty = ty0
+        let guard: u64 = 0u64
+        while (ty < bh && guard < 256u64) {
+            let tx = tx0
+            while (tx < bw && guard < 256u64) {
+                draw_rgba_image_clipped(mut mask_c, tx, ty, dw, dh, 0, 1.0, scaled.rgba.view_of(), 0, 0, bw, bh)
+                guard += 1u64
+                if (!allow_x) { break }
+                tx += dw
+            }
+            if (!allow_y) { break }
+            ty += dh
+        }
+        return .Some(move mask_c)
+    }
+    .None
+}
+
+priv fn apply_canvas_alpha_mask(
+    mut c: Canvas,
+    lx0: i64,
+    ly0: i64,
+    lw: i64,
+    lh: i64,
+    mask_c: Canvas,
+    box_x: i64,
+    box_y: i64,
+) {
+    let cw = c.width.to_u64()
+    let mw = mask_c.width.to_u64().to_i64()
+    let mh = mask_c.height.to_u64().to_i64()
+    let mstride = mw.to_u64() * 4u64
+    for ry in 0..lh {
+        let py = ly0 + ry
+        let my = py - box_y
+        let drow = py.to_u64() * cw * 4u64
+        for rx in 0..lw {
+            let px = lx0 + rx
+            let mx = px - box_x
+            let di = drow + px.to_u64() * 4u64
+            let ma: u64 = if (mx >= 0 && mx < mw && my >= 0 && my < mh) {
+                mask_c.pixels[my.to_u64() * mstride + mx.to_u64() * 4u64 + 3u64].to_u64()
+            } else {
+                0u64
+            }
+            if (ma == 0u64) {
+                c.pixels[di] = 0u8
+                c.pixels[di + 1u64] = 0u8
+                c.pixels[di + 2u64] = 0u8
+                c.pixels[di + 3u64] = 0u8
+            } else if (ma < 255u64) {
+                c.pixels[di] = ((c.pixels[di].to_u64() * ma + 127u64) / 255u64).to_u8()
+                c.pixels[di + 1u64] = ((c.pixels[di + 1u64].to_u64() * ma + 127u64) / 255u64).to_u8()
+                c.pixels[di + 2u64] = ((c.pixels[di + 2u64].to_u64() * ma + 127u64) / 255u64).to_u8()
+                c.pixels[di + 3u64] = ((c.pixels[di + 3u64].to_u64() * ma + 127u64) / 255u64).to_u8()
+            }
+        }
+    }
+}
+
 priv fn paint_masked_bg_data_uri(
     mut c: Canvas,
     mask_url: str,
@@ -2900,11 +3134,74 @@ priv fn parse_css_filter_deg(arg_raw: str) -> Option<f64> {
     .None
 }
 
-priv fn parse_css_filter_ops(raw: str) -> Vec<CssFilterOp> {
+@derive(Copy)
+priv struct CssDropShadowOp {
+    dx: i64
+    dy: i64
+    blur: f64
+    color: Color
+}
+
+priv fn split_ws_parens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    let i: u64 = 0u64
+    while (i < n) {
+        while (i < n && (bs[i] == 32u8 || bs[i] == 9u8 || bs[i] == 10u8 || bs[i] == 13u8)) {
+            i += 1u64
+        }
+        if (i >= n) { break }
+        let start = i
+        let depth: i64 = 0
+        while (i < n) {
+            let b = bs[i]
+            if (b == 40u8) { depth += 1 }
+            else if (b == 41u8 && depth > 0) { depth -= 1 }
+            else if (depth == 0 && (b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8)) { break }
+            i += 1u64
+        }
+        if (i > start) {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn parse_drop_shadow_arg(arg_raw: str) -> Option<CssDropShadowOp> {
+    let toks = split_ws_parens(arg_raw.trim())
+    if (toks.len() < 2u64) {
+        return .None
+    }
+    let lens: Vec<f64> = []
+    let col = rgba(0u8, 0u8, 0u8, 255u8)
+    let has_col = false
+    for i in 0u64..toks.len() {
+        let tk = toks[i]
+        if (!has_col && parse_css_color(tk) is .Some(pc)) {
+            col = pc
+            has_col = true
+        } else if (paint_parse_len_f64(tk, 16, 16) is .Some(lv)) {
+            lens.push(lv)
+        } else {
+            return .None
+        }
+    }
+    if (lens.len() < 2u64) {
+        return .None
+    }
+    let dx = round_half_away(lens[0u64])
+    let dy = round_half_away(lens[1u64])
+    let blur = if (lens.len() >= 3u64 && lens[2u64] > 0.0) { lens[2u64] } else { 0.0 }
+    .Some(CssDropShadowOp { dx: dx, dy: dy, blur: blur, color: col })
+}
+
+priv fn parse_css_filter_ops_with_shadows(raw: str) -> (Vec<CssFilterOp>, Vec<CssDropShadowOp>) {
     let out: Vec<CssFilterOp> = []
+    let shadows: Vec<CssDropShadowOp> = []
     let low = paint_ascii_lower(raw.trim())
     if (low.is_empty() || low == "none" || low.contains("var(")) {
-        return out
+        return (move out, move shadows)
     }
     let bs = std.bytes.of_str(low)
     let n = bs.len()
@@ -2949,9 +3246,78 @@ priv fn parse_css_filter_ops(raw: str) -> Vec<CssFilterOp> {
             if (paint_parse_len_f64(arg, 16, 16) is .Some(px)) {
                 if (px > 0.0) { out.push(CssFilterOp { kind: 8u8, amount: px }) }
             }
+        } else if (fname == "drop-shadow") {
+            if (parse_drop_shadow_arg(arg) is .Some(ds)) {
+                let sidx = shadows.len()
+                shadows.push(ds)
+                out.push(CssFilterOp { kind: 9u8, amount: sidx.to_f64() })
+            }
         }
     }
-    out
+    (move out, move shadows)
+}
+
+priv fn apply_filter_drop_shadow(
+    mut c: Canvas,
+    fx0: i64,
+    fy0: i64,
+    fw: i64,
+    fh: i64,
+    ds: CssDropShadowOp,
+) {
+    if (fw <= 0 || fh <= 0 || ds.color.a == 0u8) {
+        return
+    }
+    let fg = save_canvas_rect(c, fx0, fy0, fw, fh)
+    zero_canvas_rect(mut c, fx0, fy0, fw, fh)
+    let cw = c.width.to_u64()
+    let fw_u = fw.to_u64()
+    let sa_mul = ds.color.a.to_u64()
+    for ry in 0..fh {
+        let dy = ry + ds.dy
+        if (dy < 0 || dy >= fh) { continue }
+        let srow = ry.to_u64() * fw_u * 4u64
+        let drow = (fy0 + dy).to_u64() * cw * 4u64
+        for rx in 0..fw {
+            let dx = rx + ds.dx
+            if (dx < 0 || dx >= fw) { continue }
+            let fa = fg[srow + rx.to_u64() * 4u64 + 3u64].to_u64()
+            if (fa == 0u64) { continue }
+            let sh_a = ((fa * sa_mul + 127u64) / 255u64).to_u8()
+            let di = drow + (fx0 + dx).to_u64() * 4u64
+            let sa_u = sh_a.to_u64()
+            c.pixels[di] = ((ds.color.r.to_u64() * sa_u + 127u64) / 255u64).to_u8()
+            c.pixels[di + 1u64] = ((ds.color.g.to_u64() * sa_u + 127u64) / 255u64).to_u8()
+            c.pixels[di + 2u64] = ((ds.color.b.to_u64() * sa_u + 127u64) / 255u64).to_u8()
+            c.pixels[di + 3u64] = sh_a
+        }
+    }
+    if (ds.blur > 0.1) {
+        apply_filter_blur_rgba(mut c, fx0, fy0, fw, fh, ds.blur)
+        // Re-premultiply pure shadow RGB with blurred alpha so edges stay exact color without darkening.
+        for ry in 0..fh {
+            let drow = (fy0 + ry).to_u64() * cw * 4u64
+            for rx in 0..fw {
+                let di = drow + (fx0 + rx).to_u64() * 4u64
+                let a_u = c.pixels[di + 3u64].to_u64()
+                if (a_u > 0u64) {
+                    c.pixels[di] = ((ds.color.r.to_u64() * a_u + 127u64) / 255u64).to_u8()
+                    c.pixels[di + 1u64] = ((ds.color.g.to_u64() * a_u + 127u64) / 255u64).to_u8()
+                    c.pixels[di + 2u64] = ((ds.color.b.to_u64() * a_u + 127u64) / 255u64).to_u8()
+                } else {
+                    c.pixels[di] = 0u8
+                    c.pixels[di + 1u64] = 0u8
+                    c.pixels[di + 2u64] = 0u8
+                }
+            }
+        }
+    }
+    composite_layer_over(mut c, fg.view_of(), fx0, fy0, fw, fh)
+}
+
+priv fn parse_css_filter_ops(raw: str) -> Vec<CssFilterOp> {
+    let (ops, _) = parse_css_filter_ops_with_shadows(raw)
+    ops
 }
 
 priv fn box_creates_stacking_ctx(st: ComputedStyle) -> bool {
@@ -3385,9 +3751,22 @@ priv fn paint_box_inner(
     }
 
     // CSS Masking L1 §7.4: when an element specifies `mask-image: url(...)`, composite its
-    // background through the mask's alpha channel; when an external/offline mask URL cannot load,
-    // do not paint an unmasked opaque rectangle over the page.
-    let mask_url = if (bw > 0 && bh > 0 && bw <= 256 && bh <= 256 && (st.has_bg || st.gradient.active)) {
+    // background through the mask's alpha channel; layer-level masks (`linear-gradient` /
+    // `data:` URIs on `paint_box`) modulate the full element subtree instead.
+    let raw_el_mask = if (bw > 0 && bh > 0) {
+        paint_node_mask_raw(doc, ext, tree.boxes[bi].node_id)
+    } else {
+        ""
+    }
+    let mask_low = paint_ascii_lower(raw_el_mask)
+    let mask_handled_on_layer = !raw_el_mask.is_empty() && bw * bh <= 400_000 && (
+        mask_low.contains("linear-gradient(")
+        || mask_low.contains("radial-gradient(")
+        || mask_low.contains("conic-gradient(")
+        || mask_low.contains("repeating-linear-gradient(")
+        || extract_first_css_url(raw_el_mask).starts_with("data:")
+    )
+    let mask_url = if (!mask_handled_on_layer && bw > 0 && bh > 0 && bw <= 256 && bh <= 256 && (st.has_bg || st.gradient.active)) {
         ext_mask_url(ext, tree.boxes[bi].node_id)
     } else {
         ""
@@ -3925,6 +4304,7 @@ priv fn apply_box_filters(
     fw: i64,
     fh: i64,
     f_ops: [CssFilterOp],
+    f_shadows: [CssDropShadowOp],
     invert_bp: i64,
     hue_deg: i64,
 ) {
@@ -3940,6 +4320,15 @@ priv fn apply_box_filters(
                     color_batch = []
                 }
                 apply_filter_blur_rgba(mut c, fx0, fy0, fw, fh, f_ops[fi].amount)
+            } else if (f_ops[fi].kind == 9u8) {
+                if (!color_batch.is_empty()) {
+                    apply_filter_ops(mut c, fx0, fy0, fw, fh, color_batch.view_of())
+                    color_batch = []
+                }
+                let sidx = f_ops[fi].amount.to_i64().to_u64()
+                if (sidx < f_shadows.len()) {
+                    apply_filter_drop_shadow(mut c, fx0, fy0, fw, fh, f_shadows[sidx])
+                }
             } else {
                 color_batch.push(f_ops[fi])
             }
@@ -4033,18 +4422,34 @@ priv fn paint_box(
     let has_poly = st.clip_poly_xs.len() >= 3 && st.clip_poly_xs.len() == st.clip_poly_ys.len()
     let has_skew = st.transform_skew_x_deg > 0.05 || st.transform_skew_x_deg < -0.05
     let f_ops: Vec<CssFilterOp> = []
+    let f_shadows: Vec<CssDropShadowOp> = []
     if (bw > 0 && bh > 0) {
         if (paint_node_prop_val(doc, ext, tree.boxes[bi].node_id, "filter") is .Some(fraw)) {
-            f_ops = parse_css_filter_ops(fraw)
+            let (po, ps) = parse_css_filter_ops_with_shadows(fraw)
+            f_ops = move po
+            f_shadows = move ps
         }
     }
+    let mask_raw = if (bw > 0 && bh > 0 && bw * bh <= 400_000) {
+        paint_node_mask_raw(doc, ext, tree.boxes[bi].node_id)
+    } else {
+        ""
+    }
+    let mask_raw_low = paint_ascii_lower(mask_raw)
+    let has_grad_mask = !mask_raw.is_empty() && (
+        mask_raw_low.contains("linear-gradient(")
+        || mask_raw_low.contains("radial-gradient(")
+        || mask_raw_low.contains("conic-gradient(")
+        || mask_raw_low.contains("repeating-linear-gradient(")
+    )
+    let has_layer_mask = has_grad_mask || (!mask_raw.is_empty() && extract_first_css_url(mask_raw).starts_with("data:"))
     let has_filter = bw > 0 && bh > 0 && (!f_ops.is_empty() || st.filter_invert_bp > 0 || st.filter_hue_deg != 0)
     let blend_mode: u8 = if (bw > 0 && bh > 0) {
         parse_mix_blend_mode(doc, ext, tree.boxes[bi].node_id)
     } else {
         0u8
     }
-    if (!has_poly && !has_skew && !has_filter && blend_mode == 0u8) {
+    if (!has_poly && !has_skew && !has_filter && !has_layer_mask && blend_mode == 0u8) {
         paint_box_inner(mut c, doc, ext, mut fonts, tree, box_id, raw_clip, suppressed, underlays)
         return
     }
@@ -4070,6 +4475,18 @@ priv fn paint_box(
     let pad_r = blur_pad
     let pad_b = blur_pad
     if (has_filter) {
+        for di in 0..f_shadows.len() {
+            let ds = f_shadows[di]
+            let bp = clamp_shadow_i64((ds.blur * 3.0 + 0.5).to_i64(), 0, 24) + 2
+            let pl = bp - ds.dx
+            let pr = bp + ds.dx
+            let pt = bp - ds.dy
+            let pb = bp + ds.dy
+            if (pl > pad_l) { pad_l = pl }
+            if (pr > pad_r) { pad_r = pr }
+            if (pt > pad_t) { pad_t = pt }
+            if (pb > pad_b) { pad_b = pb }
+        }
         if (st.shadow.active && !st.shadow.inset) {
             let sp = if (st.shadow.spread > 0) { st.shadow.spread } else { 0 }
             let ext_p = st.shadow.blur * 2 + sp + 2
@@ -4123,7 +4540,7 @@ priv fn paint_box(
                 let wid_clip = ClipRect { x0: lx0, y0: ly0, x1: lx1, y1: ly1, rr: raw_clip.rr, rx0: raw_clip.rx0, ry0: raw_clip.ry0, rx1: raw_clip.rx1, ry1: raw_clip.ry1 }
                 paint_box_inner(mut c, doc, ext, mut fonts, tree, box_id, wid_clip, suppressed, underlays)
                 if (has_filter) {
-                    apply_box_filters(mut c, lx0, ly0, lw, lh, f_ops.view_of(), st.filter_invert_bp, st.filter_hue_deg)
+                    apply_box_filters(mut c, lx0, ly0, lw, lh, f_ops.view_of(), f_shadows.view_of(), st.filter_invert_bp, st.filter_hue_deg)
                 }
                 let layer = save_canvas_rect(c, lx0, ly0, lw, lh)
                 restore_canvas_rect(mut c, saved.view_of(), lx0, ly0, lw, lh)
@@ -4153,7 +4570,7 @@ priv fn paint_box(
                 zero_canvas_rect(mut c, lx0, ly0, lw, lh)
                 let wid_clip = ClipRect { x0: lx0, y0: ly0, x1: lx1, y1: ly1, rr: raw_clip.rr, rx0: raw_clip.rx0, ry0: raw_clip.ry0, rx1: raw_clip.rx1, ry1: raw_clip.ry1 }
                 paint_box_inner(mut c, doc, ext, mut fonts, tree, box_id, wid_clip, suppressed, underlays)
-                apply_box_filters(mut c, lx0, ly0, lw, lh, f_ops.view_of(), st.filter_invert_bp, st.filter_hue_deg)
+                apply_box_filters(mut c, lx0, ly0, lw, lh, f_ops.view_of(), f_shadows.view_of(), st.filter_invert_bp, st.filter_hue_deg)
                 let layer = save_canvas_rect(c, lx0, ly0, lw, lh)
                 restore_canvas_rect(mut c, saved.view_of(), lx0, ly0, lw, lh)
                 composite_layer_over(mut c, layer.view_of(), lx0, ly0, lw, lh)
@@ -4164,7 +4581,7 @@ priv fn paint_box(
             return
         }
     }
-    if (has_filter || blend_mode != 0u8) {
+    if (has_filter || has_layer_mask || blend_mode != 0u8) {
         let lx0 = clamp_shadow_i64(if (bx - pad_l > raw_clip.x0) { bx - pad_l } else { raw_clip.x0 }, 0, cw)
         let ly0 = clamp_shadow_i64(if (by - pad_t > raw_clip.y0) { by - pad_t } else { raw_clip.y0 }, 0, ch)
         let lx1 = clamp_shadow_i64(if (bx + bw + pad_r < raw_clip.x1) { bx + bw + pad_r } else { raw_clip.x1 }, 0, cw)
@@ -4172,12 +4589,20 @@ priv fn paint_box(
         let lw = lx1 - lx0
         let lh = ly1 - ly0
         if (lw > 0 && lh > 0 && lw * lh <= 400000) {
+            let mask_opt: Option<Canvas> = if (has_layer_mask) {
+                rasterize_css_mask_canvas(doc, ext, tree.boxes[bi].node_id, mut fonts, mask_raw, bw, bh, st)
+            } else {
+                .None
+            }
             let saved = save_canvas_rect(c, lx0, ly0, lw, lh)
             zero_canvas_rect(mut c, lx0, ly0, lw, lh)
             let wid_clip = ClipRect { x0: lx0, y0: ly0, x1: lx1, y1: ly1, rr: raw_clip.rr, rx0: raw_clip.rx0, ry0: raw_clip.ry0, rx1: raw_clip.rx1, ry1: raw_clip.ry1 }
             paint_box_inner(mut c, doc, ext, mut fonts, tree, box_id, wid_clip, suppressed, underlays)
+            if (mask_opt is .Some(mc)) {
+                apply_canvas_alpha_mask(mut c, lx0, ly0, lw, lh, mc, bx, by)
+            }
             if (has_filter) {
-                apply_box_filters(mut c, lx0, ly0, lw, lh, f_ops.view_of(), st.filter_invert_bp, st.filter_hue_deg)
+                apply_box_filters(mut c, lx0, ly0, lw, lh, f_ops.view_of(), f_shadows.view_of(), st.filter_invert_bp, st.filter_hue_deg)
             }
             let layer = save_canvas_rect(c, lx0, ly0, lw, lh)
             restore_canvas_rect(mut c, saved.view_of(), lx0, ly0, lw, lh)
