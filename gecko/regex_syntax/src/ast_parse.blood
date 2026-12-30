@@ -1,0 +1,716 @@
+namespace fireblood_gecko_regex_syntax
+
+// Pure-Blood Unicode regex parser modeled on `regex-syntax/src/ast/parse.rs`.
+
+priv struct RegexParser {
+    src: Vec<u8>
+    pos: u64
+    flags: Flags
+    capture_index: u32
+    capture_names: Vec<str>
+    nest_limit: u32
+    nest_depth: u32
+}
+
+priv fn rp_new(pattern: str, nest_limit: u32) -> RegexParser {
+    RegexParser {
+        src: std.bytes.of_str(pattern),
+        pos: 0u64,
+        flags: default_flags(),
+        capture_index: 0u32,
+        capture_names: [],
+        nest_limit: nest_limit,
+        nest_depth: 0u32,
+    }
+}
+
+priv fn rp_peek(p: RegexParser) -> Option<u8> {
+    if p.pos < p.src.len() { .Some(p.src[p.pos]) } else { .None }
+}
+
+priv fn rp_peek_at(p: RegexParser, off: u64) -> Option<u8> {
+    let idx = p.pos + off
+    if idx < p.src.len() { .Some(p.src[idx]) } else { .None }
+}
+
+priv fn rp_decode_char(p: RegexParser) -> Option<(u32, u64)> {
+    if p.pos >= p.src.len() { return .None }
+    let b0 = p.src[p.pos].to_u32()
+    if b0 < 0x80u32 { return .Some((b0, 1u64)) }
+    if (b0 & 0xE0u32) == 0xC0u32 && p.pos + 1u64 < p.src.len() {
+        let b1 = p.src[p.pos + 1u64].to_u32()
+        return .Some((((b0 & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32), 2u64))
+    }
+    if (b0 & 0xF0u32) == 0xE0u32 && p.pos + 2u64 < p.src.len() {
+        let b1 = p.src[p.pos + 1u64].to_u32()
+        let b2 = p.src[p.pos + 2u64].to_u32()
+        return .Some((((b0 & 0x0Fu32) << 12u32) | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32), 3u64))
+    }
+    if (b0 & 0xF8u32) == 0xF0u32 && p.pos + 3u64 < p.src.len() {
+        let b1 = p.src[p.pos + 1u64].to_u32()
+        let b2 = p.src[p.pos + 2u64].to_u32()
+        let b3 = p.src[p.pos + 3u64].to_u32()
+        return .Some((((b0 & 0x07u32) << 18u32) | ((b1 & 0x3Fu32) << 12u32) | ((b2 & 0x3Fu32) << 6u32) | (b3 & 0x3Fu32), 4u64))
+    }
+    .Some((b0, 1u64))
+}
+
+priv fn hex_digit_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u32()) }
+    .None
+}
+
+priv fn rp_skip_ws_comments(mut p: RegexParser) {
+    if !p.flags.ignore_whitespace { return }
+    while (p.pos < p.src.len()) {
+        let b = p.src[p.pos]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8 {
+            p.pos += 1u64
+        } else if b == 35u8 {
+            while (p.pos < p.src.len() && p.src[p.pos] != 10u8) {
+                p.pos += 1u64
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn parse_hex_fixed(mut p: RegexParser, count: u64) -> Result<u32, AstError> {
+    let start = p.pos
+    let val: u32 = 0u32
+    for _ in 0..count {
+        let .Some(b) = rp_peek(p) else { return .Err(ast_err(.InvalidHexEscape, start, p.pos)) }
+        let .Some(d) = hex_digit_val(b) else { return .Err(ast_err(.InvalidHexEscape, start, p.pos)) }
+        val = (val << 4u32) | d
+        p.pos += 1u64
+    }
+    if !is_valid_scalar(val) {
+        return .Err(ast_err(.InvalidUnicodeEscape, start, p.pos))
+    }
+    .Ok(val)
+}
+
+priv fn parse_hex_braced(mut p: RegexParser) -> Result<u32, AstError> {
+    let start = p.pos
+    if rp_peek(p) != .Some(123u8) {
+        return .Err(ast_err(.InvalidUnicodeEscape, start, p.pos))
+    }
+    p.pos += 1u64
+    let val: u32 = 0u32
+    let digits: u32 = 0u32
+    loop {
+        let .Some(b) = rp_peek(p) else { return .Err(ast_err(.InvalidUnicodeEscape, start, p.pos)) }
+        if b == 125u8 {
+            p.pos += 1u64
+            break
+        }
+        let .Some(d) = hex_digit_val(b) else { return .Err(ast_err(.InvalidUnicodeEscape, start, p.pos)) }
+        if digits >= 8u32 { return .Err(ast_err(.InvalidUnicodeEscape, start, p.pos)) }
+        val = (val << 4u32) | d
+        digits += 1u32
+        p.pos += 1u64
+    }
+    if digits == 0u32 || !is_valid_scalar(val) {
+        return .Err(ast_err(.InvalidUnicodeEscape, start, p.pos))
+    }
+    .Ok(val)
+}
+
+priv fn parse_unicode_class(mut p: RegexParser, negated: bool) -> Result<ClassUnicode, AstError> {
+    let start = p.pos
+    let .Some(b0) = rp_peek(p) else {
+        return .Err(ast_err(.InvalidUnicodeProperty, start, p.pos))
+    }
+    if b0 != 123u8 {
+        let .Some((cp, nbytes)) = rp_decode_char(p) else {
+            return .Err(ast_err(.InvalidUnicodeProperty, start, p.pos))
+        }
+        p.pos += nbytes
+        return .Ok(ClassUnicode { negated: negated, kind: .OneLetter(cp) })
+    }
+    p.pos += 1u64
+    let neg = negated
+    if rp_peek(p) is .Some(94u8) {
+        neg = !neg
+        p.pos += 1u64
+    }
+    let name_start = p.pos
+    while (p.pos < p.src.len() && p.src[p.pos] != 125u8 && p.src[p.pos] != 61u8 && p.src[p.pos] != 58u8 && p.src[p.pos] != 33u8) {
+        p.pos += 1u64
+    }
+    let name = std.text.from_utf8_slice(p.src[name_start..p.pos]) ?? ""
+    if name.len() == 0u64 {
+        return .Err(ast_err(.InvalidUnicodeProperty, start, p.pos))
+    }
+    let .Some(sep) = rp_peek(p) else {
+        return .Err(ast_err(.InvalidUnicodeProperty, start, p.pos))
+    }
+    if sep == 125u8 {
+        p.pos += 1u64
+        return .Ok(ClassUnicode { negated: neg, kind: .Named(move name) })
+    }
+    let op: ClassUnicodeOpKind = if sep == 61u8 {
+        p.pos += 1u64
+        .Equal
+    } else if sep == 58u8 {
+        p.pos += 1u64
+        .Colon
+    } else if sep == 33u8 && rp_peek_at(p, 1u64) is .Some(61u8) {
+        p.pos += 2u64
+        .NotEqual
+    } else {
+        return .Err(ast_err(.InvalidUnicodeProperty, start, p.pos))
+    }
+    let val_start = p.pos
+    while (p.pos < p.src.len() && p.src[p.pos] != 125u8) {
+        p.pos += 1u64
+    }
+    if rp_peek(p) != .Some(125u8) {
+        return .Err(ast_err(.InvalidUnicodeProperty, start, p.pos))
+    }
+    let value = std.text.from_utf8_slice(p.src[val_start..p.pos]) ?? ""
+    p.pos += 1u64
+    if value.len() == 0u64 {
+        return .Err(ast_err(.InvalidUnicodeProperty, start, p.pos))
+    }
+    .Ok(ClassUnicode {
+        negated: neg,
+        kind: .NamedValue { op: op, name: move name, value: move value },
+    })
+}
+
+priv fn parse_escape_literal(mut p: RegexParser) -> Result<u32, AstError> {
+    let start = p.pos
+    let .Some((cp, nbytes)) = rp_decode_char(p) else {
+        return .Err(ast_err(.TrailingBackslash, start, p.pos))
+    }
+    p.pos += nbytes
+    if cp == 97u32 { return .Ok(7u32) }   // \a
+    if cp == 102u32 { return .Ok(12u32) } // \f
+    if cp == 116u32 { return .Ok(9u32) }  // \t
+    if cp == 110u32 { return .Ok(10u32) } // \n
+    if cp == 114u32 { return .Ok(13u32) } // \r
+    if cp == 118u32 { return .Ok(11u32) } // \v
+    if cp == 120u32 {
+        return if rp_peek(p) is .Some(123u8) { parse_hex_braced(mut p) } else { parse_hex_fixed(mut p, 2u64) }
+    }
+    if cp == 117u32 {
+        return if rp_peek(p) is .Some(123u8) { parse_hex_braced(mut p) } else { parse_hex_fixed(mut p, 4u64) }
+    }
+    if cp == 85u32 {
+        return if rp_peek(p) is .Some(123u8) { parse_hex_braced(mut p) } else { parse_hex_fixed(mut p, 8u64) }
+    }
+    if cp >= 49u32 && cp <= 57u32 {
+        return .Err(ast_err(.UnsupportedBackref, start, p.pos))
+    }
+    if cp == 48u32 {
+        return .Ok(0u32)
+    }
+    if is_meta_char(cp) || cp == 45u32 || cp == 32u32 || cp == 61u32 || cp == 58u32 || cp == 44u32 || cp == 59u32 || cp == 60u32 || cp == 62u32 || cp == 39u32 || cp == 34u32 || cp == 47u32 {
+        return .Ok(cp)
+    }
+    .Err(ast_err(.InvalidEscape, start, p.pos))
+}
+
+priv fn parse_escape_ast(mut p: RegexParser) -> Result<Ast, AstError> {
+    let start = p.pos
+    let .Some(b) = rp_peek(p) else {
+        return .Err(ast_err(.TrailingBackslash, start, p.pos))
+    }
+    if b == 65u8 { p.pos += 1u64; return .Ok(.Assertion(.StartText)) }
+    if b == 122u8 { p.pos += 1u64; return .Ok(.Assertion(.EndText)) }
+    if b == 66u8 { p.pos += 1u64; return .Ok(.Assertion(.NotWordBoundary)) }
+    if b == 98u8 {
+        p.pos += 1u64
+        if rp_peek(p) is .Some(123u8) {
+            p.pos += 1u64
+            let ns = p.pos
+            while (p.pos < p.src.len() && p.src[p.pos] != 125u8) { p.pos += 1u64 }
+            if rp_peek(p) != .Some(125u8) { return .Err(ast_err(.InvalidEscape, start, p.pos)) }
+            let word = std.text.from_utf8_slice(p.src[ns..p.pos]) ?? ""
+            p.pos += 1u64
+            if word == "start" { return .Ok(.Assertion(.WordBoundaryStart)) }
+            if word == "end" { return .Ok(.Assertion(.WordBoundaryEnd)) }
+            if word == "start-half" { return .Ok(.Assertion(.WordBoundaryStartHalf)) }
+            if word == "end-half" { return .Ok(.Assertion(.WordBoundaryEndHalf)) }
+            return .Err(ast_err(.InvalidEscape, start, p.pos))
+        }
+        return .Ok(.Assertion(.WordBoundary))
+    }
+    if b == 100u8 { p.pos += 1u64; return .Ok(.ClassPerlAst(ClassPerl { kind: .Digit, negated: false })) }
+    if b == 68u8 { p.pos += 1u64; return .Ok(.ClassPerlAst(ClassPerl { kind: .Digit, negated: true })) }
+    if b == 115u8 { p.pos += 1u64; return .Ok(.ClassPerlAst(ClassPerl { kind: .Space, negated: false })) }
+    if b == 83u8 { p.pos += 1u64; return .Ok(.ClassPerlAst(ClassPerl { kind: .Space, negated: true })) }
+    if b == 119u8 { p.pos += 1u64; return .Ok(.ClassPerlAst(ClassPerl { kind: .Word, negated: false })) }
+    if b == 87u8 { p.pos += 1u64; return .Ok(.ClassPerlAst(ClassPerl { kind: .Word, negated: true })) }
+    if b == 112u8 { p.pos += 1u64; return .Ok(.ClassUnicodeAst(parse_unicode_class(mut p, false)?)) }
+    if b == 80u8 { p.pos += 1u64; return .Ok(.ClassUnicodeAst(parse_unicode_class(mut p, true)?)) }
+    .Ok(.Literal(parse_escape_literal(mut p)?))
+}
+
+priv fn parse_posix_class(name: str) -> Option<ClassAsciiKind> {
+    if name == "alnum" { return .Some(.Alnum) }
+    if name == "alpha" { return .Some(.Alpha) }
+    if name == "ascii" { return .Some(.Ascii) }
+    if name == "blank" { return .Some(.Blank) }
+    if name == "cntrl" { return .Some(.Cntrl) }
+    if name == "digit" { return .Some(.Digit) }
+    if name == "graph" { return .Some(.Graph) }
+    if name == "lower" { return .Some(.Lower) }
+    if name == "print" { return .Some(.Print) }
+    if name == "punct" { return .Some(.Punct) }
+    if name == "space" { return .Some(.Space) }
+    if name == "upper" { return .Some(.Upper) }
+    if name == "word" { return .Some(.Word) }
+    if name == "xdigit" { return .Some(.Xdigit) }
+    .None
+}
+
+priv fn parse_class_set_item(mut p: RegexParser) -> Result<ClassSetItem, AstError> {
+    let start = p.pos
+    let .Some(b) = rp_peek(p) else { return .Err(ast_err(.UnclosedClass, start, p.pos)) }
+    if b == 91u8 {
+        if rp_peek_at(p, 1u64) is .Some(58u8) {
+            p.pos += 2u64
+            let neg = false
+            if rp_peek(p) is .Some(94u8) {
+                neg = true
+                p.pos += 1u64
+            }
+            let ns = p.pos
+            while (p.pos < p.src.len() && p.src[p.pos] != 58u8) { p.pos += 1u64 }
+            let pname = std.text.from_utf8_slice(p.src[ns..p.pos]) ?? ""
+            if rp_peek(p) != .Some(58u8) || rp_peek_at(p, 1u64) != .Some(93u8) {
+                return .Err(ast_err(.InvalidPosixClass, start, p.pos))
+            }
+            p.pos += 2u64
+            let .Some(kind) = parse_posix_class(pname) else {
+                return .Err(ast_err(.InvalidPosixClass, start, p.pos))
+            }
+            return .Ok(.Ascii(ClassAscii { kind: kind, negated: neg }))
+        }
+        let nested = parse_class_bracketed(mut p)?
+        return .Ok(.Bracketed(Box.new(move nested)))
+    }
+    if b == 92u8 {
+        p.pos += 1u64
+        let .Some(eb) = rp_peek(p) else { return .Err(ast_err(.TrailingBackslash, start, p.pos)) }
+        if eb == 100u8 { p.pos += 1u64; return .Ok(.Perl(ClassPerl { kind: .Digit, negated: false })) }
+        if eb == 68u8 { p.pos += 1u64; return .Ok(.Perl(ClassPerl { kind: .Digit, negated: true })) }
+        if eb == 115u8 { p.pos += 1u64; return .Ok(.Perl(ClassPerl { kind: .Space, negated: false })) }
+        if eb == 83u8 { p.pos += 1u64; return .Ok(.Perl(ClassPerl { kind: .Space, negated: true })) }
+        if eb == 119u8 { p.pos += 1u64; return .Ok(.Perl(ClassPerl { kind: .Word, negated: false })) }
+        if eb == 87u8 { p.pos += 1u64; return .Ok(.Perl(ClassPerl { kind: .Word, negated: true })) }
+        if eb == 112u8 { p.pos += 1u64; return .Ok(.Unicode(parse_unicode_class(mut p, false)?)) }
+        if eb == 80u8 { p.pos += 1u64; return .Ok(.Unicode(parse_unicode_class(mut p, true)?)) }
+        return .Ok(.Literal(parse_escape_literal(mut p)?))
+    }
+    let .Some((cp, nbytes)) = rp_decode_char(p) else {
+        return .Err(ast_err(.UnclosedClass, start, p.pos))
+    }
+    p.pos += nbytes
+    .Ok(.Literal(cp))
+}
+
+priv fn parse_class_set(mut p: RegexParser) -> Result<ClassSet, AstError> {
+    let items: Vec<ClassSetItem> = []
+    let lhs_opt: Option<ClassSet> = .None
+    let pending_op: Option<ClassSetBinaryOpKind> = .None
+    let first = true
+
+    loop {
+        if p.pos >= p.src.len() {
+            return .Err(ast_err(.UnclosedClass, p.pos, p.pos))
+        }
+        let b = p.src[p.pos]
+        if b == 93u8 && !first {
+            break
+        }
+        // Binary set operators inside bracketed classes: &&, --, ~~
+        if !first && p.pos + 1u64 < p.src.len() {
+            let b1 = p.src[p.pos + 1u64]
+            let op_opt: Option<ClassSetBinaryOpKind> = if b == 38u8 && b1 == 38u8 {
+                .Some(.Intersection)
+            } else if b == 45u8 && b1 == 45u8 {
+                .Some(.Difference)
+            } else if b == 126u8 && b1 == 126u8 {
+                .Some(.SymmetricDifference)
+            } else {
+                .None
+            }
+            if op_opt is .Some(new_op) {
+                p.pos += 2u64
+                let cur_set: ClassSet = if items.len() == 0u64 {
+                    .Item(.Empty)
+                } else if items.len() == 1u64 {
+                    let only = try { items.pop()? } catch { std.NotFound { .. } => .Empty }
+                    .Item(move only)
+                } else {
+                    let tmp: Vec<ClassSetItem> = []
+                    while (items.len() > 0u64) {
+                        let it = try { items.pop()? } catch { std.NotFound { .. } => break }
+                        tmp.push(move it)
+                    }
+                    let ordered: Vec<ClassSetItem> = []
+                    while (tmp.len() > 0u64) {
+                        let it = try { tmp.pop()? } catch { std.NotFound { .. } => break }
+                        ordered.push(move it)
+                    }
+                    .Item(.Union(move ordered))
+                }
+                if pending_op is .Some(pop) && lhs_opt is .Some(prev_lhs) {
+                    lhs_opt = .Some(.BinaryOp { kind: pop, lhs: Box.new(move prev_lhs), rhs: Box.new(move cur_set) })
+                } else {
+                    lhs_opt = .Some(move cur_set)
+                }
+                pending_op = .Some(new_op)
+                first = true
+                continue
+            }
+        }
+        first = false
+        let item_start = p.pos
+        let item = parse_class_set_item(mut p)?
+        // Range check: literal followed by single '-' (not '--' or '-]')
+        if item is .Literal(lo) && rp_peek(p) is .Some(45u8) {
+            let next1 = rp_peek_at(p, 1u64)
+            if next1 is .Some(nb) && nb != 93u8 && nb != 45u8 {
+                p.pos += 1u64
+                let rhs = parse_class_set_item(mut p)?
+                match rhs {
+                    .Literal(hi) => {
+                        if lo > hi {
+                            return .Err(ast_err(.InvalidClassRange, item_start, p.pos))
+                        }
+                        items.push(.Range { start: lo, end: hi })
+                    },
+                    _ => return .Err(ast_err(.InvalidClassRange, item_start, p.pos)),
+                }
+                continue
+            }
+        }
+        items.push(move item)
+    }
+
+    let tail: ClassSet = if items.len() == 0u64 {
+        .Item(.Empty)
+    } else if items.len() == 1u64 {
+        let only = try { items.pop()? } catch { std.NotFound { .. } => .Empty }
+        .Item(move only)
+    } else {
+        let tmp: Vec<ClassSetItem> = []
+        while (items.len() > 0u64) {
+            let it = try { items.pop()? } catch { std.NotFound { .. } => break }
+            tmp.push(move it)
+        }
+        let ordered: Vec<ClassSetItem> = []
+        while (tmp.len() > 0u64) {
+            let it = try { tmp.pop()? } catch { std.NotFound { .. } => break }
+            ordered.push(move it)
+        }
+        .Item(.Union(move ordered))
+    }
+
+    if pending_op is .Some(pop) && lhs_opt is .Some(prev_lhs) {
+        .Ok(.BinaryOp { kind: pop, lhs: Box.new(move prev_lhs), rhs: Box.new(move tail) })
+    } else {
+        .Ok(move tail)
+    }
+}
+
+priv fn parse_class_bracketed(mut p: RegexParser) -> Result<ClassBracketed, AstError> {
+    let start = p.pos
+    if p.nest_depth >= p.nest_limit {
+        return .Err(ast_err(.NestLimitExceeded, start, p.pos))
+    }
+    p.nest_depth += 1u32
+    p.pos += 1u64 // '['
+    let negated = false
+    if rp_peek(p) is .Some(94u8) {
+        negated = true
+        p.pos += 1u64
+    }
+    let cs = parse_class_set(mut p)?
+    if rp_peek(p) != .Some(93u8) {
+        p.nest_depth -= 1u32
+        return .Err(ast_err(.UnclosedClass, start, p.pos))
+    }
+    p.pos += 1u64 // ']'
+    p.nest_depth -= 1u32
+    .Ok(ClassBracketed { negated: negated, kind: move cs })
+}
+
+priv fn parse_u32_digits(mut p: RegexParser) -> Option<u32> {
+    let start = p.pos
+    let val: u64 = 0u64
+    while (p.pos < p.src.len() && p.src[p.pos] >= 48u8 && p.src[p.pos] <= 57u8) {
+        val = val * 10u64 + (p.src[p.pos] - 48u8).to_u64()
+        if val > 4294967295u64 { return .None }
+        p.pos += 1u64
+    }
+    if p.pos == start { .None } else { .Some(val.to_u32()) }
+}
+
+priv fn parse_repetition_if_present(mut p: RegexParser, move atom: Ast) -> Result<Ast, AstError> {
+    let start = p.pos
+    let .Some(b) = rp_peek(p) else { return .Ok(move atom) }
+    let kind_opt: Option<RepetitionKind> = if b == 63u8 {
+        p.pos += 1u64
+        .Some(.ZeroOrOne)
+    } else if b == 42u8 {
+        p.pos += 1u64
+        .Some(.ZeroOrMore)
+    } else if b == 43u8 {
+        p.pos += 1u64
+        .Some(.OneOrMore)
+    } else if b == 123u8 {
+        p.pos += 1u64
+        let .Some(lo) = parse_u32_digits(mut p) else {
+            return .Err(ast_err(.InvalidRepetition, start, p.pos))
+        }
+        let .Some(sep) = rp_peek(p) else {
+            return .Err(ast_err(.UnclosedRepetition, start, p.pos))
+        }
+        if sep == 125u8 {
+            p.pos += 1u64
+            .Some(.Range(.Exactly(lo)))
+        } else if sep == 44u8 {
+            p.pos += 1u64
+            if rp_peek(p) is .Some(125u8) {
+                p.pos += 1u64
+                .Some(.Range(.AtLeast(lo)))
+            } else {
+                let .Some(hi) = parse_u32_digits(mut p) else {
+                    return .Err(ast_err(.InvalidRepetition, start, p.pos))
+                }
+                if hi < lo || rp_peek(p) != .Some(125u8) {
+                    return .Err(ast_err(.InvalidRepetition, start, p.pos))
+                }
+                p.pos += 1u64
+                .Some(.Range(.Bounded { lo: lo, hi: hi }))
+            }
+        } else {
+            return .Err(ast_err(.InvalidRepetition, start, p.pos))
+        }
+    } else {
+        .None
+    }
+
+    let .Some(kind) = kind_opt else { return .Ok(move atom) }
+    let greedy = !p.flags.swap_greed
+    if rp_peek(p) is .Some(63u8) {
+        p.pos += 1u64
+        greedy = !greedy
+    }
+    .Ok(.RepetitionAst(Repetition { kind: kind, greedy: greedy, ast: Box.new(move atom) }))
+}
+
+priv fn str_vec_has(xs: [str], target: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+priv fn parse_flags_spec(mut p: RegexParser, base: Flags) -> Result<(Flags, bool), AstError> {
+    // Returns (new_flags, is_scoped_group_colon).
+    let f = base
+    let enable = true
+    let start = p.pos
+    while (p.pos < p.src.len()) {
+        let b = p.src[p.pos]
+        if b == 41u8 {
+            p.pos += 1u64
+            return .Ok((f, false))
+        }
+        if b == 58u8 {
+            p.pos += 1u64
+            return .Ok((f, true))
+        }
+        if b == 45u8 {
+            enable = false
+            p.pos += 1u64
+            continue
+        }
+        if b == 105u8 { f.case_insensitive = enable }
+        else if b == 109u8 { f.multi_line = enable }
+        else if b == 115u8 { f.dot_matches_new_line = enable }
+        else if b == 85u8 { f.swap_greed = enable }
+        else if b == 117u8 { f.unicode = enable }
+        else if b == 82u8 { f.crlf = enable }
+        else if b == 120u8 { f.ignore_whitespace = enable }
+        else { return .Err(ast_err(.InvalidFlag, start, p.pos)) }
+        p.pos += 1u64
+    }
+    .Err(ast_err(.UnclosedGroup, start, p.pos))
+}
+
+priv fn parse_group(mut p: RegexParser) -> Result<Ast, AstError> {
+    let start = p.pos
+    if p.nest_depth >= p.nest_limit {
+        return .Err(ast_err(.NestLimitExceeded, start, p.pos))
+    }
+    p.nest_depth += 1u32
+    p.pos += 1u64 // '('
+    let prev_flags = p.flags
+
+    if rp_peek(p) is .Some(63u8) {
+        p.pos += 1u64
+        let .Some(b) = rp_peek(p) else {
+            p.nest_depth -= 1u32
+            return .Err(ast_err(.UnclosedGroup, start, p.pos))
+        }
+        if b == 61u8 || b == 33u8 {
+            p.nest_depth -= 1u32
+            return .Err(ast_err(.UnsupportedLookaround, start, p.pos))
+        }
+        if b == 80u8 || b == 60u8 {
+            if b == 80u8 { p.pos += 1u64 }
+            if rp_peek(p) != .Some(60u8) {
+                p.nest_depth -= 1u32
+                return .Err(ast_err(.InvalidCaptureName, start, p.pos))
+            }
+            p.pos += 1u64
+            let ns = p.pos
+            while (p.pos < p.src.len() && p.src[p.pos] != 62u8) { p.pos += 1u64 }
+            if rp_peek(p) != .Some(62u8) {
+                p.nest_depth -= 1u32
+                return .Err(ast_err(.InvalidCaptureName, start, p.pos))
+            }
+            let cname = std.text.from_utf8_slice(p.src[ns..p.pos]) ?? ""
+            p.pos += 1u64
+            if cname.len() == 0u64 || str_vec_has(p.capture_names.view_of(), cname) {
+                p.nest_depth -= 1u32
+                return .Err(ast_err(.DuplicateCaptureName, start, p.pos))
+            }
+            p.capture_names.push(cname.clone())
+            p.capture_index += 1u32
+            let idx = p.capture_index
+            let inner = parse_alternation(mut p, true)?
+            if rp_peek(p) != .Some(41u8) {
+                p.nest_depth -= 1u32
+                return .Err(ast_err(.UnclosedGroup, start, p.pos))
+            }
+            p.pos += 1u64
+            p.flags = prev_flags
+            p.nest_depth -= 1u32
+            return .Ok(.GroupAst(Group { kind: .CaptureName { index: idx, name: move cname }, ast: Box.new(move inner) }))
+        }
+        let (new_flags, scoped) = parse_flags_spec(mut p, p.flags)?
+        if !scoped {
+            p.flags = new_flags
+            p.nest_depth -= 1u32
+            return .Ok(.FlagsSet(new_flags))
+        }
+        p.flags = new_flags
+        let inner = parse_alternation(mut p, true)?
+        if rp_peek(p) != .Some(41u8) {
+            p.nest_depth -= 1u32
+            return .Err(ast_err(.UnclosedGroup, start, p.pos))
+        }
+        p.pos += 1u64
+        p.flags = prev_flags
+        p.nest_depth -= 1u32
+        return .Ok(.GroupAst(Group { kind: .NonCapturing(new_flags), ast: Box.new(move inner) }))
+    }
+
+    p.capture_index += 1u32
+    let idx = p.capture_index
+    let inner = parse_alternation(mut p, true)?
+    if rp_peek(p) != .Some(41u8) {
+        p.nest_depth -= 1u32
+        return .Err(ast_err(.UnclosedGroup, start, p.pos))
+    }
+    p.pos += 1u64
+    p.flags = prev_flags
+    p.nest_depth -= 1u32
+    .Ok(.GroupAst(Group { kind: .CaptureIndex(idx), ast: Box.new(move inner) }))
+}
+
+priv fn parse_concat(mut p: RegexParser, in_group: bool) -> Result<Ast, AstError> {
+    let items: Vec<Ast> = []
+    loop {
+        rp_skip_ws_comments(mut p)
+        let .Some(b) = rp_peek(p) else { break }
+        if b == 124u8 { break }
+        if b == 41u8 {
+            if !in_group {
+                return .Err(ast_err(.UnopenedGroup, p.pos, p.pos + 1u64))
+            }
+            break
+        }
+        if b == 63u8 || b == 42u8 || b == 43u8 {
+            return .Err(ast_err(.RepetitionMissing, p.pos, p.pos + 1u64))
+        }
+
+        let atom: Ast = if b == 40u8 {
+            parse_group(mut p)?
+        } else if b == 91u8 {
+            let cb = parse_class_bracketed(mut p)?
+            .ClassBracketedAst(move cb)
+        } else if b == 92u8 {
+            p.pos += 1u64
+            parse_escape_ast(mut p)?
+        } else if b == 46u8 {
+            p.pos += 1u64
+            .Dot
+        } else if b == 94u8 {
+            p.pos += 1u64
+            .Assertion(.StartLine)
+        } else if b == 36u8 {
+            p.pos += 1u64
+            .Assertion(.EndLine)
+        } else {
+            let .Some((cp, nbytes)) = rp_decode_char(p) else { break }
+            p.pos += nbytes
+            .Literal(cp)
+        }
+
+        let quant = parse_repetition_if_present(mut p, move atom)?
+        items.push(move quant)
+    }
+
+    if items.len() == 0u64 {
+        .Ok(.Empty)
+    } else if items.len() == 1u64 {
+        let only = try { items.pop()? } catch { std.NotFound { .. } => .Empty }
+        .Ok(move only)
+    } else {
+        .Ok(.Concat(move items))
+    }
+}
+
+priv fn parse_alternation(mut p: RegexParser, in_group: bool) -> Result<Ast, AstError> {
+    let alts: Vec<Ast> = []
+    loop {
+        let branch = parse_concat(mut p, in_group)?
+        alts.push(move branch)
+        if rp_peek(p) is .Some(124u8) {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+    if alts.len() == 1u64 {
+        let only = try { alts.pop()? } catch { std.NotFound { .. } => .Empty }
+        .Ok(move only)
+    } else {
+        .Ok(.Alternation(move alts))
+    }
+}
+
+pub fn parse_ast(pattern: str) -> Result<Ast, AstError> {
+    parse_ast_with_limit(pattern, 250u32)
+}
+
+pub fn parse_ast_with_limit(pattern: str, nest_limit: u32) -> Result<Ast, AstError> {
+    let p = rp_new(pattern, nest_limit)
+    let ast = parse_alternation(mut p, false)?
+    if p.pos != p.src.len() {
+        return .Err(ast_err(.UnexpectedChar, p.pos, p.src.len()))
+    }
+    .Ok(move ast)
+}

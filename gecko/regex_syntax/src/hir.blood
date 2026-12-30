@@ -1,0 +1,550 @@
+namespace fireblood_gecko_regex_syntax
+
+// Pure-Blood HIR, interval set algebra & real UCD 16.0.0 property lookup
+// modeled on `regex-syntax/src/{hir/mod,hir/interval,hir/translate,unicode}.rs`.
+
+@derive(Copy, Eq)
+pub enum Look {
+    Start,
+    End,
+    StartLF,
+    EndLF,
+    StartCRLF,
+    EndCRLF,
+    WordAscii,
+    WordAsciiNegate,
+    WordUnicode,
+    WordUnicodeNegate,
+    WordStartUnicode,
+    WordEndUnicode,
+    WordStartHalfUnicode,
+    WordEndHalfUnicode,
+}
+
+@derive(Copy, Eq)
+pub struct HirProperties {
+    pub minimum_len: Option<u64>
+    pub maximum_len: Option<u64>
+    pub utf8: bool
+    pub explicit_captures_len: u32
+}
+
+pub enum HirKind {
+    Empty,
+    Literal(Vec<u8>),
+    ClassUnicode(Vec<(u32, u32)>),
+    Look(Look),
+    Repetition {
+        min: u32
+        max: Option<u32>
+        greedy: bool
+        sub: Box<Hir>
+    },
+    Capture {
+        index: u32
+        name: Option<str>
+        sub: Box<Hir>
+    },
+    Concat(Vec<Hir>),
+    Alternation(Vec<Hir>),
+}
+
+pub struct Hir {
+    pub kind: HirKind
+    pub props: HirProperties
+}
+
+@derive(Copy, Eq)
+pub enum HirError {
+    AstParseError(AstErrorKind),
+    UnknownUnicodeProperty,
+    InvalidUnicodeRange,
+}
+
+// --- Interval set algebra (sorted, disjoint, non-adjacent scalar ranges) ---
+
+priv fn sort_ranges(mut rs: Vec<(u32, u32)>) {
+    let n = rs.len()
+    if n <= 1u64 { return }
+    for i in 1..n {
+        let key = rs[i]
+        let j = i
+        while (j > 0u64 && (rs[j - 1u64].0 > key.0 || (rs[j - 1u64].0 == key.0 && rs[j - 1u64].1 > key.1))) {
+            rs[j] = rs[j - 1u64]
+            j -= 1u64
+        }
+        rs[j] = key
+    }
+}
+
+pub fn interval_canonicalize(ranges: [(u32, u32)]) -> Vec<(u32, u32)> {
+    let rs: Vec<(u32, u32)> = []
+    for i in 0..ranges.len() {
+        let (s, e) = ranges[i]
+        if s <= e { rs.push((s, e)) }
+    }
+    if rs.len() <= 1u64 { return rs }
+    sort_ranges(mut rs)
+    let out: Vec<(u32, u32)> = []
+    let cur = rs[0u64]
+    for i in 1..rs.len() {
+        let nxt = rs[i]
+        if nxt.0 <= cur.1 || (cur.1 < 0x10FFFFu32 && nxt.0 == cur.1 + 1u32) {
+            if nxt.1 > cur.1 { cur = (cur.0, nxt.1) }
+        } else {
+            out.push(cur)
+            cur = nxt
+        }
+    }
+    out.push(cur)
+    out
+}
+
+pub fn interval_negate(ranges: [(u32, u32)]) -> Vec<(u32, u32)> {
+    let norm = interval_canonicalize(ranges)
+    let out: Vec<(u32, u32)> = []
+    let cur: u32 = 0u32
+    for i in 0..norm.len() {
+        let (s, e) = norm[i]
+        if cur < s {
+            let hi = s - 1u32
+            // Exclude UTF-16 surrogates 0xD800..=0xDFFF
+            if cur <= 0xDFFFu32 && hi >= 0xD800u32 {
+                if cur < 0xD800u32 { out.push((cur, 0xD7FFu32)) }
+                if hi > 0xDFFFu32 { out.push((0xE000u32, hi)) }
+            } else {
+                out.push((cur, hi))
+            }
+        }
+        if e >= 0x10FFFFu32 { return out }
+        cur = e + 1u32
+    }
+    if cur <= 0x10FFFFu32 {
+        if cur <= 0xDFFFu32 {
+            if cur < 0xD800u32 { out.push((cur, 0xD7FFu32)) }
+            out.push((0xE000u32, 0x10FFFFu32))
+        } else {
+            out.push((cur, 0x10FFFFu32))
+        }
+    }
+    out
+}
+
+pub fn interval_union(a: [(u32, u32)], b: [(u32, u32)]) -> Vec<(u32, u32)> {
+    let combined: Vec<(u32, u32)> = []
+    for i in 0..a.len() { combined.push(a[i]) }
+    for i in 0..b.len() { combined.push(b[i]) }
+    interval_canonicalize(combined.view_of())
+}
+
+pub fn interval_intersect(a: [(u32, u32)], b: [(u32, u32)]) -> Vec<(u32, u32)> {
+    let na = interval_canonicalize(a)
+    let nb = interval_canonicalize(b)
+    let out: Vec<(u32, u32)> = []
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while (i < na.len() && j < nb.len()) {
+        let lo = if na[i].0 > nb[j].0 { na[i].0 } else { nb[j].0 }
+        let hi = if na[i].1 < nb[j].1 { na[i].1 } else { nb[j].1 }
+        if lo <= hi { out.push((lo, hi)) }
+        if na[i].1 < nb[j].1 { i += 1u64 } else { j += 1u64 }
+    }
+    out
+}
+
+pub fn interval_diff(a: [(u32, u32)], b: [(u32, u32)]) -> Vec<(u32, u32)> {
+    let nb = interval_negate(b)
+    interval_intersect(a, nb.view_of())
+}
+
+pub fn interval_contains(ranges: [(u32, u32)], cp: u32) -> bool {
+    // Binary search over sorted disjoint ranges.
+    let lo: u64 = 0u64
+    let hi = ranges.len()
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2u64
+        let (s, e) = ranges[mid]
+        if cp < s {
+            hi = mid
+        } else if cp > e {
+            lo = mid + 1u64
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+pub fn interval_count_chars(ranges: [(u32, u32)]) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..ranges.len() {
+        total += (ranges[i].1 - ranges[i].0).to_u64() + 1u64
+    }
+    total
+}
+
+// --- Real UCD 16.0.0 property & case-folding lookup ---
+
+pub fn lookup_unicode_property(name: str) -> Option<Vec<(u32, u32)>> {
+    if lookup_general_category(name) is .Some(r) { return .Some(move r) }
+    if lookup_property_bool(name) is .Some(r) { return .Some(move r) }
+    if lookup_script(name) is .Some(r) { return .Some(move r) }
+    if lookup_script_extension(name) is .Some(r) { return .Some(move r) }
+    if lookup_age(name) is .Some(r) { return .Some(move r) }
+    // Common short aliases matching UCD PropertyValueAliases.txt
+    if name == "Letter" || name == "L" { return lookup_general_category("Letter") }
+    if name == "Nd" || name == "Decimal_Number" { return lookup_general_category("Decimal_Number") }
+    if name == "Lu" || name == "Uppercase_Letter" { return lookup_general_category("Uppercase_Letter") }
+    if name == "Ll" || name == "Lowercase_Letter" { return lookup_general_category("Lowercase_Letter") }
+    if name == "Space" || name == "White_Space" || name == "WSpace" { return lookup_property_bool("White_Space") }
+    if name == "Alphabetic" || name == "Alpha" { return lookup_property_bool("Alphabetic") }
+    .None
+}
+
+pub fn simple_case_fold_char(cp: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    out.push(cp)
+    for i in 0..CASE_FOLDING_SIMPLE.len() {
+        let (src, dst) = CASE_FOLDING_SIMPLE[i]
+        if src == cp {
+            out.push(dst)
+        }
+    }
+    out
+}
+
+pub fn expand_case_fold(ranges: [(u32, u32)]) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for i in 0..ranges.len() { out.push(ranges[i]) }
+    for i in 0..CASE_FOLDING_SIMPLE.len() {
+        let (src, dst) = CASE_FOLDING_SIMPLE[i]
+        if interval_contains(ranges, src) {
+            out.push((dst, dst))
+        }
+    }
+    interval_canonicalize(out.view_of())
+}
+
+priv fn perl_ranges(kind: ClassPerlKind, negated: bool) -> Vec<(u32, u32)> {
+    let base: Vec<(u32, u32)> = match kind {
+        .Digit => lookup_general_category("Decimal_Number") ?? [(48u32, 57u32)],
+        .Space => lookup_property_bool("White_Space") ?? [(9u32, 13u32), (32u32, 32u32)],
+        .Word => PERL_WORD.clone(),
+    }
+    if negated { interval_negate(base.view_of()) } else { interval_canonicalize(base.view_of()) }
+}
+
+priv fn ascii_class_ranges(a: ClassAscii) -> Vec<(u32, u32)> {
+    let base: Vec<(u32, u32)> = match a.kind {
+        .Alnum => [(48u32, 57u32), (65u32, 90u32), (97u32, 122u32)],
+        .Alpha => [(65u32, 90u32), (97u32, 122u32)],
+        .Ascii => [(0u32, 127u32)],
+        .Blank => [(9u32, 9u32), (32u32, 32u32)],
+        .Cntrl => [(0u32, 31u32), (127u32, 127u32)],
+        .Digit => [(48u32, 57u32)],
+        .Graph => [(33u32, 126u32)],
+        .Lower => [(97u32, 122u32)],
+        .Print => [(32u32, 126u32)],
+        .Punct => [(33u32, 47u32), (58u32, 64u32), (91u32, 96u32), (123u32, 126u32)],
+        .Space => [(9u32, 13u32), (32u32, 32u32)],
+        .Upper => [(65u32, 90u32)],
+        .Word => [(48u32, 57u32), (65u32, 90u32), (95u32, 95u32), (97u32, 122u32)],
+        .Xdigit => [(48u32, 57u32), (65u32, 70u32), (97u32, 102u32)],
+    }
+    if a.negated { interval_negate(base.view_of()) } else { base }
+}
+
+priv fn eval_unicode_class(u: ClassUnicode) -> Result<Vec<(u32, u32)>, HirError> {
+    let raw_opt: Option<Vec<(u32, u32)>> = match u.kind {
+        .OneLetter(cp) => {
+            let tmp: Vec<u8> = []
+            push_utf8_scalar(mut tmp, cp)
+            let s = std.text.from_utf8_slice(tmp.view_of()) ?? ""
+            lookup_unicode_property(s)
+        },
+        .Named(name) => lookup_unicode_property(name),
+        .NamedValue { name, value, .. } => {
+            if name == "Age" || name == "age" {
+                lookup_age("V${value}")
+            } else if name == "gc" || name == "General_Category" {
+                lookup_unicode_property(value)
+            } else if name == "sc" || name == "Script" {
+                lookup_script(value)
+            } else if name == "scx" || name == "Script_Extensions" {
+                lookup_script_extension(value)
+            } else {
+                lookup_unicode_property(value)
+            }
+        },
+    }
+    let .Some(raw) = raw_opt else { return .Err(.UnknownUnicodeProperty) }
+    let norm = interval_canonicalize(raw.view_of())
+    let neg = u.negated
+    if u.kind is .NamedValue { op: .NotEqual, .. } { neg = !neg }
+    .Ok(if neg { interval_negate(norm.view_of()) } else { move norm })
+}
+
+priv fn eval_class_set_item(item: ClassSetItem) -> Result<Vec<(u32, u32)>, HirError> {
+    match item {
+        .Empty => .Ok([]),
+        .Literal(cp) => .Ok([(cp, cp)]),
+        .Range { start, end } => if start <= end { .Ok([(start, end)]) } else { .Err(.InvalidUnicodeRange) },
+        .Ascii(a) => .Ok(ascii_class_ranges(a)),
+        .Perl(p) => .Ok(perl_ranges(p.kind, p.negated)),
+        .Unicode(u) => eval_unicode_class(u),
+        .Bracketed(sub) => {
+            let b = sub.view()
+            let inner = eval_class_set(b.kind)?
+            .Ok(if b.negated { interval_negate(inner.view_of()) } else { move inner })
+        },
+        .Union(items) => {
+            let acc: Vec<(u32, u32)> = []
+            for i in 0..items.len() {
+                let r = eval_class_set_item(items[i])?
+                for j in 0..r.len() { acc.push(r[j]) }
+            }
+            .Ok(interval_canonicalize(acc.view_of()))
+        },
+    }
+}
+
+priv fn eval_class_set(cs: ClassSet) -> Result<Vec<(u32, u32)>, HirError> {
+    match cs {
+        .Item(it) => eval_class_set_item(it),
+        .BinaryOp { kind, lhs, rhs } => {
+            let l = eval_class_set(lhs.view())?
+            let r = eval_class_set(rhs.view())?
+            match kind {
+                .Intersection => .Ok(interval_intersect(l.view_of(), r.view_of())),
+                .Difference => .Ok(interval_diff(l.view_of(), r.view_of())),
+                .SymmetricDifference => {
+                    let a = interval_diff(l.view_of(), r.view_of())
+                    let b = interval_diff(r.view_of(), l.view_of())
+                    .Ok(interval_union(a.view_of(), b.view_of()))
+                },
+            }
+        },
+    }
+}
+
+priv fn empty_props() -> HirProperties {
+    HirProperties { minimum_len: .Some(0u64), maximum_len: .Some(0u64), utf8: true, explicit_captures_len: 0u32 }
+}
+
+priv fn min_utf8_len(ranges: [(u32, u32)]) -> Option<u64> {
+    if ranges.len() == 0u64 { return .None }
+    let cp = ranges[0u64].0
+    .Some(if cp <= 0x7Fu32 { 1u64 } else if cp <= 0x7FFu32 { 2u64 } else if cp <= 0xFFFFu32 { 3u64 } else { 4u64 })
+}
+
+priv fn max_utf8_len(ranges: [(u32, u32)]) -> Option<u64> {
+    if ranges.len() == 0u64 { return .None }
+    let cp = ranges[ranges.len() - 1u64].1
+    .Some(if cp <= 0x7Fu32 { 1u64 } else if cp <= 0x7FFu32 { 2u64 } else if cp <= 0xFFFFu32 { 3u64 } else { 4u64 })
+}
+
+priv fn translate_inner(ast: Ast, flags: Flags) -> Result<Hir, HirError> {
+    let cur_flags = flags
+    match ast {
+        .Empty => .Ok(Hir { kind: .Empty, props: empty_props() }),
+        .FlagsSet(_) => .Ok(Hir { kind: .Empty, props: empty_props() }),
+        .Literal(cp) => {
+            if flags.case_insensitive {
+                let folded = expand_case_fold([(cp, cp)][0u64..1u64])
+                if folded.len() > 1u64 || folded[0u64].0 != folded[0u64].1 {
+                    let props = HirProperties {
+                        minimum_len: min_utf8_len(folded.view_of()),
+                        maximum_len: max_utf8_len(folded.view_of()),
+                        utf8: true,
+                        explicit_captures_len: 0u32,
+                    }
+                    return .Ok(Hir { kind: .ClassUnicode(move folded), props: props })
+                }
+            }
+            let bs: Vec<u8> = []
+            push_utf8_scalar(mut bs, cp)
+            let n = bs.len()
+            .Ok(Hir {
+                kind: .Literal(move bs),
+                props: HirProperties { minimum_len: .Some(n), maximum_len: .Some(n), utf8: true, explicit_captures_len: 0u32 },
+            })
+        },
+        .Dot => {
+            let rs: Vec<(u32, u32)> = if flags.dot_matches_new_line {
+                [(0u32, 0xD7FFu32), (0xE000u32, 0x10FFFFu32)]
+            } else if flags.crlf {
+                interval_negate([(10u32, 10u32), (13u32, 13u32)][0u64..2u64])
+            } else {
+                interval_negate([(10u32, 10u32)][0u64..1u64])
+            }
+            let props = HirProperties { minimum_len: .Some(1u64), maximum_len: .Some(4u64), utf8: true, explicit_captures_len: 0u32 }
+            .Ok(Hir { kind: .ClassUnicode(move rs), props: props })
+        },
+        .Assertion(ak) => {
+            let lk: Look = match ak {
+                .StartLine => if flags.multi_line { if flags.crlf { .StartCRLF } else { .StartLF } } else { .Start },
+                .EndLine => if flags.multi_line { if flags.crlf { .EndCRLF } else { .EndLF } } else { .End },
+                .StartText => .Start,
+                .EndText => .End,
+                .WordBoundary => if flags.unicode { .WordUnicode } else { .WordAscii },
+                .NotWordBoundary => if flags.unicode { .WordUnicodeNegate } else { .WordAsciiNegate },
+                .WordBoundaryStart => .WordStartUnicode,
+                .WordBoundaryEnd => .WordEndUnicode,
+                .WordBoundaryStartHalf => .WordStartHalfUnicode,
+                .WordBoundaryEndHalf => .WordEndHalfUnicode,
+            }
+            .Ok(Hir { kind: .Look(lk), props: empty_props() })
+        },
+        .ClassPerlAst(cp) => {
+            let rs = perl_ranges(cp.kind, cp.negated)
+            let props = HirProperties {
+                minimum_len: min_utf8_len(rs.view_of()),
+                maximum_len: max_utf8_len(rs.view_of()),
+                utf8: true,
+                explicit_captures_len: 0u32,
+            }
+            .Ok(Hir { kind: .ClassUnicode(move rs), props: props })
+        },
+        .ClassUnicodeAst(cu) => {
+            let rs = eval_unicode_class(cu)?
+            let final_rs = if flags.case_insensitive { expand_case_fold(rs.view_of()) } else { move rs }
+            let props = HirProperties {
+                minimum_len: min_utf8_len(final_rs.view_of()),
+                maximum_len: max_utf8_len(final_rs.view_of()),
+                utf8: true,
+                explicit_captures_len: 0u32,
+            }
+            .Ok(Hir { kind: .ClassUnicode(move final_rs), props: props })
+        },
+        .ClassBracketedAst(cb) => {
+            let raw = eval_class_set(cb.kind)?
+            let folded = if flags.case_insensitive { expand_case_fold(raw.view_of()) } else { move raw }
+            let final_rs = if cb.negated { interval_negate(folded.view_of()) } else { move folded }
+            let props = HirProperties {
+                minimum_len: min_utf8_len(final_rs.view_of()),
+                maximum_len: max_utf8_len(final_rs.view_of()),
+                utf8: true,
+                explicit_captures_len: 0u32,
+            }
+            .Ok(Hir { kind: .ClassUnicode(move final_rs), props: props })
+        },
+        .RepetitionAst(r) => {
+            let sub = translate_inner(r.ast.view(), flags)?
+            let min_c: u32 = 0u32
+            let max_c: Option<u32> = .None
+            match r.kind {
+                .ZeroOrOne => { min_c = 0u32; max_c = .Some(1u32) },
+                .ZeroOrMore => { min_c = 0u32; max_c = .None },
+                .OneOrMore => { min_c = 1u32; max_c = .None },
+                .Range(.Exactly(n)) => { min_c = n; max_c = .Some(n) },
+                .Range(.AtLeast(n)) => { min_c = n; max_c = .None },
+                .Range(.Bounded { lo, hi }) => { min_c = lo; max_c = .Some(hi) },
+            }
+            let min_len: Option<u64> = if min_c == 0u32 { .Some(0u64) } else if sub.props.minimum_len is .Some(ml) { .Some(ml * min_c.to_u64()) } else { .None }
+            let max_len: Option<u64> = if max_c is .Some(mc) && sub.props.maximum_len is .Some(mx) {
+                .Some(mx * mc.to_u64())
+            } else {
+                .None
+            }
+            let props = HirProperties {
+                minimum_len: min_len,
+                maximum_len: max_len,
+                utf8: sub.props.utf8,
+                explicit_captures_len: sub.props.explicit_captures_len,
+            }
+            .Ok(Hir { kind: .Repetition { min: min_c, max: max_c, greedy: r.greedy, sub: Box.new(move sub) }, props: props })
+        },
+        .GroupAst(g) => {
+            let sub_flags = match g.kind {
+                .NonCapturing(nf) => nf,
+                _ => flags,
+            }
+            let sub = translate_inner(g.ast.view(), sub_flags)?
+            match g.kind {
+                .NonCapturing(_) => .Ok(move sub),
+                .CaptureIndex(idx) => {
+                    let props = HirProperties {
+                        minimum_len: sub.props.minimum_len,
+                        maximum_len: sub.props.maximum_len,
+                        utf8: sub.props.utf8,
+                        explicit_captures_len: sub.props.explicit_captures_len + 1u32,
+                    }
+                    .Ok(Hir { kind: .Capture { index: idx, name: .None, sub: Box.new(move sub) }, props: props })
+                },
+                .CaptureName { index, name } => {
+                    let props = HirProperties {
+                        minimum_len: sub.props.minimum_len,
+                        maximum_len: sub.props.maximum_len,
+                        utf8: sub.props.utf8,
+                        explicit_captures_len: sub.props.explicit_captures_len + 1u32,
+                    }
+                    .Ok(Hir { kind: .Capture { index: index, name: .Some(name.clone()), sub: Box.new(move sub) }, props: props })
+                },
+            }
+        },
+        .Concat(items) => {
+            let out: Vec<Hir> = []
+            let min_sum: u64 = 0u64
+            let has_min = true
+            let max_sum: u64 = 0u64
+            let has_max = true
+            let caps: u32 = 0u32
+            for i in 0..items.len() {
+                if items[i] is .FlagsSet(nf) {
+                    cur_flags = nf
+                    continue
+                }
+                let h = translate_inner(items[i], cur_flags)?
+                if h.props.minimum_len is .Some(ml) { min_sum += ml } else { has_min = false }
+                if h.props.maximum_len is .Some(mx) { max_sum += mx } else { has_max = false }
+                caps += h.props.explicit_captures_len
+                out.push(move h)
+            }
+            let props = HirProperties {
+                minimum_len: if has_min { .Some(min_sum) } else { .None },
+                maximum_len: if has_max { .Some(max_sum) } else { .None },
+                utf8: true,
+                explicit_captures_len: caps,
+            }
+            .Ok(Hir { kind: .Concat(move out), props: props })
+        },
+        .Alternation(alts) => {
+            let out: Vec<Hir> = []
+            let min_v: Option<u64> = .None
+            let max_v: Option<u64> = .Some(0u64)
+            let caps: u32 = 0u32
+            for i in 0..alts.len() {
+                let h = translate_inner(alts[i], flags)?
+                if h.props.minimum_len is .Some(ml) {
+                    if min_v is .Some(cur) {
+                        if ml < cur { min_v = .Some(ml) }
+                    } else {
+                        min_v = .Some(ml)
+                    }
+                }
+                if max_v is .Some(cm) && h.props.maximum_len is .Some(mx) {
+                    if mx > cm { max_v = .Some(mx) }
+                } else {
+                    max_v = .None
+                }
+                caps += h.props.explicit_captures_len
+                out.push(move h)
+            }
+            let props = HirProperties {
+                minimum_len: min_v,
+                maximum_len: max_v,
+                utf8: true,
+                explicit_captures_len: caps,
+            }
+            .Ok(Hir { kind: .Alternation(move out), props: props })
+        },
+    }
+}
+
+pub fn parse_hir(pattern: str) -> Result<Hir, HirError> {
+    let ast = match parse_ast(pattern) {
+        .Ok(a) => a,
+        .Err(e) => return .Err(.AstParseError(e.kind)),
+    }
+    translate_inner(ast, default_flags())
+}
