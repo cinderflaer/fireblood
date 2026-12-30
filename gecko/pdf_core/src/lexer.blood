@@ -1,0 +1,450 @@
+namespace fireblood_gecko_pdf_core
+
+pub enum PdfObj {
+    Null
+    Bool { val: bool }
+    Int { val: i64 }
+    Real { val: f64 }
+    Name { val: str }
+    Str { val: Vec<u8> }
+    Array { items: Vec<PdfObj> }
+    Dict { entries: Vec<(str, PdfObj)> }
+    Ref { num: u64, gen: u32 }
+    Stream { entries: Vec<(str, PdfObj)>, data_off: u64, data_len: u64 }
+}
+
+pub fn is_ws_byte(b: u8) -> bool {
+    b == 0x00 || b == 0x09 || b == 0x0A || b == 0x0C || b == 0x0D || b == 0x20
+}
+
+pub fn is_delim_byte(b: u8) -> bool {
+    b == 0x28 || b == 0x29 || b == 0x3C || b == 0x3E || b == 0x5B || b == 0x5D
+        || b == 0x7B || b == 0x7D || b == 0x2F || b == 0x25
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 0x30 && b <= 0x39 { return .Some(b - 0x30) }
+    if b >= 0x41 && b <= 0x46 { return .Some(b - 0x41 + 10) }
+    if b >= 0x61 && b <= 0x66 { return .Some(b - 0x61 + 10) }
+    .None
+}
+
+pub fn skip_ws_and_comments(data: [u8], pos: u64) -> u64 {
+    let p = pos
+    while p < data.len() {
+        let b = data[p]
+        if is_ws_byte(b) {
+            p += 1
+            continue
+        }
+        if b == 0x25 { // '%'
+            while p < data.len() && data[p] != 0x0A && data[p] != 0x0D {
+                p += 1
+            }
+            continue
+        }
+        break
+    }
+    p
+}
+
+priv fn parse_name(data: [u8], pos: u64) -> Result<(str, u64), PdfError> {
+    // `data[pos]` is '/'
+    let p = pos + 1
+    let buf: Vec<u8> = []
+    while p < data.len() {
+        let b = data[p]
+        if is_ws_byte(b) || is_delim_byte(b) {
+            break
+        }
+        if b == 0x23 && p + 2 < data.len() { // '#XX'
+            if hex_nibble(data[p + 1]) is .Some(hi) && hex_nibble(data[p + 2]) is .Some(lo) {
+                buf.push((hi << 4) | lo)
+                p += 3
+                continue
+            }
+        }
+        buf.push(b)
+        p += 1
+    }
+    let s = std.text.from_utf8(buf) ?? ""
+    .Ok((s, p))
+}
+
+priv fn parse_literal_string(data: [u8], pos: u64) -> Result<(Vec<u8>, u64), PdfError> {
+    // `data[pos]` is '('
+    let p = pos + 1
+    let depth: u32 = 1
+    let out: Vec<u8> = []
+    while p < data.len() && depth > 0 {
+        let b = data[p]
+        p += 1
+        if b == 0x5C { // '\\'
+            if p >= data.len() {
+                break
+            }
+            let e = data[p]
+            p += 1
+            if e == 0x6E { out.push(0x0A) }       // \n
+            else if e == 0x72 { out.push(0x0D) }  // \r
+            else if e == 0x74 { out.push(0x09) }  // \t
+            else if e == 0x62 { out.push(0x08) }  // \b
+            else if e == 0x66 { out.push(0x0C) }  // \f
+            else if e == 0x28 { out.push(0x28) }  // \(
+            else if e == 0x29 { out.push(0x29) }  // \)
+            else if e == 0x5C { out.push(0x5C) }  // \\
+            else if e == 0x0D {
+                if p < data.len() && data[p] == 0x0A { p += 1 }
+            } else if e == 0x0A {
+                // line continuation
+            } else if e >= 0x30 && e <= 0x37 {
+                let ov: u32 = (e - 0x30).to_u32()
+                let k: u32 = 0
+                while k < 2 && p < data.len() && data[p] >= 0x30 && data[p] <= 0x37 {
+                    ov = ov * 8 + (data[p] - 0x30).to_u32()
+                    p += 1
+                    k += 1
+                }
+                out.push((ov & 0xFF).to_u8())
+            } else {
+                out.push(e)
+            }
+            continue
+        }
+        if b == 0x28 {
+            depth += 1
+            out.push(b)
+            continue
+        }
+        if b == 0x29 {
+            depth -= 1
+            if depth > 0 {
+                out.push(b)
+            }
+            continue
+        }
+        out.push(b)
+    }
+    if depth != 0 {
+        return .Err(PdfError.InvalidObject { msg: "unterminated literal string" })
+    }
+    .Ok((out, p))
+}
+
+priv fn parse_hex_string(data: [u8], pos: u64) -> Result<(Vec<u8>, u64), PdfError> {
+    // `data[pos]` is '<'
+    let p = pos + 1
+    let out: Vec<u8> = []
+    let have_hi = false
+    let hi: u8 = 0
+    while p < data.len() {
+        let b = data[p]
+        p += 1
+        if b == 0x3E { // '>'
+            if have_hi {
+                out.push(hi << 4)
+            }
+            return .Ok((out, p))
+        }
+        if is_ws_byte(b) {
+            continue
+        }
+        let .Some(v) = hex_nibble(b) else {
+            return .Err(PdfError.InvalidObject { msg: "invalid hex digit in PDF hex string" })
+        }
+        if !have_hi {
+            hi = v
+            have_hi = true
+        } else {
+            out.push((hi << 4) | v)
+            have_hi = false
+        }
+    }
+    .Err(PdfError.InvalidObject { msg: "unterminated hex string" })
+}
+
+priv fn read_token_str(data: [u8], pos: u64) -> (str, u64) {
+    let p = pos
+    while p < data.len() && !is_ws_byte(data[p]) && !is_delim_byte(data[p]) {
+        p += 1
+    }
+    let s = std.text.from_utf8(data[pos..p].to_vec()) ?? ""
+    (s, p)
+}
+
+priv fn try_parse_u64(s: str) -> Option<u64> {
+    if s.len() == 0 {
+        return .None
+    }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x30 || b > 0x39 {
+            return .None
+        }
+        v = v * 10 + (b - 0x30).to_u64()
+    }
+    .Some(v)
+}
+
+priv fn parse_number_obj(s: str) -> Option<PdfObj> {
+    if s.len() == 0 {
+        return .None
+    }
+    let has_dot = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0x2E {
+            has_dot = true
+        } else if (b < 0x30 || b > 0x39) && !(i == 0 && (b == 0x2D || b == 0x2B)) {
+            return .None
+        }
+    }
+    if has_dot {
+        let parsed = std.num.parse_f64(s) ?? 0.0
+        if parsed == 0.0 && !s.contains("0") {
+            return .None
+        }
+        return .Some(PdfObj.Real { val: parsed })
+    }
+    let v = std.num.parse_i64(s) ?? 0
+    if v == 0 && s != "0" && s != "+0" && s != "-0" {
+        return .None
+    }
+    .Some(PdfObj.Int { val: v })
+}
+
+/// Parses a single PDF object at `pos` (depth-capped to prevent nested-array bombs).
+pub fn parse_obj(data: [u8], pos: u64, depth: u32) -> Result<(PdfObj, u64), PdfError> {
+    if depth > 64 {
+        return .Err(PdfError.CycleDetected { msg: "object nesting depth > 64" })
+    }
+    let p = skip_ws_and_comments(data, pos)
+    if p >= data.len() {
+        return .Err(PdfError.InvalidObject { msg: "unexpected EOF parsing object" })
+    }
+    let b = data[p]
+    if b == 0x2F { // '/'
+        let (name, np) = parse_name(data, p)?
+        return .Ok((PdfObj.Name { val: name }, np))
+    }
+    if b == 0x28 { // '('
+        let (bytes, np) = parse_literal_string(data, p)?
+        return .Ok((PdfObj.Str { val: bytes }, np))
+    }
+    if b == 0x3C { // '<' or '<<'
+        if p + 1 < data.len() && data[p + 1] == 0x3C {
+            let cur = p + 2
+            let entries: Vec<(str, PdfObj)> = []
+            while true {
+                cur = skip_ws_and_comments(data, cur)
+                if cur + 1 >= data.len() {
+                    return .Err(PdfError.InvalidObject { msg: "unterminated dictionary" })
+                }
+                if data[cur] == 0x3E && data[cur + 1] == 0x3E {
+                    return .Ok((PdfObj.Dict { entries }, cur + 2))
+                }
+                if data[cur] != 0x2F {
+                    return .Err(PdfError.InvalidObject { msg: "dictionary key must be a Name" })
+                }
+                let (key, kp) = parse_name(data, cur)?
+                let (val, vp) = parse_obj(data, kp, depth + 1)?
+                entries.push((key, val))
+                cur = vp
+            }
+        }
+        let (bytes, np) = parse_hex_string(data, p)?
+        return .Ok((PdfObj.Str { val: bytes }, np))
+    }
+    if b == 0x5B { // '['
+        let cur = p + 1
+        let items: Vec<PdfObj> = []
+        while true {
+            cur = skip_ws_and_comments(data, cur)
+            if cur >= data.len() {
+                return .Err(PdfError.InvalidObject { msg: "unterminated array" })
+            }
+            if data[cur] == 0x5D {
+                return .Ok((PdfObj.Array { items }, cur + 1))
+            }
+            let (item, np) = parse_obj(data, cur, depth + 1)?
+            items.push(item)
+            cur = np
+        }
+    }
+
+    let (tok, np) = read_token_str(data, p)
+    if tok == "null" { return .Ok((PdfObj.Null, np)) }
+    if tok == "true" { return .Ok((PdfObj.Bool { val: true }, np)) }
+    if tok == "false" { return .Ok((PdfObj.Bool { val: false }, np)) }
+
+    // Lookahead for indirect reference `N G R`.
+    if try_parse_u64(tok) is .Some(num) {
+        let p2 = skip_ws_and_comments(data, np)
+        let (tok2, np2) = read_token_str(data, p2)
+        if try_parse_u64(tok2) is .Some(gen) {
+            let p3 = skip_ws_and_comments(data, np2)
+            let (tok3, np3) = read_token_str(data, p3)
+            if tok3 == "R" {
+                return .Ok((PdfObj.Ref { num, gen: gen.to_u32() }, np3))
+            }
+        }
+    }
+
+    if parse_number_obj(tok) is .Some(nobj) {
+        return .Ok((nobj, np))
+    }
+    .Err(PdfError.InvalidObject { msg: "unexpected PDF token" })
+}
+
+priv fn match_keyword_at(data: [u8], pos: u64, kw: str) -> bool {
+    let kb = std.bytes.of_str(kw)
+    if pos + kb.len() > data.len() {
+        return false
+    }
+    for i in 0..kb.len() {
+        if data[pos + i] != kb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_endstream(data: [u8], start: u64) -> Option<u64> {
+    let p = start
+    while p + 9 <= data.len() {
+        if data[p] == 0x65 && match_keyword_at(data, p, "endstream") {
+            let end = p
+            if end > start && data[end - 1] == 0x0A {
+                end -= 1
+                if end > start && data[end - 1] == 0x0D {
+                    end -= 1
+                }
+            } else if end > start && data[end - 1] == 0x0D {
+                end -= 1
+            }
+            return .Some(end)
+        }
+        p += 1
+    }
+    .None
+}
+
+/// Parses an indirect object `N G obj <val> [stream ... endstream] endobj`.
+pub fn parse_indirect_obj(data: [u8], pos: u64) -> Result<PdfObj, PdfError> {
+    let p = skip_ws_and_comments(data, pos)
+    let (t1, p1) = read_token_str(data, p)
+    let _ = try_parse_u64(t1)
+    let p2 = skip_ws_and_comments(data, p1)
+    let (t2, p2e) = read_token_str(data, p2)
+    let _ = try_parse_u64(t2)
+    let p3 = skip_ws_and_comments(data, p2e)
+    let (kw, p3e) = read_token_str(data, p3)
+    if kw != "obj" {
+        return .Err(PdfError.InvalidObject { msg: "expected 'obj' keyword" })
+    }
+    let (obj, after_obj) = parse_obj(data, p3e, 0)?
+    let p4 = skip_ws_and_comments(data, after_obj)
+    if match_keyword_at(data, p4, "stream") {
+        let s = p4 + 6
+        if s < data.len() && data[s] == 0x0D {
+            s += 1
+            if s < data.len() && data[s] == 0x0A { s += 1 }
+        } else if s < data.len() && data[s] == 0x0A {
+            s += 1
+        }
+        let entries: Vec<(str, PdfObj)> = match obj {
+            .Dict { entries } => entries
+            _ => return .Err(PdfError.InvalidObject { msg: "stream object missing dictionary" })
+        }
+        let dlen: u64 = 0
+        let used_hint = false
+        if dict_get_int_raw(entries.view_of(), "Length") is .Some(l) && l >= 0 {
+            let lu = l.to_u64()
+            if s + lu <= data.len() {
+                let after = skip_ws_and_comments(data, s + lu)
+                if match_keyword_at(data, after, "endstream") {
+                    dlen = lu
+                    used_hint = true
+                }
+            }
+        }
+        if !used_hint {
+            let .Some(end) = find_endstream(data, s) else {
+                return .Err(PdfError.InvalidObject { msg: "missing 'endstream'" })
+            }
+            dlen = end - s
+        }
+        return .Ok(PdfObj.Stream { entries, data_off: s, data_len: dlen })
+    }
+    .Ok(obj)
+}
+
+pub fn dict_get_view(entries: [(str, PdfObj)], key: str) -> Option<view PdfObj> {
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            return .Some(entries[i].1)
+        }
+    }
+    .None
+}
+
+pub fn dict_get_int_raw(entries: [(str, PdfObj)], key: str) -> Option<i64> {
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            if entries[i].1 is .Int { val } {
+                return .Some(val)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn dict_get_name_raw(entries: [(str, PdfObj)], key: str) -> Option<str> {
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            if entries[i].1 is .Name { val } {
+                return .Some(val.clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn dict_get_ref_raw(entries: [(str, PdfObj)], key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            if entries[i].1 is .Ref { num, gen: _ } {
+                return .Some(num)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn pdf_bytes_to_str(bytes: [u8]) -> str {
+    // Handle UTF-16BE BOM (`0xFE 0xFF`) commonly used in PDF /Info strings.
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let out: Vec<u8> = []
+        let i: u64 = 2
+        while i + 1 < bytes.len() {
+            let cp = ((bytes[i].to_u32() << 8) | bytes[i + 1].to_u32())
+            i += 2
+            if cp < 0x80 {
+                out.push(cp.to_u8())
+            } else if cp < 0x800 {
+                out.push((0xC0 | (cp >> 6)).to_u8())
+                out.push((0x80 | (cp & 0x3F)).to_u8())
+            } else {
+                out.push((0xE0 | (cp >> 12)).to_u8())
+                out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+                out.push((0x80 | (cp & 0x3F)).to_u8())
+            }
+        }
+        return std.text.from_utf8(out) ?? ""
+    }
+    std.text.from_utf8(bytes.to_vec()) ?? ""
+}

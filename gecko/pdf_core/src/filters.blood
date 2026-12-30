@@ -1,0 +1,244 @@
+namespace fireblood_gecko_pdf_core
+
+@derive(Copy)
+pub struct DecodeParms {
+    pub predictor: i64
+    pub columns: u64
+    pub colors: u64
+    pub bpc: u64
+}
+
+pub fn DecodeParms.default() -> DecodeParms {
+    DecodeParms {
+        predictor: 1
+        columns: 1
+        colors: 1
+        bpc: 8
+    }
+}
+
+priv fn is_pdf_ws(b: u8) -> bool {
+    b == 0x00 || b == 0x09 || b == 0x0A || b == 0x0C || b == 0x0D || b == 0x20
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 0x30 && b <= 0x39 {
+        return .Some(b - 0x30)
+    }
+    if b >= 0x41 && b <= 0x46 {
+        return .Some(b - 0x41 + 10)
+    }
+    if b >= 0x61 && b <= 0x66 {
+        return .Some(b - 0x61 + 10)
+    }
+    .None
+}
+
+/// Decodes PDF `ASCIIHexDecode` (whitespace skipped, `>` terminates, odd nibble padded with 0).
+pub fn decode_ascii_hex(data: [u8], max_output: u64) -> Result<Vec<u8>, PdfError> {
+    let out: Vec<u8> = []
+    let have_hi = false
+    let hi: u8 = 0
+    for b in data {
+        if b == 0x3E { // '>'
+            break
+        }
+        if is_pdf_ws(b) {
+            continue
+        }
+        let .Some(v) = hex_val(b) else {
+            return .Err(PdfError.FilterError { msg: "invalid hex digit in ASCIIHexDecode" })
+        }
+        if !have_hi {
+            hi = v
+            have_hi = true
+        } else {
+            if out.len() >= max_output {
+                return .Err(PdfError.OutputLimitExceeded { limit: max_output })
+            }
+            out.push((hi << 4) | v)
+            have_hi = false
+        }
+    }
+    if have_hi {
+        if out.len() >= max_output {
+            return .Err(PdfError.OutputLimitExceeded { limit: max_output })
+        }
+        out.push(hi << 4)
+    }
+    .Ok(out)
+}
+
+/// Decodes PDF `ASCII85Decode` (`z` => 4 zero bytes, `~>` terminates).
+pub fn decode_ascii85(data: [u8], max_output: u64) -> Result<Vec<u8>, PdfError> {
+    let out: Vec<u8> = []
+    let tuple: Vec<u64> = []
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data[i]
+        i += 1
+        if is_pdf_ws(b) {
+            continue
+        }
+        if b == 0x7E { // '~'
+            break
+        }
+        if b == 0x7A { // 'z'
+            if tuple.len() != 0 {
+                return .Err(PdfError.FilterError { msg: "unexpected 'z' inside ASCII85 tuple" })
+            }
+            if out.len() + 4 > max_output {
+                return .Err(PdfError.OutputLimitExceeded { limit: max_output })
+            }
+            out.push(0)
+            out.push(0)
+            out.push(0)
+            out.push(0)
+            continue
+        }
+        if b < 0x21 || b > 0x75 {
+            return .Err(PdfError.FilterError { msg: "invalid byte in ASCII85Decode" })
+        }
+        tuple.push((b - 0x21).to_u64())
+        if tuple.len() == 5 {
+            let val: u64 = (((tuple[0] * 85 + tuple[1]) * 85 + tuple[2]) * 85 + tuple[3]) * 85 + tuple[4]
+            if val > 0xFFFFFFFF {
+                return .Err(PdfError.FilterError { msg: "ASCII85 tuple overflows u32" })
+            }
+            if out.len() + 4 > max_output {
+                return .Err(PdfError.OutputLimitExceeded { limit: max_output })
+            }
+            out.push(((val >> 24) & 0xFF).to_u8())
+            out.push(((val >> 16) & 0xFF).to_u8())
+            out.push(((val >> 8) & 0xFF).to_u8())
+            out.push((val & 0xFF).to_u8())
+            tuple.clear()
+        }
+    }
+    if tuple.len() == 1 {
+        return .Err(PdfError.FilterError { msg: "trailing single char in ASCII85Decode" })
+    }
+    if tuple.len() > 1 {
+        let orig = tuple.len()
+        if tuple.len() < 5 {
+            tuple.reserve(5 - tuple.len())
+            while tuple.len() < 5 {
+                tuple.push(84)
+            }
+        }
+        let val: u64 = (((tuple[0] * 85 + tuple[1]) * 85 + tuple[2]) * 85 + tuple[3]) * 85 + tuple[4]
+        let emit = orig - 1
+        if out.len() + emit > max_output {
+            return .Err(PdfError.OutputLimitExceeded { limit: max_output })
+        }
+        for k in 0..emit {
+            let shift = (24 - k * 8)
+            out.push(((val >> shift) & 0xFF).to_u8())
+        }
+    }
+    .Ok(out)
+}
+
+priv fn paeth_pred(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = if p >= ai { p - ai } else { ai - p }
+    let pb = if p >= bi { p - bi } else { bi - p }
+    let pc = if p >= ci { p - ci } else { ci - p }
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+priv fn unfilter_png_predictor(raw: [u8], parms: DecodeParms, max_output: u64) -> Result<Vec<u8>, PdfError> {
+    if parms.columns == 0 || parms.colors == 0 || parms.bpc == 0 {
+        return .Err(PdfError.FilterError { msg: "invalid PNG predictor dimensions" })
+    }
+    let bpp = (parms.colors * parms.bpc + 7) / 8
+    let row_len = (parms.columns * parms.colors * parms.bpc + 7) / 8
+    let stride = row_len + 1
+    if row_len == 0 || raw.len() == 0 {
+        return .Ok([])
+    }
+    let rows = raw.len() / stride
+    if rows * row_len > max_output {
+        return .Err(PdfError.OutputLimitExceeded { limit: max_output })
+    }
+    let out: Vec<u8> = Vec.with_capacity(rows * row_len)
+    for r in 0..rows {
+        let ftype = raw[r * stride]
+        let src_row = r * stride + 1
+        let dst_row = out.len()
+        let prev_row = if r > 0 { dst_row - row_len } else { 0 }
+        for i in 0..row_len {
+            let x = raw[src_row + i]
+            let a: u8 = if i >= bpp { out[dst_row + i - bpp] } else { 0 }
+            let b: u8 = if r > 0 { out[prev_row + i] } else { 0 }
+            let c: u8 = if r > 0 && i >= bpp { out[prev_row + i - bpp] } else { 0 }
+            let val: u32 = match ftype {
+                0 => x.to_u32()
+                1 => (x.to_u32() + a.to_u32()) & 0xFF
+                2 => (x.to_u32() + b.to_u32()) & 0xFF
+                3 => (x.to_u32() + ((a.to_u32() + b.to_u32()) / 2)) & 0xFF
+                4 => (x.to_u32() + paeth_pred(a, b, c).to_u32()) & 0xFF
+                _ => return .Err(PdfError.FilterError { msg: "unsupported PNG predictor filter byte" })
+            }
+            out.push(val.to_u8())
+        }
+    }
+    .Ok(out)
+}
+
+priv fn unfilter_tiff_predictor(raw: [u8], parms: DecodeParms) -> Result<Vec<u8>, PdfError> {
+    if parms.bpc != 8 {
+        return .Ok(raw.to_vec())
+    }
+    let bpp = parms.colors
+    let row_len = parms.columns * parms.colors
+    if row_len == 0 {
+        return .Ok(raw.to_vec())
+    }
+    let out = raw.to_vec()
+    let rows = out.len() / row_len
+    for r in 0..rows {
+        let base = r * row_len
+        for i in bpp..row_len {
+            out[base + i] = ((out[base + i].to_u32() + out[base + i - bpp].to_u32()) & 0xFF).to_u8()
+        }
+    }
+    .Ok(out)
+}
+
+/// Decodes PDF `FlateDecode` via `fireblood_gecko_miniz` with optional PNG/TIFF predictor.
+pub fn decode_flate(data: [u8], parms: DecodeParms, max_output: u64) -> Result<Vec<u8>, PdfError> {
+    let raw = match fireblood_gecko_miniz.decompress_to_vec_zlib_with_limit(data, max_output) {
+        .Ok(v) => v
+        .Err(_e) => return .Err(PdfError.FilterError { msg: "FlateDecode zlib decompression failed" })
+    }
+    if parms.predictor >= 10 && parms.predictor <= 15 {
+        return unfilter_png_predictor(raw.view_of(), parms, max_output)
+    }
+    if parms.predictor == 2 {
+        return unfilter_tiff_predictor(raw.view_of(), parms)
+    }
+    .Ok(raw)
+}
+
+pub fn apply_filter(name: str, data: [u8], parms: DecodeParms, max_output: u64) -> Result<Vec<u8>, PdfError> {
+    if name == "FlateDecode" || name == "Fl" {
+        return decode_flate(data, parms, max_output)
+    }
+    if name == "ASCIIHexDecode" || name == "AHx" {
+        return decode_ascii_hex(data, max_output)
+    }
+    if name == "ASCII85Decode" || name == "A85" {
+        return decode_ascii85(data, max_output)
+    }
+    .Err(PdfError.FilterError { msg: "unsupported PDF stream filter" })
+}

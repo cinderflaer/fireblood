@@ -1,0 +1,326 @@
+namespace fireblood_gecko_pdf_core
+
+@derive(Copy, Eq)
+pub enum XrefEntry {
+    Free
+    InUse { offset: u64 }
+    Compressed { objstm_num: u64, index: u64 }
+}
+
+pub struct XrefTable {
+    pub entries: Map<u64, XrefEntry>
+    pub root_num: Option<u64>
+    pub info_num: Option<u64>
+    pub is_xref_stream: bool
+}
+
+priv fn match_kw(data: [u8], pos: u64, kw: str) -> bool {
+    let kb = std.bytes.of_str(kw)
+    if pos + kb.len() > data.len() {
+        return false
+    }
+    for i in 0..kb.len() {
+        if data[pos + i] != kb[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Scans backwards from EOF (last 4 KiB) to locate the final `startxref` offset.
+pub fn find_startxref(data: [u8]) -> Result<u64, PdfError> {
+    let start_scan = if data.len() > 4096 { data.len() - 4096 } else { 0 }
+    if data.len() < 12 {
+        return .Err(PdfError.MissingStartXref)
+    }
+    let pos = data.len() - 9
+    while pos >= start_scan {
+        if data[pos] == 0x73 && match_kw(data, pos, "startxref") {
+            let p = skip_ws_and_comments(data, pos + 9)
+            let val: u64 = 0
+            let digits: u64 = 0
+            while p < data.len() && data[p] >= 0x30 && data[p] <= 0x39 {
+                val = val * 10 + (data[p] - 0x30).to_u64()
+                p += 1
+                digits += 1
+            }
+            if digits > 0 {
+                return .Ok(val)
+            }
+        }
+        if pos == 0 {
+            break
+        }
+        pos -= 1
+    }
+    .Err(PdfError.MissingStartXref)
+}
+
+priv fn read_be_int(data: [u8], off: u64, width: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..width {
+        v = (v << 8) | data[off + i].to_u64()
+    }
+    v
+}
+
+priv fn read_decode_parms(entries: [(str, PdfObj)]) -> DecodeParms {
+    let parms = DecodeParms.default()
+    if dict_get_view(entries, "DecodeParms") is .Some(dp) {
+        if dp is .Dict { entries: pe } {
+            if dict_get_int_raw(pe.view_of(), "Predictor") is .Some(p) { parms.predictor = p }
+            if dict_get_int_raw(pe.view_of(), "Columns") is .Some(c) && c > 0 { parms.columns = c.to_u64() }
+            if dict_get_int_raw(pe.view_of(), "Colors") is .Some(c) && c > 0 { parms.colors = c.to_u64() }
+            if dict_get_int_raw(pe.view_of(), "BitsPerComponent") is .Some(b) && b > 0 { parms.bpc = b.to_u64() }
+        }
+    }
+    parms
+}
+
+/// Decodes a PDF stream object's raw bytes through `/Filter` (single or array).
+pub fn decode_stream_bytes(data: [u8], entries: [(str, PdfObj)], data_off: u64, data_len: u64, max_output: u64) -> Result<Vec<u8>, PdfError> {
+    if data_off + data_len > data.len() {
+        return .Err(PdfError.InvalidObject { msg: "stream byte range exceeds file" })
+    }
+    let cur = data[data_off..data_off + data_len].to_vec()
+    let parms = read_decode_parms(entries)
+    let fobj_opt = dict_get_view(entries, "Filter")
+    let .Some(fobj) = fobj_opt else {
+        if cur.len() > max_output {
+            return .Err(PdfError.OutputLimitExceeded { limit: max_output })
+        }
+        return .Ok(cur)
+    }
+    match fobj {
+        .Name { val } => apply_filter(val, cur.view_of(), parms, max_output)
+        .Array { items } => {
+            for i in 0..items.len() {
+                if items[i] is .Name { val } {
+                    cur = apply_filter(val, cur.view_of(), parms, max_output)?
+                }
+            }
+            .Ok(cur)
+        }
+        _ => .Ok(cur)
+    }
+}
+
+priv fn read_ascii_u64(data: [u8], pos: u64) -> Result<(u64, u64), PdfError> {
+    let p = skip_ws_and_comments(data, pos)
+    let v: u64 = 0
+    let digits: u64 = 0
+    while p < data.len() && data[p] >= 0x30 && data[p] <= 0x39 {
+        v = v * 10 + (data[p] - 0x30).to_u64()
+        p += 1
+        digits += 1
+    }
+    if digits == 0 {
+        return .Err(PdfError.InvalidXref { msg: "expected integer in xref table" })
+    }
+    .Ok((v, p))
+}
+
+priv fn parse_xref_chain(
+    data: [u8],
+    offset: u64,
+    depth: u32,
+    mut visited: Set<u64>,
+    mut table: XrefTable,
+    max_output: u64,
+) -> Result<(), PdfError> {
+    if depth > 32 {
+        return .Err(PdfError.CycleDetected { msg: "xref /Prev chain depth > 32" })
+    }
+    if offset >= data.len() || visited.contains(offset) {
+        return .Err(PdfError.CycleDetected { msg: "cyclic or out-of-range xref offset" })
+    }
+    let _ = visited.insert(offset)
+
+    let p = skip_ws_and_comments(data, offset)
+    if !match_kw(data, p, "xref") {
+        // Tolerate small `startxref` drift (e.g., CRLF/LF or UTF-8 re-saved fixtures).
+        let lo = if offset > 16 { offset - 16 } else { 0 }
+        let hi = if offset + 16 < data.len() { offset + 16 } else { data.len() }
+        let q = lo
+        while q + 4 <= hi {
+            if data[q] == 0x78 && match_kw(data, q, "xref") {
+                p = q
+                break
+            }
+            q += 1
+        }
+    }
+    if match_kw(data, p, "xref") {
+        // Classic ASCII xref table + trailer dict.
+        p += 4
+        while true {
+            p = skip_ws_and_comments(data, p)
+            if match_kw(data, p, "trailer") {
+                p += 7
+                break
+            }
+            let (first_num, p1) = read_ascii_u64(data, p)?
+            let (count, p2) = read_ascii_u64(data, p1)?
+            if count > PDF_MAX_OBJECTS {
+                return .Err(PdfError.OutputLimitExceeded { limit: PDF_MAX_OBJECTS })
+            }
+            p = p2
+            for i in 0..count {
+                let (off, po) = read_ascii_u64(data, p)?
+                let (_, pg) = read_ascii_u64(data, po)?
+                let pf = skip_ws_and_comments(data, pg)
+                if pf >= data.len() {
+                    return .Err(PdfError.InvalidXref { msg: "xref entry flag missing" })
+                }
+                let flag = data[pf]
+                p = pf + 1
+                let obj_num = first_num + i
+                // Newer xref updates take precedence over older /Prev tables.
+                if !table.entries.contains(obj_num) {
+                    if flag == 0x6E { // 'n'
+                        table.entries.insert(obj_num, XrefEntry.InUse { offset: off })
+                    } else {
+                        table.entries.insert(obj_num, XrefEntry.Free)
+                    }
+                }
+            }
+        }
+        let (tr_obj, _) = parse_obj(data, p, 0)?
+        let .Dict { entries: tr_entries } = tr_obj else {
+            return .Err(PdfError.InvalidXref { msg: "trailer must be a dictionary" })
+        }
+        if table.root_num.is_none() {
+            table.root_num = dict_get_ref_raw(tr_entries.view_of(), "Root")
+        }
+        if table.info_num.is_none() {
+            table.info_num = dict_get_ref_raw(tr_entries.view_of(), "Info")
+        }
+        if dict_get_int_raw(tr_entries.view_of(), "Prev") is .Some(prev) && prev >= 0 {
+            parse_xref_chain(data, prev.to_u64(), depth + 1, mut visited, mut table, max_output)?
+        }
+        return .Ok(())
+    }
+
+    // PDF 1.5+ compressed cross-reference stream (/Type /XRef).
+    let obj = parse_indirect_obj(data, p)?
+    let .Stream { entries, data_off, data_len } = obj else {
+        return .Err(PdfError.InvalidXref { msg: "expected 'xref' or /XRef stream" })
+    }
+    table.is_xref_stream = true
+    if table.root_num.is_none() {
+        table.root_num = dict_get_ref_raw(entries.view_of(), "Root")
+    }
+    if table.info_num.is_none() {
+        table.info_num = dict_get_ref_raw(entries.view_of(), "Info")
+    }
+    let w0: u64 = 1
+    let w1: u64 = 0
+    let w2: u64 = 0
+    let .Some(w_obj) = dict_get_view(entries.view_of(), "W") else {
+        return .Err(PdfError.InvalidXref { msg: "/XRef stream missing /W" })
+    }
+    if w_obj is .Array { items } && items.len() == 3 {
+        if items[0] is .Int { val } { w0 = val.to_u64() }
+        if items[1] is .Int { val } { w1 = val.to_u64() }
+        if items[2] is .Int { val } { w2 = val.to_u64() }
+    } else {
+        return .Err(PdfError.InvalidXref { msg: "/XRef /W must have 3 ints" })
+    }
+    let row_size = w0 + w1 + w2
+    if row_size == 0 || row_size > 32 {
+        return .Err(PdfError.InvalidXref { msg: "invalid /XRef /W width" })
+    }
+    let decoded = decode_stream_bytes(data, entries.view_of(), data_off, data_len, max_output)?
+
+    let ranges: Vec<(u64, u64)> = []
+    if dict_get_view(entries.view_of(), "Index") is .Some(idx_obj) {
+        if idx_obj is .Array { items } {
+            let k: u64 = 0
+            while k + 1 < items.len() {
+                if items[k] is .Int { val: s } && items[k + 1] is .Int { val: c } {
+                    if s >= 0 && c >= 0 {
+                        ranges.push((s.to_u64(), c.to_u64()))
+                    }
+                }
+                k += 2
+            }
+        }
+    } else {
+        let size = dict_get_int_raw(entries.view_of(), "Size") ?? 0
+        if size > 0 {
+            ranges.push((0, size.to_u64()))
+        }
+    }
+
+    let rpos: u64 = 0
+    for (start_num, count) in ranges {
+        if count > PDF_MAX_OBJECTS {
+            return .Err(PdfError.OutputLimitExceeded { limit: PDF_MAX_OBJECTS })
+        }
+        for i in 0..count {
+            if rpos + row_size > decoded.len() {
+                break
+            }
+            let etype: u64 = if w0 == 0 { 1 } else { read_be_int(decoded.view_of(), rpos, w0) }
+            let f2 = read_be_int(decoded.view_of(), rpos + w0, w1)
+            let f3 = read_be_int(decoded.view_of(), rpos + w0 + w1, w2)
+            rpos += row_size
+            let obj_num = start_num + i
+            if !table.entries.contains(obj_num) {
+                if etype == 0 {
+                    table.entries.insert(obj_num, XrefEntry.Free)
+                } else if etype == 1 {
+                    table.entries.insert(obj_num, XrefEntry.InUse { offset: f2 })
+                } else if etype == 2 {
+                    table.entries.insert(obj_num, XrefEntry.Compressed { objstm_num: f2, index: f3 })
+                }
+            }
+        }
+    }
+
+    if dict_get_int_raw(entries.view_of(), "Prev") is .Some(prev) && prev >= 0 {
+        parse_xref_chain(data, prev.to_u64(), depth + 1, mut visited, mut table, max_output)?
+    }
+    .Ok(())
+}
+
+/// Loads the complete merged XRef table/stream chain starting at `startxref`.
+pub fn load_xref(data: [u8], max_output: u64) -> Result<XrefTable, PdfError> {
+    let start_off = find_startxref(data)?
+    let visited: Set<u64> = Set.new()
+    let table = XrefTable {
+        entries: Map.new()
+        root_num: .None
+        info_num: .None
+        is_xref_stream: false
+    }
+    parse_xref_chain(data, start_off, 0, mut visited, mut table, max_output)?
+    .Ok(table)
+}
+
+/// Extracts object `target_index` from a PDF 1.5 `/Type /ObjStm` compressed object stream.
+pub fn read_from_objstm(data: [u8], objstm_off: u64, target_index: u64, max_output: u64) -> Result<PdfObj, PdfError> {
+    let obj = parse_indirect_obj(data, objstm_off)?
+    let .Stream { entries, data_off, data_len } = obj else {
+        return .Err(PdfError.InvalidObject { msg: "/ObjStm is not a stream" })
+    }
+    let n = dict_get_int_raw(entries.view_of(), "N") ?? 0
+    let first = dict_get_int_raw(entries.view_of(), "First") ?? 0
+    if n <= 0 || first < 0 || target_index >= n.to_u64() {
+        return .Err(PdfError.InvalidObject { msg: "invalid /ObjStm index" })
+    }
+    let decoded = decode_stream_bytes(data, entries.view_of(), data_off, data_len, max_output)?
+    let p: u64 = 0
+    let target_rel: u64 = 0
+    for i in 0..n.to_u64() {
+        let (_, p1) = read_ascii_u64(decoded.view_of(), p)?
+        let (rel, p2) = read_ascii_u64(decoded.view_of(), p1)?
+        if i == target_index {
+            target_rel = rel
+        }
+        p = p2
+    }
+    let obj_pos = first.to_u64() + target_rel
+    let (res, _) = parse_obj(decoded.view_of(), obj_pos, 0)?
+    .Ok(res)
+}

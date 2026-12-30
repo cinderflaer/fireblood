@@ -1,0 +1,341 @@
+namespace fireblood_gecko_pdf_core
+
+pub const PDF_MAX_OBJECTS: u64 = 200000
+pub const PDF_MAX_PAGES: u64 = 50000
+pub const PDF_MAX_OUTPUT: u64 = 67108864 // 64 MiB
+
+@derive(Eq)
+pub enum PdfError {
+    InvalidHeader
+    MissingStartXref
+    InvalidXref { msg: str }
+    InvalidObject { msg: str }
+    CycleDetected { msg: str }
+    FilterError { msg: str }
+    OutputLimitExceeded { limit: u64 }
+    MissingCatalog
+    MissingPages
+}
+
+pub struct PdfInfo {
+    pub title: Option<str>
+    pub author: Option<str>
+    pub subject: Option<str>
+    pub keywords: Option<str>
+    pub creator: Option<str>
+    pub producer: Option<str>
+}
+
+pub struct PdfPage {
+    pub index: u64
+    pub obj_num: u64
+    pub media_box: Option<(f64, f64, f64, f64)>
+    pub contents: Vec<u8>
+}
+
+pub struct PdfDocument {
+    pub version_major: u8
+    pub version_minor: u8
+    pub page_count: u64
+    pub info: PdfInfo
+    pub pages: Vec<PdfPage>
+    pub xref_count: u64
+    pub is_xref_stream: bool
+}
+
+priv fn parse_header(data: [u8]) -> Result<(u8, u8), PdfError> {
+    if data.len() < 8 || data[0] != 0x25 || data[1] != 0x50 || data[2] != 0x44 || data[3] != 0x46 || data[4] != 0x2D {
+        return .Err(PdfError.InvalidHeader)
+    }
+    let maj = data[5]
+    let dot = data[6]
+    let min = data[7]
+    if maj < 0x31 || maj > 0x32 || dot != 0x2E || min < 0x30 || min > 0x39 {
+        return .Err(PdfError.InvalidHeader)
+    }
+    .Ok((maj - 0x30, min - 0x30))
+}
+
+priv fn find_nearby_obj_offset(data: [u8], hint: u64, obj_num: u64) -> Option<u64> {
+    let needle = std.bytes.of_str("$obj_num 0 obj")
+    let lo = if hint > 16 { hint - 16 } else { 0 }
+    let hi = if hint + 16 < data.len() { hint + 16 } else { data.len() }
+    if hi < needle.len() {
+        return .None
+    }
+    let p = lo
+    while p + needle.len() <= hi {
+        let ok = for i in 0..needle.len() {
+            if data[p + i] != needle[i] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return .Some(p)
+        }
+        p += 1
+    }
+    .None
+}
+
+priv fn resolve_obj(data: [u8], xref: XrefTable, obj_num: u64, max_output: u64) -> Result<PdfObj, PdfError> {
+    let .Some(entry) = xref.entries.lookup(obj_num) else {
+        return .Err(PdfError.InvalidObject { msg: "object not found in xref" })
+    }
+    match entry {
+        .Free => .Ok(PdfObj.Null)
+        .InUse { offset } => {
+            if parse_indirect_obj(data, offset) is .Ok(o) {
+                return .Ok(o)
+            }
+            if find_nearby_obj_offset(data, offset, obj_num) is .Some(alt) {
+                return parse_indirect_obj(data, alt)
+            }
+            parse_indirect_obj(data, offset)
+        }
+        .Compressed { objstm_num, index } => {
+            let .Some(stm_entry) = xref.entries.lookup(objstm_num) else {
+                return .Err(PdfError.InvalidObject { msg: "parent /ObjStm missing from xref" })
+            }
+            match stm_entry {
+                .InUse { offset } => read_from_objstm(data, offset, index, max_output)
+                _ => .Err(PdfError.InvalidObject { msg: "parent /ObjStm is not an uncompressed object" })
+            }
+        }
+    }
+}
+
+priv fn obj_to_f64(obj: PdfObj) -> Option<f64> {
+    match obj {
+        .Int { val } => .Some(val.to_f64())
+        .Real { val } => .Some(val)
+        _ => .None
+    }
+}
+
+priv fn parse_media_box(entries: [(str, PdfObj)], data: [u8], xref: XrefTable, max_output: u64) -> Option<(f64, f64, f64, f64)> {
+    let .Some(mb) = dict_get_view(entries, "MediaBox") else {
+        return .None
+    }
+    let arr_items: Option<Vec<PdfObj>> = match mb {
+        .Array { items } => .Some(items.clone())
+        .Ref { num, gen: _ } => {
+            if resolve_obj(data, xref, num, max_output) is .Ok(o) {
+                match o {
+                    .Array { items } => .Some(items)
+                    _ => .None
+                }
+            } else { .None }
+        }
+        _ => .None
+    }
+    let .Some(items) = arr_items else { return .None }
+    if items.len() < 4 { return .None }
+    let x0 = obj_to_f64(items[0]) ?? 0.0
+    let y0 = obj_to_f64(items[1]) ?? 0.0
+    let x1 = obj_to_f64(items[2]) ?? 0.0
+    let y1 = obj_to_f64(items[3]) ?? 0.0
+    .Some((x0, y0, x1, y1))
+}
+
+priv fn decode_info_field(data: [u8], xref: XrefTable, entries: [(str, PdfObj)], key: str, max_output: u64) -> Option<str> {
+    let .Some(v) = dict_get_view(entries, key) else {
+        return .None
+    }
+    match v {
+        .Str { val } => .Some(pdf_bytes_to_str(val.view_of()))
+        .Ref { num, gen: _ } => {
+            if resolve_obj(data, xref, num, max_output) is .Ok(o) {
+                match o {
+                    .Str { val } => .Some(pdf_bytes_to_str(val.view_of()))
+                    _ => .None
+                }
+            } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn read_info(data: [u8], xref: XrefTable, max_output: u64) -> PdfInfo {
+    let empty = PdfInfo {
+        title: .None
+        author: .None
+        subject: .None
+        keywords: .None
+        creator: .None
+        producer: .None
+    }
+    let .Some(inum) = xref.info_num else { return empty }
+    let .Ok(obj) = resolve_obj(data, xref, inum, max_output) else { return empty }
+    let .Dict { entries } = obj else { return empty }
+    PdfInfo {
+        title: decode_info_field(data, xref, entries.view_of(), "Title", max_output)
+        author: decode_info_field(data, xref, entries.view_of(), "Author", max_output)
+        subject: decode_info_field(data, xref, entries.view_of(), "Subject", max_output)
+        keywords: decode_info_field(data, xref, entries.view_of(), "Keywords", max_output)
+        creator: decode_info_field(data, xref, entries.view_of(), "Creator", max_output)
+        producer: decode_info_field(data, xref, entries.view_of(), "Producer", max_output)
+    }
+}
+
+priv fn extract_page_contents(data: [u8], xref: XrefTable, entries: [(str, PdfObj)], max_output: u64) -> Result<Vec<u8>, PdfError> {
+    let .Some(cobj) = dict_get_view(entries, "Contents") else {
+        return .Ok([])
+    }
+    let refs: Vec<u64> = []
+    match cobj {
+        .Ref { num, gen: _ } => refs.push(num)
+        .Array { items } => {
+            for i in 0..items.len() {
+                if items[i] is .Ref { num, gen: _ } {
+                    refs.push(num)
+                }
+            }
+        }
+        _ => return .Ok([])
+    }
+    // Note: Contents can be a single Ref pointing to an Array of Refs.
+    if refs.len() == 1 {
+        let first_obj = resolve_obj(data, xref, refs[0], max_output)?
+        if first_obj is .Array { items } {
+            refs.clear()
+            for i in 0..items.len() {
+                if items[i] is .Ref { num, gen: _ } {
+                    refs.push(num)
+                }
+            }
+        }
+    }
+    let out: Vec<u8> = []
+    for rn in refs {
+        let sobj = resolve_obj(data, xref, rn, max_output)?
+        if sobj is .Stream { entries: se, data_off, data_len } {
+            let chunk = decode_stream_bytes(data, se.view_of(), data_off, data_len, max_output)?
+            if out.len() + chunk.len() > max_output {
+                return .Err(PdfError.OutputLimitExceeded { limit: max_output })
+            }
+            for b in chunk {
+                out.push(b)
+            }
+        }
+    }
+    .Ok(out)
+}
+
+priv fn walk_pages(
+    data: [u8],
+    xref: XrefTable,
+    node_num: u64,
+    inherited_mb: Option<(f64, f64, f64, f64)>,
+    depth: u32,
+    decode_contents: bool,
+    max_output: u64,
+    mut visited: Set<u64>,
+    mut pages: Vec<PdfPage>,
+) -> Result<(), PdfError> {
+    if depth > 64 {
+        return .Err(PdfError.CycleDetected { msg: "/Pages tree depth > 64" })
+    }
+    if visited.contains(node_num) {
+        return .Err(PdfError.CycleDetected { msg: "cyclic /Pages reference" })
+    }
+    let _ = visited.insert(node_num)
+    if pages.len() >= PDF_MAX_PAGES {
+        return .Err(PdfError.OutputLimitExceeded { limit: PDF_MAX_PAGES })
+    }
+
+    let obj = resolve_obj(data, xref, node_num, max_output)?
+    let .Dict { entries } = obj else {
+        return .Err(PdfError.InvalidObject { msg: "/Pages node must be a dictionary" })
+    }
+    let ptype = dict_get_name_raw(entries.view_of(), "Type") ?? ""
+    let local_mb = parse_media_box(entries.view_of(), data, xref, max_output)
+    let eff_mb = if local_mb.is_some() { local_mb } else { inherited_mb }
+
+    if ptype == "Page" || !dict_get_view(entries.view_of(), "Kids").is_some() {
+        let contents = if decode_contents {
+            extract_page_contents(data, xref, entries.view_of(), max_output)?
+        } else {
+            []
+        }
+        pages.push(PdfPage {
+            index: pages.len()
+            obj_num: node_num
+            media_box: eff_mb
+            contents
+        })
+        return .Ok(())
+    }
+
+    let .Some(kids_obj) = dict_get_view(entries.view_of(), "Kids") else {
+        return .Ok(())
+    }
+    let kid_refs: Vec<u64> = []
+    match kids_obj {
+        .Array { items } => {
+            for i in 0..items.len() {
+                if items[i] is .Ref { num, gen: _ } { kid_refs.push(num) }
+            }
+        }
+        .Ref { num, gen: _ } => {
+            let ko = resolve_obj(data, xref, num, max_output)?
+            if ko is .Array { items } {
+                for i in 0..items.len() {
+                    if items[i] is .Ref { num: kr, gen: _ } { kid_refs.push(kr) }
+                }
+            }
+        }
+        _ => {}
+    }
+    for kn in kid_refs {
+        walk_pages(data, xref, kn, eff_mb, depth + 1, decode_contents, max_output, mut visited, mut pages)?
+    }
+    .Ok(())
+}
+
+priv fn parse_pdf_impl(data: [u8], decode_contents: bool, max_output: u64) -> Result<PdfDocument, PdfError> {
+    let (vmaj, vmin) = parse_header(data)?
+    let xref = load_xref(data, max_output)?
+    let .Some(root_num) = xref.root_num else {
+        return .Err(PdfError.MissingCatalog)
+    }
+    let root_obj = resolve_obj(data, xref, root_num, max_output)?
+    let .Dict { entries: root_entries } = root_obj else {
+        return .Err(PdfError.MissingCatalog)
+    }
+    let .Some(pages_num) = dict_get_ref_raw(root_entries.view_of(), "Pages") else {
+        return .Err(PdfError.MissingPages)
+    }
+
+    let info = read_info(data, xref, max_output)
+    let visited: Set<u64> = Set.new()
+    let pages: Vec<PdfPage> = []
+    walk_pages(data, xref, pages_num, .None, 0, decode_contents, max_output, mut visited, mut pages)?
+
+    .Ok(PdfDocument {
+        version_major: vmaj
+        version_minor: vmin
+        page_count: pages.len()
+        info
+        pages
+        xref_count: xref.entries.len()
+        is_xref_stream: xref.is_xref_stream
+    })
+}
+
+/// Fast header + xref + `/Info` + `/Pages` tree probe without decoding content streams.
+pub fn probe_pdf(data: [u8]) -> Result<PdfDocument, PdfError> {
+    parse_pdf_impl(data, false, PDF_MAX_OUTPUT)
+}
+
+/// Parses a PDF document and decodes every page's `/Contents` stream(s) with default 64 MiB cap.
+pub fn parse_pdf(data: [u8]) -> Result<PdfDocument, PdfError> {
+    parse_pdf_impl(data, true, PDF_MAX_OUTPUT)
+}
+
+/// Parses a PDF document with an explicit output-limit cap for decompression bomb protection.
+pub fn parse_pdf_with_limit(data: [u8], max_output: u64) -> Result<PdfDocument, PdfError> {
+    parse_pdf_impl(data, true, max_output)
+}
