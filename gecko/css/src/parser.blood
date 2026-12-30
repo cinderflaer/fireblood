@@ -2218,7 +2218,16 @@ pub fn LayerState.new() -> LayerState {
     }
 }
 
-priv fn LayerState.register(mut ls: LayerState, name: str) -> u16 {
+priv fn LayerState.find_id(ls: LayerState, name: str) -> u64 {
+    for i in 0..ls.order.len() {
+        if ls.order[i] == name {
+            return i
+        }
+    }
+    ls.order.len()
+}
+
+priv fn LayerState.register_single(mut ls: LayerState, name: str) -> u16 {
     for i in 0..ls.order.len() {
         if ls.order[i] == name {
             return if i >= 0xFFFEu64 { 0xFFFEu16 } else { i.to_u16() }
@@ -2227,6 +2236,148 @@ priv fn LayerState.register(mut ls: LayerState, name: str) -> u16 {
     let idx = ls.order.len()
     ls.order.push(name.clone())
     if idx >= 0xFFFEu64 { 0xFFFEu16 } else { idx.to_u16() }
+}
+
+/// Registers a possibly dotted layer name (e.g. `framework.theme`) in CSS Cascade L5 §6.4.1
+/// first-seen order, ensuring every ancestor prefix (`framework`) is registered first.
+priv fn LayerState.register(mut ls: LayerState, name: str) -> u16 {
+    let n = name.len()
+    for i in 0..n {
+        if name.byte(i) == 46u8 && i > 0u64 {
+            let _ = ls.register_single(name[0u64..i].clone())
+        }
+    }
+    ls.register_single(name)
+}
+
+/// CSS Cascade L5 §6.4.1 post-order tree comparator:
+/// sublayers strictly precede their parent (`a.sub < a`), and sibling subtrees
+/// are ordered by first-seen registration order of their ancestor prefix.
+priv fn layer_name_lt(ls: LayerState, a: str, b: str) -> bool {
+    let na = a.len()
+    let nb = b.len()
+    let pa: u64 = 0u64
+    let pb: u64 = 0u64
+    while pa < na && pb < nb {
+        let ea = for i in pa..na {
+            if a.byte(i) == 46u8 { break i }
+        } else {
+            na
+        }
+        let eb = for i in pb..nb {
+            if b.byte(i) == 46u8 { break i }
+        } else {
+            nb
+        }
+        if a[0u64..ea] != b[0u64..eb] {
+            let ia = ls.find_id(a[0u64..ea])
+            let ib = ls.find_id(b[0u64..eb])
+            return ia < ib
+        }
+        pa = if ea < na { ea + 1u64 } else { na }
+        pb = if eb < nb { eb + 1u64 } else { nb }
+    }
+    // If one path is a strict prefix (parent) of the other, child sublayer comes BEFORE parent.
+    if pa == na && pb < nb {
+        return false
+    }
+    if pb == nb && pa < na {
+        return true
+    }
+    false
+}
+
+priv fn compute_layer_rank_map(ls: LayerState) -> Vec<u16> {
+    let n = ls.order.len()
+    let sorted_ids: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        sorted_ids.push(i)
+    }
+    // Iterative insertion sort: layer count per document is small (typically < 32).
+    for i in 1..n {
+        let cur = sorted_ids[i]
+        let cur_name = ls.order[cur]
+        let j = i
+        while j > 0u64 && layer_name_lt(ls, cur_name, ls.order[sorted_ids[j - 1u64]]) {
+            sorted_ids[j] = sorted_ids[j - 1u64]
+            j -= 1u64
+        }
+        sorted_ids[j] = cur
+    }
+    let rank_map: Vec<u16> = Vec.with_capacity(n)
+    for _ in 0..n {
+        rank_map.push(0u16)
+    }
+    for r in 0..n {
+        let rv = if r >= 0xFFFEu64 { 0xFFFEu16 } else { r.to_u16() }
+        rank_map[sorted_ids[r]] = rv
+    }
+    rank_map
+}
+
+priv fn remap_rule_list(rules: Vec<CssRule>, rank_map: [u16]) -> Vec<CssRule> {
+    let rm_len = rank_map.len()
+    let out: Vec<CssRule> = Vec.with_capacity(rules.len())
+    for i in 0..rules.len() {
+        let r = rules[i].clone()
+        match move r {
+            .Style(sr) => {
+                let nr = if sr.layer_rank != UNLAYERED_RANK && sr.layer_rank.to_u64() < rm_len {
+                    rank_map[sr.layer_rank.to_u64()]
+                } else {
+                    sr.layer_rank
+                }
+                out.push(.Style(StyleRule {
+                    selectors: move sr.selectors,
+                    declarations: move sr.declarations,
+                    layer_rank: nr,
+                }))
+            }
+            .Media { queries, rules: nested } => {
+                let rn = remap_rule_list(nested, rank_map)
+                out.push(.Media {
+                    queries: move queries,
+                    rules: move rn,
+                })
+            }
+            .Supports { supported, rules: nested } => {
+                let rn = remap_rule_list(nested, rank_map)
+                out.push(.Supports {
+                    supported: supported,
+                    rules: move rn,
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn remap_rules_layer_ranks(mut rules: Vec<CssRule>, rank_map: [u16]) {
+    let rm_len = rank_map.len()
+    let needs_remap = for i in 0..rm_len {
+        if rank_map[i] != i.to_u16() {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_remap {
+        return
+    }
+    let old = std.mem.take(mut rules)
+    rules = remap_rule_list(old, rank_map)
+}
+
+/// Remaps temporary stable layer IDs across all parsed sheets to exact CSS Cascade L5
+/// post-order ranks (`a.sub < a < b < unlayered`).
+pub fn finalize_layer_sheets(ls: LayerState, mut sheets: Vec<Stylesheet>) {
+    if ls.order.len() <= 1u64 {
+        return
+    }
+    let rank_map = compute_layer_rank_map(ls)
+    for i in 0..sheets.len() {
+        remap_rules_layer_ranks(mut sheets[i].rules, rank_map.view_of())
+    }
 }
 
 priv fn qualify_layer_name(parent: str, raw: str) -> str {
@@ -2480,16 +2631,76 @@ priv fn parse_scope_prelude(prelude: [CssToken]) -> (str, str) {
     (root_s, limit_s)
 }
 
+priv fn replace_scope_outside_strings(raw: str, replacement: str) -> (str, bool) {
+    let toks = tokenize_css(raw)
+    let out = std.bytes.Bytes.new()
+    let saw_scope = false
+    let n = toks.len()
+    let i: u64 = 0u64
+    while i < n && toks[i].kind != .Eof {
+        if toks[i].kind == .Colon && i + 1u64 < n {
+            if toks[i + 1u64].kind is .Ident(id) && eq_ascii_ci_str(id, "scope") {
+                saw_scope = true
+                out.push_str(replacement)
+                i += 2u64
+                continue
+            }
+        }
+        match toks[i].kind {
+            .String(s) => {
+                let tmp: Vec<u8> = []
+                push_escaped_css_string(mut tmp, s)
+                out.push_bytes(tmp.view_of())
+            }
+            .Whitespace => { out.push_byte(32u8) }
+            .Ident(id) => { push_escaped_selector_ident(mut out, id) }
+            .Function(name) => {
+                push_escaped_selector_ident(mut out, name)
+                out.push_byte(40u8)
+            }
+            .Hash { value, .. } => {
+                out.push_byte(35u8)
+                push_escaped_selector_ident(mut out, value)
+            }
+            .Number { raw: nr, .. } => { out.push_str(nr) }
+            .Percentage { raw: pr, .. } => {
+                out.push_str(pr)
+                out.push_byte(37u8)
+            }
+            .Dimension { raw: dr, unit, .. } => {
+                out.push_str(dr)
+                out.push_str(unit)
+            }
+            .Delim(cp) => {
+                let tmp: Vec<u8> = []
+                push_utf8_cp(mut tmp, cp)
+                out.push_bytes(tmp.view_of())
+            }
+            .Colon => { out.push_byte(58u8) }
+            .Comma => { out.push_byte(44u8) }
+            .OpenSquare => { out.push_byte(91u8) }
+            .CloseSquare => { out.push_byte(93u8) }
+            .OpenParen => { out.push_byte(40u8) }
+            .CloseParen => { out.push_byte(41u8) }
+            _ => {}
+        }
+        i += 1u64
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => raw.clone() }
+    (s, saw_scope)
+}
+
 priv fn rewrite_scope_selector(raw_sel: str, scope_root: str, scope_limit: str) -> str {
     let s = raw_sel.trim()
     if s.is_empty() || scope_root.is_empty() {
         return s
     }
     let root_expr = ":is(${scope_root})"
-    let base = if s.contains(":scope") {
-        s.replace(":scope", root_expr)
+    let (replaced, saw_scope) = replace_scope_outside_strings(s, root_expr)
+    let base = if saw_scope {
+        replaced
     } else {
-        "${root_expr} ${s}"
+        "${root_expr} ${replaced}"
     }
     if scope_limit.is_empty() || s == ":scope" {
         base
@@ -2909,11 +3120,7 @@ priv fn parse_rule_list_ctx(
                 } else if at_name == "scope" {
                     // CSS Cascade L6 §2: `@scope (<root>) [to (<limit>)] { ... }`
                     let (scope_root, scope_limit) = parse_scope_prelude(tokens[prelude_start..prelude_end])
-                    let scoped_css = if scope_root.is_empty() {
-                        serialize_value_tokens(tokens[blk.inner_start..blk.inner_end])
-                    } else {
-                        rewrite_scope_block_tokens(tokens[blk.inner_start..blk.inner_end], scope_root, scope_limit)
-                    }
+                    let scoped_css = rewrite_scope_block_tokens(tokens[blk.inner_start..blk.inner_end], scope_root, scope_limit)
                     let scoped_toks = tokenize_css(scoped_css)
                     let nested = parse_rule_list_ctx(scoped_toks.view_of(), mut props, mut font_faces, mut layer_state, parent_layer, layer_rank, depth + 1u32)
                     let rev_scoped = Vec.with_capacity<CssRule>(nested.len())
@@ -3015,7 +3222,12 @@ pub fn parse_stylesheet_with_layers(css: str, origin: StyleOrigin, mut layer_sta
 
 pub fn parse_stylesheet_with_origin(css: str, origin: StyleOrigin) -> Stylesheet {
     let layer_state = LayerState.new()
-    parse_stylesheet_with_layers(css, origin, mut layer_state)
+    let sheet = parse_stylesheet_with_layers(css, origin, mut layer_state)
+    if layer_state.order.len() > 1u64 {
+        let rank_map = compute_layer_rank_map(layer_state)
+        remap_rules_layer_ranks(mut sheet.rules, rank_map.view_of())
+    }
+    sheet
 }
 
 pub fn parse_stylesheet(css: str) -> Stylesheet {
