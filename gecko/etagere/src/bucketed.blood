@@ -1,0 +1,503 @@
+namespace fireblood_gecko_etagere
+
+// Fast shelf-packing dynamic texture atlas allocator grouping allocations into buckets.
+// Modeled directly on Mozilla WebRender `etagere/src/bucketed.rs` (0.2.13), with an
+// upstream out-of-bounds read fix in `coalesce_shelves`.
+
+priv const BIN_BITS: u32 = 12u32
+priv const ITEM_BITS: u32 = 12u32
+priv const GEN_BITS: u32 = 8u32
+priv const BIN_MASK: u32 = 4095u32
+priv const ITEM_MASK: u32 = 4095u32 << 12u32
+priv const GEN_MASK: u32 = 255u32 << 24u32
+
+priv const MAX_ITEMS_PER_BIN: u16 = 4095u16
+priv const MAX_BIN_COUNT: u64 = 4095u64
+priv const MAX_SHELF_COUNT: u64 = 65535u64
+priv const BUCKET_INVALID: u16 = 65535u16
+
+@derive(Copy, Eq)
+priv struct BucketShelf {
+    x: u16
+    y: u16
+    height: u16
+    bucket_width: u16
+    first_bucket: u16
+}
+
+@derive(Copy, Eq)
+priv struct Bucket {
+    x: u16
+    free_space: u16
+    next: u16
+    refcount: u16
+    item_count: u16
+    shelf: u16
+    generation: u8
+}
+
+pub struct BucketedAtlasAllocator {
+    shelves: Vec<BucketShelf>
+    buckets: Vec<Bucket>
+    available_height: u16
+    width: u16
+    height: u16
+    first_unallocated_bucket: u16
+    flip_xy: bool
+    alignment: Size
+    current_column: u16
+    column_width: u16
+    num_columns: u16
+    allocated_space: i32
+}
+
+@overflow(wrap)
+priv fn wrap_inc_u8(v: u8) -> u8 {
+    v + 1u8
+}
+
+priv fn bucket_shelf_height(size: u16) -> u16 {
+    let alignment = if size <= 31u16 {
+        8u16
+    } else if size <= 127u16 {
+        16u16
+    } else if size <= 511u16 {
+        32u16
+    } else {
+        64u16
+    }
+    let rem = size % alignment
+    if rem > 0u16 { size + alignment - rem } else { size }
+}
+
+priv fn next_pow2_u16(v: u16) -> u16 {
+    if v <= 1u16 { return 1u16 }
+    let n: u32 = 1u32
+    let target = v.to_u32()
+    while (n < target && n < 32768u32) {
+        n = n << 1u32
+    }
+    n.to_u16()
+}
+
+pub fn bucketed_with_options(size: Size, options: AllocatorOptions) -> BucketedAtlasAllocator {
+    assert(size.width > 0i32 && size.height > 0i32)
+    assert(size.width < 65535i32)
+    assert(size.height < 65535i32)
+    assert(options.num_columns > 0i32)
+
+    let width = if options.vertical_shelves { size.height.to_u16() } else { size.width.to_u16() }
+    let height = if options.vertical_shelves { size.width.to_u16() } else { size.height.to_u16() }
+    let shelf_alignment = if options.vertical_shelves {
+        options.alignment.height.to_u16()
+    } else {
+        options.alignment.width.to_u16()
+    }
+    assert(shelf_alignment > 0u16)
+
+    let raw_cw = width / options.num_columns.to_u16()
+    let column_width = raw_cw - (raw_cw % shelf_alignment)
+
+    BucketedAtlasAllocator {
+        shelves: [],
+        buckets: [],
+        available_height: height,
+        width: width,
+        height: height,
+        first_unallocated_bucket: BUCKET_INVALID,
+        flip_xy: options.vertical_shelves,
+        alignment: options.alignment,
+        current_column: 0u16,
+        column_width: column_width,
+        num_columns: options.num_columns.to_u16(),
+        allocated_space: 0i32,
+    }
+}
+
+pub fn bucketed_new(size: Size) -> BucketedAtlasAllocator {
+    bucketed_with_options(size, default_options())
+}
+
+pub fn bucketed_clear(mut atlas: BucketedAtlasAllocator) {
+    atlas.shelves.clear()
+    atlas.buckets.clear()
+    atlas.first_unallocated_bucket = BUCKET_INVALID
+    atlas.available_height = atlas.height
+    atlas.current_column = 0u16
+    atlas.allocated_space = 0i32
+}
+
+pub fn bucketed_size(atlas: BucketedAtlasAllocator) -> Size {
+    let w = convert_coord_x_u16(atlas.flip_xy, atlas.width, atlas.height)
+    let h = convert_coord_y_u16(atlas.flip_xy, atlas.width, atlas.height)
+    size2(w.to_i32(), h.to_i32())
+}
+
+priv fn bucketed_add_bucket(mut atlas: BucketedAtlasAllocator, bucket: Bucket) -> u16 {
+    let idx = atlas.first_unallocated_bucket
+    if idx == BUCKET_INVALID {
+        let new_idx = atlas.buckets.len().to_u16()
+        atlas.buckets.push(bucket)
+        return new_idx
+    }
+    let idx_u = idx.to_u64()
+    let next_gen = wrap_inc_u8(atlas.buckets[idx_u].generation)
+    atlas.first_unallocated_bucket = atlas.buckets[idx_u].next
+    let inserted = bucket
+    inserted.generation = next_gen
+    atlas.buckets[idx_u] = inserted
+    idx
+}
+
+pub fn bucketed_grow(mut atlas: BucketedAtlasAllocator, new_size: Size) {
+    assert(new_size.width < 65535i32)
+    assert(new_size.height < 65535i32)
+
+    let new_width = if atlas.flip_xy { new_size.height.to_u16() } else { new_size.width.to_u16() }
+    let new_height = if atlas.flip_xy { new_size.width.to_u16() } else { new_size.height.to_u16() }
+    assert(new_width >= atlas.width)
+    assert(new_height >= atlas.height)
+
+    atlas.available_height += new_height - atlas.height
+    atlas.width = new_width
+    atlas.height = new_height
+
+    if atlas.num_columns == 1u16 {
+        let additional_width = atlas.width - atlas.column_width
+        let num_shelves = atlas.shelves.len()
+        for shelf_index in 0..num_shelves {
+            let x = atlas.column_width
+            let bw = atlas.shelves[shelf_index].bucket_width
+            if bw == 0u16 { continue }
+            let max_new = (MAX_BIN_COUNT - atlas.buckets.len()).to_u16()
+            let add_count = additional_width / bw
+            if add_count > max_new { add_count = max_new }
+
+            let bucket_next = atlas.shelves[shelf_index].first_bucket
+            for _ in 0..add_count.to_u64() {
+                let b = Bucket {
+                    x: x,
+                    free_space: bw,
+                    next: bucket_next,
+                    refcount: 0u16,
+                    item_count: 0u16,
+                    shelf: shelf_index.to_u16(),
+                    generation: 0u8,
+                }
+                x += bw
+                bucket_next = bucketed_add_bucket(mut atlas, b)
+            }
+            atlas.shelves[shelf_index].first_bucket = bucket_next
+        }
+        atlas.column_width = atlas.width
+    } else {
+        atlas.num_columns = atlas.width / atlas.column_width
+    }
+}
+
+pub fn bucketed_is_empty(atlas: BucketedAtlasAllocator) -> bool {
+    atlas.shelves.is_empty()
+}
+
+pub fn bucketed_allocated_space(atlas: BucketedAtlasAllocator) -> i32 {
+    atlas.allocated_space
+}
+
+pub fn bucketed_free_space(atlas: BucketedAtlasAllocator) -> i32 {
+    (atlas.width.to_i32() * atlas.height.to_i32()) - atlas.allocated_space
+}
+
+priv fn bucketed_num_buckets(atlas: BucketedAtlasAllocator, width: u16, height: u16) -> u16 {
+    let max_dim = if width > height { width } else { height }
+    let raw: u16 = if max_dim == 0u16 {
+        1u16
+    } else {
+        let ratio = atlas.column_width / max_dim
+        if ratio <= 4u16 {
+            1u16
+        } else if ratio <= 16u16 {
+            2u16
+        } else if ratio <= 32u16 {
+            4u16
+        } else {
+            next_pow2_u16(ratio / 16u16 - 1u16)
+        }
+    }
+    let avail = (MAX_BIN_COUNT - atlas.buckets.len()).to_u16()
+    if raw < avail { raw } else { avail }
+}
+
+priv fn bucketed_add_shelf(mut atlas: BucketedAtlasAllocator, width: u16, height: u16) -> u64 {
+    let can_add_col = atlas.current_column + 1u16 < atlas.num_columns
+    if atlas.available_height != 0u16 && atlas.available_height < height && can_add_col {
+        let _ = bucketed_add_shelf(mut atlas, 0u16, atlas.available_height)
+    }
+    if atlas.available_height == 0u16 && can_add_col {
+        atlas.current_column += 1u16
+        atlas.available_height = atlas.height
+    }
+
+    let aligned_h = bucket_shelf_height(height)
+    let sh = if aligned_h < atlas.available_height { aligned_h } else { atlas.available_height }
+    let num_buckets = bucketed_num_buckets(atlas, width, sh)
+    let raw_bw = atlas.column_width / num_buckets
+    let bw = raw_bw - (raw_bw % atlas.alignment.width.to_u16())
+    let y = atlas.height - atlas.available_height
+    atlas.available_height -= sh
+
+    let shelf_index = atlas.shelves.len()
+    let x = atlas.current_column * atlas.column_width
+    let bucket_next = BUCKET_INVALID
+    for _ in 0..num_buckets.to_u64() {
+        let b = Bucket {
+            x: x,
+            free_space: bw,
+            next: bucket_next,
+            refcount: 0u16,
+            item_count: 0u16,
+            shelf: shelf_index.to_u16(),
+            generation: 0u8,
+        }
+        x += bw
+        bucket_next = bucketed_add_bucket(mut atlas, b)
+    }
+
+    atlas.shelves.push(BucketShelf {
+        x: atlas.current_column * atlas.column_width,
+        y: y,
+        height: sh,
+        bucket_width: bw,
+        first_bucket: bucket_next,
+    })
+    shelf_index
+}
+
+priv fn bucketed_shelf_is_empty(atlas: BucketedAtlasAllocator, idx: u64) -> bool {
+    let bucket_index = atlas.shelves[idx].first_bucket
+    while (bucket_index != BUCKET_INVALID) {
+        let b = atlas.buckets[bucket_index.to_u64()]
+        if b.refcount != 0u16 {
+            return false
+        }
+        bucket_index = b.next
+    }
+    true
+}
+
+priv fn bucketed_coalesce_shelves(mut atlas: BucketedAtlasAllocator, w: u16, h: u16) -> Option<Allocation> {
+    let len = atlas.shelves.len()
+    let found_start: u64 = 0u64
+    let found_end: u64 = 0u64
+    let coalesced_height: u16 = 0u16
+    let found = false
+
+    for shelf_index in 0..len {
+        if found { break }
+        if atlas.shelves[shelf_index].bucket_width < w {
+            continue
+        }
+        if !bucketed_shelf_is_empty(atlas, shelf_index) {
+            continue
+        }
+        let shelf_x = atlas.shelves[shelf_index].x
+        let acc_h = atlas.shelves[shelf_index].height
+        for i in 1..3 {
+            let next_idx = shelf_index + i
+            // Check bounds before indexing (fixes upstream etagere 0.2.13 OOB check order).
+            if next_idx >= len {
+                break
+            }
+            if atlas.shelves[next_idx].x != shelf_x {
+                break
+            }
+            if !bucketed_shelf_is_empty(atlas, next_idx) {
+                break
+            }
+            acc_h += atlas.shelves[next_idx].height
+            if acc_h >= h {
+                found = true
+                found_start = shelf_index
+                found_end = next_idx + 1u64
+                coalesced_height = acc_h
+                break
+            }
+        }
+    }
+
+    if !found {
+        return .None
+    }
+
+    let y_top = atlas.shelves[found_start].y + coalesced_height
+    for i in (found_start + 1u64)..found_end {
+        atlas.shelves[i].y = y_top
+        atlas.shelves[i].height = 0u16
+    }
+    atlas.shelves[found_start].height = coalesced_height
+    let fb = atlas.shelves[found_start].first_bucket
+    bucketed_alloc_from_bucket(mut atlas, found_start, fb, w)
+}
+
+priv fn bucketed_alloc_from_bucket(mut atlas: BucketedAtlasAllocator, shelf_index: u64, bucket_index: u16, width: u16) -> Option<Allocation> {
+    let bi_u = bucket_index.to_u64()
+    let shelf = atlas.shelves[shelf_index]
+    let bucket = atlas.buckets[bi_u]
+    assert(bucket.free_space >= width)
+
+    let min_x = bucket.x + shelf.bucket_width - bucket.free_space
+    let min_y = shelf.y
+    let max_x = min_x + width
+    let max_y = min_y + shelf.height
+
+    let rx0 = convert_coord_x_u16(atlas.flip_xy, min_x, min_y).to_i32()
+    let ry0 = convert_coord_y_u16(atlas.flip_xy, min_x, min_y).to_i32()
+    let rx1 = convert_coord_x_u16(atlas.flip_xy, max_x, max_y).to_i32()
+    let ry1 = convert_coord_y_u16(atlas.flip_xy, max_x, max_y).to_i32()
+
+    atlas.buckets[bi_u].free_space -= width
+    atlas.buckets[bi_u].refcount += 1u16
+    atlas.buckets[bi_u].item_count += 1u16
+
+    let raw_id = (bucket_index.to_u32() & BIN_MASK)
+        | ((atlas.buckets[bi_u].item_count.to_u32() << BIN_BITS) & ITEM_MASK)
+        | (atlas.buckets[bi_u].generation.to_u32() << (BIN_BITS + ITEM_BITS))
+
+    let rect = Rectangle { min: point2(rx0, ry0), max: point2(rx1, ry1) }
+    atlas.allocated_space += rect_area(rect)
+    .Some(Allocation { id: AllocId { raw: raw_id }, rectangle: rect })
+}
+
+pub fn bucketed_allocate(mut atlas: BucketedAtlasAllocator, req_size: Size) -> Option<Allocation> {
+    if size_is_empty(req_size) || req_size.width > 65535i32 || req_size.height > 65535i32 {
+        return .None
+    }
+    let req_w = adjust_size_i32(atlas.alignment.width, req_size.width)
+    let req_h = adjust_size_i32(atlas.alignment.height, req_size.height)
+    let w_i32 = convert_coord_x(atlas.flip_xy, req_w, req_h)
+    let h_i32 = convert_coord_y(atlas.flip_xy, req_w, req_h)
+
+    if w_i32 > atlas.column_width.to_i32() || h_i32 > atlas.height.to_i32() {
+        return .None
+    }
+
+    let w = w_i32.to_u16()
+    let h = h_i32.to_u16()
+
+    let selected_shelf: u64 = 0u64
+    let selected_bucket: u16 = BUCKET_INVALID
+    let best_waste: u16 = 65535u16
+
+    let can_add_shelf = (atlas.available_height >= h || atlas.current_column + 1u16 < atlas.num_columns)
+        && atlas.shelves.len() < MAX_SHELF_COUNT
+        && atlas.buckets.len() < MAX_BIN_COUNT
+
+    let perfect = false
+    for shelf_index in 0..atlas.shelves.len() {
+        if perfect { break }
+        let shelf = atlas.shelves[shelf_index]
+        if shelf.height < h || shelf.bucket_width < w {
+            continue
+        }
+        let y_waste = shelf.height - h
+        if y_waste > best_waste || (can_add_shelf && y_waste > h) {
+            continue
+        }
+
+        let bucket_index = shelf.first_bucket
+        while (bucket_index != BUCKET_INVALID) {
+            let bucket = atlas.buckets[bucket_index.to_u64()]
+            if bucket.free_space >= w && bucket.item_count < MAX_ITEMS_PER_BIN {
+                if y_waste == 0u16 && bucket.free_space == w {
+                    selected_shelf = shelf_index
+                    selected_bucket = bucket_index
+                    perfect = true
+                    break
+                }
+                if y_waste < best_waste {
+                    best_waste = y_waste
+                    selected_shelf = shelf_index
+                    selected_bucket = bucket_index
+                    break
+                }
+            }
+            bucket_index = bucket.next
+        }
+    }
+
+    if selected_bucket == BUCKET_INVALID {
+        if can_add_shelf {
+            let new_si = bucketed_add_shelf(mut atlas, w, h)
+            let fb = atlas.shelves[new_si].first_bucket
+            return bucketed_alloc_from_bucket(mut atlas, new_si, fb, w)
+        }
+        return bucketed_coalesce_shelves(mut atlas, w, h)
+    }
+
+    bucketed_alloc_from_bucket(mut atlas, selected_shelf, selected_bucket, w)
+}
+
+priv fn bucketed_cleanup_shelves(mut atlas: BucketedAtlasAllocator) {
+    while (atlas.shelves.len() > 0u64) {
+        let top_idx = atlas.shelves.len() - 1u64
+        let shelf = atlas.shelves[top_idx]
+        let bucket_index = shelf.first_bucket
+        let last_bucket = shelf.first_bucket
+
+        while (bucket_index != BUCKET_INVALID) {
+            let b = atlas.buckets[bucket_index.to_u64()]
+            if b.refcount != 0u16 {
+                return
+            }
+            last_bucket = bucket_index
+            bucket_index = b.next
+        }
+
+        assert(last_bucket != BUCKET_INVALID)
+        atlas.buckets[last_bucket.to_u64()].next = atlas.first_unallocated_bucket
+        atlas.first_unallocated_bucket = shelf.first_bucket
+
+        if shelf.y == 0u16 && atlas.current_column > 0u16 {
+            atlas.current_column -= 1u16
+            let prev_shelf = atlas.shelves[top_idx - 1u64]
+            atlas.available_height = atlas.height - (prev_shelf.y + prev_shelf.height)
+        } else {
+            atlas.available_height += shelf.height
+        }
+        let _ = atlas.shelves.pop() ?? shelf
+    }
+}
+
+pub fn bucketed_deallocate(mut atlas: BucketedAtlasAllocator, id: AllocId) {
+    let bucket_index = (id.raw & BIN_MASK).to_u64()
+    let generation = ((id.raw & GEN_MASK) >> (BIN_BITS + ITEM_BITS)).to_u8()
+
+    assert(generation == atlas.buckets[bucket_index].generation)
+    assert(atlas.buckets[bucket_index].refcount > 0u16)
+    atlas.buckets[bucket_index].refcount -= 1u16
+
+    let shelf_idx = atlas.buckets[bucket_index].shelf.to_u64()
+    let shelf = atlas.shelves[shelf_idx]
+    let bucket_empty = atlas.buckets[bucket_index].refcount == 0u16
+    if bucket_empty {
+        let used_w = (shelf.bucket_width - atlas.buckets[bucket_index].free_space).to_i32()
+        atlas.allocated_space -= used_w * shelf.height.to_i32()
+        atlas.buckets[bucket_index].free_space = shelf.bucket_width
+    }
+
+    if bucket_empty && shelf_idx == atlas.shelves.len() - 1u64 {
+        bucketed_cleanup_shelves(mut atlas)
+    }
+}
+
+pub fn bucketed_check_invariants(atlas: BucketedAtlasAllocator) {
+    let h: u32 = 0u32
+    for i in 0..atlas.shelves.len() {
+        h += atlas.shelves[i].height.to_u32()
+    }
+    h += atlas.available_height.to_u32()
+    let ah = atlas.height.to_u32()
+    assert(h % ah == 0u32)
+    assert(h <= ah * atlas.num_columns.to_u32())
+    assert(h >= ah)
+    assert(bucketed_is_empty(atlas) == (bucketed_allocated_space(atlas) == 0i32))
+}
