@@ -1,0 +1,376 @@
+namespace fireblood_gecko_jxl
+
+// ISO/IEC 18181-1 entropy coding & modular transform core:
+// - HybridUint integer coding (general + fast 420 path)
+// - rANS alias-table builder & decoder (ANS_TAB_SIZE = 4096, ANS_SIGNATURE = 0x13)
+// - Canonical Huffman prefix-code table builder & decoder
+// - Reversible Color Transform (RCT) inverse (all 42 modes, incl. YCoCg)
+// - 1D Haar-like Squeeze inverse transform
+
+pub const ANS_LOG_TAB_SIZE: u32 = 12u32
+pub const ANS_TAB_SIZE: u64 = 4096
+pub const ANS_SIGNATURE: u32 = 0x13u32
+pub const ANS_STATE_MIN: u32 = 0x10000u32
+
+// --- HybridUint (exact port of jxl/src/entropy_coding/hybrid_uint.rs) ---
+
+@derive(Copy, Eq)
+pub struct HybridUint {
+    pub split_token: u32
+    pub split_exponent: u32
+    pub msb_in_token: u32
+    pub lsb_in_token: u32
+}
+
+pub fn HybridUint.decode(log_alpha_size: u64, mut br: BitReader) -> HybridUint fails { JxlError } {
+    let split_bits = ceil_log2_u64(log_alpha_size + 1)
+    let split_exponent = br.read(split_bits)?.to_u32()
+    let split_token = 1u32 << split_exponent
+    let msb_in_token: u32 = 0u32
+    let lsb_in_token: u32 = 0u32
+    if split_exponent != log_alpha_size.to_u32() {
+        let nb1 = ceil_log2_u64(split_exponent.to_u64() + 1)
+        msb_in_token = br.read(nb1)?.to_u32()
+        if msb_in_token > split_exponent {
+            fail .InvalidUintConfig { msg: "msb_in_token > split_exponent" }
+        }
+        let nb2 = ceil_log2_u64((split_exponent - msb_in_token).to_u64() + 1)
+        lsb_in_token = br.read(nb2)?.to_u32()
+    }
+    if lsb_in_token + msb_in_token > split_exponent {
+        fail .InvalidUintConfig { msg: "lsb_in_token + msb_in_token > split_exponent" }
+    }
+    HybridUint {
+        split_token,
+        split_exponent,
+        msb_in_token,
+        lsb_in_token,
+    }
+}
+
+pub fn HybridUint.is_config_420(val: HybridUint) -> bool {
+    val.split_exponent == 4u32
+        && val.split_token == 16u32
+        && val.msb_in_token == 2u32
+        && val.lsb_in_token == 0u32
+}
+
+pub fn HybridUint.read_config_420(symbol: u32, mut br: BitReader) -> u32 {
+    if symbol < 16u32 {
+        return symbol
+    }
+    let nbits = ((symbol >> 2u32) - 2u32) & 31u32
+    let bits = br.read_optimistic(nbits).to_u32()
+    let hi = (symbol & 3u32) | 4u32
+    (hi << nbits) | bits
+}
+
+pub fn HybridUint.read(val: HybridUint, symbol: u32, mut br: BitReader) -> u32 {
+    if symbol < val.split_token {
+        return symbol
+    }
+    let bits_in_token = val.lsb_in_token + val.msb_in_token
+    let nbits = (val.split_exponent - bits_in_token + ((symbol - val.split_token) >> bits_in_token)) & 31u32
+    let low = symbol & ((1u32 << val.lsb_in_token) - 1u32)
+    let symbol_nolow = symbol >> val.lsb_in_token
+    let bits = br.read_optimistic(nbits).to_u32()
+    let hi = (symbol_nolow & ((1u32 << val.msb_in_token) - 1u32)) | (1u32 << val.msb_in_token)
+    (((hi << nbits) | bits) << val.lsb_in_token) | low
+}
+
+// --- rANS Alias Table & Decoder (ISO/IEC 18181-1 §C.2.6) ---
+
+@derive(Copy, Eq)
+pub struct AnsAliasEntry {
+    pub symbol: u16
+    pub freq: u16
+    pub offset: u16
+    pub cutoff: u16
+}
+
+pub struct AnsTable {
+    pub entries: Vec<AnsAliasEntry>
+    pub log_bucket_size: u32
+    pub bucket_size: u32
+}
+
+pub fn build_ans_table(freqs: [i32]) -> AnsTable fails { JxlError } {
+    if freqs.len() == 0 || freqs.len() > 256 {
+        fail .InvalidAns { msg: "ANS alphabet size must be in 1..=256" }
+    }
+    let sum: i64 = 0
+    for i in 0..freqs.len() {
+        if freqs[i] < 0 {
+            fail .InvalidAns { msg: "negative ANS frequency" }
+        }
+        sum += freqs[i].to_i64()
+    }
+    if sum != ANS_TAB_SIZE.to_i64() {
+        fail .InvalidAns { msg: "ANS frequencies must sum to 4096" }
+    }
+
+    // Build flat lookup map of length ANS_TAB_SIZE (4096) for exact O(1) decode
+    let entries: Vec<AnsAliasEntry> = Vec.with_capacity(ANS_TAB_SIZE)
+    let cum: u16 = 0u16
+    for sym in 0..freqs.len() {
+        let f = freqs[sym].to_u16()
+        for off in 0..f {
+            entries.push(AnsAliasEntry {
+                symbol: sym.to_u16(),
+                freq: f,
+                offset: off,
+                cutoff: cum,
+            })
+        }
+        cum += f
+    }
+    AnsTable {
+        entries,
+        log_bucket_size: 0u32,
+        bucket_size: 1u32,
+    }
+}
+
+// Encodes a symbol sequence into an rANS state + u16 refill words (for exact roundtrip verification).
+pub fn ans_encode_symbols(freqs: [i32], symbols: [u16]) -> (u32, Vec<u16>) fails { JxlError } {
+    if freqs.len() == 0 {
+        fail .InvalidAns { msg: "empty ANS table" }
+    }
+    let cum: Vec<u32> = Vec.with_capacity(freqs.len())
+    let acc: u32 = 0u32
+    for i in 0..freqs.len() {
+        cum.push(acc)
+        acc += freqs[i].to_u32()
+    }
+    if acc != ANS_TAB_SIZE.to_u32() {
+        fail .InvalidAns { msg: "ANS frequencies must sum to 4096" }
+    }
+    let state: u32 = ANS_SIGNATURE << 16u32
+    let words: Vec<u16> = []
+    let idx: u64 = symbols.len()
+    while idx > 0 {
+        idx -= 1
+        let s = symbols[idx].to_u64()
+        let f = freqs[s].to_u32()
+        if f == 0u32 {
+            fail .InvalidAns { msg: "cannot encode symbol with zero frequency" }
+        }
+        // Renormalize before update: state_max = f * 2^20
+        let x_max = f << 20u32
+        while state >= x_max {
+            words.push((state & 0xFFFFu32).to_u16())
+            state >>= 16u32
+        }
+        let q = state / f
+        let rem = state % f
+        state = (q << ANS_LOG_TAB_SIZE) + cum[s] + rem
+    }
+    (state, words)
+}
+
+pub fn ans_decode_symbols(
+    table: AnsTable,
+    init_state: u32,
+    words: [u16],
+    count: u64,
+) -> (Vec<u16>, u32) {
+    let state = init_state
+    let widx: u64 = words.len()
+    let out: Vec<u16> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let slot = (state & (ANS_TAB_SIZE.to_u32() - 1u32)).to_u64()
+        let e = table.entries[slot]
+        out.push(e.symbol)
+        state = (state >> ANS_LOG_TAB_SIZE) * e.freq.to_u32() + e.offset.to_u32()
+        while state < ANS_STATE_MIN && widx > 0 {
+            widx -= 1
+            state = (state << 16u32) | words[widx].to_u32()
+        }
+    }
+    (out, state)
+}
+
+// --- Canonical Prefix/Huffman Table (LSB-first bitstream order, max 15 bits) ---
+
+@derive(Copy, Eq)
+pub struct HuffmanEntry {
+    pub symbol: u16
+    pub bits: u8
+}
+
+pub struct HuffmanTable {
+    pub max_bits: u32
+    pub table: Vec<HuffmanEntry>
+}
+
+pub fn build_huffman_table(code_lengths: [u8]) -> HuffmanTable fails { JxlError } {
+    if code_lengths.len() == 0 {
+        fail .InvalidHuffman { msg: "empty Huffman code lengths" }
+    }
+    let max_b: u32 = 0u32
+    let count_by_len: Vec<u32> = Vec.filled(16, 0u32)
+    for i in 0..code_lengths.len() {
+        let l = code_lengths[i].to_u32()
+        if l > 15u32 {
+            fail .InvalidHuffman { msg: "Huffman code length > 15 bits" }
+        }
+        if l > 0u32 {
+            count_by_len[l.to_u64()] += 1u32
+            if l > max_b {
+                max_b = l
+            }
+        }
+    }
+    if max_b == 0u32 {
+        // Single-symbol degenerate tree
+        let t: Vec<HuffmanEntry> = [HuffmanEntry { symbol: 0u16, bits: 0u8 }]
+        return HuffmanTable { max_bits: 0u32, table: t }
+    }
+    let table_sz: u64 = 1u64 << max_b
+    let table: Vec<HuffmanEntry> = Vec.filled(table_sz, HuffmanEntry { symbol: 0u16, bits: 0u8 })
+    let next_code: Vec<u32> = Vec.filled(16, 0u32)
+    let code: u32 = 0u32
+    for bits in 1..16 {
+        code = (code + count_by_len[bits - 1]) << 1u32
+        next_code[bits] = code
+    }
+    for sym in 0..code_lengths.len() {
+        let l = code_lengths[sym].to_u32()
+        if l == 0u32 {
+            continue
+        }
+        let c = next_code[l.to_u64()]
+        next_code[l.to_u64()] += 1u32
+        // Reverse bits for LSB-first reading
+        let rev: u32 = 0u32
+        let tmp = c
+        for _ in 0..l {
+            rev = (rev << 1u32) | (tmp & 1u32)
+            tmp >>= 1u32
+        }
+        let step: u64 = 1u64 << l
+        let idx = rev.to_u64()
+        while idx < table_sz {
+            table[idx] = HuffmanEntry { symbol: sym.to_u16(), bits: l.to_u8() }
+            idx += step
+        }
+    }
+    HuffmanTable { max_bits: max_b, table }
+}
+
+pub fn HuffmanTable.read_symbol(val: HuffmanTable, mut br: BitReader) -> u32 fails { JxlError } {
+    if val.max_bits == 0u32 {
+        return 0u32
+    }
+    let peeked = br.peek(val.max_bits)
+    let e = val.table[peeked]
+    if e.bits == 0u8 {
+        fail .InvalidHuffman { msg: "invalid Huffman prefix code" }
+    }
+    br.consume_unchecked(e.bits.to_u32())
+    e.symbol.to_u32()
+}
+
+// --- Modular Reversible Color Transform (RCT, ISO/IEC 18181-1 §G.2.1, modes 0..41) ---
+
+pub fn rct_inverse_pixel(mode: u32, c0: i32, c1: i32, c2: i32) -> (i32, i32, i32) {
+    let perm = mode / 7u32
+    let ty = mode % 7u32
+    let a = c0
+    let b = c1
+    let c = c2
+    if ty == 6u32 {
+        // YCoCg inverse
+        let tmp = a - (c >> 1i32)
+        let g = c + tmp
+        let b2 = tmp - (b >> 1i32)
+        let r = b2 + b
+        a = r
+        b = g
+        c = b2
+    } else {
+        if (ty & 1u32) != 0u32 {
+            c += a
+        }
+        if ty == 2u32 || ty == 3u32 {
+            b += a
+        } else if ty == 4u32 || ty == 5u32 {
+            b += (a + c) >> 1i32
+        }
+    }
+    match perm {
+        0u32 => (a, b, c)
+        1u32 => (a, c, b)
+        2u32 => (b, a, c)
+        3u32 => (c, a, b)
+        4u32 => (b, c, a)
+        _ => (c, b, a)
+    }
+}
+
+pub fn rct_forward_pixel(mode: u32, r: i32, g: i32, b: i32) -> (i32, i32, i32) {
+    let perm = mode / 7u32
+    let ty = mode % 7u32
+    let (a, bb, c) = match perm {
+        0u32 => (r, g, b)
+        1u32 => (r, b, g)
+        2u32 => (g, r, b)
+        3u32 => (g, b, r)
+        4u32 => (b, r, g)
+        _ => (b, g, r)
+    }
+    if ty == 6u32 {
+        let co = a - c
+        let tmp = c + (co >> 1i32)
+        let cg = bb - tmp
+        let y = tmp + (cg >> 1i32)
+        return (y, co, cg)
+    }
+    let out1 = bb
+    let out2 = c
+    if ty == 2u32 || ty == 3u32 {
+        out1 = bb - a
+    } else if ty == 4u32 || ty == 5u32 {
+        out1 = bb - ((a + c) >> 1i32)
+    }
+    if (ty & 1u32) != 0u32 {
+        out2 = c - a
+    }
+    (a, out1, out2)
+}
+
+// --- 1D Haar-like Squeeze inverse step (ISO/IEC 18181-1 §G.3.2) ---
+
+priv fn squeeze_tendency(b: i32, a: i32, n: i32) -> i32 {
+    if (a >= b && a >= n) || (a <= b && a <= n) {
+        return 0i32
+    }
+    let x = ((4i32 * a - 3i32 * n - b) + 6i32) / 12i32
+    if x < 0i32 {
+        let lim = (n - a) / 2i32
+        if x < lim { lim } else { x }
+    } else {
+        let lim = (a - b) / 2i32
+        if x > lim { lim } else { x }
+    }
+}
+
+pub fn squeeze_inverse_1d(avg: [i32], res: [i32]) -> Vec<i32> {
+    let n = avg.len()
+    let out: Vec<i32> = Vec.with_capacity(n + res.len())
+    for i in 0..res.len() {
+        let a = avg[i]
+        let prev = if i == 0 { a } else { out[out.len() - 1] }
+        let next = if i + 1 < n { avg[i + 1] } else { a }
+        let t = squeeze_tendency(prev, a, next)
+        let d = res[i] + t
+        let first = a + (d >> 1i32)
+        let second = first - d
+        out.push(first)
+        out.push(second)
+    }
+    if n > res.len() {
+        out.push(avg[n - 1])
+    }
+    out
+}
