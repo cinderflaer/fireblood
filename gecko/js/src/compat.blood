@@ -93,6 +93,40 @@ pub fn vm_call_bound_sync(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocum
     vm_call_closure_sync_this(mut vm, mut doc, cid, merged.view_of(), this_val)
 }
 
+priv fn alloc_match_groups_obj(mut vm: JsVm, m: RegexMatch) -> Option<u32> {
+    if m.named_groups.is_empty() {
+        return .None
+    }
+    let goid = alloc_obj(mut vm)
+    for gi in 0u64..m.named_groups.len() {
+        let ng = m.named_groups[gi]
+        if ng.index < m.captures.len() {
+            match m.captures[ng.index].clone() {
+                .Some(sv) => obj_set(mut vm, goid, ng.name, .Str(move sv)),
+                .None => obj_set(mut vm, goid, ng.name, .Undefined),
+            }
+        } else {
+            obj_set(mut vm, goid, ng.name, .Undefined)
+        }
+    }
+    .Some(goid)
+}
+
+priv fn next_utf8_boundary(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos >= n {
+        return n
+    }
+    let b0 = s.byte(pos)
+    let step: u64 = if b0 < 0x80u8 { 1u64 }
+        else if (b0 & 0xE0u8) == 0xC0u8 { 2u64 }
+        else if (b0 & 0xF0u8) == 0xE0u8 { 3u64 }
+        else if (b0 & 0xF8u8) == 0xF0u8 { 4u64 }
+        else { 1u64 }
+    let next = pos + step
+    if next <= n { next } else { n }
+}
+
 pub fn vm_regex_match_to_arr_flags(mut vm: JsVm, input: str, m: RegexMatch, has_indices: bool) -> JsVal {
     let items: Vec<JsVal> = []
     for i in 0..m.captures.len() {
@@ -104,19 +138,7 @@ pub fn vm_regex_match_to_arr_flags(mut vm: JsVm, input: str, m: RegexMatch, has_
     let aid = alloc_arr(mut vm, move items)
     vm.match_index.insert(aid, m.index)
     vm.match_input.insert(aid, input.clone())
-    if !m.named_groups.is_empty() {
-        let goid = alloc_obj(mut vm)
-        for gi in 0u64..m.named_groups.len() {
-            let ng = m.named_groups[gi]
-            if ng.index < m.captures.len() {
-                match m.captures[ng.index].clone() {
-                    .Some(sv) => obj_set(mut vm, goid, ng.name, .Str(move sv)),
-                    .None => obj_set(mut vm, goid, ng.name, .Undefined),
-                }
-            } else {
-                obj_set(mut vm, goid, ng.name, .Undefined)
-            }
-        }
+    if alloc_match_groups_obj(mut vm, m) is .Some(goid) {
         vm.match_groups.insert(aid, goid)
     }
     if has_indices {
@@ -163,7 +185,7 @@ pub fn vm_string_match(mut vm: JsVm, s: str, arg: JsVal) -> Result<JsVal, str> {
         return .Err("FuelExhausted")
     }
     let (pat, flags) = match arg {
-        .Regex { pattern, flags } => (pattern.clone(), flags.clone()),
+        .Regex { pattern, flags, .. } => (pattern.clone(), flags.clone()),
         _ => (js_val_to_str(arg), ""),
     }
     if flags.contains("g") {
@@ -211,10 +233,13 @@ priv fn invoke_replace_callback(mut vm: JsVm, mut doc: fireblood_gecko_html5.Htm
     js_val_to_str(rv)
 }
 
-pub fn vm_string_replace(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s: str, search: JsVal, repl: JsVal) -> Result<JsVal, str> {
+priv fn vm_string_replace_impl(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s: str, search: JsVal, repl: JsVal, is_replace_all: bool) -> Result<JsVal, str> {
     let is_cb = repl is .Func(_) || repl is .BoundFunc(_)
     match search {
-        .Regex { pattern, flags } => {
+        .Regex { pattern, flags, .. } => {
+            if is_replace_all && !flags.contains("g") {
+                return .Err("TypeError: String.prototype.replaceAll called with a non-global RegExp argument")
+            }
             if !charge_bulk_fuel(mut vm, 4u64) {
                 return .Err("FuelExhausted")
             }
@@ -246,8 +271,20 @@ pub fn vm_string_replace(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocume
                         }
                         cb_args.push(.Num(m.index.to_f64()))
                         cb_args.push(.Str(s.clone()))
+                        if alloc_match_groups_obj(mut vm, m) is .Some(goid) {
+                            cb_args.push(.Obj(goid))
+                        }
                         out.push_str(invoke_replace_callback(mut vm, mut doc, repl, cb_args.view_of()))
-                        let next_pos = if m.end > m.index { m.end } else { m.index + 1u64 }
+                        if vm.fuel_hit || vm.uncaught_err.is_some() {
+                            return .Ok(.Str(""))
+                        }
+                        let next_pos = if m.end > m.index {
+                            m.end
+                        } else if m.index < n {
+                            next_utf8_boundary(s, m.index)
+                        } else {
+                            n + 1u64
+                        }
                         count += 1u64
                         if !global {
                             let tail_lo = s.floor_char_boundary(m.end)
@@ -281,24 +318,187 @@ pub fn vm_string_replace(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocume
         }
         _ => {
             let needle = js_val_to_str(search)
-            if needle.is_empty() {
-                let rep_s = if is_cb {
-                    invoke_replace_callback(mut vm, mut doc, repl, [.Str(""), .Num(0.0), .Str(s.clone())])
-                } else {
-                    js_val_to_str(repl)
+            let repl_str = if is_cb { "" } else { js_val_to_str(repl) }
+            if !is_replace_all {
+                if needle.is_empty() {
+                    let rep_s = if is_cb {
+                        invoke_replace_callback(mut vm, mut doc, repl, [.Str(""), .Num(0.0), .Str(s.clone())])
+                    } else {
+                        js_str_expand_repl(repl_str, s, 0u64, 0u64)
+                    }
+                    return .Ok(.Str("$rep_s$s"))
                 }
-                return .Ok(.Str("$rep_s$s"))
+                let pos = s.find(needle) catch { NotFound { .. } => return .Ok(.Str(s.clone())) }
+                let rep_s = if is_cb {
+                    invoke_replace_callback(mut vm, mut doc, repl, [.Str(needle.clone()), .Num(pos.to_f64()), .Str(s.clone())])
+                } else {
+                    js_str_expand_repl(repl_str, s, pos, pos + needle.len())
+                }
+                let pre = s[0u64..pos]
+                let post = s[(pos + needle.len())..s.len()]
+                return .Ok(.Str("$pre$rep_s$post"))
             }
-            let pos = s.find(needle) catch { NotFound { .. } => return .Ok(.Str(s.clone())) }
-            let rep_s = if is_cb {
-                invoke_replace_callback(mut vm, mut doc, repl, [.Str(needle.clone()), .Num(pos.to_f64()), .Str(s.clone())])
-            } else {
-                js_val_to_str(repl)
+            let out = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+            let n = s.len()
+            if needle.is_empty() {
+                let pos: u64 = 0u64
+                while pos <= n {
+                    if !charge_bulk_fuel(mut vm, 1u64) {
+                        return .Err("FuelExhausted")
+                    }
+                    let rep_s = if is_cb {
+                        invoke_replace_callback(mut vm, mut doc, repl, [.Str(""), .Num(pos.to_f64()), .Str(s.clone())])
+                    } else {
+                        js_str_expand_repl(repl_str, s, pos, pos)
+                    }
+                    if vm.fuel_hit || vm.uncaught_err.is_some() {
+                        return .Ok(.Str(""))
+                    }
+                    out.push_str(rep_s)
+                    if pos >= n {
+                        break
+                    }
+                    let next_p = next_utf8_boundary(s, pos)
+                    out.push_str(s[pos..next_p])
+                    pos = next_p
+                }
+                return .Ok(.Str(fireblood_gecko_html5.bytes_to_str_lossy(out)))
             }
-            let pre = s[0u64..pos]
-            let post = s[(pos + needle.len())..s.len()]
-            .Ok(.Str("$pre$rep_s$post"))
+            let pos: u64 = 0u64
+            let nlen = needle.len()
+            while pos <= n {
+                if !charge_bulk_fuel(mut vm, 1u64) {
+                    return .Err("FuelExhausted")
+                }
+                let hit = s.find_from(needle, pos) catch { NotFound { .. } => {
+                    if pos < n {
+                        out.push_str(s[pos..n])
+                    }
+                    break
+                } }
+                if pos < hit {
+                    out.push_str(s[pos..hit])
+                }
+                let rep_s = if is_cb {
+                    invoke_replace_callback(mut vm, mut doc, repl, [.Str(needle.clone()), .Num(hit.to_f64()), .Str(s.clone())])
+                } else {
+                    js_str_expand_repl(repl_str, s, hit, hit + nlen)
+                }
+                if vm.fuel_hit || vm.uncaught_err.is_some() {
+                    return .Ok(.Str(""))
+                }
+                out.push_str(rep_s)
+                pos = hit + nlen
+            }
+            .Ok(.Str(fireblood_gecko_html5.bytes_to_str_lossy(out)))
         }
+    }
+}
+
+pub fn vm_string_replace(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s: str, search: JsVal, repl: JsVal) -> Result<JsVal, str> {
+    vm_string_replace_impl(mut vm, mut doc, s, search, repl, false)
+}
+
+pub fn vm_string_replace_all(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s: str, search: JsVal, repl: JsVal) -> Result<JsVal, str> {
+    vm_string_replace_impl(mut vm, mut doc, s, search, repl, true)
+}
+
+pub fn vm_string_split(mut vm: JsVm, s: str, args: [JsVal]) -> Result<JsVal, str> {
+    let limit: u64 = if args.len() >= 2u64 && !(args[1u64] is .Undefined) {
+        js_to_u32(args[1u64].clone()).to_u64()
+    } else {
+        0xFFFF_FFFFu64
+    }
+    if limit == 0u64 {
+        return .Ok(.Arr(alloc_arr(mut vm, [])))
+    }
+    if args.len() == 0u64 || args[0u64] is .Undefined {
+        return .Ok(.Arr(alloc_arr(mut vm, [.Str(s.clone())])))
+    }
+    match args[0u64] {
+        .Regex { pattern, flags, .. } => {
+            if !charge_bulk_fuel(mut vm, 4u64) {
+                return .Err("FuelExhausted")
+            }
+            let eff_flags = js_regex_strip_gy(flags)
+            let n = s.len()
+            if n == 0u64 {
+                if js_regex_exec(pattern, eff_flags, s, 0u64).is_some() {
+                    return .Ok(.Arr(alloc_arr(mut vm, [])))
+                }
+                return .Ok(.Arr(alloc_arr(mut vm, [.Str("")])))
+            }
+            let items: Vec<JsVal> = []
+            let p: u64 = 0u64
+            let q: u64 = 0u64
+            while q < n {
+                if !charge_bulk_fuel(mut vm, 1u64) {
+                    return .Err("FuelExhausted")
+                }
+                match js_regex_exec(pattern, eff_flags, s, q) {
+                    .None => break,
+                    .Some(m) => {
+                        if m.end == p {
+                            q = next_utf8_boundary(s, q)
+                            continue
+                        }
+                        let pre_lo = s.floor_char_boundary(p)
+                        let pre_hi = s.floor_char_boundary(m.index)
+                        let seg = if pre_lo <= pre_hi { s[pre_lo..pre_hi].clone() } else { "" }
+                        items.push(.Str(move seg))
+                        if items.len() >= limit {
+                            return .Ok(.Arr(alloc_arr(mut vm, move items)))
+                        }
+                        for ci in 1u64..m.captures.len() {
+                            match m.captures[ci].clone() {
+                                .Some(cg) => items.push(.Str(move cg)),
+                                .None => items.push(.Undefined),
+                            }
+                            if items.len() >= limit {
+                                return .Ok(.Arr(alloc_arr(mut vm, move items)))
+                            }
+                        }
+                        p = m.end
+                        q = m.end
+                    }
+                }
+            }
+            let tail_lo = s.floor_char_boundary(p)
+            let tail = if tail_lo <= n { s[tail_lo..n].clone() } else { "" }
+            items.push(.Str(move tail))
+            .Ok(.Arr(alloc_arr(mut vm, move items)))
+        }
+        _ => {
+            let sep = js_val_to_str(args[0u64].clone())
+            let items: Vec<JsVal> = []
+            if sep.is_empty() {
+                let pos: u64 = 0u64
+                while pos < s.len() && items.len() < limit {
+                    let next_p = next_utf8_boundary(s, pos)
+                    items.push(.Str(s[pos..next_p].clone()))
+                    pos = next_p
+                }
+            } else {
+                let parts = s.split(sep)
+                let take_n = if parts.len() < limit { parts.len() } else { limit }
+                for i in 0u64..take_n {
+                    items.push(.Str(parts[i].clone()))
+                }
+            }
+            .Ok(.Arr(alloc_arr(mut vm, move items)))
+        }
+    }
+}
+
+pub fn vm_string_search(s: str, arg: JsVal) -> JsVal {
+    let (pat, flags) = match arg {
+        .Regex { pattern, flags, .. } => (pattern.clone(), js_regex_strip_gy(flags)),
+        .Undefined => ("", ""),
+        _ => (js_val_to_str(arg), ""),
+    }
+    match js_regex_exec(pat, flags, s, 0u64) {
+        .Some(m) => .Num(m.index.to_f64()),
+        .None => .Num(-1.0),
     }
 }
 
