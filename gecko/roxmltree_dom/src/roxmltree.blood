@@ -1,0 +1,962 @@
+namespace fireblood_gecko_roxmltree_dom
+
+/// Maximum allowed XML element nesting depth.
+pub const MAX_DEPTH: u64 = 128
+
+/// Maximum total internal DTD entity expansions per document (Billion-Laughs defense).
+pub const MAX_ENTITY_EXPANSIONS: u64 = 1024
+
+/// Maximum total expanded bytes produced by internal DTD entities.
+pub const MAX_ENTITY_EXPANDED_BYTES: u64 = 65536
+
+/// Maximum recursive entity-expansion nesting depth.
+pub const MAX_ENTITY_DEPTH: u64 = 16
+
+/// Sentinel meaning "no node".
+pub const NO_NODE: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// Error category reported by `parse_xml`.
+@derive(Copy, Eq)
+pub enum XmlErrorKind {
+    Syntax,
+    UnclosedTag,
+    MismatchedTag,
+    UnboundPrefix,
+    DuplicateAttribute,
+    InvalidComment,
+    InvalidEntity,
+    EntityBomb,
+    MaxDepth,
+    InvalidNamespace,
+    UnexpectedEof,
+}
+
+/// Structured XML parse error with 1-based `(line, col)`.
+pub struct XmlParseError {
+    pub kind: XmlErrorKind,
+    pub line: u64,
+    pub col: u64,
+    pub message: str,
+}
+
+/// DOM node kind stored in `XmlDocument.nodes`.
+@derive(Copy, Eq)
+pub enum NodeKind {
+    Root,
+    Element,
+    Text,
+    Comment,
+    Pi,
+}
+
+/// Parsed XML attribute with resolved ns_uri URI.
+pub struct XmlAttribute {
+    pub prefix: str,
+    pub local_name: str,
+    pub ns_uri: str,
+    pub name: str,
+    pub value: str,
+}
+
+/// Arena-allocated XML DOM node (zero recursion / zero RC cycles).
+pub struct XmlNode {
+    pub id: u64,
+    pub kind: NodeKind,
+    pub parent: u64,
+    pub first_child: u64,
+    pub last_child: u64,
+    pub next_sibling: u64,
+    pub prefix: str,
+    pub local_name: str,
+    pub ns_uri: str,
+    pub tag_name: str,
+    pub text: str,
+    pub attr_start: u64,
+    pub attr_count: u64,
+}
+
+/// Parsed W3C XML 1.0 + Namespaces DOM document.
+pub struct XmlDocument {
+    pub nodes: Vec<XmlNode>,
+    pub attrs: Vec<XmlAttribute>,
+    pub root_element: u64,
+    pub xml_version: str,
+    pub xml_encoding: str,
+    pub standalone: bool,
+}
+
+priv struct NsBinding {
+    prefix: str,
+    uri: str,
+    depth: u64,
+}
+
+priv struct EntityDecl {
+    name: str,
+    value: str,
+}
+
+priv struct RawAttr {
+    name: str,
+    prefix: str,
+    local_name: str,
+    value: str,
+    line: u64,
+    col: u64,
+}
+
+priv struct Parser {
+    src: str,
+    len: u64,
+    pos: u64,
+    line: u64,
+    col: u64,
+    nodes: Vec<XmlNode>,
+    attrs: Vec<XmlAttribute>,
+    ns_stack: Vec<NsBinding>,
+    entities: Vec<EntityDecl>,
+    entity_expansions: u64,
+    entity_bytes: u64,
+    xml_version: str,
+    xml_encoding: str,
+    standalone: bool,
+}
+
+priv fn make_err(kind: XmlErrorKind, line: u64, col: u64, msg: str) -> XmlParseError {
+    XmlParseError { kind: kind, line: line, col: col, message: msg.clone() }
+}
+
+priv fn is_xml_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn is_name_start_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 58 || b >= 128
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    is_name_start_byte(b) || (b >= 48 && b <= 57) || b == 45 || b == 46
+}
+
+priv fn advance_byte(mut p: Parser) -> u8 {
+    let b = p.src.byte(p.pos)
+    p.pos += 1
+    if b == 10 {
+        p.line += 1
+        p.col = 1
+    } else if b == 13 {
+        if p.pos < p.len && p.src.byte(p.pos) == 10 {
+            p.pos += 1
+        }
+        p.line += 1
+        p.col = 1
+    } else if b < 128 || b >= 192 {
+        p.col += 1
+    }
+    b
+}
+
+priv fn skip_ws(mut p: Parser) {
+    while p.pos < p.len && is_xml_ws(p.src.byte(p.pos)) {
+        let _ = advance_byte(mut p)
+    }
+}
+
+priv fn starts_with_at(s: str, pos: u64, needle: str) -> bool {
+    let nl = needle.len()
+    if pos + nl > s.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < nl {
+        if s.byte(pos + i) != needle.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_name(mut p: Parser) -> str fails { XmlParseError } {
+    if p.pos >= p.len {
+        fail make_err(XmlErrorKind.UnexpectedEof, p.line, p.col, "expected XML name")
+    }
+    let b0 = p.src.byte(p.pos)
+    if !is_name_start_byte(b0) {
+        fail make_err(XmlErrorKind.Syntax, p.line, p.col, "invalid XML name start")
+    }
+    let start = p.pos
+    while p.pos < p.len && is_name_byte(p.src.byte(p.pos)) {
+        let _ = advance_byte(mut p)
+    }
+    p.src[start..p.pos].clone()
+}
+
+/// Split QName into `(prefix, local_name)`. Rejects empty prefix/local or multiple `:`.
+priv fn split_qname(name: str, line: u64, col: u64) -> (str, str) fails { XmlParseError } {
+    let colon: u64 = NO_NODE
+    let n = name.len()
+    let i: u64 = 0
+    while i < n {
+        if name.byte(i) == 58 {
+            if colon != NO_NODE {
+                fail make_err(XmlErrorKind.InvalidNamespace, line, col, "multiple ':' in QName")
+            }
+            colon = i
+        }
+        i += 1
+    }
+    if colon == NO_NODE {
+        return ("", name.clone())
+    }
+    if colon == 0 || colon + 1 >= n {
+        fail make_err(XmlErrorKind.InvalidNamespace, line, col, "empty prefix or local name")
+    }
+    (name[0..colon].clone(), name[colon + 1..n].clone())
+}
+
+priv fn lookup_ns(p: Parser, prefix: str) -> Option<str> {
+    if prefix == "xml" {
+        return .Some("http://www.w3.org/XML/1998/namespace")
+    }
+    if prefix == "xmlns" {
+        return .Some("http://www.w3.org/2000/xmlns/")
+    }
+    let i = p.ns_stack.len()
+    while i > 0 {
+        i -= 1
+        if p.ns_stack[i].prefix == prefix {
+            return .Some(p.ns_stack[i].uri.clone())
+        }
+    }
+    .None
+}
+
+priv fn pop_ns_depth(mut p: Parser, depth: u64) {
+    while !p.ns_stack.is_empty() {
+        let last = p.ns_stack.len() - 1
+        if p.ns_stack[last].depth == depth {
+            let _ = p.ns_stack.pop() catch { NotFound => { break } }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn lookup_entity(p: Parser, name: str) -> Option<str> {
+    let i = p.entities.len()
+    while i > 0 {
+        i -= 1
+        if p.entities[i].name == name {
+            return .Some(p.entities[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_valid_xml_char(cp: u32) -> bool {
+    cp == 0x9 || cp == 0xA || cp == 0xD
+        || (cp >= 0x20 && cp <= 0xD7FF)
+        || (cp >= 0xE000 && cp <= 0xFFFD)
+        || (cp >= 0x10000 && cp <= 0x10FFFF)
+}
+
+priv fn parse_char_ref(body: str, line: u64, col: u64) -> u32 fails { XmlParseError } {
+    let n = body.len()
+    if n < 2 {
+        fail make_err(XmlErrorKind.InvalidEntity, line, col, "empty character reference")
+    }
+    let val: u32 = 0
+    if body.byte(1) == 120 {
+        if n < 3 {
+            fail make_err(XmlErrorKind.InvalidEntity, line, col, "empty hex character reference")
+        }
+        let i: u64 = 2
+        while i < n {
+            let b = body.byte(i)
+            let d: u32 = if b >= 48 && b <= 57 {
+                (b - 48).to_u32()
+            } else if b >= 65 && b <= 70 {
+                (b - 55).to_u32()
+            } else if b >= 97 && b <= 102 {
+                (b - 87).to_u32()
+            } else {
+                fail make_err(XmlErrorKind.InvalidEntity, line, col, "invalid hex digit in char ref")
+            }
+            if val > 0x10FFFF {
+                fail make_err(XmlErrorKind.InvalidEntity, line, col, "char ref out of range")
+            }
+            val = (val << 4) | d
+            i += 1
+        }
+    } else {
+        let i: u64 = 1
+        while i < n {
+            let b = body.byte(i)
+            if b < 48 || b > 57 {
+                fail make_err(XmlErrorKind.InvalidEntity, line, col, "invalid decimal digit in char ref")
+            }
+            if val > 0x10FFFF {
+                fail make_err(XmlErrorKind.InvalidEntity, line, col, "char ref out of range")
+            }
+            val = val * 10 + (b - 48).to_u32()
+            i += 1
+        }
+    }
+    if !is_valid_xml_char(val) {
+        fail make_err(XmlErrorKind.InvalidEntity, line, col, "disallowed XML character reference")
+    }
+    val
+}
+
+priv fn expand_entities(
+    raw: str,
+    is_attr: bool,
+    ent_depth: u64,
+    line: u64,
+    col: u64,
+    mut p: Parser,
+) -> str fails { XmlParseError } {
+    if ent_depth > MAX_ENTITY_DEPTH {
+        fail make_err(XmlErrorKind.EntityBomb, line, col, "entity recursion depth exceeded")
+    }
+    let n = raw.len()
+    let b = std.text.Builder.new()
+    let i: u64 = 0
+    while i < n {
+        let ch = raw.byte(i)
+        if is_attr && (ch == 9 || ch == 10 || ch == 13) {
+            if ch == 13 && i + 1 < n && raw.byte(i + 1) == 10 {
+                i += 1
+            }
+            b.push_byte(32)
+            i += 1
+            continue
+        }
+        if ch != 38 {
+            if ch < 128 {
+                b.push_byte(ch)
+                i += 1
+            } else {
+                let d = std.text.decode_char_bounded(raw, i, n)
+                if d.len == 0 {
+                    fail make_err(XmlErrorKind.Syntax, line, col, "invalid UTF-8")
+                }
+                b.push_char(d.c)
+                i += d.len
+            }
+            continue
+        }
+        // Scan until ';'
+        let semi = i + 1
+        while semi < n && raw.byte(semi) != 59 {
+            semi += 1
+        }
+        if semi >= n {
+            fail make_err(XmlErrorKind.InvalidEntity, line, col, "unterminated entity reference")
+        }
+        let name = raw[i + 1..semi].clone()
+        if name.is_empty() {
+            fail make_err(XmlErrorKind.InvalidEntity, line, col, "empty entity reference")
+        }
+        if name.byte(0) == 35 {
+            let cp = parse_char_ref(name, line, col)?
+            let _ = b.push_scalar(cp)
+        } else if name == "lt" {
+            b.push_byte(60)
+        } else if name == "gt" {
+            b.push_byte(62)
+        } else if name == "amp" {
+            b.push_byte(38)
+        } else if name == "quot" {
+            b.push_byte(34)
+        } else if name == "apos" {
+            b.push_byte(39)
+        } else {
+            let found = lookup_entity(p, name)
+            let .Some(repl) = found else {
+                fail make_err(XmlErrorKind.InvalidEntity, line, col, "unknown entity reference")
+            }
+            p.entity_expansions += 1
+            p.entity_bytes += repl.len()
+            if p.entity_expansions > MAX_ENTITY_EXPANSIONS || p.entity_bytes > MAX_ENTITY_EXPANDED_BYTES {
+                fail make_err(XmlErrorKind.EntityBomb, line, col, "entity expansion limit exceeded")
+            }
+            let expanded = expand_entities(repl, is_attr, ent_depth + 1, line, col, mut p)?
+            b.push_str(expanded)
+        }
+        i = semi + 1
+    }
+    std.text.Builder.finish(move b)
+}
+
+priv fn add_node(mut p: Parser, kind: NodeKind, parent: u64) -> u64 {
+    let id = p.nodes.len()
+    p.nodes.push(XmlNode {
+        id: id,
+        kind: kind,
+        parent: parent,
+        first_child: NO_NODE,
+        last_child: NO_NODE,
+        next_sibling: NO_NODE,
+        prefix: "",
+        local_name: "",
+        ns_uri: "",
+        tag_name: "",
+        text: "",
+        attr_start: 0,
+        attr_count: 0,
+    })
+    if parent != NO_NODE {
+        let last = p.nodes[parent].last_child
+        if last == NO_NODE {
+            p.nodes[parent].first_child = id
+        } else {
+            p.nodes[last].next_sibling = id
+        }
+        p.nodes[parent].last_child = id
+    }
+    id
+}
+
+priv fn parse_quoted_value(mut p: Parser, forbid_lt: bool) -> str fails { XmlParseError } {
+    if p.pos >= p.len {
+        fail make_err(XmlErrorKind.UnexpectedEof, p.line, p.col, "expected quoted value")
+    }
+    let quote = p.src.byte(p.pos)
+    if quote != 34 && quote != 39 {
+        fail make_err(XmlErrorKind.Syntax, p.line, p.col, "expected quote '\"' or '''")
+    }
+    let _ = advance_byte(mut p)
+    let start = p.pos
+    while p.pos < p.len && p.src.byte(p.pos) != quote {
+        if forbid_lt && p.src.byte(p.pos) == 60 {
+            fail make_err(XmlErrorKind.Syntax, p.line, p.col, "'<' not allowed in attribute value")
+        }
+        let _ = advance_byte(mut p)
+    }
+    if p.pos >= p.len {
+        fail make_err(XmlErrorKind.UnexpectedEof, p.line, p.col, "unterminated quoted value")
+    }
+    let val = p.src[start..p.pos].clone()
+    let _ = advance_byte(mut p)
+    val
+}
+
+priv fn parse_comment(mut p: Parser, parent: u64) fails { XmlParseError } {
+    let start_line = p.line
+    let start_col = p.col
+    p.pos += 4
+    p.col += 4
+    let start = p.pos
+    while p.pos < p.len {
+        if starts_with_at(p.src, p.pos, "--") {
+            if starts_with_at(p.src, p.pos, "-->") {
+                let text = p.src[start..p.pos].clone()
+                p.pos += 3
+                p.col += 3
+                let id = add_node(mut p, NodeKind.Comment, parent)
+                p.nodes[id].text = text
+                return
+            }
+            fail make_err(XmlErrorKind.InvalidComment, p.line, p.col, "'--' is illegal inside XML comment")
+        }
+        let _ = advance_byte(mut p)
+    }
+    fail make_err(XmlErrorKind.InvalidComment, start_line, start_col, "unterminated XML comment")
+}
+
+priv fn parse_cdata(mut p: Parser, parent: u64) fails { XmlParseError } {
+    let start_line = p.line
+    let start_col = p.col
+    p.pos += 9
+    p.col += 9
+    let start = p.pos
+    while p.pos < p.len {
+        if starts_with_at(p.src, p.pos, "]]>") {
+            let text = p.src[start..p.pos].clone()
+            p.pos += 3
+            p.col += 3
+            if !text.is_empty() {
+                let id = add_node(mut p, NodeKind.Text, parent)
+                p.nodes[id].text = text
+            }
+            return
+        }
+        let _ = advance_byte(mut p)
+    }
+    fail make_err(XmlErrorKind.Syntax, start_line, start_col, "unterminated CDATA section")
+}
+
+priv fn parse_pi(mut p: Parser, parent: u64, allow_xml_decl: bool) fails { XmlParseError } {
+    let start_line = p.line
+    let start_col = p.col
+    p.pos += 2
+    p.col += 2
+    let target = parse_name(mut p)?
+    skip_ws(mut p)
+    let start = p.pos
+    while p.pos < p.len && !starts_with_at(p.src, p.pos, "?>") {
+        let _ = advance_byte(mut p)
+    }
+    if p.pos >= p.len {
+        fail make_err(XmlErrorKind.Syntax, start_line, start_col, "unterminated processing instruction")
+    }
+    let body = p.src[start..p.pos].clone()
+    p.pos += 2
+    p.col += 2
+    if target == "xml" {
+        if !allow_xml_decl {
+            fail make_err(XmlErrorKind.Syntax, start_line, start_col, "misplaced <?xml?> declaration")
+        }
+        // Extract version/encoding/standalone best-effort from pseudo-attributes.
+        if body.contains("version=\"1.1\"") || body.contains("version='1.1'") {
+            p.xml_version = "1.1"
+        } else {
+            p.xml_version = "1.0"
+        }
+        if body.contains("standalone=\"yes\"") || body.contains("standalone='yes'") {
+            p.standalone = true
+        }
+        if body.contains("encoding=") {
+            let ep = body.find("encoding=") catch { NotFound => { 0 } }
+            let after = ep + 9
+            if after < body.len() {
+                let q = body.byte(after)
+                if q == 34 || q == 39 {
+                    let e_end = after + 1
+                    while e_end < body.len() && body.byte(e_end) != q {
+                        e_end += 1
+                    }
+                    if e_end < body.len() {
+                        p.xml_encoding = body[after + 1..e_end].clone()
+                    }
+                }
+            }
+        }
+        return
+    }
+    let id = add_node(mut p, NodeKind.Pi, parent)
+    p.nodes[id].tag_name = target
+    p.nodes[id].text = body
+}
+
+priv fn parse_doctype(mut p: Parser) fails { XmlParseError } {
+    p.pos += 9
+    p.col += 9
+    let bracket_depth: u64 = 0
+    while p.pos < p.len {
+        if bracket_depth > 0 && starts_with_at(p.src, p.pos, "<!ENTITY") {
+            p.pos += 8
+            p.col += 8
+            skip_ws(mut p)
+            // Skip parameter entity '%' if present
+            if p.pos < p.len && p.src.byte(p.pos) == 37 {
+                let _ = advance_byte(mut p)
+                skip_ws(mut p)
+            }
+            let ename = parse_name(mut p)?
+            skip_ws(mut p)
+            if p.pos < p.len && (p.src.byte(p.pos) == 34 || p.src.byte(p.pos) == 39) {
+                let eval = parse_quoted_value(mut p, false)?
+                p.entities.push(EntityDecl { name: ename, value: eval })
+            }
+            while p.pos < p.len && p.src.byte(p.pos) != 62 {
+                let _ = advance_byte(mut p)
+            }
+            if p.pos < p.len {
+                let _ = advance_byte(mut p)
+            }
+            continue
+        }
+        let b = p.src.byte(p.pos)
+        if b == 91 {
+            bracket_depth += 1
+            let _ = advance_byte(mut p)
+        } else if b == 93 {
+            if bracket_depth > 0 {
+                bracket_depth -= 1
+            }
+            let _ = advance_byte(mut p)
+        } else if b == 62 && bracket_depth == 0 {
+            let _ = advance_byte(mut p)
+            return
+        } else {
+            let _ = advance_byte(mut p)
+        }
+    }
+    fail make_err(XmlErrorKind.UnexpectedEof, p.line, p.col, "unterminated DOCTYPE")
+}
+
+priv fn parse_element(mut p: Parser, parent: u64, depth: u64) -> u64 fails { XmlParseError } {
+    if depth > MAX_DEPTH {
+        fail make_err(XmlErrorKind.MaxDepth, p.line, p.col, "maximum XML nesting depth exceeded")
+    }
+    let start_line = p.line
+    let start_col = p.col
+    let _ = advance_byte(mut p) // '<'
+    let elem_name = parse_name(mut p)?
+    let (elem_prefix, elem_local) = split_qname(elem_name, start_line, start_col)?
+
+    // Parse raw attributes first so xmlns declarations apply regardless of attribute order.
+    let raw_attrs: Vec<RawAttr> = []
+    let self_closing = false
+    loop {
+        let saw_ws = false
+        while p.pos < p.len && is_xml_ws(p.src.byte(p.pos)) {
+            saw_ws = true
+            let _ = advance_byte(mut p)
+        }
+        if p.pos >= p.len {
+            fail make_err(XmlErrorKind.UnexpectedEof, start_line, start_col, "unterminated start tag")
+        }
+        if starts_with_at(p.src, p.pos, "/>") {
+            p.pos += 2
+            p.col += 2
+            self_closing = true
+            break
+        }
+        if p.src.byte(p.pos) == 62 {
+            let _ = advance_byte(mut p)
+            break
+        }
+        if !saw_ws {
+            fail make_err(XmlErrorKind.Syntax, p.line, p.col, "missing whitespace before attribute")
+        }
+        let al = p.line
+        let ac = p.col
+        let aname = parse_name(mut p)?
+        let (apfx, alocal) = split_qname(aname, al, ac)?
+        skip_ws(mut p)
+        if p.pos >= p.len || p.src.byte(p.pos) != 61 {
+            fail make_err(XmlErrorKind.Syntax, p.line, p.col, "expected '=' after attribute name")
+        }
+        let _ = advance_byte(mut p)
+        skip_ws(mut p)
+        let raw_val = parse_quoted_value(mut p, true)?
+        let val = expand_entities(raw_val, true, 0, al, ac, mut p)?
+        raw_attrs.push(RawAttr {
+            name: aname,
+            prefix: apfx,
+            local_name: alocal,
+            value: val,
+            line: al,
+            col: ac,
+        })
+    }
+
+    // Pass 1: apply xmlns ns_uri bindings.
+    let ai: u64 = 0
+    while ai < raw_attrs.len() {
+        let an = raw_attrs[ai].name
+        let ap = raw_attrs[ai].prefix
+        let al = raw_attrs[ai].local_name
+        let av = raw_attrs[ai].value
+        if an == "xmlns" {
+            p.ns_stack.push(NsBinding { prefix: "", uri: av.clone(), depth: depth })
+        } else if ap == "xmlns" {
+            if av.is_empty() {
+                fail make_err(XmlErrorKind.InvalidNamespace, raw_attrs[ai].line, raw_attrs[ai].col, "empty xmlns prefix binding")
+            }
+            p.ns_stack.push(NsBinding { prefix: al.clone(), uri: av.clone(), depth: depth })
+        }
+        ai += 1
+    }
+
+    // Resolve element ns_uri.
+    let elem_ns = ""
+    if elem_prefix.is_empty() {
+        elem_ns = lookup_ns(p, "") ?? ""
+    } else {
+        let found_ns = lookup_ns(p, elem_prefix)
+        let .Some(u) = found_ns else {
+            fail make_err(XmlErrorKind.UnboundPrefix, start_line, start_col, "unbound element prefix")
+        }
+        elem_ns = u
+    }
+
+    let id = add_node(mut p, NodeKind.Element, parent)
+    p.nodes[id].prefix = elem_prefix
+    p.nodes[id].local_name = elem_local
+    p.nodes[id].ns_uri = elem_ns
+    p.nodes[id].tag_name = elem_name.clone()
+    let attr_start = p.attrs.len()
+    let attr_count: u64 = 0
+
+    // Pass 2: resolve attributes and reject duplicates (raw and expanded).
+    let aj: u64 = 0
+    while aj < raw_attrs.len() {
+        let an = raw_attrs[aj].name
+        let ap = raw_attrs[aj].prefix
+        let al = raw_attrs[aj].local_name
+        let av = raw_attrs[aj].value
+        let a_line = raw_attrs[aj].line
+        let a_col = raw_attrs[aj].col
+        let a_ns = ""
+        if an == "xmlns" || ap == "xmlns" {
+            a_ns = "http://www.w3.org/2000/xmlns/"
+        } else if !ap.is_empty() {
+            let found_a = lookup_ns(p, ap)
+            let .Some(u) = found_a else {
+                fail make_err(XmlErrorKind.UnboundPrefix, a_line, a_col, "unbound attribute prefix")
+            }
+            a_ns = u
+        }
+
+        // Duplicate check within this element's attributes.
+        let prev_i: u64 = 0
+        while prev_i < attr_count {
+            let existing = p.attrs[attr_start + prev_i]
+            if existing.name == an || (existing.ns_uri == a_ns && existing.local_name == al) {
+                fail make_err(XmlErrorKind.DuplicateAttribute, a_line, a_col, "duplicate attribute")
+            }
+            prev_i += 1
+        }
+        p.attrs.push(XmlAttribute {
+            prefix: ap.clone(),
+            local_name: al.clone(),
+            ns_uri: a_ns,
+            name: an.clone(),
+            value: av.clone(),
+        })
+        attr_count += 1
+        aj += 1
+    }
+    p.nodes[id].attr_start = attr_start
+    p.nodes[id].attr_count = attr_count
+
+    if self_closing {
+        pop_ns_depth(mut p, depth)
+        return id
+    }
+
+    // Parse element content until matching end tag.
+    loop {
+        if p.pos >= p.len {
+            fail make_err(XmlErrorKind.UnclosedTag, start_line, start_col, "unclosed XML element")
+        }
+        if p.src.byte(p.pos) == 60 {
+            if starts_with_at(p.src, p.pos, "</") {
+                let cl = p.line
+                let cc = p.col
+                p.pos += 2
+                p.col += 2
+                let close_name = parse_name(mut p)?
+                skip_ws(mut p)
+                if p.pos >= p.len || p.src.byte(p.pos) != 62 {
+                    fail make_err(XmlErrorKind.Syntax, p.line, p.col, "expected '>' in end tag")
+                }
+                let _ = advance_byte(mut p)
+                if close_name != elem_name {
+                    fail make_err(XmlErrorKind.MismatchedTag, cl, cc, "mismatched closing tag")
+                }
+                pop_ns_depth(mut p, depth)
+                return id
+            } else if starts_with_at(p.src, p.pos, "<!--") {
+                parse_comment(mut p, id)?
+            } else if starts_with_at(p.src, p.pos, "<![CDATA[") {
+                parse_cdata(mut p, id)?
+            } else if starts_with_at(p.src, p.pos, "<?") {
+                parse_pi(mut p, id, false)?
+            } else {
+                let _ = parse_element(mut p, id, depth + 1)?
+            }
+        } else {
+            let t_line = p.line
+            let t_col = p.col
+            let t_start = p.pos
+            while p.pos < p.len && p.src.byte(p.pos) != 60 {
+                let _ = advance_byte(mut p)
+            }
+            let raw_text = p.src[t_start..p.pos].clone()
+            let expanded = expand_entities(raw_text, false, 0, t_line, t_col, mut p)?
+            if !expanded.is_empty() {
+                let tid = add_node(mut p, NodeKind.Text, id)
+                p.nodes[tid].text = expanded
+            }
+        }
+    }
+}
+
+/// Parse a complete W3C XML 1.0 + Namespaces document into a DOM tree.
+pub fn parse_xml(input: str) -> XmlDocument fails { XmlParseError } {
+    let start_pos: u64 = 0
+    if starts_with_at(input, 0, "\u{FEFF}") {
+        start_pos = 3
+    }
+    let p = Parser {
+        src: input.clone(),
+        len: input.len(),
+        pos: start_pos,
+        line: 1,
+        col: 1,
+        nodes: [],
+        attrs: [],
+        ns_stack: [],
+        entities: [],
+        entity_expansions: 0,
+        entity_bytes: 0,
+        xml_version: "1.0",
+        xml_encoding: "UTF-8",
+        standalone: false,
+    }
+    let root_id = add_node(mut p, NodeKind.Root, NO_NODE)
+    let root_elem: u64 = NO_NODE
+    let allow_decl = true
+
+    loop {
+        skip_ws(mut p)
+        if p.pos >= p.len {
+            break
+        }
+        if p.src.byte(p.pos) != 60 {
+            fail make_err(XmlErrorKind.Syntax, p.line, p.col, "unexpected text outside root element")
+        }
+        if starts_with_at(p.src, p.pos, "<?") {
+            parse_pi(mut p, root_id, allow_decl)?
+            allow_decl = false
+        } else if starts_with_at(p.src, p.pos, "<!--") {
+            parse_comment(mut p, root_id)?
+            allow_decl = false
+        } else if starts_with_at(p.src, p.pos, "<!DOCTYPE") {
+            parse_doctype(mut p)?
+            allow_decl = false
+        } else if starts_with_at(p.src, p.pos, "</") || starts_with_at(p.src, p.pos, "<![CDATA[") {
+            fail make_err(XmlErrorKind.Syntax, p.line, p.col, "unexpected token at document prolog/epilog")
+        } else {
+            if root_elem != NO_NODE {
+                fail make_err(XmlErrorKind.Syntax, p.line, p.col, "multiple root elements")
+            }
+            root_elem = parse_element(mut p, root_id, 1)?
+            allow_decl = false
+        }
+    }
+
+    if root_elem == NO_NODE {
+        fail make_err(XmlErrorKind.UnexpectedEof, p.line, p.col, "missing root element")
+    }
+
+    XmlDocument {
+        nodes: p.nodes,
+        attrs: p.attrs,
+        root_element: root_elem,
+        xml_version: p.xml_version,
+        xml_encoding: p.xml_encoding,
+        standalone: p.standalone,
+    }
+}
+
+/// Lookup an attribute value by raw qualified name on element `node_id`.
+pub fn doc_attribute(doc: XmlDocument, node_id: u64, name: str) -> Option<str> {
+    if node_id >= doc.nodes.len() {
+        return .None
+    }
+    let start = doc.nodes[node_id].attr_start
+    let count = doc.nodes[node_id].attr_count
+    let i: u64 = 0
+    while i < count {
+        if doc.attrs[start + i].name == name {
+            return .Some(doc.attrs[start + i].value.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Lookup an attribute value by `(ns_uri_uri, local_name)` on element `node_id`.
+pub fn doc_attribute_ns(doc: XmlDocument, node_id: u64, ns_uri: str, local_name: str) -> Option<str> {
+    if node_id >= doc.nodes.len() {
+        return .None
+    }
+    let start = doc.nodes[node_id].attr_start
+    let count = doc.nodes[node_id].attr_count
+    let i: u64 = 0
+    while i < count {
+        let a = doc.attrs[start + i]
+        if a.ns_uri == ns_uri && a.local_name == local_name {
+            return .Some(a.value.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Collect direct child node IDs of `node_id`.
+pub fn doc_children(doc: XmlDocument, node_id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if node_id >= doc.nodes.len() {
+        return out
+    }
+    let cur = doc.nodes[node_id].first_child
+    while cur != NO_NODE {
+        out.push(cur)
+        cur = doc.nodes[cur].next_sibling
+    }
+    out
+}
+
+/// Collect all descendant node IDs of `node_id` in pre-order (iterative, zero recursion).
+pub fn doc_descendants(doc: XmlDocument, node_id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if node_id >= doc.nodes.len() {
+        return out
+    }
+    let stack: Vec<u64> = []
+    let first = doc.nodes[node_id].first_child
+    if first != NO_NODE {
+        stack.push(first)
+    }
+    while !stack.is_empty() {
+        let cur = stack.pop() catch { NotFound => { break } }
+        let sib = doc.nodes[cur].next_sibling
+        if sib != NO_NODE {
+            stack.push(sib)
+        }
+        out.push(cur)
+        let ch = doc.nodes[cur].first_child
+        if ch != NO_NODE {
+            stack.push(ch)
+        }
+    }
+    out
+}
+
+/// Concatenate all text content under `node_id` (direct and descendant text nodes).
+pub fn doc_element_text(doc: XmlDocument, node_id: u64) -> str {
+    let b = std.text.Builder.new()
+    let desc = doc_descendants(doc, node_id)
+    let i: u64 = 0
+    while i < desc.len() {
+        let id = desc[i]
+        if doc.nodes[id].kind == NodeKind.Text {
+            b.push_str(doc.nodes[id].text)
+        }
+        i += 1
+    }
+    std.text.Builder.finish(move b)
+}
+
+/// Find the first element node matching `local_name` in pre-order.
+pub fn doc_find_element(doc: XmlDocument, local_name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < doc.nodes.len() {
+        if doc.nodes[i].kind == NodeKind.Element && doc.nodes[i].local_name == local_name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Find the first element node matching `(ns_uri, local_name)` in pre-order.
+pub fn doc_find_element_ns(doc: XmlDocument, ns_uri: str, local_name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < doc.nodes.len() {
+        let nd = doc.nodes[i]
+        if nd.kind == NodeKind.Element && nd.ns_uri == ns_uri && nd.local_name == local_name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
