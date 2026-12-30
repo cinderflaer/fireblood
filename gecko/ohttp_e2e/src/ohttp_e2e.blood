@@ -1,0 +1,297 @@
+namespace fireblood_gecko_ohttp_e2e
+
+// End-to-end RFC 9458 Oblivious HTTP (OHTTP) + draft-ietf-tls-esni ECH ClientHelloInner
+// cryptographic encapsulation and decapsulation.
+// Composes gecko/hpke_rfc9180 + gecko/ohttp_wire + gecko/bhttp + gecko/ech_config.
+// Zero unsafe.
+
+@derive(Copy, Eq)
+pub enum OhttpE2eError {
+    UnsupportedSuite
+    KeyIdMismatch
+    KemMismatch
+    InvalidKeyLength
+    InvalidNonceLength
+    TruncatedMessage
+    HpkeError
+    WireError
+    AuthFailed
+    CipherError
+}
+
+pub struct OhttpSessionCtx {
+    pub enc: [u8; 32]
+    pub aead: fireblood_gecko_hpke_rfc9180.HpkeAead
+    pub ctx: fireblood_gecko_hpke_rfc9180.HpkeContext
+}
+
+priv fn push_slice(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() { dst.push(src[i]) }
+}
+
+priv fn copy32(src: [u8]) -> [u8; 32] fails { OhttpE2eError } {
+    if src.len() != 32u64 { fail .InvalidKeyLength }
+    let out = [
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    ]
+    for i in 0u64..32u64 { out[i] = src[i] }
+    out
+}
+
+priv fn copy12(src: [u8]) -> [u8; 12] {
+    let out = [0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8]
+    for i in 0u64..12u64 { out[i] = src[i] }
+    out
+}
+
+priv fn wire_aead_to_hpke(a: fireblood_gecko_ohttp_wire.Aead) -> fireblood_gecko_hpke_rfc9180.HpkeAead {
+    match a {
+        .Aes128Gcm => .Aes128Gcm,
+        .Aes256Gcm => .Aes256Gcm,
+        .ChaCha20Poly1305 => .ChaCha20Poly1305,
+    }
+}
+
+priv fn hpke_aead_to_ech_id(a: fireblood_gecko_hpke_rfc9180.HpkeAead) -> u16 {
+    fireblood_gecko_hpke_rfc9180.aead_id(a)
+}
+
+priv fn ech_aead_id_to_hpke(id: u16) -> Option<fireblood_gecko_hpke_rfc9180.HpkeAead> {
+    if id == fireblood_gecko_hpke_rfc9180.AEAD_AES_128_GCM { .Some(.Aes128Gcm) }
+    else if id == fireblood_gecko_hpke_rfc9180.AEAD_AES_256_GCM { .Some(.Aes256Gcm) }
+    else if id == fireblood_gecko_hpke_rfc9180.AEAD_CHACHA20_POLY1305 { .Some(.ChaCha20Poly1305) }
+    else { .None }
+}
+
+priv fn select_ohttp_suite(cfg: fireblood_gecko_ohttp_wire.KeyConfig) -> fireblood_gecko_ohttp_wire.SymmetricSuite fails { OhttpE2eError } {
+    if cfg.kem != .X25519Sha256 { fail .KemMismatch }
+    for i in 0u64..cfg.suites.len() {
+        let s = cfg.suites[i]
+        if s.kdf == .HkdfSha256 {
+            return s
+        }
+    }
+    fail .UnsupportedSuite
+}
+
+// RFC 9458 §4.3 Encapsulate a BHTTP request using HPKE Base mode.
+pub fn ohttp_encapsulate_request(
+    cfg: fireblood_gecko_ohttp_wire.KeyConfig,
+    bhttp_req: [u8],
+    ikm_e: [u8]
+) -> (Vec<u8>, OhttpSessionCtx) fails { OhttpE2eError } {
+    let suite = select_ohttp_suite(cfg)?
+    let pk_r = copy32(cfg.public_key.view_of())?
+    let hdr = fireblood_gecko_ohttp_wire.RequestHeader {
+        key_id: cfg.key_id,
+        kem: cfg.kem,
+        kdf: suite.kdf,
+        aead: suite.aead,
+    }
+    let info = fireblood_gecko_ohttp_wire.build_request_info(hdr)
+    let haead = wire_aead_to_hpke(suite.aead)
+    let (enc, ctx) = fireblood_gecko_hpke_rfc9180.setup_base_s(haead, pk_r, info.view_of(), ikm_e) catch { _ => { fail .HpkeError } }
+    let empty: Vec<u8> = []
+    let ct = fireblood_gecko_hpke_rfc9180.context_seal(mut ctx, empty.view_of(), bhttp_req) catch { _ => { fail .CipherError } }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(7u64 + 32u64 + ct.len())
+    fireblood_gecko_ohttp_wire.encode_request_header(hdr, mut out)
+    push_slice(mut out, enc)
+    push_slice(mut out, ct.view_of())
+    (out, OhttpSessionCtx { enc: enc, aead: haead, ctx: ctx })
+}
+
+// RFC 9458 §4.3 Decapsulate an incoming OHTTP request on the gateway.
+pub fn ohttp_decapsulate_request(
+    kp_r: fireblood_gecko_hpke_rfc9180.HpkeKeypair,
+    cfg: fireblood_gecko_ohttp_wire.KeyConfig,
+    enc_req: [u8]
+) -> (Vec<u8>, OhttpSessionCtx) fails { OhttpE2eError } {
+    let (hdr, body_off) = fireblood_gecko_ohttp_wire.decode_request_header(enc_req) catch { _ => { fail .WireError } }
+    if hdr.key_id != cfg.key_id { fail .KeyIdMismatch }
+    if hdr.kem != .X25519Sha256 || cfg.kem != .X25519Sha256 { fail .KemMismatch }
+    if hdr.kdf != .HkdfSha256 { fail .UnsupportedSuite }
+
+    let supported = for i in 0u64..cfg.suites.len() {
+        if cfg.suites[i].kdf == hdr.kdf && cfg.suites[i].aead == hdr.aead {
+            break true
+        }
+    } else {
+        false
+    }
+    if !supported { fail .UnsupportedSuite }
+
+    if enc_req.len() < body_off + 32u64 + 16u64 { fail .TruncatedMessage }
+    let enc = copy32(enc_req[body_off..body_off + 32u64])?
+    let ct = enc_req[body_off + 32u64..enc_req.len()]
+    let info = fireblood_gecko_ohttp_wire.build_request_info(hdr)
+    let haead = wire_aead_to_hpke(hdr.aead)
+    let ctx = fireblood_gecko_hpke_rfc9180.setup_base_r(haead, enc, kp_r, info.view_of()) catch { _ => { fail .HpkeError } }
+    let empty: Vec<u8> = []
+    let plain = fireblood_gecko_hpke_rfc9180.context_open(mut ctx, empty.view_of(), ct) catch { _ => { fail .AuthFailed } }
+    (plain, OhttpSessionCtx { enc: enc, aead: haead, ctx: ctx })
+}
+
+priv fn hkdf_expand_simple(prk: [u8; 32], label: str, out_len: u64) -> Vec<u8> {
+    let info = std.bytes.of_str(label)
+    let out: Vec<u8> = Vec.with_capacity<u8>(out_len)
+    let prev: Vec<u8> = []
+    let ctr: u8 = 1u8
+    while out.len() < out_len {
+        let msg: Vec<u8> = Vec.with_capacity<u8>(prev.len() + info.len() + 1u64)
+        push_slice(mut msg, prev.view_of())
+        push_slice(mut msg, info.view_of())
+        msg.push(ctr)
+        let block = std.crypto.hmac_sha256(prk, msg.view_of())
+        prev.clear()
+        push_slice(mut prev, block)
+        let need = out_len - out.len()
+        let take = if need < 32u64 { need } else { 32u64 }
+        for i in 0u64..take { out.push(block[i]) }
+        ctr += 1u8
+    }
+    out
+}
+
+priv fn derive_response_keys(sess: OhttpSessionCtx, response_nonce: [u8]) -> (Vec<u8>, [u8; 12]) fails { OhttpE2eError } {
+    let nk = fireblood_gecko_hpke_rfc9180.aead_key_len(sess.aead)
+    let nn: u64 = 12u64
+    let secret_len = if nk >= nn { nk } else { nn }
+    if response_nonce.len() != secret_len { fail .InvalidNonceLength }
+
+    let exp_ctx = std.bytes.of_str(fireblood_gecko_ohttp_wire.OHTTP_RES_INFO_PREFIX)
+    let secret = fireblood_gecko_hpke_rfc9180.context_export(sess.ctx, exp_ctx.view_of(), secret_len) catch { _ => { fail .HpkeError } }
+
+    let salt: Vec<u8> = Vec.with_capacity<u8>(32u64 + secret_len)
+    push_slice(mut salt, sess.enc)
+    push_slice(mut salt, response_nonce)
+    let prk = std.crypto.hmac_sha256(salt.view_of(), secret.view_of())
+    let aead_key = hkdf_expand_simple(prk, "key", nk)
+    let nonce_vec = hkdf_expand_simple(prk, "nonce", nn)
+    (aead_key, copy12(nonce_vec.view_of()))
+}
+
+// RFC 9458 §4.4 Encapsulate a BHTTP response on the gateway.
+pub fn ohttp_encapsulate_response(
+    sess: OhttpSessionCtx,
+    bhttp_resp: [u8],
+    response_nonce: [u8]
+) -> Vec<u8> fails { OhttpE2eError } {
+    let (aead_key, aead_nonce) = derive_response_keys(sess, response_nonce)?
+    let sealed = std.bytes.Bytes.with_capacity(bhttp_resp.len() + 16u64)
+    let empty: Vec<u8> = []
+    match sess.aead {
+        .Aes128Gcm => {
+            std.crypto.aes_gcm_seal(aead_key.view_of(), aead_nonce, empty.view_of(), bhttp_resp, mut sealed) catch { _ => { fail .CipherError } }
+        },
+        .Aes256Gcm => {
+            std.crypto.aes_gcm_seal(aead_key.view_of(), aead_nonce, empty.view_of(), bhttp_resp, mut sealed) catch { _ => { fail .CipherError } }
+        },
+        .ChaCha20Poly1305 => {
+            let k32 = copy32(aead_key.view_of())?
+            std.crypto.chacha20_poly1305_seal(k32, aead_nonce, empty.view_of(), bhttp_resp, mut sealed) catch { _ => { fail .CipherError } }
+        },
+    }
+    let ct = std.bytes.Bytes.into_vec(move sealed)
+    let out: Vec<u8> = Vec.with_capacity<u8>(response_nonce.len() + ct.len())
+    push_slice(mut out, response_nonce)
+    push_slice(mut out, ct.view_of())
+    out
+}
+
+// RFC 9458 §4.4 Decapsulate a BHTTP response on the client.
+pub fn ohttp_decapsulate_response(
+    sess: OhttpSessionCtx,
+    enc_resp: [u8]
+) -> Vec<u8> fails { OhttpE2eError } {
+    let nk = fireblood_gecko_hpke_rfc9180.aead_key_len(sess.aead)
+    let secret_len = if nk >= 12u64 { nk } else { 12u64 }
+    if enc_resp.len() < secret_len + 16u64 { fail .TruncatedMessage }
+    let response_nonce = enc_resp[0u64..secret_len]
+    let ct = enc_resp[secret_len..enc_resp.len()]
+    let (aead_key, aead_nonce) = derive_response_keys(sess, response_nonce)?
+    let plain = std.bytes.Bytes.with_capacity(ct.len() - 16u64)
+    let empty: Vec<u8> = []
+    match sess.aead {
+        .Aes128Gcm => {
+            std.crypto.aes_gcm_open(aead_key.view_of(), aead_nonce, empty.view_of(), ct, mut plain) catch { _ => { fail .AuthFailed } }
+        },
+        .Aes256Gcm => {
+            std.crypto.aes_gcm_open(aead_key.view_of(), aead_nonce, empty.view_of(), ct, mut plain) catch { _ => { fail .AuthFailed } }
+        },
+        .ChaCha20Poly1305 => {
+            let k32 = copy32(aead_key.view_of())?
+            std.crypto.chacha20_poly1305_open(k32, aead_nonce, empty.view_of(), ct, mut plain) catch { _ => { fail .AuthFailed } }
+        },
+    }
+    std.bytes.Bytes.into_vec(move plain)
+}
+
+// ---------------------------------------------------------------------------
+// End-to-End TLS 1.3 ECH ClientHelloInner Seal / Open (draft-ietf-tls-esni §5.1)
+// ---------------------------------------------------------------------------
+
+priv fn build_ech_info(cfg: fireblood_gecko_ech_config.EchConfig) -> Vec<u8> fails { OhttpE2eError } {
+    let encoded_list = fireblood_gecko_ech_config.encode_ech_config_list([cfg.clone()]) catch { _ => { fail .WireError } }
+    if encoded_list.len() <= 2u64 { fail .WireError }
+    let info: Vec<u8> = []
+    push_slice(mut info, std.bytes.of_str("tls ech").view_of())
+    info.push(0u8)
+    // Strip the 2-byte ECHConfigList length prefix to obtain the raw ECHConfig.
+    push_slice(mut info, encoded_list[2u64..encoded_list.len()])
+    info
+}
+
+pub fn ech_seal_client_hello_inner(
+    cfg: fireblood_gecko_ech_config.EchConfig,
+    ch_inner: [u8],
+    ch_outer_aad: [u8],
+    ikm_e: [u8]
+) -> fireblood_gecko_ech_config.EchClientHelloOuter fails { OhttpE2eError } {
+    if cfg.version != fireblood_gecko_ech_config.ECH_VERSION_FE0D { fail .UnsupportedSuite }
+    if cfg.kem_id != fireblood_gecko_ech_config.HPKE_KEM_X25519_SHA256 { fail .KemMismatch }
+    let chosen: Option<fireblood_gecko_hpke_rfc9180.HpkeAead> = .None
+    for i in 0u64..cfg.cipher_suites.len() {
+        let cs = cfg.cipher_suites[i]
+        if cs.kdf_id == fireblood_gecko_ech_config.HPKE_KDF_HKDF_SHA256 {
+            if ech_aead_id_to_hpke(cs.aead_id) is .Some(ha) {
+                chosen = .Some(ha)
+                break
+            }
+        }
+    }
+    let .Some(haead) = chosen else { fail .UnsupportedSuite }
+    let pk_r = copy32(cfg.public_key.view_of())?
+    let info = build_ech_info(cfg)?
+    let (enc, ctx) = fireblood_gecko_hpke_rfc9180.setup_base_s(haead, pk_r, info.view_of(), ikm_e) catch { _ => { fail .HpkeError } }
+    let payload = fireblood_gecko_hpke_rfc9180.context_seal(mut ctx, ch_outer_aad, ch_inner) catch { _ => { fail .CipherError } }
+    let enc_vec: Vec<u8> = []
+    push_slice(mut enc_vec, enc)
+    fireblood_gecko_ech_config.EchClientHelloOuter {
+        cipher_suite: fireblood_gecko_ech_config.HpkeCipherSuite {
+            kdf_id: fireblood_gecko_ech_config.HPKE_KDF_HKDF_SHA256,
+            aead_id: hpke_aead_to_ech_id(haead),
+        },
+        config_id: cfg.config_id,
+        enc: enc_vec,
+        payload: payload,
+    }
+}
+
+pub fn ech_open_client_hello_inner(
+    kp_r: fireblood_gecko_hpke_rfc9180.HpkeKeypair,
+    cfg: fireblood_gecko_ech_config.EchConfig,
+    outer: fireblood_gecko_ech_config.EchClientHelloOuter,
+    ch_outer_aad: [u8]
+) -> Vec<u8> fails { OhttpE2eError } {
+    if outer.config_id != cfg.config_id { fail .KeyIdMismatch }
+    if outer.cipher_suite.kdf_id != fireblood_gecko_ech_config.HPKE_KDF_HKDF_SHA256 { fail .UnsupportedSuite }
+    let .Some(haead) = ech_aead_id_to_hpke(outer.cipher_suite.aead_id) else { fail .UnsupportedSuite }
+    let enc = copy32(outer.enc.view_of())?
+    let info = build_ech_info(cfg)?
+    let ctx = fireblood_gecko_hpke_rfc9180.setup_base_r(haead, enc, kp_r, info.view_of()) catch { _ => { fail .HpkeError } }
+    fireblood_gecko_hpke_rfc9180.context_open(mut ctx, ch_outer_aad, outer.payload.view_of()) catch { _ => { fail .AuthFailed } }
+}

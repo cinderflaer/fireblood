@@ -1,0 +1,141 @@
+namespace fireblood_gecko_ohttp_e2e
+
+priv fn hex_nib(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { b - 48u8 }
+    else if b >= 97u8 && b <= 102u8 { b - 87u8 }
+    else { b - 55u8 }
+}
+
+priv fn from_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len() / 2u64)
+    let i: u64 = 0u64
+    while i + 1u64 < s.len() {
+        out.push((hex_nib(s.byte(i)) << 4u8) | hex_nib(s.byte(i + 1u64)))
+        i += 2u64
+    }
+    out
+}
+
+priv fn copy_vec_to_32(v: [u8]) -> [u8; 32] {
+    let out = [
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    ]
+    for i in 0u64..32u64 { out[i] = v[i] }
+    out
+}
+
+test "RFC 9458 Appendix A key config + full BHTTP GET -> OHTTP -> BHTTP 200 OK roundtrip" {
+    // Official RFC 9458 Appendix A key_config (key_id=0x01, X25519, AES-128-GCM / ChaCha20Poly1305).
+    let cfg_bytes = from_hex("01002031e1f05a740102115220e9af918f738674aec95f54db6e04eb705aae8e79815500080001000100010003")
+    let cfg_r = fireblood_gecko_ohttp_wire.key_config_decode(cfg_bytes.view_of())
+    assert(cfg_r.is_ok())
+
+    // Build real gateway keypair & key config for end-to-end cryptographic test.
+    let gw_ikm = std.bytes.of_str("ohttp-gateway-static-ikm-0123456")
+    let gw_kp = fireblood_gecko_hpke_rfc9180.derive_key_pair_x25519(gw_ikm.view_of())?
+    let pk_vec: Vec<u8> = []
+    for i in 0u64..32u64 { pk_vec.push(gw_kp.pk[i]) }
+    let cfg = fireblood_gecko_ohttp_wire.KeyConfig {
+        key_id: 7u8,
+        kem: .X25519Sha256,
+        public_key: pk_vec,
+        suites: [
+            fireblood_gecko_ohttp_wire.SymmetricSuite { kdf: .HkdfSha256, aead: .Aes128Gcm },
+            fireblood_gecko_ohttp_wire.SymmetricSuite { kdf: .HkdfSha256, aead: .ChaCha20Poly1305 },
+        ],
+    }
+
+    // Encode a real RFC 9292 Binary HTTP GET request.
+    let req_msg = fireblood_gecko_bhttp.message_request(fireblood_gecko_bhttp.RequestTarget {
+        method: "GET",
+        scheme: "https",
+        authority: "example.com",
+        path: "/secret-dns",
+    })
+    let bhttp_req = (fireblood_gecko_bhttp.write_bhttp(req_msg, .KnownLength)).ok() ?? []
+    assert(!bhttp_req.is_empty())
+
+    let ikm_e = std.bytes.of_str("client-ephemeral-ikm-98765432100")
+    let (enc_req, client_sess) = ohttp_encapsulate_request(cfg, bhttp_req.view_of(), ikm_e.view_of())?
+
+    // Gateway decapsulates and parses the BHTTP request.
+    let (dec_req, server_sess) = ohttp_decapsulate_request(gw_kp, cfg, enc_req.view_of())?
+    assert(std.crypto.ct_eq(dec_req.view_of(), bhttp_req.view_of()))
+    let parsed_req = (fireblood_gecko_bhttp.read_bhttp(dec_req.view_of())).ok()
+    assert(parsed_req.is_some())
+
+    // Gateway builds a 200 OK BHTTP response and encapsulates per RFC 9458 §4.4.
+    let resp_msg = (fireblood_gecko_bhttp.message_response(200u16)).ok() ?? fireblood_gecko_bhttp.message_request(fireblood_gecko_bhttp.RequestTarget { method: "", scheme: "", authority: "", path: "" })
+    resp_msg.content = std.bytes.of_str("OHTTP response ok!")
+    let bhttp_resp = (fireblood_gecko_bhttp.write_bhttp(resp_msg, .KnownLength)).ok() ?? []
+    let resp_nonce = from_hex("c789e7151fcba46158ca84b04464910d")
+    let enc_resp = ohttp_encapsulate_response(server_sess, bhttp_resp.view_of(), resp_nonce.view_of())?
+
+    // Client decapsulates the response and verifies exact plaintext!
+    let dec_resp = ohttp_decapsulate_response(client_sess, enc_resp.view_of())?
+    assert(std.crypto.ct_eq(dec_resp.view_of(), bhttp_resp.view_of()))
+    let parsed_resp = (fireblood_gecko_bhttp.read_bhttp(dec_resp.view_of())).ok()
+    assert(parsed_resp.is_some())
+
+    // Security rejections: tampered request, tampered response, wrong key_id.
+    let bad_req = enc_req.clone()
+    bad_req[bad_req.len() - 1u64] = bad_req[bad_req.len() - 1u64] ^ 1u8
+    let tr = try { ohttp_decapsulate_request(gw_kp, cfg, bad_req.view_of())? }
+    assert(tr.err() == .Some(.AuthFailed))
+
+    let bad_resp = enc_resp.clone()
+    bad_resp[bad_resp.len() - 1u64] = bad_resp[bad_resp.len() - 1u64] ^ 1u8
+    let tp = try { ohttp_decapsulate_response(client_sess, bad_resp.view_of())? }
+    assert(tp.err() == .Some(.AuthFailed))
+
+    let wrong_cfg = fireblood_gecko_ohttp_wire.KeyConfig {
+        key_id: 99u8,
+        kem: .X25519Sha256,
+        public_key: cfg.public_key.clone(),
+        suites: cfg.suites.clone(),
+    }
+    let wk = try { ohttp_decapsulate_request(gw_kp, wrong_cfg, enc_req.view_of())? }
+    assert(wk.err() == .Some(.KeyIdMismatch))
+}
+
+test "End-to-end TLS 1.3 ECHConfig -> HPKE ClientHelloInner seal/open + wire roundtrip" {
+    let server_ikm = std.bytes.of_str("ech-server-static-ikm-0123456789")
+    let kp_r = fireblood_gecko_hpke_rfc9180.derive_key_pair_x25519(server_ikm.view_of())?
+    let pk_vec: Vec<u8> = []
+    for i in 0u64..32u64 { pk_vec.push(kp_r.pk[i]) }
+    let cfg = fireblood_gecko_ech_config.EchConfig {
+        version: fireblood_gecko_ech_config.ECH_VERSION_FE0D,
+        config_id: 0x42u8,
+        kem_id: fireblood_gecko_ech_config.HPKE_KEM_X25519_SHA256,
+        public_key: pk_vec,
+        cipher_suites: [
+            fireblood_gecko_ech_config.HpkeCipherSuite {
+                kdf_id: fireblood_gecko_ech_config.HPKE_KDF_HKDF_SHA256,
+                aead_id: fireblood_gecko_ech_config.HPKE_AEAD_CHACHA20_POLY1305,
+            },
+        ],
+        maximum_name_length: 64u8,
+        public_name: "cloudflare-ech.com",
+        extensions: [],
+    }
+    let ch_inner = std.bytes.of_str("ClientHelloInner:sni=secret.octopus.dev")
+    let ch_outer_aad = std.bytes.of_str("ClientHelloOuter-AAD-header")
+    let ikm_e = copy_vec_to_32(from_hex("909a9b35d3dc4713a5e72a4da274b55d3d3821a37e5d099e74a647db583a904b").view_of())
+
+    let outer = ech_seal_client_hello_inner(cfg, ch_inner.view_of(), ch_outer_aad.view_of(), ikm_e)?
+    let wire = fireblood_gecko_ech_config.encode_ech_client_hello(.Outer { outer: outer })
+    let parsed_ech = fireblood_gecko_ech_config.parse_ech_client_hello(wire.view_of()) catch { _ => { assert(false); .Inner } }
+    match parsed_ech {
+        .Outer { outer: parsed_outer } => {
+            let opened = ech_open_client_hello_inner(kp_r, cfg, parsed_outer, ch_outer_aad.view_of())?
+            assert(std.crypto.ct_eq(opened.view_of(), ch_inner.view_of()))
+            // Tampered outer AAD fails authentication cleanly.
+            let bad_aad = try { ech_open_client_hello_inner(kp_r, cfg, parsed_outer, std.bytes.of_str("wrong-aad").view_of())? }
+            assert(bad_aad.err() == .Some(.AuthFailed))
+        },
+        .Inner => { assert(false) },
+    }
+}
