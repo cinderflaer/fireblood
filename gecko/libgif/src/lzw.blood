@@ -1,0 +1,196 @@
+namespace fireblood_gecko_libgif
+
+/// LSB-first bit reader streaming across GIF LZW length-prefixed sub-blocks.
+@derive(Copy)
+priv struct SubBlockReader {
+    pos: u64
+    block_rem: u64
+    bit_buf: u64
+    bit_count: u32
+    done: bool
+}
+
+priv fn SubBlockReader.new(pos: u64) -> SubBlockReader {
+    SubBlockReader {
+        pos
+        block_rem: 0
+        bit_buf: 0
+        bit_count: 0
+        done: false
+    }
+}
+
+priv fn SubBlockReader.next_byte(mut val: SubBlockReader, data: [u8]) -> Option<u8> {
+    if val.done {
+        return .None
+    }
+    if val.block_rem == 0 {
+        if val.pos >= data.len() {
+            val.done = true
+            return .None
+        }
+        let blen = data[val.pos].to_u64()
+        val.pos += 1
+        if blen == 0 {
+            val.done = true
+            return .None
+        }
+        val.block_rem = blen
+    }
+    if val.pos >= data.len() {
+        val.done = true
+        return .None
+    }
+    let b = data[val.pos]
+    val.pos += 1
+    val.block_rem -= 1
+    .Some(b)
+}
+
+priv fn SubBlockReader.read_code(mut val: SubBlockReader, data: [u8], code_size: u32) -> Option<u32> {
+    while val.bit_count < code_size {
+        let .Some(b) = val.next_byte(data) else {
+            return .None
+        }
+        val.bit_buf = val.bit_buf | (b.to_u64() << val.bit_count.to_u64())
+        val.bit_count += 8
+    }
+    let mask = (1u64 << code_size.to_u64()) - 1
+    let code = (val.bit_buf & mask).to_u32()
+    val.bit_buf = val.bit_buf >> code_size.to_u64()
+    val.bit_count -= code_size
+    .Some(code)
+}
+
+/// Skips remaining bytes in a GIF sub-block sequence through the `0x00` terminator.
+pub fn skip_sub_blocks(data: [u8], start: u64) -> Result<u64, GifError> {
+    let pos = start
+    while pos < data.len() {
+        let blen = data[pos].to_u64()
+        pos += 1
+        if blen == 0 {
+            return .Ok(pos)
+        }
+        if pos + blen > data.len() {
+            return .Err(GifError.Truncated { msg: "sub-block extends past EOF" })
+        }
+        pos += blen
+    }
+    .Err(GifError.Truncated { msg: "unterminated sub-block sequence" })
+}
+
+/// Decodes a GIF LZW image data stream starting at `start` (pointing at the
+/// LZW Minimum Code Size byte). Returns `(indices, next_pos_after_terminator)`.
+pub fn decode_lzw(data: [u8], start: u64, expected_pixels: u64) -> Result<(Vec<u8>, u64), GifError> {
+    if start >= data.len() {
+        return .Err(GifError.Truncated { msg: "missing LZW minimum code size" })
+    }
+    let min_cs = data[start].to_u32()
+    if min_cs < 2 || min_cs > 8 {
+        return .Err(GifError.InvalidLzw { msg: "LZW minimum code size out of range 2..=8" })
+    }
+    let clear_code: u32 = 1u32 << min_cs
+    let eoi_code: u32 = clear_code + 1
+    let first_free: u32 = clear_code + 2
+    let max_table: u32 = 4096
+
+    let prefix: Vec<u16> = Vec.filled(4096, 0)
+    let suffix: Vec<u8> = Vec.filled(4096, 0)
+    let stack: Vec<u8> = Vec.filled(4096, 0)
+    for i in 0..clear_code {
+        suffix[i.to_u64()] = i.to_u8()
+    }
+
+    let code_size: u32 = min_cs + 1
+    let avail: u32 = first_free
+    let old_code: u32 = max_table
+    let first_char: u8 = 0
+    let out: Vec<u8> = Vec.with_capacity(expected_pixels)
+    let br = SubBlockReader.new(start + 1)
+
+    while true {
+        let .Some(code) = br.read_code(data, code_size) else {
+            break
+        }
+        if code == clear_code {
+            code_size = min_cs + 1
+            avail = first_free
+            old_code = max_table
+            continue
+        }
+        if code == eoi_code {
+            break
+        }
+        if code > avail || code >= max_table {
+            return .Err(GifError.InvalidLzw { msg: "LZW code exceeds dictionary" })
+        }
+
+        let sp: u64 = 0
+        let in_code: u32 = code
+        if code == avail {
+            if old_code == max_table {
+                return .Err(GifError.InvalidLzw { msg: "invalid KwKwK before initial code" })
+            }
+            stack[sp] = first_char
+            sp += 1
+            code = old_code
+        }
+
+        let steps: u64 = 0
+        while code >= clear_code {
+            if steps >= 4096 || sp >= 4096 {
+                return .Err(GifError.InvalidLzw { msg: "LZW dictionary cycle detected" })
+            }
+            stack[sp] = suffix[code.to_u64()]
+            sp += 1
+            code = prefix[code.to_u64()].to_u32()
+            steps += 1
+        }
+        first_char = suffix[code.to_u64()]
+        if sp < 4096 {
+            stack[sp] = first_char
+            sp += 1
+        }
+
+        let rem = sp
+        while rem > 0 {
+            rem -= 1
+            if out.len() < expected_pixels {
+                out.push(stack[rem])
+            }
+        }
+
+        if old_code != max_table && avail < max_table {
+            prefix[avail.to_u64()] = old_code.to_u16()
+            suffix[avail.to_u64()] = first_char
+            avail += 1
+            if avail == (1u32 << code_size) && code_size < 12 {
+                code_size += 1
+            }
+        }
+        old_code = in_code
+    }
+
+    // Advance cleanly past any unread sub-blocks until the `0x00` terminator.
+    let next_pos = br.pos
+    if !br.done {
+        if next_pos + br.block_rem <= data.len() {
+            next_pos += br.block_rem
+        } else {
+            next_pos = data.len()
+        }
+        while next_pos < data.len() {
+            let blen = data[next_pos].to_u64()
+            next_pos += 1
+            if blen == 0 {
+                break
+            }
+            if next_pos + blen > data.len() {
+                next_pos = data.len()
+                break
+            }
+            next_pos += blen
+        }
+    }
+    .Ok((out, next_pos))
+}

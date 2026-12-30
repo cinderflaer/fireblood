@@ -1,0 +1,475 @@
+namespace fireblood_gecko_libgif
+
+pub const GIF_MAX_DIM: u32 = 16384
+pub const GIF_MAX_PIXELS: u64 = 67108864
+pub const GIF_MAX_FRAMES: u64 = 1024
+pub const GIF_MAX_TOTAL_PIXELS: u64 = 268435456
+
+@derive(Eq)
+pub enum GifError {
+    InvalidMagic
+    Truncated { msg: str }
+    InvalidDimensions { width: u32, height: u32 }
+    AllocationLimit { pixels: u64 }
+    TooManyFrames { count: u64 }
+    InvalidLzw { msg: str }
+    InvalidDescriptor { msg: str }
+    MissingColorTable
+    CorruptStream { msg: str }
+    NoFrames
+}
+
+@derive(Copy)
+pub struct GifInfo {
+    pub width: u32
+    pub height: u32
+    pub is_89a: bool
+    pub frame_count: u64
+    /// `Some(0)` means infinite looping (NETSCAPE2.0 convention).
+    pub loop_count: Option<u32>
+    pub has_global_color_table: bool
+}
+
+pub struct GifFrame {
+    pub left: u32
+    pub top: u32
+    pub width: u32
+    pub height: u32
+    pub delay_cs: u16
+    /// GIF89a disposal method (`0` none, `1` leave, `2` background, `3` previous).
+    pub disposal: u8
+    pub transparent_index: Option<u8>
+    pub interlaced: bool
+    /// Full-canvas composited RGBA8 bytes (`canvas_w * canvas_h * 4`).
+    pub rgba: Vec<u8>
+}
+
+pub struct GifAnimation {
+    pub width: u32
+    pub height: u32
+    pub is_89a: bool
+    pub loop_count: Option<u32>
+    pub frames: Vec<GifFrame>
+}
+
+@derive(Copy)
+priv struct GceState {
+    disposal: u8
+    delay_cs: u16
+    transparent_index: Option<u8>
+}
+
+priv fn GceState.default() -> GceState {
+    GceState {
+        disposal: 0
+        delay_cs: 0
+        transparent_index: .None
+    }
+}
+
+priv fn read_u16_le(data: [u8], off: u64) -> u16 {
+    data[off].to_u16() | (data[off + 1].to_u16() << 8)
+}
+
+priv fn check_magic(data: [u8]) -> Result<bool, GifError> {
+    if data.len() < 13 {
+        return .Err(GifError.InvalidMagic)
+    }
+    if data[0] != 0x47 || data[1] != 0x49 || data[2] != 0x46 || data[3] != 0x38 || data[5] != 0x61 {
+        return .Err(GifError.InvalidMagic)
+    }
+    if data[4] == 0x37 {
+        return .Ok(false) // GIF87a
+    }
+    if data[4] == 0x39 {
+        return .Ok(true) // GIF89a
+    }
+    .Err(GifError.InvalidMagic)
+}
+
+priv fn check_dims(w: u32, h: u32) -> Result<(), GifError> {
+    if w == 0 || h == 0 || w > GIF_MAX_DIM || h > GIF_MAX_DIM {
+        return .Err(GifError.InvalidDimensions { width: w, height: h })
+    }
+    let pix = w.to_u64() * h.to_u64()
+    if pix > GIF_MAX_PIXELS {
+        return .Err(GifError.AllocationLimit { pixels: pix })
+    }
+    .Ok(())
+}
+
+priv fn parse_gce(data: [u8], pos: u64) -> Result<(GceState, u64), GifError> {
+    if pos >= data.len() {
+        return .Err(GifError.Truncated { msg: "GCE block length missing" })
+    }
+    let blen = data[pos].to_u64()
+    let cur = pos + 1
+    if blen < 4 || cur + blen > data.len() {
+        return .Err(GifError.Truncated { msg: "GCE block truncated" })
+    }
+    let packed = data[cur]
+    let disposal = (packed >> 2) & 0x07
+    let has_transp = (packed & 0x01) != 0
+    let delay_cs = read_u16_le(data, cur + 1)
+    let transp_idx = data[cur + 3]
+    let next = skip_sub_blocks(data, cur + blen)?
+    let st = GceState {
+        disposal
+        delay_cs
+        transparent_index: if has_transp { .Some(transp_idx) } else { .None }
+    }
+    .Ok((st, next))
+}
+
+priv fn parse_app_ext(data: [u8], pos: u64, cur_loop: Option<u32>) -> Result<(Option<u32>, u64), GifError> {
+    if pos >= data.len() {
+        return .Err(GifError.Truncated { msg: "application extension length missing" })
+    }
+    let blen = data[pos].to_u64()
+    let cur = pos + 1
+    if cur + blen > data.len() {
+        return .Err(GifError.Truncated { msg: "application extension header truncated" })
+    }
+    let is_netscape = blen == 11
+        && data[cur] == 0x4E && data[cur + 1] == 0x45 && data[cur + 2] == 0x54
+        && data[cur + 3] == 0x53 && data[cur + 4] == 0x43 && data[cur + 5] == 0x41
+        && data[cur + 6] == 0x50 && data[cur + 7] == 0x45
+    let is_animexts = blen == 11
+        && data[cur] == 0x41 && data[cur + 1] == 0x4E && data[cur + 2] == 0x49
+        && data[cur + 3] == 0x4D && data[cur + 4] == 0x45 && data[cur + 5] == 0x58
+        && data[cur + 6] == 0x54 && data[cur + 7] == 0x53
+    let sub = cur + blen
+    let out_loop = cur_loop
+    if (is_netscape || is_animexts) && sub + 4 <= data.len() {
+        let slen = data[sub].to_u64()
+        if slen == 3 && data[sub + 1] == 0x01 {
+            out_loop = .Some(read_u16_le(data, sub + 2).to_u32())
+        }
+    }
+    let next = skip_sub_blocks(data, sub)?
+    .Ok((out_loop, next))
+}
+
+priv fn interlace_src_row(y: u64, h: u64) -> u64 {
+    let p0 = (h + 7) / 8
+    let p1 = if h > 4 { (h - 4 + 7) / 8 } else { 0 }
+    let p2 = if h > 2 { (h - 2 + 3) / 4 } else { 0 }
+    let r8 = y & 7
+    if r8 == 0 {
+        return y / 8
+    }
+    if r8 == 4 {
+        return p0 + ((y - 4) / 8)
+    }
+    if r8 == 2 || r8 == 6 {
+        return p0 + p1 + ((y - 2) / 4)
+    }
+    p0 + p1 + p2 + ((y - 1) / 2)
+}
+
+/// Probes GIF header metadata, loop count, and frame count without decoding LZW pixels.
+pub fn probe_gif_header(data: [u8]) -> Result<GifInfo, GifError> {
+    let is_89a = check_magic(data)?
+    let width = read_u16_le(data, 6).to_u32()
+    let height = read_u16_le(data, 8).to_u32()
+    check_dims(width, height)?
+    let packed = data[10]
+    let has_gct = (packed & 0x80) != 0
+    let pos: u64 = 13
+    if has_gct {
+        let gct_entries: u64 = 2u64 << (packed & 0x07).to_u64()
+        let gct_bytes = gct_entries * 3
+        if pos + gct_bytes > data.len() {
+            return .Err(GifError.Truncated { msg: "global color table truncated" })
+        }
+        pos += gct_bytes
+    }
+
+    let loop_count: Option<u32> = .None
+    let frame_count: u64 = 0
+
+    while pos < data.len() {
+        let intro = data[pos]
+        pos += 1
+        if intro == 0x3B { // Trailer
+            break
+        }
+        if intro == 0x21 { // Extension
+            if pos >= data.len() {
+                return .Err(GifError.Truncated { msg: "extension label missing" })
+            }
+            let label = data[pos]
+            pos += 1
+            if label == 0xF9 {
+                let (_, next) = parse_gce(data, pos)?
+                pos = next
+            } else if label == 0xFF {
+                let (lc, next) = parse_app_ext(data, pos, loop_count)?
+                loop_count = lc
+                pos = next
+            } else {
+                pos = skip_sub_blocks(data, pos)?
+            }
+            continue
+        }
+        if intro == 0x2C { // Image Descriptor
+            if pos + 9 > data.len() {
+                return .Err(GifError.Truncated { msg: "image descriptor truncated" })
+            }
+            let iw = read_u16_le(data, pos + 4).to_u32()
+            let ih = read_u16_le(data, pos + 6).to_u32()
+            let ipacked = data[pos + 8]
+            if iw == 0 || ih == 0 || iw > GIF_MAX_DIM || ih > GIF_MAX_DIM {
+                return .Err(GifError.InvalidDimensions { width: iw, height: ih })
+            }
+            pos += 9
+            if (ipacked & 0x80) != 0 {
+                let lct_bytes = (2u64 << (ipacked & 0x07).to_u64()) * 3
+                if pos + lct_bytes > data.len() {
+                    return .Err(GifError.Truncated { msg: "local color table truncated" })
+                }
+                pos += lct_bytes
+            }
+            if pos >= data.len() {
+                return .Err(GifError.Truncated { msg: "missing LZW code size" })
+            }
+            let min_cs = data[pos]
+            if min_cs < 2 || min_cs > 8 {
+                return .Err(GifError.InvalidLzw { msg: "LZW minimum code size out of range 2..=8" })
+            }
+            pos = skip_sub_blocks(data, pos + 1)?
+            frame_count += 1
+            if frame_count > GIF_MAX_FRAMES {
+                return .Err(GifError.TooManyFrames { count: frame_count })
+            }
+            continue
+        }
+        return .Err(GifError.CorruptStream { msg: "unexpected GIF block introducer" })
+    }
+
+    .Ok(GifInfo {
+        width
+        height
+        is_89a
+        frame_count
+        loop_count
+        has_global_color_table: has_gct
+    })
+}
+
+priv fn decode_gif_impl(data: [u8], max_frames: u64) -> Result<GifAnimation, GifError> {
+    let is_89a = check_magic(data)?
+    let canvas_w = read_u16_le(data, 6).to_u32()
+    let canvas_h = read_u16_le(data, 8).to_u32()
+    check_dims(canvas_w, canvas_h)?
+
+    let packed = data[10]
+    let has_gct = (packed & 0x80) != 0
+    let pos: u64 = 13
+    let gct_start: u64 = 13
+    let gct_len: u64 = 0
+    if has_gct {
+        gct_len = 2u64 << (packed & 0x07).to_u64()
+        let gct_bytes = gct_len * 3
+        if pos + gct_bytes > data.len() {
+            return .Err(GifError.Truncated { msg: "global color table truncated" })
+        }
+        pos += gct_bytes
+    }
+
+    let cw64 = canvas_w.to_u64()
+    let ch64 = canvas_h.to_u64()
+    let canvas_pixels = cw64 * ch64
+    let canvas: Vec<u8> = Vec.filled(canvas_pixels * 4, 0)
+    let frames: Vec<GifFrame> = []
+    let loop_count: Option<u32> = .None
+    let gce = GceState.default()
+    let total_pixels: u64 = 0
+
+    while pos < data.len() {
+        let intro = data[pos]
+        pos += 1
+        if intro == 0x3B { // Trailer
+            break
+        }
+        if intro == 0x21 { // Extension
+            if pos >= data.len() {
+                return .Err(GifError.Truncated { msg: "extension label missing" })
+            }
+            let label = data[pos]
+            pos += 1
+            if label == 0xF9 {
+                let (st, next) = parse_gce(data, pos)?
+                gce = st
+                pos = next
+            } else if label == 0xFF {
+                let (lc, next) = parse_app_ext(data, pos, loop_count)?
+                loop_count = lc
+                pos = next
+            } else {
+                pos = skip_sub_blocks(data, pos)?
+            }
+            continue
+        }
+        if intro == 0x2C { // Image Descriptor
+            if frames.len() >= max_frames {
+                break
+            }
+            if frames.len() >= GIF_MAX_FRAMES {
+                return .Err(GifError.TooManyFrames { count: frames.len() + 1 })
+            }
+            if pos + 9 > data.len() {
+                return .Err(GifError.Truncated { msg: "image descriptor truncated" })
+            }
+            let left = read_u16_le(data, pos).to_u32()
+            let top = read_u16_le(data, pos + 2).to_u32()
+            let iw = read_u16_le(data, pos + 4).to_u32()
+            let ih = read_u16_le(data, pos + 6).to_u32()
+            let ipacked = data[pos + 8]
+            pos += 9
+
+            if iw == 0 || ih == 0 || iw > GIF_MAX_DIM || ih > GIF_MAX_DIM {
+                return .Err(GifError.InvalidDimensions { width: iw, height: ih })
+            }
+            let fpix = iw.to_u64() * ih.to_u64()
+            if fpix > GIF_MAX_PIXELS {
+                return .Err(GifError.AllocationLimit { pixels: fpix })
+            }
+            total_pixels += canvas_pixels
+            if total_pixels > GIF_MAX_TOTAL_PIXELS {
+                return .Err(GifError.AllocationLimit { pixels: total_pixels })
+            }
+
+            let has_lct = (ipacked & 0x80) != 0
+            let interlaced = (ipacked & 0x40) != 0
+            let pal_start = gct_start
+            let pal_len = gct_len
+            if has_lct {
+                pal_len = 2u64 << (ipacked & 0x07).to_u64()
+                pal_start = pos
+                let lct_bytes = pal_len * 3
+                if pos + lct_bytes > data.len() {
+                    return .Err(GifError.Truncated { msg: "local color table truncated" })
+                }
+                pos += lct_bytes
+            }
+            if pal_len == 0 {
+                return .Err(GifError.MissingColorTable)
+            }
+
+            let (indices, next_pos) = decode_lzw(data, pos, fpix)?
+            pos = next_pos
+
+            let l64 = left.to_u64()
+            let t64 = top.to_u64()
+            let iw64 = iw.to_u64()
+            let ih64 = ih.to_u64()
+            let draw_w = if l64 < cw64 {
+                if l64 + iw64 > cw64 { cw64 - l64 } else { iw64 }
+            } else { 0 }
+            let draw_h = if t64 < ch64 {
+                if t64 + ih64 > ch64 { ch64 - t64 } else { ih64 }
+            } else { 0 }
+
+            let saved_rect: Vec<u8> = []
+            if gce.disposal == 3 && draw_w > 0 && draw_h > 0 {
+                saved_rect = Vec.with_capacity(draw_w * draw_h * 4)
+                for y in 0..draw_h {
+                    let row_base = ((t64 + y) * cw64 + l64) * 4
+                    for x in 0..(draw_w * 4) {
+                        saved_rect.push(canvas[row_base + x])
+                    }
+                }
+            }
+
+            let has_transp = gce.transparent_index.is_some()
+            let transp_u8: u8 = gce.transparent_index ?? 0
+            for y in 0..draw_h {
+                let srow = if interlaced { interlace_src_row(y, ih64) } else { y }
+                let src_base = srow * iw64
+                let dst_base = ((t64 + y) * cw64 + l64) * 4
+                for x in 0..draw_w {
+                    let si = src_base + x
+                    if si >= indices.len() {
+                        continue
+                    }
+                    let idx = indices[si]
+                    if has_transp && idx == transp_u8 {
+                        continue
+                    }
+                    if idx.to_u64() >= pal_len {
+                        continue
+                    }
+                    let po = pal_start + idx.to_u64() * 3
+                    let doff = dst_base + x * 4
+                    canvas[doff] = data[po]
+                    canvas[doff + 1] = data[po + 1]
+                    canvas[doff + 2] = data[po + 2]
+                    canvas[doff + 3] = 255
+                }
+            }
+
+            let frame_rgba = canvas.clone()
+            frames.push(GifFrame {
+                left
+                top
+                width: iw
+                height: ih
+                delay_cs: gce.delay_cs
+                disposal: gce.disposal
+                transparent_index: gce.transparent_index
+                interlaced
+                rgba: frame_rgba
+            })
+
+            // Apply post-frame disposal for subsequent frames.
+            if gce.disposal == 2 && draw_w > 0 && draw_h > 0 {
+                for y in 0..draw_h {
+                    let row_base = ((t64 + y) * cw64 + l64) * 4
+                    for x in 0..(draw_w * 4) {
+                        canvas[row_base + x] = 0
+                    }
+                }
+            } else if gce.disposal == 3 && draw_w > 0 && draw_h > 0 {
+                let k: u64 = 0
+                for y in 0..draw_h {
+                    let row_base = ((t64 + y) * cw64 + l64) * 4
+                    for x in 0..(draw_w * 4) {
+                        canvas[row_base + x] = saved_rect[k]
+                        k += 1
+                    }
+                }
+            }
+
+            gce = GceState.default()
+            continue
+        }
+        return .Err(GifError.CorruptStream { msg: "unexpected GIF block introducer" })
+    }
+
+    if frames.len() == 0 {
+        return .Err(GifError.NoFrames)
+    }
+
+    .Ok(GifAnimation {
+        width: canvas_w
+        height: canvas_h
+        is_89a
+        loop_count
+        frames
+    })
+}
+
+/// Decodes all frames of a GIF87a/GIF89a image or animation into full-canvas RGBA8 frames.
+pub fn decode_gif(data: [u8]) -> Result<GifAnimation, GifError> {
+    decode_gif_impl(data, GIF_MAX_FRAMES)
+}
+
+/// Decodes only the first frame of a GIF87a/GIF89a image into full-canvas RGBA8 bytes.
+pub fn decode_gif_first_frame(data: [u8]) -> Result<GifFrame, GifError> {
+    let anim = decode_gif_impl(data, 1)?
+    let .Some(first) = anim.frames.get_cloned(0) else {
+        return .Err(GifError.NoFrames)
+    }
+    .Ok(first)
+}
