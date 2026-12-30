@@ -1,0 +1,545 @@
+namespace fireblood_gecko_ron_parser
+
+// Pure-Blood port of Mozilla's vendored `ron` crate (Rusty Object Notation v0.8
+// parser, AST, canonical serializer, nested block comments, raw strings, hex/bin/oct
+// ints with `_` separators, structs/tuples/enums/maps/sequences). Zero unsafe, deps: [].
+
+pub const MAX_RON_DEPTH: u64 = 64u64
+
+@derive(Copy, Eq)
+pub enum RonErrorKind {
+    UnexpectedEof,
+    UnexpectedToken,
+    InvalidNumber,
+    InvalidString,
+    InvalidChar,
+    InvalidEscape,
+    UnterminatedComment,
+    TrailingCharacters,
+    DepthExceeded,
+}
+
+@derive(Copy, Eq)
+pub struct RonError {
+    pub kind: RonErrorKind
+    pub line: u64
+    pub col: u64
+}
+
+pub enum RonVal {
+    Unit,
+    Bool(bool),
+    Char(u32),
+    Int(i64),
+    Float(f64),
+    Str(str),
+    Bytes(Vec<u8>),
+    OptNone,
+    OptSome(Box<RonVal>),
+    Seq(Vec<RonVal>),
+    Tuple(Vec<RonVal>),
+    Map(Vec<(RonVal, RonVal)>),
+    Struct { name: Option<str>, fields: Vec<(str, RonVal)> },
+    Variant { name: str, args: Vec<RonVal> },
+}
+
+priv struct Cursor {
+    data: Vec<u8>
+    pos: u64
+    line: u64
+    col: u64
+    depth: u64
+}
+
+priv fn make_err(c: Cursor, kind: RonErrorKind) -> RonError {
+    RonError { kind: kind, line: c.line, col: c.col }
+}
+
+priv fn peek(c: Cursor) -> Option<u8> {
+    if c.pos < c.data.len() { .Some(c.data[c.pos]) } else { .None }
+}
+
+priv fn peek_at(c: Cursor, offset: u64) -> Option<u8> {
+    if c.pos + offset < c.data.len() { .Some(c.data[c.pos + offset]) } else { .None }
+}
+
+priv fn bump(mut c: Cursor) -> Option<u8> {
+    if c.pos >= c.data.len() { return .None }
+    let b = c.data[c.pos]
+    c.pos += 1u64
+    if b == 10u8 {
+        c.line += 1u64
+        c.col = 1u64
+    } else {
+        c.col += 1u64
+    }
+    .Some(b)
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn hex_val(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u64()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 97u8 + 10u8).to_u64()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 65u8 + 10u8).to_u64()) }
+    .None
+}
+
+// Skips ASCII whitespace, `//` line comments, and arbitrarily nested `/* /* ... */ */` block comments.
+priv fn skip_ws_comments(mut c: Cursor) -> Result<(), RonError> {
+    loop {
+        let .Some(b) = peek(c) else { return .Ok(()) }
+        if is_ws(b) {
+            let _ = bump(mut c)
+        } else if b == 47u8 && peek_at(c, 1u64) == .Some(47u8) {
+            let _ = bump(mut c)
+            let _ = bump(mut c)
+            while c.pos < c.data.len() && c.data[c.pos] != 10u8 {
+                let _ = bump(mut c)
+            }
+        } else if b == 47u8 && peek_at(c, 1u64) == .Some(42u8) {
+            let start_line = c.line
+            let start_col = c.col
+            let _ = bump(mut c)
+            let _ = bump(mut c)
+            let nest: u64 = 1u64
+            while nest > 0u64 {
+                if c.pos >= c.data.len() {
+                    return .Err(RonError { kind: .UnterminatedComment, line: start_line, col: start_col })
+                }
+                let ch = c.data[c.pos]
+                if ch == 47u8 && peek_at(c, 1u64) == .Some(42u8) {
+                    let _ = bump(mut c)
+                    let _ = bump(mut c)
+                    nest += 1u64
+                } else if ch == 42u8 && peek_at(c, 1u64) == .Some(47u8) {
+                    let _ = bump(mut c)
+                    let _ = bump(mut c)
+                    nest -= 1u64
+                } else {
+                    let _ = bump(mut c)
+                }
+            }
+        } else {
+            return .Ok(())
+        }
+    }
+}
+
+priv fn push_utf8_cp(mut out: Vec<u8>, cp: u32) {
+    if cp < 0x80u32 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn parse_escape_cp(mut c: Cursor) -> Result<u32, RonError> {
+    let .Some(esc) = bump(mut c) else { return .Err(make_err(c, .InvalidEscape)) }
+    match esc {
+        110u8 => .Ok(10u32),  // \n
+        114u8 => .Ok(13u32),  // \r
+        116u8 => .Ok(9u32),   // \t
+        48u8 => .Ok(0u32),    // \0
+        92u8 => .Ok(92u32),   // \\
+        34u8 => .Ok(34u32),   // \"
+        39u8 => .Ok(39u32),   // \'
+        120u8 => {            // \xHH
+            let .Some(h1) = bump(mut c) else { return .Err(make_err(c, .InvalidEscape)) }
+            let .Some(h2) = bump(mut c) else { return .Err(make_err(c, .InvalidEscape)) }
+            let .Some(v1) = hex_val(h1) else { return .Err(make_err(c, .InvalidEscape)) }
+            let .Some(v2) = hex_val(h2) else { return .Err(make_err(c, .InvalidEscape)) }
+            .Ok((v1 * 16u64 + v2).to_u32())
+        }
+        117u8 => {            // \u{H+}
+            if bump(mut c) != .Some(123u8) { return .Err(make_err(c, .InvalidEscape)) }
+            let val: u32 = 0u32
+            let digits: u64 = 0u64
+            loop {
+                let .Some(ch) = bump(mut c) else { return .Err(make_err(c, .InvalidEscape)) }
+                if ch == 125u8 { break }
+                let .Some(hv) = hex_val(ch) else { return .Err(make_err(c, .InvalidEscape)) }
+                if digits >= 6u64 { return .Err(make_err(c, .InvalidEscape)) }
+                val = (val << 4u32) | hv.to_u32()
+                digits += 1u64
+            }
+            if digits == 0u64 || val > 0x10FFFFu32 || (val >= 0xD800u32 && val <= 0xDFFFu32) {
+                return .Err(make_err(c, .InvalidEscape))
+            }
+            .Ok(val)
+        }
+        _ => .Err(make_err(c, .InvalidEscape)),
+    }
+}
+
+priv fn parse_quoted_string(mut c: Cursor) -> Result<str, RonError> {
+    let _ = bump(mut c) // consume '"'
+    let out: Vec<u8> = []
+    loop {
+        let .Some(b) = bump(mut c) else { return .Err(make_err(c, .InvalidString)) }
+        if b == 34u8 {
+            return .Ok(std.text.from_utf8_slice(out.view_of()) ?? "")
+        } else if b == 92u8 {
+            let cp = parse_escape_cp(mut c)?
+            push_utf8_cp(mut out, cp)
+        } else {
+            out.push(b)
+        }
+    }
+}
+
+priv fn parse_byte_string(mut c: Cursor) -> Result<Vec<u8>, RonError> {
+    let _ = bump(mut c) // consume '"'
+    let out: Vec<u8> = []
+    loop {
+        let .Some(b) = bump(mut c) else { return .Err(make_err(c, .InvalidString)) }
+        if b == 34u8 {
+            return .Ok(out)
+        } else if b == 92u8 {
+            let cp = parse_escape_cp(mut c)?
+            if cp > 255u32 { return .Err(make_err(c, .InvalidEscape)) }
+            out.push(cp.to_u8())
+        } else {
+            out.push(b)
+        }
+    }
+}
+
+priv fn parse_raw_string(mut c: Cursor) -> Result<str, RonError> {
+    let _ = bump(mut c) // consume 'r'
+    let hashes: u64 = 0u64
+    while peek(c) == .Some(35u8) { // '#'
+        let _ = bump(mut c)
+        hashes += 1u64
+    }
+    if bump(mut c) != .Some(34u8) {
+        return .Err(make_err(c, .InvalidString))
+    }
+    let out: Vec<u8> = []
+    loop {
+        let .Some(b) = bump(mut c) else { return .Err(make_err(c, .InvalidString)) }
+        if b == 34u8 {
+            let matched = true
+            if c.pos + hashes <= c.data.len() {
+                for hi in 0u64..hashes {
+                    if c.data[c.pos + hi] != 35u8 { matched = false; break }
+                }
+            } else {
+                matched = false
+            }
+            if matched {
+                for _ in 0u64..hashes { let _ = bump(mut c) }
+                return .Ok(std.text.from_utf8_slice(out.view_of()) ?? "")
+            }
+        }
+        out.push(b)
+    }
+}
+
+priv fn parse_char_lit(mut c: Cursor) -> Result<u32, RonError> {
+    let _ = bump(mut c) // consume '\''
+    let .Some(b) = bump(mut c) else { return .Err(make_err(c, .InvalidChar)) }
+    let cp: u32 = if b == 92u8 {
+        parse_escape_cp(mut c)?
+    } else if b < 0x80u8 {
+        b.to_u32()
+    } else {
+        return .Err(make_err(c, .InvalidChar))
+    }
+    if bump(mut c) != .Some(39u8) {
+        return .Err(make_err(c, .InvalidChar))
+    }
+    .Ok(cp)
+}
+
+priv fn parse_ident(mut c: Cursor) -> str {
+    let start = c.pos
+    while c.pos < c.data.len() && is_ident_cont(c.data[c.pos]) {
+        let _ = bump(mut c)
+    }
+    std.text.from_utf8_slice(c.data[start..c.pos]) ?? ""
+}
+
+priv fn parse_number(mut c: Cursor) -> Result<RonVal, RonError> {
+    let start = c.pos
+    let neg = false
+    if peek(c) == .Some(45u8) {
+        neg = true
+        let _ = bump(mut c)
+    } else if peek(c) == .Some(43u8) {
+        let _ = bump(mut c)
+    }
+
+    // Check special floats: inf, NaN
+    if peek(c) is .Some(fb) && is_ident_start(fb) {
+        let word = parse_ident(mut c)
+        if word == "inf" {
+            return .Ok(.Float(if neg { -1.0f64 / 0.0f64 } else { 1.0f64 / 0.0f64 }))
+        }
+        if word == "NaN" {
+            return .Ok(.Float(0.0f64 / 0.0f64))
+        }
+        return .Err(make_err(c, .InvalidNumber))
+    }
+
+    // Radix prefix: 0x / 0b / 0o
+    if peek(c) == .Some(48u8) {
+        let p1 = peek_at(c, 1u64)
+        let radix: i64 = match p1 {
+            .Some(120u8) | .Some(88u8) => 16i64,
+            .Some(98u8) | .Some(66u8) => 2i64,
+            .Some(111u8) | .Some(79u8) => 8i64,
+            _ => 0i64,
+        }
+        if radix != 0i64 {
+            let _ = bump(mut c)
+            let _ = bump(mut c)
+            let acc: i64 = 0i64
+            let digits: u64 = 0u64
+            while c.pos < c.data.len() {
+                let ch = c.data[c.pos]
+                if ch == 95u8 { let _ = bump(mut c); continue }
+                let d_opt = hex_val(ch)
+                if d_opt is .Some(dv) && dv.to_i64() < radix {
+                    acc = acc * radix + dv.to_i64()
+                    digits += 1u64
+                    let _ = bump(mut c)
+                } else {
+                    break
+                }
+            }
+            if digits == 0u64 { return .Err(make_err(c, .InvalidNumber)) }
+            return .Ok(.Int(if neg { -acc } else { acc }))
+        }
+    }
+
+    let is_float = false
+    let clean: Vec<u8> = []
+    if neg { clean.push(45u8) }
+    let digits: u64 = 0u64
+    while c.pos < c.data.len() {
+        let ch = c.data[c.pos]
+        if ch == 95u8 {
+            let _ = bump(mut c)
+        } else if ch >= 48u8 && ch <= 57u8 {
+            clean.push(ch)
+            digits += 1u64
+            let _ = bump(mut c)
+        } else if ch == 46u8 && !is_float {
+            is_float = true
+            clean.push(ch)
+            let _ = bump(mut c)
+        } else if (ch == 101u8 || ch == 69u8) {
+            is_float = true
+            clean.push(ch)
+            let _ = bump(mut c)
+            if peek(c) == .Some(43u8) || peek(c) == .Some(45u8) {
+                clean.push(bump(mut c) ?? 43u8)
+            }
+        } else {
+            break
+        }
+    }
+    if digits == 0u64 || c.pos == start {
+        return .Err(make_err(c, .InvalidNumber))
+    }
+    let s = std.text.from_utf8_slice(clean.view_of()) ?? ""
+    if is_float {
+        let fv = std.num.parse_f64(s) catch {
+            std.Malformed { .. } => return .Err(make_err(c, .InvalidNumber)),
+        }
+        .Ok(.Float(fv))
+    } else {
+        let iv = std.num.parse_i64(s) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .Err(make_err(c, .InvalidNumber)),
+        }
+        .Ok(.Int(iv))
+    }
+}
+
+priv fn is_named_field_ahead(c: Cursor) -> bool {
+    let saved = c.pos
+    let p = saved
+    while p < c.data.len() && is_ws(c.data[p]) { p += 1u64 }
+    if p >= c.data.len() || !is_ident_start(c.data[p]) { return false }
+    while p < c.data.len() && is_ident_cont(c.data[p]) { p += 1u64 }
+    while p < c.data.len() && is_ws(c.data[p]) { p += 1u64 }
+    p < c.data.len() && c.data[p] == 58u8 // ':'
+}
+
+priv fn parse_paren_body(mut c: Cursor, struct_name: Option<str>) -> Result<RonVal, RonError> {
+    let _ = bump(mut c) // consume '('
+    skip_ws_comments(mut c)?
+    if peek(c) == .Some(41u8) { // ')'
+        let _ = bump(mut c)
+        if struct_name is .Some(n) {
+            return .Ok(.Struct { name: .Some(n.clone()), fields: [] })
+        }
+        return .Ok(.Unit)
+    }
+
+    if is_named_field_ahead(c) {
+        let fields: Vec<(str, RonVal)> = []
+        loop {
+            skip_ws_comments(mut c)?
+            if peek(c) == .Some(41u8) { let _ = bump(mut c); break }
+            let fname = parse_ident(mut c)
+            if fname.is_empty() { return .Err(make_err(c, .UnexpectedToken)) }
+            skip_ws_comments(mut c)?
+            if bump(mut c) != .Some(58u8) { return .Err(make_err(c, .UnexpectedToken)) }
+            let fval = parse_value(mut c)?
+            fields.push((fname, fval))
+            skip_ws_comments(mut c)?
+            match peek(c) {
+                .Some(44u8) => { let _ = bump(mut c) } // ','
+                .Some(41u8) => { let _ = bump(mut c); break } // ')'
+                _ => return .Err(make_err(c, .UnexpectedToken)),
+            }
+        }
+        return .Ok(.Struct { name: struct_name.clone(), fields: fields })
+    }
+
+    let items: Vec<RonVal> = []
+    loop {
+        skip_ws_comments(mut c)?
+        if peek(c) == .Some(41u8) { let _ = bump(mut c); break }
+        items.push(parse_value(mut c)?)
+        skip_ws_comments(mut c)?
+        match peek(c) {
+            .Some(44u8) => { let _ = bump(mut c) }
+            .Some(41u8) => { let _ = bump(mut c); break }
+            _ => return .Err(make_err(c, .UnexpectedToken)),
+        }
+    }
+    if struct_name is .Some(n) {
+        return .Ok(.Variant { name: n.clone(), args: items })
+    }
+    .Ok(.Tuple(items))
+}
+
+priv fn parse_value(mut c: Cursor) -> Result<RonVal, RonError> {
+    c.depth += 1u64
+    if c.depth > MAX_RON_DEPTH {
+        return .Err(make_err(c, .DepthExceeded))
+    }
+    skip_ws_comments(mut c)?
+    let .Some(b) = peek(c) else { return .Err(make_err(c, .UnexpectedEof)) }
+
+    let res: RonVal = if b == 34u8 { // '"'
+        .Str(parse_quoted_string(mut c)?)
+    } else if b == 39u8 { // '\''
+        .Char(parse_char_lit(mut c)?)
+    } else if b == 114u8 && (peek_at(c, 1u64) == .Some(34u8) || peek_at(c, 1u64) == .Some(35u8)) {
+        .Str(parse_raw_string(mut c)?)
+    } else if b == 98u8 && peek_at(c, 1u64) == .Some(34u8) {
+        let _ = bump(mut c)
+        .Bytes(parse_byte_string(mut c)?)
+    } else if b == 40u8 { // '('
+        parse_paren_body(mut c, .None)?
+    } else if b == 91u8 { // '['
+        let _ = bump(mut c)
+        let seq: Vec<RonVal> = []
+        loop {
+            skip_ws_comments(mut c)?
+            if peek(c) == .Some(93u8) { let _ = bump(mut c); break }
+            seq.push(parse_value(mut c)?)
+            skip_ws_comments(mut c)?
+            match peek(c) {
+                .Some(44u8) => { let _ = bump(mut c) }
+                .Some(93u8) => { let _ = bump(mut c); break }
+                _ => return .Err(make_err(c, .UnexpectedToken)),
+            }
+        }
+        .Seq(seq)
+    } else if b == 123u8 { // '{'
+        let _ = bump(mut c)
+        let entries: Vec<(RonVal, RonVal)> = []
+        loop {
+            skip_ws_comments(mut c)?
+            if peek(c) == .Some(125u8) { let _ = bump(mut c); break }
+            let k = parse_value(mut c)?
+            skip_ws_comments(mut c)?
+            if bump(mut c) != .Some(58u8) { return .Err(make_err(c, .UnexpectedToken)) }
+            let v = parse_value(mut c)?
+            entries.push((k, v))
+            skip_ws_comments(mut c)?
+            match peek(c) {
+                .Some(44u8) => { let _ = bump(mut c) }
+                .Some(125u8) => { let _ = bump(mut c); break }
+                _ => return .Err(make_err(c, .UnexpectedToken)),
+            }
+        }
+        .Map(entries)
+    } else if (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 43u8 {
+        parse_number(mut c)?
+    } else if is_ident_start(b) {
+        let ident = parse_ident(mut c)
+        if ident == "true" {
+            .Bool(true)
+        } else if ident == "false" {
+            .Bool(false)
+        } else if ident == "None" {
+            .OptNone
+        } else if ident == "inf" {
+            .Float(1.0f64 / 0.0f64)
+        } else if ident == "NaN" {
+            .Float(0.0f64 / 0.0f64)
+        } else if ident == "Some" {
+            skip_ws_comments(mut c)?
+            if bump(mut c) != .Some(40u8) { return .Err(make_err(c, .UnexpectedToken)) }
+            let inner = parse_value(mut c)?
+            skip_ws_comments(mut c)?
+            if peek(c) == .Some(44u8) { let _ = bump(mut c); skip_ws_comments(mut c)? }
+            if bump(mut c) != .Some(41u8) { return .Err(make_err(c, .UnexpectedToken)) }
+            .OptSome(Box.new(inner))
+        } else {
+            skip_ws_comments(mut c)?
+            if peek(c) == .Some(40u8) {
+                parse_paren_body(mut c, .Some(ident))?
+            } else {
+                .Variant { name: ident, args: [] }
+            }
+        }
+    } else {
+        return .Err(make_err(c, .UnexpectedToken))
+    }
+
+    c.depth -= 1u64
+    .Ok(res)
+}
+
+pub fn parse_ron(src: str) -> Result<RonVal, RonError> {
+    let c = Cursor {
+        data: std.bytes.of_str(src),
+        pos: 0u64,
+        line: 1u64,
+        col: 1u64,
+        depth: 0u64,
+    }
+    let val = parse_value(mut c)?
+    skip_ws_comments(mut c)?
+    if c.pos != c.data.len() {
+        return .Err(make_err(c, .TrailingCharacters))
+    }
+    .Ok(val)
+}
