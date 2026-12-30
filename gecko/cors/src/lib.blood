@@ -1,0 +1,388 @@
+namespace fireblood_gecko_cors
+
+// Clean-room Pure-Blood WHATWG Fetch CORS + W3C Referrer-Policy + CORP/COOP/COEP evaluator.
+// Zero C dependencies, zero external packages.
+// Replaces Gecko's nsCORSListenerProxy.cpp and ReferrerInfo.cpp hot paths.
+
+@derive(Copy, Eq)
+pub enum ReferrerPolicy {
+    Empty,
+    NoReferrer,
+    NoReferrerWhenDowngrade,
+    SameOrigin,
+    Origin,
+    StrictOrigin,
+    OriginWhenCrossOrigin,
+    StrictOriginWhenCrossOrigin,
+    UnsafeUrl,
+}
+
+@derive(Copy, Eq)
+pub enum CorpPolicy {
+    Unset,
+    SameOrigin,
+    SameSite,
+    CrossOrigin,
+}
+
+@derive(Copy, Eq)
+pub enum CoopPolicy {
+    UnsafeNone,
+    SameOriginAllowPopups,
+    SameOrigin,
+}
+
+@derive(Copy, Eq)
+pub enum CoepPolicy {
+    UnsafeNone,
+    RequireCorp,
+    Credentialless,
+}
+
+pub struct CorsCheckRequest {
+    pub request_origin: str
+    pub method: str
+    pub request_headers: Vec<str>
+    pub credentials_include: bool
+}
+
+pub struct CorsResponseHeaders {
+    pub allow_origin: str
+    pub allow_credentials: bool
+    pub allow_methods: str
+    pub allow_headers: str
+    pub max_age: str
+}
+
+priv struct SimpleOrigin {
+    scheme: str
+    host: str
+    port: i64
+    path: str
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 65u8 && b <= 90u8) { b + 32u8 } else { b }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() catch { Malformed { .. } => s.clone() }
+}
+
+priv fn is_ows(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn trim_ows(s: str) -> str {
+    let n = s.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while (lo < hi && is_ows(s.byte(lo))) { lo += 1u64 }
+    while (hi > lo && is_ows(s.byte(hi - 1u64))) { hi -= 1u64 }
+    s[lo..hi].clone()
+}
+
+priv fn find_opt(s: str, pat: str) -> Option<u64> {
+    let idx = s.find(pat) catch { NotFound { .. } => return .None }
+    .Some(idx)
+}
+
+priv fn default_port(scheme: str) -> i64 {
+    if (scheme == "http" || scheme == "ws") { return 80 }
+    if (scheme == "https" || scheme == "wss") { return 443 }
+    if (scheme == "ftp") { return 21 }
+    -1
+}
+
+priv fn parse_port(s: str) -> i64 {
+    if (s.is_empty()) { return -1 }
+    let acc: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < 48u8 || b > 57u8) { return -1 }
+        acc = acc * 10 + (b - 48u8).to_i64()
+        if (acc > 65535) { return -1 }
+    }
+    acc
+}
+
+priv fn parse_url_origin(raw: str) -> Option<SimpleOrigin> {
+    let t = trim_ows(raw)
+    if (t.is_empty()) { return .None }
+    let .Some(colon) = find_opt(t, ":") else { return .None }
+    if (colon == 0u64) { return .None }
+    let scheme = ascii_lower(t[0..colon].clone())
+    if (colon + 2u64 >= t.len() || t.byte(colon + 1u64) != 47u8 || t.byte(colon + 2u64) != 47u8) {
+        return .None
+    }
+    let auth_start = colon + 3u64
+    let pos = auth_start
+    let n = t.len()
+    while (pos < n) {
+        let ch = t.byte(pos)
+        if (ch == 47u8 || ch == 63u8 || ch == 35u8) { break }
+        pos += 1u64
+    }
+    let auth = t[auth_start..pos].clone()
+    let host_part = auth.clone()
+    if (find_opt(auth, "@") is .Some(at)) {
+        host_part = auth[(at + 1u64)..auth.len()].clone()
+    }
+    let host = ""
+    let port: i64 = -1
+    if (host_part.starts_with("[")) {
+        let .Some(close) = find_opt(host_part, "]") else { return .None }
+        host = ascii_lower(host_part[0..(close + 1u64)].clone())
+        if (close + 1u64 < host_part.len() && host_part.byte(close + 1u64) == 58u8) {
+            port = parse_port(host_part[(close + 2u64)..host_part.len()].clone())
+        }
+    } else if (find_opt(host_part, ":") is .Some(pc)) {
+        host = ascii_lower(host_part[0..pc].clone())
+        port = parse_port(host_part[(pc + 1u64)..host_part.len()].clone())
+    } else {
+        host = ascii_lower(host_part)
+    }
+    if (host.is_empty()) { return .None }
+    let eff_port = if (port >= 0) { port } else { default_port(scheme) }
+    // Strip fragment per W3C Referrer Policy §8.4.
+    let end_p = pos
+    while (end_p < n && t.byte(end_p) != 35u8) { end_p += 1u64 }
+    let path = if (pos < end_p) { t[pos..end_p].clone() } else { "/" }
+    .Some(SimpleOrigin { scheme: move scheme, host: move host, port: eff_port, path: move path })
+}
+
+priv fn serialize_origin(o: SimpleOrigin) -> str {
+    let def_p = default_port(o.scheme)
+    if (o.port >= 0 && o.port != def_p) {
+        return "${o.scheme}://${o.host}:${o.port}/"
+    }
+    "${o.scheme}://${o.host}/"
+}
+
+priv fn serialize_stripped_url(o: SimpleOrigin) -> str {
+    let def_p = default_port(o.scheme)
+    if (o.port >= 0 && o.port != def_p) {
+        return "${o.scheme}://${o.host}:${o.port}${o.path}"
+    }
+    "${o.scheme}://${o.host}${o.path}"
+}
+
+priv fn same_origin(a: SimpleOrigin, b: SimpleOrigin) -> bool {
+    a.scheme == b.scheme && a.host == b.host && a.port == b.port
+}
+
+priv fn is_trustworthy_scheme(scheme: str) -> bool {
+    scheme == "https" || scheme == "wss" || scheme == "file" || scheme == "about"
+}
+
+priv fn is_downgrade(from: SimpleOrigin, to: SimpleOrigin) -> bool {
+    is_trustworthy_scheme(from.scheme) && !is_trustworthy_scheme(to.scheme)
+}
+
+/// Returns true for CORS-safelisted HTTP methods per WHATWG Fetch §2.2.1.
+pub fn is_cors_safelisted_method(method: str) -> bool {
+    let m = ascii_lower(trim_ows(method))
+    m == "get" || m == "head" || m == "post"
+}
+
+priv fn is_cors_unsafe_request_byte(b: u8) -> bool {
+    (b < 0x20u8 && b != 0x09u8)
+        || b == 0x22u8 || b == 0x28u8 || b == 0x29u8 || b == 0x3Au8
+        || b == 0x3Cu8 || b == 0x3Eu8 || b == 0x3Fu8 || b == 0x40u8
+        || b == 0x5Bu8 || b == 0x5Cu8 || b == 0x5Du8 || b == 0x7Bu8
+        || b == 0x7Du8 || b == 0x7Fu8
+}
+
+/// Returns true for CORS-safelisted request headers per WHATWG Fetch §2.2.2.
+pub fn is_cors_safelisted_request_header(name: str, value: str) -> bool {
+    if (value.len() > 128u64) { return false }
+    let n = ascii_lower(trim_ows(name))
+    if (n == "accept-language" || n == "content-language") {
+        return true
+    }
+    if (n == "accept") {
+        return for i in 0..value.len() {
+            if (is_cors_unsafe_request_byte(value.byte(i))) { break false }
+        } else {
+            true
+        }
+    }
+    if (n == "content-type") {
+        for i in 0..value.len() {
+            if (is_cors_unsafe_request_byte(value.byte(i))) { return false }
+        }
+        let low_v = ascii_lower(trim_ows(value))
+        let essence = if (find_opt(low_v, ";") is .Some(si)) {
+            trim_ows(low_v[0..si].clone())
+        } else {
+            low_v
+        }
+        return essence == "application/x-www-form-urlencoded"
+            || essence == "multipart/form-data"
+            || essence == "text/plain"
+    }
+    false
+}
+
+priv fn csv_contains_ci(header: str, needle_lower: str, allow_wildcard: bool) -> bool {
+    let parts = header.split(",")
+    for i in 0..parts.len() {
+        let tok = ascii_lower(trim_ows(parts[i]))
+        if (tok == needle_lower) { return true }
+        if (allow_wildcard && tok == "*") { return true }
+    }
+    false
+}
+
+/// Checks a CORS response (`Access-Control-Allow-Origin` + `Allow-Credentials`) per WHATWG Fetch §4.9.
+/// Enforces wildcard `*` rejection whenever `credentials_include` is true.
+pub fn cors_check_response(req_origin: str, credentials_include: bool, resp: CorsResponseHeaders) -> bool {
+    let allow_orig = trim_ows(resp.allow_origin)
+    if (allow_orig.is_empty()) { return false }
+    if (credentials_include) {
+        if (!resp.allow_credentials) { return false }
+        // Wildcard '*' is forbidden for credentialed requests (Fetch §4.9).
+        if (allow_orig == "*") { return false }
+        return allow_orig == trim_ows(req_origin)
+    }
+    if (allow_orig == "*") { return true }
+    allow_orig == trim_ows(req_origin)
+}
+
+/// Parses `Access-Control-Max-Age` delta seconds (returns `0` on invalid/negative input).
+pub fn parse_cors_max_age(raw: str) -> u64 {
+    let t = trim_ows(raw)
+    if (t.is_empty()) { return 0u64 }
+    let acc: u64 = 0u64
+    let cap: u64 = 86400u64
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if (b < 48u8 || b > 57u8) { return 0u64 }
+        let d = (b - 48u8).to_u64()
+        if (acc > cap) { return cap }
+        acc = acc * 10u64 + d
+    }
+    if (acc > cap) { cap } else { acc }
+}
+
+/// Validates a CORS preflight response per WHATWG Fetch §4.9.
+pub fn cors_check_preflight(req: CorsCheckRequest, resp: CorsResponseHeaders) -> bool {
+    if (!cors_check_response(req.request_origin, req.credentials_include, resp)) {
+        return false
+    }
+    let req_method_low = ascii_lower(trim_ows(req.method))
+    if (!is_cors_safelisted_method(req_method_low)) {
+        let allow_wc = !req.credentials_include
+        if (!csv_contains_ci(resp.allow_methods, req_method_low, allow_wc)) {
+            return false
+        }
+    }
+    let allow_wc = !req.credentials_include
+    for i in 0..req.request_headers.len() {
+        let h = ascii_lower(trim_ows(req.request_headers[i]))
+        if (h.is_empty()) { continue }
+        if (!csv_contains_ci(resp.allow_headers, h, allow_wc)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses a `Referrer-Policy` header token list; last recognized policy wins (W3C §4.1).
+pub fn parse_referrer_policy(header: str) -> ReferrerPolicy {
+    let result: ReferrerPolicy = .Empty
+    let parts = header.split(",")
+    for i in 0..parts.len() {
+        let t = ascii_lower(trim_ows(parts[i]))
+        if (t == "no-referrer") { result = .NoReferrer }
+        else if (t == "no-referrer-when-downgrade") { result = .NoReferrerWhenDowngrade }
+        else if (t == "same-origin") { result = .SameOrigin }
+        else if (t == "origin") { result = .Origin }
+        else if (t == "strict-origin") { result = .StrictOrigin }
+        else if (t == "origin-when-cross-origin") { result = .OriginWhenCrossOrigin }
+        else if (t == "strict-origin-when-cross-origin") { result = .StrictOriginWhenCrossOrigin }
+        else if (t == "unsafe-url") { result = .UnsafeUrl }
+    }
+    result
+}
+
+/// Computes the outgoing `Referer` header value per W3C Referrer Policy §8.3.
+/// Empty policy defaults to `strict-origin-when-cross-origin`.
+pub fn apply_referrer_policy(policy_in: ReferrerPolicy, source_url: str, target_url: str) -> str {
+    let policy: ReferrerPolicy = if (policy_in == .Empty) { ReferrerPolicy.StrictOriginWhenCrossOrigin } else { policy_in }
+    if (policy == .NoReferrer) { return "" }
+    let .Some(src) = parse_url_origin(source_url) else { return "" }
+    let .Some(dst) = parse_url_origin(target_url) else { return "" }
+    if (src.scheme != "http" && src.scheme != "https") { return "" }
+    let is_same = same_origin(src, dst)
+    let down = is_downgrade(src, dst)
+    match policy {
+        .NoReferrer => "",
+        .UnsafeUrl => serialize_stripped_url(src),
+        .Origin => serialize_origin(src),
+        .SameOrigin => if (is_same) { serialize_stripped_url(src) } else { "" },
+        .StrictOrigin => if (down) { "" } else { serialize_origin(src) },
+        .NoReferrerWhenDowngrade => if (down) { "" } else { serialize_stripped_url(src) },
+        .OriginWhenCrossOrigin => if (is_same) { serialize_stripped_url(src) } else { serialize_origin(src) },
+        .StrictOriginWhenCrossOrigin => {
+            if (is_same) { serialize_stripped_url(src) }
+            else if (down) { "" }
+            else { serialize_origin(src) }
+        },
+        .Empty => "",
+    }
+}
+
+/// Parses `Cross-Origin-Resource-Policy` header (`same-origin` / `same-site` / `cross-origin`).
+pub fn parse_corp_policy(header: str) -> CorpPolicy {
+    let t = ascii_lower(trim_ows(header))
+    if (t == "same-origin") { return .SameOrigin }
+    if (t == "same-site") { return .SameSite }
+    if (t == "cross-origin") { return .CrossOrigin }
+    .Unset
+}
+
+/// Parses `Cross-Origin-Opener-Policy` header.
+pub fn parse_coop_policy(header: str) -> CoopPolicy {
+    let raw = trim_ows(header)
+    let tok = if (find_opt(raw, ";") is .Some(si)) { raw[0..si].clone() } else { raw }
+    let t = ascii_lower(trim_ows(tok))
+    if (t == "same-origin") { return .SameOrigin }
+    if (t == "same-origin-allow-popups") { return .SameOriginAllowPopups }
+    .UnsafeNone
+}
+
+/// Parses `Cross-Origin-Embedder-Policy` header.
+pub fn parse_coep_policy(header: str) -> CoepPolicy {
+    let raw = trim_ows(header)
+    let tok = if (find_opt(raw, ";") is .Some(si)) { raw[0..si].clone() } else { raw }
+    let t = ascii_lower(trim_ows(tok))
+    if (t == "require-corp") { return .RequireCorp }
+    if (t == "credentialless") { return .Credentialless }
+    .UnsafeNone
+}
+
+priv fn hosts_same_site(a: str, b: str) -> bool {
+    if (a == b) { return true }
+    // Simplified registrable-domain match (last 2 labels); callers needing full PSL combine with gecko/etld.
+    let pa = a.split(".")
+    let pb = b.split(".")
+    if (pa.len() < 2u64 || pb.len() < 2u64) { return false }
+    pa[pa.len() - 1u64] == pb[pb.len() - 1u64] && pa[pa.len() - 2u64] == pb[pb.len() - 2u64]
+}
+
+/// Evaluates `Cross-Origin-Resource-Policy` for `(initiator_url, resource_url)` per WHATWG Fetch §3.5.
+pub fn corp_allows(policy: CorpPolicy, initiator_url: str, resource_url: str) -> bool {
+    if (policy == .Unset || policy == .CrossOrigin) { return true }
+    let .Some(init) = parse_url_origin(initiator_url) else { return false }
+    let .Some(res) = parse_url_origin(resource_url) else { return false }
+    if (policy == .SameOrigin) {
+        return same_origin(init, res)
+    }
+    init.scheme == res.scheme && hosts_same_site(init.host, res.host)
+}

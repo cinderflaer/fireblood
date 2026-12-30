@@ -1,0 +1,299 @@
+namespace fireblood_gecko_hsts
+
+// Clean-room Pure-Blood RFC 6797 HTTP Strict Transport Security (HSTS) parser,
+// O(labels) host store with parent-domain `includeSubDomains`, IP/onion safety guards,
+// and compact binary state serialization.
+// Replaces Gecko's security/manager/ssl/nsSiteSecurityService.cpp hot path.
+
+priv const HSTS_MAGIC_0: u8 = 72u8 // 'H'
+priv const HSTS_MAGIC_1: u8 = 83u8 // 'S'
+priv const HSTS_MAGIC_2: u8 = 84u8 // 'T'
+priv const HSTS_MAGIC_3: u8 = 83u8 // 'S'
+priv const HSTS_VERSION: u8 = 1u8
+priv const MAX_HSTS_ENTRIES: u64 = 16384u64
+
+@derive(Copy, Eq)
+pub struct HstsDirective {
+    pub max_age: u64
+    pub include_subdomains: bool
+    pub preload: bool
+}
+
+pub struct HstsEntry {
+    pub host: str
+    pub expires_at: u64
+    pub include_subdomains: bool
+    pub preload: bool
+}
+
+pub struct HstsStore {
+    pub entries: Map<str, HstsEntry>
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 65u8 && b <= 90u8) { b + 32u8 } else { b }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() catch { Malformed { .. } => s.clone() }
+}
+
+priv fn is_ows(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn trim_ows(s: str) -> str {
+    let n = s.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while (lo < hi && is_ows(s.byte(lo))) { lo += 1u64 }
+    while (hi > lo && is_ows(s.byte(hi - 1u64))) { hi -= 1u64 }
+    s[lo..hi].clone()
+}
+
+priv fn is_ipv4_literal(host: str) -> bool {
+    let parts = host.split(".")
+    if (parts.len() != 4u64) { return false }
+    for i in 0..4u64 {
+        let p = parts[i]
+        if (p.is_empty() || p.len() > 3u64) { return false }
+        let acc: u64 = 0u64
+        for j in 0..p.len() {
+            let b = p.byte(j)
+            if (b < 48u8 || b > 57u8) { return false }
+            acc = acc * 10u64 + (b - 48u8).to_u64()
+        }
+        if (acc > 255u64) { return false }
+    }
+    true
+}
+
+priv fn is_ip_or_onion_host(lower_host: str) -> bool {
+    if (lower_host.is_empty()) { return true }
+    // IPv6 literal (`[::1]` or contains `:`)
+    if (lower_host.starts_with("[") || lower_host.contains(":")) { return true }
+    if (is_ipv4_literal(lower_host)) { return true }
+    // Never pin `.onion` hosts in HSTS store (Tor hidden services are already E2EE).
+    if (lower_host == "onion" || lower_host.ends_with(".onion")) { return true }
+    false
+}
+
+priv fn normalize_host(host: str) -> str {
+    let h = ascii_lower(trim_ows(host))
+    while (h.len() > 0u64 && h.byte(h.len() - 1u64) == 46u8) {
+        h = h[0u64..(h.len() - 1u64)].clone()
+    }
+    h
+}
+
+priv fn parse_u64_strict(raw: str) -> Option<u64> {
+    let t = trim_ows(raw)
+    if (t.is_empty()) { return .None }
+    let acc: u64 = 0u64
+    let max_val: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if (b < 48u8 || b > 57u8) { return .None }
+        let d = (b - 48u8).to_u64()
+        if (acc > (max_val - d) / 10u64) {
+            return .Some(0xFFFF_FFFFu64)
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+/// Parses an RFC 6797 §6.1 `Strict-Transport-Security` header value.
+/// Rejects missing/invalid `max-age`, duplicate directives, or malformed syntax.
+pub fn parse_hsts_header(header: str) -> Option<HstsDirective> {
+    let has_max_age = false
+    let max_age: u64 = 0u64
+    let include_subdomains = false
+    let preload = false
+
+    let segs = header.split(";")
+    for i in 0..segs.len() {
+        let seg = trim_ows(segs[i])
+        if (seg.is_empty()) { continue }
+        let eq = seg.find("=") catch { NotFound { .. } => seg.len() }
+        let name = ascii_lower(trim_ows(seg[0..eq].clone()))
+        let has_val = eq < seg.len()
+        let raw_val = if (has_val) { trim_ows(seg[(eq + 1u64)..seg.len()].clone()) } else { "" }
+        if (raw_val.len() >= 2u64 && raw_val.byte(0) == 34u8 && raw_val.byte(raw_val.len() - 1u64) == 34u8) {
+            raw_val = raw_val[1u64..(raw_val.len() - 1u64)].clone()
+        }
+        if (name == "max-age") {
+            if (has_max_age || !has_val) { return .None }
+            let .Some(v) = parse_u64_strict(raw_val) else { return .None }
+            has_max_age = true
+            max_age = v
+        } else if (name == "includesubdomains") {
+            if (include_subdomains || has_val) { return .None }
+            include_subdomains = true
+        } else if (name == "preload") {
+            if (preload || has_val) { return .None }
+            preload = true
+        }
+        // Unknown extension directives are ignored per RFC 6797 §6.1.
+    }
+    if (!has_max_age) { return .None }
+    .Some(HstsDirective {
+        max_age: max_age,
+        include_subdomains: include_subdomains,
+        preload: preload,
+    })
+}
+
+/// Creates a new empty HSTS host store.
+pub fn hsts_store_new() -> HstsStore {
+    HstsStore { entries: Map.new() }
+}
+
+/// Records or evicts (`max-age=0`) an HSTS policy for `host` at Unix timestamp `now_sec`.
+/// Ignores IPv4/IPv6 literals and `.onion` domains per RFC 6797 §8.1.1.
+pub fn hsts_store_process_header(mut store: HstsStore, host: str, header: str, now_sec: u64) -> bool {
+    let h = normalize_host(host)
+    if (is_ip_or_onion_host(h)) { return false }
+    let .Some(dir) = parse_hsts_header(header) else { return false }
+    if (dir.max_age == 0u64) {
+        let _ = store.entries.remove(h)
+        return true
+    }
+    if (store.entries.len() >= MAX_HSTS_ENTRIES && !store.entries.contains(h)) {
+        return false
+    }
+    let max_u64: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let expires = if (dir.max_age > max_u64 - now_sec) { max_u64 } else { now_sec + dir.max_age }
+    store.entries.insert(h.clone(), HstsEntry {
+        host: move h,
+        expires_at: expires,
+        include_subdomains: dir.include_subdomains,
+        preload: dir.preload,
+    })
+    true
+}
+
+/// O(labels) check whether `host` requires HTTPS at timestamp `now_sec`
+/// (exact host match or ancestor with `includeSubDomains`).
+pub fn hsts_is_secure_host(store: HstsStore, host: str, now_sec: u64) -> bool {
+    let h = normalize_host(host)
+    if (is_ip_or_onion_host(h)) { return false }
+
+    let cur = h
+    let first = true
+    loop {
+        if (store.entries.lookup(cur) is .Some(entry)) {
+            if (entry.expires_at > now_sec) {
+                if (first || entry.include_subdomains) {
+                    return true
+                }
+            }
+        }
+        let dot = cur.find(".") catch { NotFound { .. } => break }
+        if (dot + 1u64 >= cur.len()) { break }
+        cur = cur[(dot + 1u64)..cur.len()].clone()
+        first = false
+    }
+    false
+}
+
+priv fn push_u32_be(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v >> 24) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8) & 0xFFu32).to_u8())
+    out.push_byte((v & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_be(mut out: std.bytes.Bytes, v: u64) {
+    push_u32_be(mut out, ((v >> 32) & 0xFFFF_FFFFu64).to_u32())
+    push_u32_be(mut out, (v & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn read_u16_be(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8) | b[off + 1u64].to_u16()
+}
+
+priv fn read_u32_be(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24)
+        | (b[off + 1u64].to_u32() << 16)
+        | (b[off + 2u64].to_u32() << 8)
+        | b[off + 3u64].to_u32()
+}
+
+priv fn read_u64_be(b: [u8], off: u64) -> u64 {
+    (read_u32_be(b, off).to_u64() << 32) | read_u32_be(b, off + 4u64).to_u64()
+}
+
+/// Serializes active (non-expired) HSTS entries to a compact binary buffer.
+pub fn hsts_store_serialize(store: HstsStore, now_sec: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64 + store.entries.len() * 32u64)
+    out.push_byte(HSTS_MAGIC_0)
+    out.push_byte(HSTS_MAGIC_1)
+    out.push_byte(HSTS_MAGIC_2)
+    out.push_byte(HSTS_MAGIC_3)
+    out.push_byte(HSTS_VERSION)
+    let count: u32 = 0u32
+    let items: Vec<HstsEntry> = []
+    store.entries.for_each { _, entry =>
+        if (entry.expires_at > now_sec && entry.host.len() <= 253u64) {
+            count += 1u32
+            items.push(HstsEntry {
+                host: entry.host.clone(),
+                expires_at: entry.expires_at,
+                include_subdomains: entry.include_subdomains,
+                preload: entry.preload,
+            })
+        }
+    }
+    push_u32_be(mut out, count)
+    for i in 0..items.len() {
+        let e = items[i]
+        let flags: u8 = (if (e.include_subdomains) { 1u8 } else { 0u8 })
+            | (if (e.preload) { 2u8 } else { 0u8 })
+        out.push_byte(flags)
+        let hlen = e.host.len().to_u16()
+        out.push_byte(((hlen >> 8) & 0xFFu16).to_u8())
+        out.push_byte((hlen & 0xFFu16).to_u8())
+        push_u64_be(mut out, e.expires_at)
+        out.push_str(e.host)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Deserializes a compact HSTS store binary buffer, validating magic, version, and bounds.
+pub fn hsts_store_deserialize(data: [u8]) -> Option<HstsStore> {
+    if (data.len() < 9u64) { return .None }
+    if (data[0] != HSTS_MAGIC_0 || data[1] != HSTS_MAGIC_1 || data[2] != HSTS_MAGIC_2 || data[3] != HSTS_MAGIC_3) {
+        return .None
+    }
+    if (data[4] != HSTS_VERSION) { return .None }
+    let count = read_u32_be(data, 5u64).to_u64()
+    if (count > MAX_HSTS_ENTRIES) { return .None }
+    let store = hsts_store_new()
+    let pos: u64 = 9u64
+    for _ in 0..count {
+        if (pos + 11u64 > data.len()) { return .None }
+        let flags = data[pos]
+        let hlen = read_u16_be(data, pos + 1u64).to_u64()
+        let expires = read_u64_be(data, pos + 3u64)
+        pos += 11u64
+        if (hlen == 0u64 || hlen > 253u64 || pos + hlen > data.len()) { return .None }
+        let host = std.text.from_utf8_slice(data[pos..(pos + hlen)]) catch {
+            Malformed { .. } => return .None
+        }
+        pos += hlen
+        if (is_ip_or_onion_host(host)) { continue }
+        store.entries.insert(host.clone(), HstsEntry {
+            host: move host,
+            expires_at: expires,
+            include_subdomains: (flags & 1u8) != 0u8,
+            preload: (flags & 2u8) != 0u8,
+        })
+    }
+    .Some(move store)
+}
