@@ -1,0 +1,578 @@
+namespace fireblood_gecko_net_trr_doh
+
+// Pure-Blood RFC 8484 DNS-over-HTTPS, RFC 8467 EDNS(0) Padding & DoH JSON parser.
+// Clean-room zero-unsafe replacement for GARGO engine/netwerk/dns/TRR.cpp.
+
+pub const DOH_MEDIA_TYPE: str = "application/dns-message"
+pub const MAX_DNS_MSG_BYTES: u64 = 65535u64
+pub const EDNS0_OPT_TYPE: u16 = 41u16
+pub const EDNS0_OPT_PADDING: u16 = 12u16
+pub const DOH_QUERY_PAD_BLOCK: u64 = 128u64
+pub const DOH_RESP_PAD_BLOCK: u64 = 468u64
+
+@derive(Copy)
+pub enum DohError {
+    Truncated
+    TooLarge
+    NonZeroQueryId
+    MissingDnsParam
+    InvalidBase64Url
+    InvalidDnsName
+    InvalidEdns
+    InvalidJson
+    InvalidPaddingBlock
+}
+
+pub struct DohJsonQuestion {
+    pub name: str
+    pub qtype: u16
+}
+
+pub struct DohJsonAnswer {
+    pub name: str
+    pub qtype: u16
+    pub ttl: u32
+    pub data: str
+}
+
+pub struct DohJsonResponse {
+    pub status: u16
+    pub tc: bool
+    pub rd: bool
+    pub ra: bool
+    pub ad: bool
+    pub cd: bool
+    pub questions: Vec<DohJsonQuestion>
+    pub answers: Vec<DohJsonAnswer>
+}
+
+priv fn read_u16_be(b: [u8], pos: u64) -> u16 fails { DohError } {
+    if pos + 2u64 > b.len() { fail .Truncated }
+    (b[pos].to_u16() << 8u16) | b[pos + 1u64].to_u16()
+}
+
+priv fn read_u32_be(b: [u8], pos: u64) -> u32 fails { DohError } {
+    if pos + 4u64 > b.len() { fail .Truncated }
+    (b[pos].to_u32() << 24u32)
+        | (b[pos + 1u64].to_u32() << 16u32)
+        | (b[pos + 2u64].to_u32() << 8u32)
+        | b[pos + 3u64].to_u32()
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+// RFC 8484 §4.1: GET URI builder enforcing ID == 0x0000 and unpadded base64url.
+pub fn build_doh_get_uri(endpoint: str, dns_msg: [u8]) -> str fails { DohError } {
+    if dns_msg.len() < 12u64 { fail .Truncated }
+    if dns_msg.len() > MAX_DNS_MSG_BYTES { fail .TooLarge }
+    if dns_msg[0u64] != 0u8 || dns_msg[1u64] != 0u8 { fail .NonZeroQueryId }
+    let encoded = fireblood_gecko_data_encoding.encode(
+        fireblood_gecko_data_encoding.spec_base64url_nopad(),
+        dns_msg,
+    )
+    let sep = if endpoint.contains("?") { "&" } else { "?" }
+    "${endpoint}${sep}dns=${encoded}"
+}
+
+pub fn parse_doh_get_query(query: str) -> Vec<u8> fails { DohError } {
+    let q = if query.starts_with("?") {
+        query[1u64..query.len()].clone()
+    } else {
+        query.clone()
+    }
+    let parts = q.split("&")
+    let b64_opt: Option<str> = .None
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        if p.starts_with("dns=") {
+            b64_opt = .Some(p[4u64..p.len()].clone())
+            break
+        }
+    }
+    let .Some(b64) = b64_opt else { fail .MissingDnsParam }
+    if b64.is_empty() { fail .InvalidBase64Url }
+    let decoded = fireblood_gecko_data_encoding.decode_str(
+        fireblood_gecko_data_encoding.spec_base64url_nopad(),
+        b64,
+    ) catch { _ => { fail .InvalidBase64Url } }
+    if decoded.len() < 12u64 { fail .Truncated }
+    if decoded.len() > MAX_DNS_MSG_BYTES { fail .TooLarge }
+    decoded
+}
+
+pub fn validate_doh_content_type(ct: str) -> bool {
+    let tb = std.bytes.of_str(ct)
+    let start: u64 = 0u64
+    while start < tb.len() && (tb[start] == 32u8 || tb[start] == 9u8) {
+        start += 1u64
+    }
+    let end = start
+    while end < tb.len() && tb[end] != 59u8 { // ';'
+        end += 1u64
+    }
+    while end > start && (tb[end - 1u64] == 32u8 || tb[end - 1u64] == 9u8) {
+        end -= 1u64
+    }
+    let target = std.bytes.of_str(DOH_MEDIA_TYPE)
+    if end - start != target.len() { return false }
+    for i in 0u64..target.len() {
+        if ascii_lower(tb[start + i]) != target[i] { return false }
+    }
+    true
+}
+
+priv fn skip_dns_name(msg: [u8], start: u64) -> u64 fails { DohError } {
+    let pos = start
+    let jumps: u64 = 0u64
+    while true {
+        if pos >= msg.len() { fail .Truncated }
+        let lb = msg[pos]
+        if lb == 0u8 { return pos + 1u64 }
+        if (lb & 0xC0u8) == 0xC0u8 {
+            if pos + 2u64 > msg.len() { fail .Truncated }
+            return pos + 2u64
+        }
+        if (lb & 0xC0u8) != 0u8 { fail .InvalidDnsName }
+        let llen = lb.to_u64()
+        pos += 1u64 + llen
+        if pos > msg.len() { fail .Truncated }
+        jumps += 1u64
+        if jumps > 128u64 { fail .InvalidDnsName }
+    }
+    pos
+}
+
+// RFC 8484 §5.1: minimum TTL across Answer section RRs (None if ANCOUNT == 0).
+pub fn compute_response_min_ttl(dns_msg: [u8]) -> Option<u32> fails { DohError } {
+    if dns_msg.len() < 12u64 { fail .Truncated }
+    let qdcount = read_u16_be(dns_msg, 4u64)?.to_u64()
+    let ancount = read_u16_be(dns_msg, 6u64)?.to_u64()
+    if ancount == 0u64 { return .None }
+    let pos: u64 = 12u64
+    for _ in 0u64..qdcount {
+        pos = skip_dns_name(dns_msg, pos)?
+        if pos + 4u64 > dns_msg.len() { fail .Truncated }
+        pos += 4u64
+    }
+    let min_ttl: u32 = std.u32.MAX
+    for _ in 0u64..ancount {
+        pos = skip_dns_name(dns_msg, pos)?
+        if pos + 10u64 > dns_msg.len() { fail .Truncated }
+        let ttl = read_u32_be(dns_msg, pos + 4u64)?
+        let rdlen = read_u16_be(dns_msg, pos + 8u64)?.to_u64()
+        pos += 10u64
+        if pos + rdlen > dns_msg.len() { fail .Truncated }
+        pos += rdlen
+        if ttl < min_ttl { min_ttl = ttl }
+    }
+    .Some(min_ttl)
+}
+
+priv fn find_last_additional_opt(dns_msg: [u8]) -> Option<u64> fails { DohError } {
+    if dns_msg.len() < 12u64 { fail .Truncated }
+    let qd = read_u16_be(dns_msg, 4u64)?.to_u64()
+    let an = read_u16_be(dns_msg, 6u64)?.to_u64()
+    let ns = read_u16_be(dns_msg, 8u64)?.to_u64()
+    let ar = read_u16_be(dns_msg, 10u64)?.to_u64()
+    if ar == 0u64 { return .None }
+    let pos: u64 = 12u64
+    for _ in 0u64..qd {
+        pos = skip_dns_name(dns_msg, pos)?
+        if pos + 4u64 > dns_msg.len() { fail .Truncated }
+        pos += 4u64
+    }
+    let non_q = an + ns
+    for _ in 0u64..non_q {
+        pos = skip_dns_name(dns_msg, pos)?
+        if pos + 10u64 > dns_msg.len() { fail .Truncated }
+        let rdlen = read_u16_be(dns_msg, pos + 8u64)?.to_u64()
+        pos += 10u64 + rdlen
+        if pos > dns_msg.len() { fail .Truncated }
+    }
+    let last_opt: Option<u64> = .None
+    for i in 0u64..ar {
+        let rr_start = pos
+        if pos >= dns_msg.len() { fail .Truncated }
+        let is_root = dns_msg[pos] == 0u8
+        pos = skip_dns_name(dns_msg, pos)?
+        if pos + 10u64 > dns_msg.len() { fail .Truncated }
+        let rtype = read_u16_be(dns_msg, pos)?
+        let rdlen = read_u16_be(dns_msg, pos + 8u64)?.to_u64()
+        pos += 10u64 + rdlen
+        if pos > dns_msg.len() { fail .Truncated }
+        if i + 1u64 == ar && is_root && rtype == EDNS0_OPT_TYPE {
+            last_opt = .Some(rr_start)
+        }
+    }
+    last_opt
+}
+
+// RFC 8467 EDNS(0) Padding: pads message length up to the next multiple of block_size.
+pub fn append_edns0_padding_opt(dns_msg: [u8], block_size: u64) -> Vec<u8> fails { DohError } {
+    if dns_msg.len() < 12u64 { fail .Truncated }
+    if block_size == 0u64 || block_size > 4096u64 { fail .InvalidPaddingBlock }
+    let existing_opt = find_last_additional_opt(dns_msg)?
+    let out = std.bytes.Bytes.new()
+
+    if existing_opt is .Some(opt_pos) {
+        let old_rdlen = read_u16_be(dns_msg, opt_pos + 9u64)?.to_u64()
+        let base_len = dns_msg.len() + 4u64
+        let rem = base_len % block_size
+        let pad_len = if rem == 0u64 { 0u64 } else { block_size - rem }
+        let new_rdlen = old_rdlen + 4u64 + pad_len
+        if new_rdlen > 65535u64 || base_len + pad_len > MAX_DNS_MSG_BYTES { fail .TooLarge }
+        out.push_bytes(dns_msg[0u64..opt_pos + 9u64])
+        out.push_u16_be(new_rdlen.to_u16())
+        out.push_bytes(dns_msg[opt_pos + 11u64..dns_msg.len()])
+        out.push_u16_be(EDNS0_OPT_PADDING)
+        out.push_u16_be(pad_len.to_u16())
+        for _ in 0u64..pad_len { out.push_byte(0u8) }
+        return std.bytes.Bytes.into_vec(move out)
+    }
+
+    // New OPT RR overhead: 11B fixed header + 4B Padding option header = 15B.
+    let base_len = dns_msg.len() + 15u64
+    let rem = base_len % block_size
+    let pad_len = if rem == 0u64 { 0u64 } else { block_size - rem }
+    if base_len + pad_len > MAX_DNS_MSG_BYTES { fail .TooLarge }
+    let arcount = read_u16_be(dns_msg, 10u64)?
+    out.push_bytes(dns_msg[0u64..10u64])
+    out.push_u16_be(arcount + 1u16)
+    out.push_bytes(dns_msg[12u64..dns_msg.len()])
+    out.push_byte(0u8)                  // root owner
+    out.push_u16_be(EDNS0_OPT_TYPE)     // TYPE 41
+    out.push_u16_be(4096u16)            // UDP payload size
+    out.push_u32_be(0u32)               // ext RCODE + version + flags
+    out.push_u16_be((4u64 + pad_len).to_u16())
+    out.push_u16_be(EDNS0_OPT_PADDING)  // OPTION-CODE 12
+    out.push_u16_be(pad_len.to_u16())
+    for _ in 0u64..pad_len { out.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn strip_edns0_padding(dns_msg: [u8]) -> Vec<u8> fails { DohError } {
+    let opt_opt = find_last_additional_opt(dns_msg)?
+    let .Some(opt_pos) = opt_opt else { return dns_msg.to_vec() }
+    let rdata_off = opt_pos + 11u64
+    let rdlen = read_u16_be(dns_msg, opt_pos + 9u64)?.to_u64()
+    if rdata_off + rdlen > dns_msg.len() { fail .InvalidEdns }
+    let filtered = std.bytes.Bytes.new()
+    let pos = rdata_off
+    let end = rdata_off + rdlen
+    while pos < end {
+        if pos + 4u64 > end { fail .InvalidEdns }
+        let code = read_u16_be(dns_msg, pos)?
+        let olen = read_u16_be(dns_msg, pos + 2u64)?.to_u64()
+        pos += 4u64
+        if pos + olen > end { fail .InvalidEdns }
+        if code != EDNS0_OPT_PADDING {
+            filtered.push_u16_be(code)
+            filtered.push_u16_be(olen.to_u16())
+            filtered.push_bytes(dns_msg[pos..pos + olen])
+        }
+        pos += olen
+    }
+    let out = std.bytes.Bytes.new()
+    if filtered.len() == 0u64 {
+        let ar = read_u16_be(dns_msg, 10u64)?
+        if ar == 0u16 { fail .InvalidEdns }
+        out.push_bytes(dns_msg[0u64..10u64])
+        out.push_u16_be(ar - 1u16)
+        out.push_bytes(dns_msg[12u64..opt_pos])
+    } else {
+        out.push_bytes(dns_msg[0u64..opt_pos + 9u64])
+        out.push_u16_be(filtered.len().to_u16())
+        out.push_bytes(filtered.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- Strict minimal DoH JSON (application/dns-json) parser ---
+
+priv fn json_skip_ws(b: [u8], start: u64) -> u64 {
+    let p = start
+    while p < b.len() && (b[p] == 32u8 || b[p] == 9u8 || b[p] == 10u8 || b[p] == 13u8) {
+        p += 1u64
+    }
+    p
+}
+
+priv fn json_parse_string(b: [u8], start: u64) -> (str, u64) fails { DohError } {
+    let p = json_skip_ws(b, start)
+    if p >= b.len() || b[p] != 34u8 { fail .InvalidJson }
+    p += 1u64
+    let out = std.bytes.Bytes.new()
+    while p < b.len() {
+        let c = b[p]
+        p += 1u64
+        if c == 34u8 {
+            let s = out.to_str() catch { std.Malformed { .. } => { fail .InvalidJson } }
+            return (s, p)
+        }
+        if c == 92u8 { // '\\'
+            if p >= b.len() { fail .InvalidJson }
+            let esc = b[p]
+            p += 1u64
+            if esc == 34u8 || esc == 92u8 || esc == 47u8 { out.push_byte(esc) }
+            else if esc == 110u8 { out.push_byte(10u8) }
+            else if esc == 114u8 { out.push_byte(13u8) }
+            else if esc == 116u8 { out.push_byte(9u8) }
+            else { fail .InvalidJson }
+        } else {
+            out.push_byte(c)
+        }
+    }
+    fail .InvalidJson
+}
+
+priv fn json_parse_bool(b: [u8], start: u64) -> (bool, u64) fails { DohError } {
+    let p = json_skip_ws(b, start)
+    if p + 4u64 <= b.len() && b[p] == 116u8 && b[p + 1u64] == 114u8 && b[p + 2u64] == 117u8 && b[p + 3u64] == 101u8 {
+        return (true, p + 4u64)
+    }
+    if p + 5u64 <= b.len() && b[p] == 102u8 && b[p + 1u64] == 97u8 && b[p + 2u64] == 108u8 && b[p + 3u64] == 115u8 && b[p + 4u64] == 101u8 {
+        return (false, p + 5u64)
+    }
+    fail .InvalidJson
+}
+
+priv fn json_parse_u64(b: [u8], start: u64) -> (u64, u64) fails { DohError } {
+    let p = json_skip_ws(b, start)
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    while p < b.len() && b[p] >= 48u8 && b[p] <= 57u8 {
+        val = val * 10u64 + (b[p] - 48u8).to_u64()
+        p += 1u64
+        digits += 1u64
+    }
+    if digits == 0u64 { fail .InvalidJson }
+    (val, p)
+}
+
+priv fn json_skip_value(b: [u8], start: u64, depth: u64) -> u64 fails { DohError } {
+    if depth > 32u64 { fail .InvalidJson }
+    let p = json_skip_ws(b, start)
+    if p >= b.len() { fail .InvalidJson }
+    let c = b[p]
+    if c == 34u8 {
+        let (_, np) = json_parse_string(b, p)?
+        return np
+    }
+    if c == 123u8 { // '{'
+        p = json_skip_ws(b, p + 1u64)
+        if p < b.len() && b[p] == 125u8 { return p + 1u64 }
+        while true {
+            let (_, np1) = json_parse_string(b, p)?
+            p = json_skip_ws(b, np1)
+            if p >= b.len() || b[p] != 58u8 { fail .InvalidJson }
+            p = json_skip_ws(b, json_skip_value(b, p + 1u64, depth + 1u64)?)
+            if p >= b.len() { fail .InvalidJson }
+            if b[p] == 125u8 { return p + 1u64 }
+            if b[p] != 44u8 { fail .InvalidJson }
+            p += 1u64
+        }
+    }
+    if c == 91u8 { // '['
+        p = json_skip_ws(b, p + 1u64)
+        if p < b.len() && b[p] == 93u8 { return p + 1u64 }
+        while true {
+            p = json_skip_ws(b, json_skip_value(b, p, depth + 1u64)?)
+            if p >= b.len() { fail .InvalidJson }
+            if b[p] == 93u8 { return p + 1u64 }
+            if b[p] != 44u8 { fail .InvalidJson }
+            p += 1u64
+        }
+    }
+    while p < b.len() && b[p] != 44u8 && b[p] != 125u8 && b[p] != 93u8 && b[p] != 32u8 && b[p] != 10u8 && b[p] != 13u8 && b[p] != 9u8 {
+        p += 1u64
+    }
+    p
+}
+
+priv fn parse_questions_array(b: [u8], start: u64) -> (Vec<DohJsonQuestion>, u64) fails { DohError } {
+    let p = json_skip_ws(b, start)
+    if p >= b.len() || b[p] != 91u8 { fail .InvalidJson }
+    p = json_skip_ws(b, p + 1u64)
+    let out: Vec<DohJsonQuestion> = []
+    if p < b.len() && b[p] == 93u8 { return (out, p + 1u64) }
+    while true {
+        p = json_skip_ws(b, p)
+        if p >= b.len() || b[p] != 123u8 { fail .InvalidJson }
+        p = json_skip_ws(b, p + 1u64)
+        let name: str = ""
+        let qtype: u16 = 0u16
+        if p < b.len() && b[p] != 125u8 {
+            while true {
+                let (k, np1) = json_parse_string(b, p)?
+                p = json_skip_ws(b, np1)
+                if p >= b.len() || b[p] != 58u8 { fail .InvalidJson }
+                p += 1u64
+                if k == "name" {
+                    let (v, np2) = json_parse_string(b, p)?
+                    name = v
+                    p = np2
+                } else if k == "type" {
+                    let (v, np2) = json_parse_u64(b, p)?
+                    qtype = v.to_u16()
+                    p = np2
+                } else {
+                    p = json_skip_value(b, p, 1u64)?
+                }
+                p = json_skip_ws(b, p)
+                if p >= b.len() { fail .InvalidJson }
+                if b[p] == 125u8 { p += 1u64; break }
+                if b[p] != 44u8 { fail .InvalidJson }
+                p += 1u64
+            }
+        } else {
+            p += 1u64
+        }
+        out.push(DohJsonQuestion { name: name, qtype: qtype })
+        p = json_skip_ws(b, p)
+        if p >= b.len() { fail .InvalidJson }
+        if b[p] == 93u8 { return (out, p + 1u64) }
+        if b[p] != 44u8 { fail .InvalidJson }
+        p += 1u64
+    }
+    (out, p)
+}
+
+priv fn parse_answers_array(b: [u8], start: u64) -> (Vec<DohJsonAnswer>, u64) fails { DohError } {
+    let p = json_skip_ws(b, start)
+    if p >= b.len() || b[p] != 91u8 { fail .InvalidJson }
+    p = json_skip_ws(b, p + 1u64)
+    let out: Vec<DohJsonAnswer> = []
+    if p < b.len() && b[p] == 93u8 { return (out, p + 1u64) }
+    while true {
+        p = json_skip_ws(b, p)
+        if p >= b.len() || b[p] != 123u8 { fail .InvalidJson }
+        p = json_skip_ws(b, p + 1u64)
+        let name: str = ""
+        let qtype: u16 = 0u16
+        let ttl: u32 = 0u32
+        let data: str = ""
+        if p < b.len() && b[p] != 125u8 {
+            while true {
+                let (k, np1) = json_parse_string(b, p)?
+                p = json_skip_ws(b, np1)
+                if p >= b.len() || b[p] != 58u8 { fail .InvalidJson }
+                p += 1u64
+                if k == "name" {
+                    let (v, np2) = json_parse_string(b, p)?
+                    name = v
+                    p = np2
+                } else if k == "type" {
+                    let (v, np2) = json_parse_u64(b, p)?
+                    qtype = v.to_u16()
+                    p = np2
+                } else if k == "TTL" {
+                    let (v, np2) = json_parse_u64(b, p)?
+                    ttl = v.to_u32()
+                    p = np2
+                } else if k == "data" {
+                    let (v, np2) = json_parse_string(b, p)?
+                    data = v
+                    p = np2
+                } else {
+                    p = json_skip_value(b, p, 1u64)?
+                }
+                p = json_skip_ws(b, p)
+                if p >= b.len() { fail .InvalidJson }
+                if b[p] == 125u8 { p += 1u64; break }
+                if b[p] != 44u8 { fail .InvalidJson }
+                p += 1u64
+            }
+        } else {
+            p += 1u64
+        }
+        out.push(DohJsonAnswer { name: name, qtype: qtype, ttl: ttl, data: data })
+        p = json_skip_ws(b, p)
+        if p >= b.len() { fail .InvalidJson }
+        if b[p] == 93u8 { return (out, p + 1u64) }
+        if b[p] != 44u8 { fail .InvalidJson }
+        p += 1u64
+    }
+    (out, p)
+}
+
+pub fn parse_doh_json(json_str: str) -> DohJsonResponse fails { DohError } {
+    let jb = std.bytes.of_str(json_str)
+    let b = jb.view_of()
+    let p = json_skip_ws(b, 0u64)
+    if p >= b.len() || b[p] != 123u8 { fail .InvalidJson }
+    p = json_skip_ws(b, p + 1u64)
+
+    let status: u16 = 0u16
+    let tc: bool = false
+    let rd: bool = false
+    let ra: bool = false
+    let ad: bool = false
+    let cd: bool = false
+    let questions: Vec<DohJsonQuestion> = []
+    let answers: Vec<DohJsonAnswer> = []
+
+    if p < b.len() && b[p] != 125u8 {
+        while true {
+            let (k, np1) = json_parse_string(b, p)?
+            p = json_skip_ws(b, np1)
+            if p >= b.len() || b[p] != 58u8 { fail .InvalidJson }
+            p += 1u64
+            if k == "Status" {
+                let (v, np2) = json_parse_u64(b, p)?
+                status = v.to_u16()
+                p = np2
+            } else if k == "TC" {
+                let (v, np2) = json_parse_bool(b, p)?
+                tc = v
+                p = np2
+            } else if k == "RD" {
+                let (v, np2) = json_parse_bool(b, p)?
+                rd = v
+                p = np2
+            } else if k == "RA" {
+                let (v, np2) = json_parse_bool(b, p)?
+                ra = v
+                p = np2
+            } else if k == "AD" {
+                let (v, np2) = json_parse_bool(b, p)?
+                ad = v
+                p = np2
+            } else if k == "CD" {
+                let (v, np2) = json_parse_bool(b, p)?
+                cd = v
+                p = np2
+            } else if k == "Question" {
+                let (qs, np2) = parse_questions_array(b, p)?
+                questions = qs
+                p = np2
+            } else if k == "Answer" {
+                let (ans, np2) = parse_answers_array(b, p)?
+                answers = ans
+                p = np2
+            } else {
+                p = json_skip_value(b, p, 1u64)?
+            }
+            p = json_skip_ws(b, p)
+            if p >= b.len() { fail .InvalidJson }
+            if b[p] == 125u8 { p += 1u64; break }
+            if b[p] != 44u8 { fail .InvalidJson }
+            p += 1u64
+        }
+    } else {
+        p += 1u64
+    }
+    p = json_skip_ws(b, p)
+    if p != b.len() { fail .InvalidJson }
+    DohJsonResponse {
+        status: status,
+        tc: tc,
+        rd: rd,
+        ra: ra,
+        ad: ad,
+        cd: cd,
+        questions: questions,
+        answers: answers,
+    }
+}
