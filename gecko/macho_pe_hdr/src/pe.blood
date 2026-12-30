@@ -1,0 +1,267 @@
+namespace fireblood_gecko_macho_pe_hdr
+
+// Clean-room Windows PE32 / PE32+ header, section table, CodeView RSDS PDB70
+// debug directory, and import DLL directory parser.
+
+pub const MZ_MAGIC: u16 = 0x5a4d
+pub const PE_SIGNATURE: u32 = 0x00004550
+pub const PE32_MAGIC: u16 = 0x010b
+pub const PE32PLUS_MAGIC: u16 = 0x020b
+
+pub const IMAGE_FILE_MACHINE_I386: u16 = 0x014c
+pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664
+pub const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64
+
+pub const IMAGE_DIR_EXPORT: u64 = 0
+pub const IMAGE_DIR_IMPORT: u64 = 1
+pub const IMAGE_DIR_DEBUG: u64 = 6
+
+pub const IMAGE_DEBUG_TYPE_CODEVIEW: u32 = 2
+pub const RSDS_MAGIC: u32 = 0x53445352 // "RSDS" little-endian
+
+@derive(Copy)
+pub enum PeKind {
+    Pe32,
+    Pe32Plus,
+}
+
+@derive(Copy)
+pub struct PeCoffHeader {
+    pub machine: u16,
+    pub number_of_sections: u16,
+    pub timestamp: u32,
+    pub size_of_optional_header: u16,
+    pub characteristics: u16,
+}
+
+@derive(Copy)
+pub struct PeDataDir {
+    pub virtual_address: u32,
+    pub size: u32,
+}
+
+pub struct PeOptionalHeader {
+    pub kind: PeKind,
+    pub entry_rva: u32,
+    pub image_base: u64,
+    pub section_alignment: u32,
+    pub file_alignment: u32,
+    pub size_of_image: u32,
+    pub size_of_headers: u32,
+    pub subsystem: u16,
+    pub data_dirs: Vec<PeDataDir>,
+}
+
+pub struct PeSectionHeader {
+    pub name: str,
+    pub virtual_size: u32,
+    pub virtual_address: u32,
+    pub size_of_raw_data: u32,
+    pub pointer_to_raw_data: u32,
+    pub characteristics: u32,
+}
+
+pub struct PeCodeViewRsds {
+    pub guid: Vec<u8>,
+    pub guid_hex: str,
+    pub age: u32,
+    pub debug_id: str,
+    pub pdb_path: str,
+}
+
+pub struct PeInfo {
+    pub pe_offset: u64,
+    pub coff: PeCoffHeader,
+    pub opt: PeOptionalHeader,
+    pub sections: Vec<PeSectionHeader>,
+    pub codeview: Option<PeCodeViewRsds>,
+    pub imports: Vec<str>,
+}
+
+pub fn pe_machine_name(machine: u16) -> str {
+    match machine {
+        IMAGE_FILE_MACHINE_I386 => "i386",
+        IMAGE_FILE_MACHINE_AMD64 => "x86_64",
+        IMAGE_FILE_MACHINE_ARM64 => "arm64",
+        _ => "unknown",
+    }
+}
+
+/// Converts a PE RVA to a file offset using section headers.
+pub fn rva_to_file_offset(sections: [PeSectionHeader], rva: u32) -> Option<u64> {
+    let r = rva.to_u64()
+    for i in 0..sections.len() {
+        let va = sections[i].virtual_address.to_u64()
+        let span = if (sections[i].virtual_size > 0) {
+            sections[i].virtual_size.to_u64()
+        } else {
+            sections[i].size_of_raw_data.to_u64()
+        }
+        if (r >= va && r - va < span) {
+            let delta = r - va
+            let raw_sz = sections[i].size_of_raw_data.to_u64()
+            let raw_ptr = sections[i].pointer_to_raw_data.to_u64()
+            if (delta < raw_sz && raw_ptr <= std.u64.MAX - delta) {
+                return .Some(raw_ptr + delta)
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_codeview_rsds(data: [u8], opt: PeOptionalHeader, sections: [PeSectionHeader]) -> Option<PeCodeViewRsds> fails { HdrError } {
+    if (opt.data_dirs.len() <= IMAGE_DIR_DEBUG) { return .None }
+    let dir = opt.data_dirs[IMAGE_DIR_DEBUG]
+    if (dir.virtual_address == 0 || dir.size < 28) { return .None }
+    let .Some(tbl_off) = rva_to_file_offset(sections, dir.virtual_address) else { return .None }
+    let tbl_sz = dir.size.to_u64()
+    if (!check_range(data.len(), tbl_off, tbl_sz)) { fail .InvalidRange }
+    let count = tbl_sz / 28
+    if (count > MAX_PE_DEBUG_DIRS) { fail .LimitExceeded }
+    for i in 0..count {
+        let base = tbl_off + i * 28
+        let dbg_type = read_u32_le(data, base + 12)?
+        let size_of_data = read_u32_le(data, base + 16)?.to_u64()
+        let ptr_raw = read_u32_le(data, base + 24)?.to_u64()
+        if (dbg_type == IMAGE_DEBUG_TYPE_CODEVIEW && size_of_data >= 24 && ptr_raw > 0) {
+            if (!check_range(data.len(), ptr_raw, size_of_data)) { fail .InvalidRange }
+            let cv_sig = read_u32_le(data, ptr_raw)?
+            if (cv_sig == RSDS_MAGIC) {
+                let guid: Vec<u8> = Vec.with_capacity(16)
+                for j in 0..16u64 {
+                    guid.push(data[ptr_raw + 4 + j])
+                }
+                let age = read_u32_le(data, ptr_raw + 20)?
+                let guid_hex = format_guid_pdb70(guid.view_of())?
+                let debug_id = "${guid_hex}${format_u32_hex_upper(age)}"
+                let pdb_path = read_cstr_range(data, ptr_raw + 24, ptr_raw + size_of_data, MAX_STR_LEN)?
+                return .Some(PeCodeViewRsds { guid, guid_hex, age, debug_id, pdb_path })
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_pe_imports(data: [u8], opt: PeOptionalHeader, sections: [PeSectionHeader]) -> Vec<str> fails { HdrError } {
+    if (opt.data_dirs.len() <= IMAGE_DIR_IMPORT) { return [] }
+    let dir = opt.data_dirs[IMAGE_DIR_IMPORT]
+    if (dir.virtual_address == 0 || dir.size < 20) { return [] }
+    let .Some(tbl_off) = rva_to_file_offset(sections, dir.virtual_address) else { return [] }
+    let tbl_sz = dir.size.to_u64()
+    if (!check_range(data.len(), tbl_off, tbl_sz)) { fail .InvalidRange }
+    let count = tbl_sz / 20
+    let capped = if (count > MAX_PE_IMPORTS) { MAX_PE_IMPORTS } else { count }
+    let out: Vec<str> = []
+    for i in 0..capped {
+        let base = tbl_off + i * 20
+        let orig_thunk = read_u32_le(data, base)?
+        let name_rva = read_u32_le(data, base + 12)?
+        let first_thunk = read_u32_le(data, base + 16)?
+        if (orig_thunk == 0 && name_rva == 0 && first_thunk == 0) { break }
+        if (name_rva != 0) {
+            if (rva_to_file_offset(sections, name_rva) is .Some(name_off)) {
+                let nm = read_cstr_range(data, name_off, data.len(), MAX_STR_LEN)?
+                out.push(nm)
+            }
+        }
+    }
+    out
+}
+
+/// Parses Windows PE32 or PE32+ headers, sections, CodeView `RSDS` PDB70 info, and imported DLL names.
+pub fn parse_pe_info(data: [u8]) -> PeInfo fails { HdrError } {
+    if (data.len() < 64) { fail .Truncated }
+    if (read_u16_le(data, 0)? != MZ_MAGIC) { fail .BadMagic }
+    let pe_offset = read_u32_le(data, 0x3c)?.to_u64()
+    if (!check_range(data.len(), pe_offset, 24)) { fail .InvalidRange }
+    if (read_u32_le(data, pe_offset)? != PE_SIGNATURE) { fail .BadMagic }
+
+    let coff_off = pe_offset + 4
+    let machine = read_u16_le(data, coff_off)?
+    let number_of_sections = read_u16_le(data, coff_off + 2)?
+    let timestamp = read_u32_le(data, coff_off + 4)?
+    let size_of_optional_header = read_u16_le(data, coff_off + 16)?
+    let characteristics = read_u16_le(data, coff_off + 18)?
+    if (number_of_sections.to_u64() > MAX_PE_SECTIONS) { fail .LimitExceeded }
+    let coff = PeCoffHeader { machine, number_of_sections, timestamp, size_of_optional_header, characteristics }
+
+    let opt_off = coff_off + 20
+    let opt_sz = size_of_optional_header.to_u64()
+    if (!check_range(data.len(), opt_off, opt_sz)) { fail .InvalidRange }
+    if (opt_sz < 96) { fail .InvalidSize }
+    let opt_magic = read_u16_le(data, opt_off)?
+    let kind = match opt_magic {
+        PE32_MAGIC => PeKind.Pe32,
+        PE32PLUS_MAGIC => PeKind.Pe32Plus,
+        _ => fail .UnsupportedFormat,
+    }
+    let min_opt: u64 = match kind {
+        .Pe32 => 96,
+        .Pe32Plus => 112,
+    }
+    if (opt_sz < min_opt) { fail .InvalidSize }
+
+    let entry_rva = read_u32_le(data, opt_off + 16)?
+    let image_base = match kind {
+        .Pe32 => read_u32_le(data, opt_off + 28)?.to_u64(),
+        .Pe32Plus => read_u64_le(data, opt_off + 24)?,
+    }
+    let section_alignment = read_u32_le(data, opt_off + 32)?
+    let file_alignment = read_u32_le(data, opt_off + 36)?
+    let size_of_image = read_u32_le(data, opt_off + 56)?
+    let size_of_headers = read_u32_le(data, opt_off + 60)?
+    let subsystem = read_u16_le(data, opt_off + 68)?
+    let rva_cnt_off: u64 = match kind {
+        .Pe32 => opt_off + 92,
+        .Pe32Plus => opt_off + 108,
+    }
+    let num_dirs = read_u32_le(data, rva_cnt_off)?.to_u64()
+    if (num_dirs > MAX_PE_DATA_DIRS) { fail .LimitExceeded }
+    let dirs_off = rva_cnt_off + 4
+    let opt_end = opt_off + opt_sz
+    let data_dirs: Vec<PeDataDir> = []
+    for i in 0..num_dirs {
+        let doff = dirs_off + i * 8
+        if (!check_range(opt_end, doff, 8)) { break }
+        let virtual_address = read_u32_le(data, doff)?
+        let size = read_u32_le(data, doff + 4)?
+        data_dirs.push(PeDataDir { virtual_address, size })
+    }
+    let opt = PeOptionalHeader {
+        kind,
+        entry_rva,
+        image_base,
+        section_alignment,
+        file_alignment,
+        size_of_image,
+        size_of_headers,
+        subsystem,
+        data_dirs,
+    }
+
+    let sec_off = opt_off + opt_sz
+    let sec_cnt = number_of_sections.to_u64()
+    if (!check_range(data.len(), sec_off, sec_cnt * 40)) { fail .InvalidRange }
+    let sections: Vec<PeSectionHeader> = Vec.with_capacity(sec_cnt)
+    for i in 0..sec_cnt {
+        let base = sec_off + i * 40
+        let name = read_cstr_range(data, base, base + 8, 8)?
+        let virtual_size = read_u32_le(data, base + 8)?
+        let virtual_address = read_u32_le(data, base + 12)?
+        let size_of_raw_data = read_u32_le(data, base + 16)?
+        let pointer_to_raw_data = read_u32_le(data, base + 20)?
+        let sec_chars = read_u32_le(data, base + 36)?
+        sections.push(PeSectionHeader {
+            name,
+            virtual_size,
+            virtual_address,
+            size_of_raw_data,
+            pointer_to_raw_data,
+            characteristics: sec_chars,
+        })
+    }
+
+    let codeview = parse_codeview_rsds(data, opt, sections.view_of())?
+    let imports = parse_pe_imports(data, opt, sections.view_of())?
+    PeInfo { pe_offset, coff, opt, sections, codeview, imports }
+}
