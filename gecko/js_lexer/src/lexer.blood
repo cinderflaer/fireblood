@@ -1,0 +1,530 @@
+namespace fireblood_gecko_js_lexer
+
+// ECMAScript 2025 context-aware lexical scanner (SpiderMonkey TokenStream port).
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_hex_digit(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+priv fn is_oct_digit(b: u8) -> bool { b >= '0' && b <= '7' }
+priv fn is_bin_digit(b: u8) -> bool { b == '0' || b == '1' }
+
+priv fn is_id_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$' || b >= 0x80u8
+}
+
+priv fn is_id_continue(b: u8) -> bool {
+    is_id_start(b) || is_ascii_digit(b)
+}
+
+pub fn is_es_keyword(s: str) -> bool {
+    match s {
+        "await" | "break" | "case" | "catch" | "class" | "const" | "continue"
+        | "debugger" | "default" | "delete" | "do" | "else" | "enum" | "export"
+        | "extends" | "false" | "finally" | "for" | "function" | "if" | "import"
+        | "in" | "instanceof" | "let" | "new" | "null" | "return" | "super"
+        | "switch" | "this" | "throw" | "true" | "try" | "typeof" | "var"
+        | "void" | "while" | "with" | "yield" => true,
+        _ => false,
+    }
+}
+
+priv fn keyword_allows_regex(s: str) -> bool {
+    match s {
+        "return" | "throw" | "case" | "in" | "of" | "instanceof" | "typeof"
+        | "void" | "delete" | "new" | "yield" | "await" | "else" | "do"
+        | "export" | "default" => true,
+        _ => false,
+    }
+}
+
+priv fn punct_allows_regex(s: str) -> bool {
+    match s {
+        ")" | "]" | "}" | "++" | "--" => false,
+        _ => true,
+    }
+}
+
+priv fn parse_hex_val(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { (b - '0').to_u64() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10u64 }
+    else { (b - 'A').to_u64() + 10u64 }
+}
+
+priv fn validate_escape(src: str, start: u64, n: u64) -> Result<u64, JsLexError> {
+    if start >= n { return .Err(.InvalidEscape) }
+    let ch = src.byte(start)
+    if ch == 'x' {
+        if start + 3u64 > n { return .Err(.InvalidEscape) }
+        if !is_hex_digit(src.byte(start + 1u64)) || !is_hex_digit(src.byte(start + 2u64)) {
+            return .Err(.InvalidEscape)
+        }
+        return .Ok(start + 3u64)
+    }
+    if ch == 'u' {
+        if start + 1u64 >= n { return .Err(.InvalidEscape) }
+        if src.byte(start + 1u64) == '{' {
+            let p = start + 2u64
+            let cp: u64 = 0u64
+            let digits: u64 = 0u64
+            while p < n && src.byte(p) != '}' {
+                let hb = src.byte(p)
+                if !is_hex_digit(hb) { return .Err(.InvalidEscape) }
+                if cp <= 0x10FFFFu64 {
+                    cp = (cp << 4u64) | parse_hex_val(hb)
+                }
+                digits += 1u64
+                p += 1u64
+            }
+            if p >= n || digits == 0u64 || cp > 0x10FFFFu64 {
+                return .Err(.InvalidEscape)
+            }
+            return .Ok(p + 1u64)
+        }
+        if start + 5u64 > n { return .Err(.InvalidEscape) }
+        for k in 1..5u64 {
+            if !is_hex_digit(src.byte(start + k)) { return .Err(.InvalidEscape) }
+        }
+        return .Ok(start + 5u64)
+    }
+    // Single-char or line continuation escape.
+    if ch == '\r' && start + 1u64 < n && src.byte(start + 1u64) == '\n' {
+        return .Ok(start + 2u64)
+    }
+    .Ok(start + 1u64)
+}
+
+priv fn scan_digits_with_sep(src: str, start: u64, n: u64, base: u8) -> Result<(u64, u64), JsLexError> {
+    let p = start
+    let digits: u64 = 0u64
+    let prev_sep = false
+    while p < n {
+        let b = src.byte(p)
+        let ok = if base == 16u8 { is_hex_digit(b) }
+            else if base == 8u8 { is_oct_digit(b) }
+            else if base == 2u8 { is_bin_digit(b) }
+            else { is_ascii_digit(b) }
+        if ok {
+            digits += 1u64
+            prev_sep = false
+            p += 1u64
+        } else if b == '_' {
+            if digits == 0u64 || prev_sep { return .Err(.InvalidNumericSeparator) }
+            prev_sep = true
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    if prev_sep { return .Err(.InvalidNumericSeparator) }
+    .Ok((p, digits))
+}
+
+priv fn scan_number(src: str, start: u64, n: u64) -> Result<(TokenKind, u64), JsLexError> {
+    let p = start
+    let has_dot = false
+    let has_exp = false
+    if src.byte(p) == '0' && p + 1u64 < n {
+        let nx = src.byte(p + 1u64)
+        if nx == 'x' || nx == 'X' || nx == 'b' || nx == 'B' || nx == 'o' || nx == 'O' {
+            let base: u8 = if nx == 'x' || nx == 'X' { 16u8 } else if nx == 'b' || nx == 'B' { 2u8 } else { 8u8 }
+            let (end_p, cnt) = scan_digits_with_sep(src, p + 2u64, n, base)?
+            if cnt == 0u64 { return .Err(.InvalidNumber) }
+            if end_p < n && src.byte(end_p) == 'n' {
+                return .Ok((.BigInt, end_p + 1u64))
+            }
+            return .Ok((.Number, end_p))
+        }
+        if nx == '_' {
+            return .Err(.InvalidNumericSeparator)
+        }
+        if is_ascii_digit(nx) {
+            // Legacy octal or decimal with leading zero: disallow `_` separator inside it.
+            let q = p + 1u64
+            while q < n && is_ascii_digit(src.byte(q)) { q += 1u64 }
+            if q < n && src.byte(q) == '_' { return .Err(.InvalidNumericSeparator) }
+            p = q
+        } else {
+            p += 1u64
+        }
+    } else if src.byte(p) != '.' {
+        let (end_p, _) = scan_digits_with_sep(src, p, n, 10u8)?
+        p = end_p
+    }
+
+    if p < n && src.byte(p) == '.' {
+        has_dot = true
+        p += 1u64
+        if p < n && src.byte(p) == '_' { return .Err(.InvalidNumericSeparator) }
+        let (end_p, _) = scan_digits_with_sep(src, p, n, 10u8)?
+        p = end_p
+    }
+    if p < n && (src.byte(p) == 'e' || src.byte(p) == 'E') {
+        has_exp = true
+        p += 1u64
+        if p < n && (src.byte(p) == '+' || src.byte(p) == '-') { p += 1u64 }
+        let (end_p, cnt) = scan_digits_with_sep(src, p, n, 10u8)?
+        if cnt == 0u64 { return .Err(.InvalidNumber) }
+        p = end_p
+    }
+    if p < n && src.byte(p) == 'n' {
+        if has_dot || has_exp { return .Err(.InvalidNumber) }
+        return .Ok((.BigInt, p + 1u64))
+    }
+    .Ok((.Number, p))
+}
+
+priv fn scan_template_part(
+    src: str,
+    start: u64,
+    n: u64,
+    is_continuation: bool,
+    mut line: u64,
+    mut col: u64,
+) -> Result<(TokenKind, u64), JsLexError> {
+    let p = start
+    while p < n {
+        let b = src.byte(p)
+        if b == '\\' {
+            let next_p = validate_escape(src, p + 1u64, n)?
+            while p < next_p {
+                if src.byte(p) == '\n' { line += 1u64; col = 1u64 } else { col += 1u64 }
+                p += 1u64
+            }
+        } else if b == '`' {
+            col += 1u64
+            let kind: TokenKind = if is_continuation { .TemplateTail } else { .TemplateNoSub }
+            return .Ok((kind, p + 1u64))
+        } else if b == '$' && p + 1u64 < n && src.byte(p + 1u64) == '{' {
+            col += 2u64
+            let kind: TokenKind = if is_continuation { .TemplateMiddle } else { .TemplateHead }
+            return .Ok((kind, p + 2u64))
+        } else if b == '\n' {
+            line += 1u64
+            col = 1u64
+            p += 1u64
+        } else {
+            col += 1u64
+            p += 1u64
+        }
+    }
+    .Err(.UnterminatedTemplate)
+}
+
+priv fn scan_regexp(src: str, start: u64, n: u64) -> Result<u64, JsLexError> {
+    let p = start + 1u64
+    let in_class = false
+    let closed = false
+    while p < n {
+        let b = src.byte(p)
+        if b == '\n' || b == '\r' { return .Err(.UnterminatedRegExp) }
+        if b == '\\' {
+            p += 1u64
+            if p >= n || src.byte(p) == '\n' || src.byte(p) == '\r' {
+                return .Err(.UnterminatedRegExp)
+            }
+            p += 1u64
+        } else if b == '[' {
+            in_class = true
+            p += 1u64
+        } else if b == ']' {
+            in_class = false
+            p += 1u64
+        } else if b == '/' && !in_class {
+            p += 1u64
+            closed = true
+            break
+        } else {
+            p += 1u64
+        }
+    }
+    if !closed { return .Err(.UnterminatedRegExp) }
+
+    // Validate ES2025 RegExp flags (dgimsuvy, no duplicates).
+    let seen: u64 = 0u64
+    while p < n && is_id_continue(src.byte(p)) {
+        let fb = src.byte(p)
+        let bit: u64 = match fb {
+            'd' => 1u64,
+            'g' => 2u64,
+            'i' => 4u64,
+            'm' => 8u64,
+            's' => 16u64,
+            'u' => 32u64,
+            'v' => 64u64,
+            'y' => 128u64,
+            _ => return .Err(.InvalidRegExpFlag),
+        }
+        if (seen & bit) != 0u64 { return .Err(.InvalidRegExpFlag) }
+        seen = seen | bit
+        p += 1u64
+    }
+    .Ok(p)
+}
+
+priv fn match_punct(src: str, p: u64, n: u64) -> u64 {
+    let rem = n - p
+    if rem >= 4u64 && src[p..(p + 4u64)] == ">>>=" { return 4u64 }
+    if rem >= 3u64 {
+        let t = src[p..(p + 3u64)]
+        if t == "===" || t == "!==" || t == ">>>" || t == ">>=" || t == "<<="
+            || t == "**=" || t == "&&=" || t == "||=" || t == "??=" || t == "..." {
+            return 3u64
+        }
+    }
+    if rem >= 2u64 {
+        let d = src[p..(p + 2u64)]
+        // ES2025: `?.` followed by a decimal digit is ternary `?` + `.5`, NOT optional chaining!
+        if d == "?." {
+            if rem >= 3u64 && is_ascii_digit(src.byte(p + 2u64)) {
+                return 1u64
+            }
+            return 2u64
+        }
+        if d == "=>" || d == "==" || d == "!=" || d == "<=" || d == ">="
+            || d == "<<" || d == ">>" || d == "**" || d == "&&" || d == "||"
+            || d == "??" || d == "++" || d == "--" || d == "+=" || d == "-="
+            || d == "*=" || d == "/=" || d == "%=" || d == "&=" || d == "|="
+            || d == "^=" {
+            return 2u64
+        }
+    }
+    1u64
+}
+
+/// Tokenizes an ECMAScript 2025 source string into a `Vec<Token>` ending with `TokenKind.Eof`.
+pub fn tokenize_js(src: str) -> Result<Vec<Token>, JsLexError> {
+    let tokens: Vec<Token> = Vec.new()
+    let brace_stack: Vec<u64> = Vec.new() // active brace nesting inside template `${...}`
+    let n = src.len()
+    let p: u64 = 0u64
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    let nl_before = false
+    let allow_regex = true
+
+    // Optional hashbang `#!...` comment at start of file.
+    if n >= 2u64 && src.byte(0) == '#' && src.byte(1) == '!' {
+        p = 2u64
+        while p < n && src.byte(p) != '\n' && src.byte(p) != '\r' { p += 1u64 }
+        nl_before = true
+    }
+
+    while p < n {
+        let b = src.byte(p)
+        // Whitespace
+        if b == ' ' || b == '\t' || b == 0x0Bu8 || b == 0x0Cu8 {
+            p += 1u64
+            col += 1u64
+            continue
+        }
+        if b == '\n' {
+            p += 1u64
+            line += 1u64
+            col = 1u64
+            nl_before = true
+            continue
+        }
+        if b == '\r' {
+            p += 1u64
+            if p < n && src.byte(p) == '\n' { p += 1u64 }
+            line += 1u64
+            col = 1u64
+            nl_before = true
+            continue
+        }
+        // Line comment
+        if b == '/' && p + 1u64 < n && src.byte(p + 1u64) == '/' {
+            p += 2u64
+            while p < n && src.byte(p) != '\n' && src.byte(p) != '\r' { p += 1u64 }
+            continue
+        }
+        // Block comment
+        if b == '/' && p + 1u64 < n && src.byte(p + 1u64) == '*' {
+            p += 2u64
+            col += 2u64
+            let closed = false
+            while p + 1u64 < n {
+                let cb = src.byte(p)
+                if cb == '*' && src.byte(p + 1u64) == '/' {
+                    p += 2u64
+                    col += 2u64
+                    closed = true
+                    break
+                }
+                if cb == '\n' {
+                    line += 1u64
+                    col = 1u64
+                    nl_before = true
+                } else {
+                    col += 1u64
+                }
+                p += 1u64
+            }
+            if !closed { return .Err(.UnterminatedComment) }
+            continue
+        }
+
+        if tokens.len() >= MAX_TOKENS { return .Err(.TooManyTokens) }
+        let start = p
+        let tok_line = line
+        let tok_col = col
+        let tok_nl = nl_before
+        nl_before = false
+
+        // Template continuation `}` closing `${...}`
+        if b == '}' && !brace_stack.is_empty() {
+            let top = brace_stack[brace_stack.len() - 1u64]
+            if top == 0u64 {
+                let _ = brace_stack.pop() catch { NotFound { .. } => 0u64 }
+                col += 1u64
+                let (tk, end_p) = scan_template_part(src, p + 1u64, n, true, mut line, mut col)?
+                if tk == .TemplateMiddle {
+                    if brace_stack.len() >= MAX_TEMPLATE_DEPTH { return .Err(.TemplateDepthExceeded) }
+                    brace_stack.push(0u64)
+                    allow_regex = true
+                } else {
+                    allow_regex = false
+                }
+                tokens.push(Token {
+                    kind: tk, start: start, end: end_p, line: tok_line, col: tok_col,
+                    line_terminator_before: tok_nl, lexeme: src[start..end_p].clone(),
+                })
+                p = end_p
+                continue
+            } else {
+                brace_stack[brace_stack.len() - 1u64] = top - 1u64
+            }
+        }
+        if b == '{' && !brace_stack.is_empty() {
+            let idx = brace_stack.len() - 1u64
+            brace_stack[idx] = brace_stack[idx] + 1u64
+        }
+
+        // Template literal start `` `... ``
+        if b == '`' {
+            col += 1u64
+            let (tk, end_p) = scan_template_part(src, p + 1u64, n, false, mut line, mut col)?
+            if tk == .TemplateHead {
+                if brace_stack.len() >= MAX_TEMPLATE_DEPTH { return .Err(.TemplateDepthExceeded) }
+                brace_stack.push(0u64)
+                allow_regex = true
+            } else {
+                allow_regex = false
+            }
+            tokens.push(Token {
+                kind: tk, start: start, end: end_p, line: tok_line, col: tok_col,
+                line_terminator_before: tok_nl, lexeme: src[start..end_p].clone(),
+            })
+            p = end_p
+            continue
+        }
+
+        // String literal
+        if b == '"' || b == '\'' {
+            let quote = b
+            p += 1u64
+            col += 1u64
+            let closed = false
+            while p < n {
+                let sb = src.byte(p)
+                if sb == '\\' {
+                    let next_p = validate_escape(src, p + 1u64, n)?
+                    col += next_p - p
+                    p = next_p
+                } else if sb == quote {
+                    p += 1u64
+                    col += 1u64
+                    closed = true
+                    break
+                } else if sb == '\n' || sb == '\r' {
+                    return .Err(.UnterminatedString)
+                } else {
+                    p += 1u64
+                    col += 1u64
+                }
+            }
+            if !closed { return .Err(.UnterminatedString) }
+            allow_regex = false
+            tokens.push(Token {
+                kind: .String, start: start, end: p, line: tok_line, col: tok_col,
+                line_terminator_before: tok_nl, lexeme: src[start..p].clone(),
+            })
+            continue
+        }
+
+        // Private identifier `#foo`
+        if b == '#' {
+            p += 1u64
+            if p >= n || !is_id_start(src.byte(p)) { return .Err(.InvalidPrivateIdent) }
+            p += 1u64
+            while p < n && is_id_continue(src.byte(p)) { p += 1u64 }
+            col += p - start
+            allow_regex = false
+            tokens.push(Token {
+                kind: .PrivateIdent, start: start, end: p, line: tok_line, col: tok_col,
+                line_terminator_before: tok_nl, lexeme: src[start..p].clone(),
+            })
+            continue
+        }
+
+        // RegExp literal vs `/` division
+        if b == '/' && allow_regex {
+            let end_p = scan_regexp(src, p, n)?
+            col += end_p - start
+            allow_regex = false
+            tokens.push(Token {
+                kind: .RegExp, start: start, end: end_p, line: tok_line, col: tok_col,
+                line_terminator_before: tok_nl, lexeme: src[start..end_p].clone(),
+            })
+            p = end_p
+            continue
+        }
+
+        // Numeric literal (incl. leading `.5`)
+        if is_ascii_digit(b) || (b == '.' && p + 1u64 < n && is_ascii_digit(src.byte(p + 1u64))) {
+            let (tk, end_p) = scan_number(src, p, n)?
+            col += end_p - start
+            allow_regex = false
+            tokens.push(Token {
+                kind: tk, start: start, end: end_p, line: tok_line, col: tok_col,
+                line_terminator_before: tok_nl, lexeme: src[start..end_p].clone(),
+            })
+            p = end_p
+            continue
+        }
+
+        // Identifier / Keyword
+        if is_id_start(b) {
+            p += 1u64
+            while p < n && is_id_continue(src.byte(p)) { p += 1u64 }
+            let lex = src[start..p].clone()
+            let kw = is_es_keyword(lex)
+            let kind: TokenKind = if kw { .Keyword } else { .Ident }
+            allow_regex = if kw { keyword_allows_regex(lex) } else { false }
+            col += p - start
+            tokens.push(Token {
+                kind: kind, start: start, end: p, line: tok_line, col: tok_col,
+                line_terminator_before: tok_nl, lexeme: lex,
+            })
+            continue
+        }
+
+        // Punctuator
+        let plen = match_punct(src, p, n)
+        let lex = src[p..(p + plen)].clone()
+        allow_regex = punct_allows_regex(lex)
+        p += plen
+        col += plen
+        tokens.push(Token {
+            kind: .Punct, start: start, end: p, line: tok_line, col: tok_col,
+            line_terminator_before: tok_nl, lexeme: lex,
+        })
+    }
+
+    tokens.push(Token {
+        kind: .Eof, start: n, end: n, line: line, col: col,
+        line_terminator_before: nl_before, lexeme: "",
+    })
+    .Ok(tokens)
+}
