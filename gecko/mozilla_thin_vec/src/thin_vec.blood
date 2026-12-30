@@ -1,0 +1,422 @@
+// Pure-Blood port of Mozilla's `thin-vec` (`engine/third_party/rust/thin-vec/`):
+// zero-allocation empty `ThinVec<T>` with fallible `try_reserve`/`try_push`
+// OOM/cap guardrails, full sequence operations, and exact Gecko `nsTArrayHeader`
+// LE/BE bit-layout wire codec (`mLength`, 31-bit `mCapacity`, `mIsAutoArray`).
+// Zero unsafe.
+
+pub const THIN_MAX_CAP: u64 = 2147483647u64; // i32::MAX (Gecko nsTArray limit)
+
+@derive(Copy, Eq)
+pub enum ThinVecError {
+    CapacityOverflow,
+    TryReserveFailed,
+    OutOfBounds,
+    InvalidHeaderLen,
+    InvalidHeader,
+}
+
+// ---- Gecko nsTArrayHeader bit-layout wire codec ----
+
+@derive(Copy, Eq)
+pub struct ThinHeader {
+    pub length: u32,
+    pub capacity: u32,
+    pub is_auto: bool,
+}
+
+fn tv_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8());
+    out.push(((v >> 8u32) & 0xffu32).to_u8());
+    out.push(((v >> 16u32) & 0xffu32).to_u8());
+    out.push(((v >> 24u32) & 0xffu32).to_u8());
+}
+
+fn tv_read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+fn tv_push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8());
+    out.push(((v >> 16u32) & 0xffu32).to_u8());
+    out.push(((v >> 8u32) & 0xffu32).to_u8());
+    out.push((v & 0xffu32).to_u8());
+}
+
+fn tv_read_u32_be(bytes: [u8], off: u64) -> u32 {
+    (bytes[off].to_u32() << 24u32)
+        | (bytes[off + 1u64].to_u32() << 16u32)
+        | (bytes[off + 2u64].to_u32() << 8u32)
+        | bytes[off + 3u64].to_u32()
+}
+
+pub fn encode_thin_header_le(h: ThinHeader) -> Result<Vec<u8>, ThinVecError> {
+    if h.capacity.to_u64() > THIN_MAX_CAP || h.length > h.capacity {
+        return .Err(.InvalidHeader);
+    }
+    let packed_cap = if h.is_auto {
+        h.capacity | 0x80000000u32
+    } else {
+        h.capacity
+    };
+    let out: Vec<u8> = Vec.with_capacity(8u64);
+    tv_push_u32_le(mut out, h.length);
+    tv_push_u32_le(mut out, packed_cap);
+    .Ok(out)
+}
+
+pub fn decode_thin_header_le(bytes: [u8]) -> Result<ThinHeader, ThinVecError> {
+    if bytes.len() != 8u64 {
+        return .Err(.InvalidHeaderLen);
+    }
+    let length = tv_read_u32_le(bytes, 0u64);
+    let packed = tv_read_u32_le(bytes, 4u64);
+    let is_auto = (packed & 0x80000000u32) != 0u32;
+    let capacity = packed & 0x7fffffffu32;
+    if length > capacity {
+        return .Err(.InvalidHeader);
+    }
+    .Ok(ThinHeader { length, capacity, is_auto })
+}
+
+pub fn encode_thin_header_be(h: ThinHeader) -> Result<Vec<u8>, ThinVecError> {
+    if h.capacity.to_u64() > THIN_MAX_CAP || h.length > h.capacity {
+        return .Err(.InvalidHeader);
+    }
+    let packed_cap = (h.capacity << 1u32) | if h.is_auto { 1u32 } else { 0u32 };
+    let out: Vec<u8> = Vec.with_capacity(8u64);
+    tv_push_u32_be(mut out, h.length);
+    tv_push_u32_be(mut out, packed_cap);
+    .Ok(out)
+}
+
+pub fn decode_thin_header_be(bytes: [u8]) -> Result<ThinHeader, ThinVecError> {
+    if bytes.len() != 8u64 {
+        return .Err(.InvalidHeaderLen);
+    }
+    let length = tv_read_u32_be(bytes, 0u64);
+    let packed = tv_read_u32_be(bytes, 4u64);
+    let is_auto = (packed & 1u32) != 0u32;
+    let capacity = packed >> 1u32;
+    if length > capacity {
+        return .Err(.InvalidHeader);
+    }
+    .Ok(ThinHeader { length, capacity, is_auto })
+}
+
+// ---- ThinVec<T> (Vec.new() is zero-alloc in Blood) ----
+
+pub struct ThinVec<T> {
+    data: Vec<T>,
+    max_cap: u64,
+    cap_hint: u64,
+    allocated: bool,
+}
+
+fn tv_grow_cap(cur: u64, need: u64, max_cap: u64) -> Result<u64, ThinVecError> {
+    if need > max_cap {
+        return .Err(.TryReserveFailed);
+    }
+    let doubled = if cur == 0u64 {
+        4u64
+    } else if cur > max_cap / 2u64 {
+        max_cap
+    } else {
+        cur * 2u64
+    };
+    let next = if doubled < need { need } else { doubled };
+    if next > max_cap {
+        .Ok(max_cap)
+    } else {
+        .Ok(next)
+    }
+}
+
+pub fn thin_vec_new<T>() -> ThinVec<T> {
+    ThinVec { data: Vec.new(), max_cap: THIN_MAX_CAP, cap_hint: 0u64, allocated: false }
+}
+
+pub fn thin_vec_with_max_cap<T>(max_cap: u64) -> ThinVec<T> {
+    let lim = if max_cap > THIN_MAX_CAP { THIN_MAX_CAP } else { max_cap };
+    ThinVec { data: Vec.new(), max_cap: lim, cap_hint: 0u64, allocated: false }
+}
+
+pub fn thin_vec_is_allocated<T>(v: ThinVec<T>) -> bool {
+    v.allocated
+}
+
+pub fn thin_vec_len<T>(v: ThinVec<T>) -> u64 {
+    v.data.len()
+}
+
+pub fn thin_vec_is_empty<T>(v: ThinVec<T>) -> bool {
+    v.data.len() == 0u64
+}
+
+pub fn thin_vec_capacity<T>(v: ThinVec<T>) -> u64 {
+    v.cap_hint
+}
+
+pub fn thin_vec_header<T>(v: ThinVec<T>) -> ThinHeader {
+    ThinHeader {
+        length: v.data.len().to_u32(),
+        capacity: v.cap_hint.to_u32(),
+        is_auto: false,
+    }
+}
+
+pub fn thin_vec_try_reserve<T>(mut v: ThinVec<T>, additional: u64) -> Result<(), ThinVecError> {
+    let cur_len = v.data.len();
+    if additional > 18446744073709551615u64 - cur_len {
+        return .Err(.CapacityOverflow);
+    }
+    let need = cur_len + additional;
+    if need <= v.cap_hint {
+        return .Ok(());
+    }
+    let new_cap = match tv_grow_cap(v.cap_hint, need, v.max_cap) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    };
+    v.data.reserve(new_cap - cur_len);
+    v.cap_hint = new_cap;
+    v.allocated = true;
+    .Ok(())
+}
+
+pub fn thin_vec_try_push<T>(mut v: ThinVec<T>, move item: T) -> Result<(), ThinVecError> {
+    match thin_vec_try_reserve(mut v, 1u64) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e),
+    }
+    v.data.push(move item);
+    .Ok(())
+}
+
+pub fn thin_vec_push<T>(mut v: ThinVec<T>, move item: T) {
+    let _ = thin_vec_try_push(mut v, move item);
+}
+
+pub fn thin_vec_pop<T>(mut v: ThinVec<T>) -> Option<T> {
+    if v.data.len() == 0u64 {
+        .None
+    } else {
+        .Some(v.data.pop() ?? return .None)
+    }
+}
+
+pub fn thin_vec_get<T: Copy>(v: ThinVec<T>, idx: u64) -> Option<T> {
+    if idx >= v.data.len() {
+        .None
+    } else {
+        .Some(v.data[idx].clone())
+    }
+}
+
+pub fn thin_vec_set<T>(mut v: ThinVec<T>, idx: u64, move item: T) -> Result<(), ThinVecError> {
+    if idx >= v.data.len() {
+        .Err(.OutOfBounds)
+    } else {
+        v.data[idx] = move item;
+        .Ok(())
+    }
+}
+
+pub fn thin_vec_insert<T: Copy>(mut v: ThinVec<T>, idx: u64, move item: T) -> Result<(), ThinVecError> {
+    let n = v.data.len();
+    if idx > n {
+        return .Err(.OutOfBounds);
+    }
+    match thin_vec_try_reserve(mut v, 1u64) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e),
+    }
+    v.data.push(move item);
+    let pos = v.data.len() - 1u64;
+    while pos > idx {
+        let a = v.data[pos].clone();
+        let b = v.data[pos - 1u64].clone();
+        v.data[pos] = b;
+        v.data[pos - 1u64] = a;
+        pos = pos - 1u64;
+    }
+    .Ok(())
+}
+
+pub fn thin_vec_remove<T: Copy>(mut v: ThinVec<T>, idx: u64) -> Result<T, ThinVecError> {
+    let n = v.data.len();
+    if idx >= n {
+        return .Err(.OutOfBounds);
+    }
+    let removed = v.data[idx].clone();
+    let i = idx;
+    while i + 1u64 < n {
+        v.data[i] = v.data[i + 1u64].clone();
+        i = i + 1u64;
+    }
+    let _ = v.data.pop() ?? removed.clone();
+    .Ok(removed)
+}
+
+pub fn thin_vec_swap_remove<T: Copy>(mut v: ThinVec<T>, idx: u64) -> Result<T, ThinVecError> {
+    let n = v.data.len();
+    if idx >= n {
+        return .Err(.OutOfBounds);
+    }
+    let removed = v.data[idx].clone();
+    let last_idx = n - 1u64;
+    if idx != last_idx {
+        v.data[idx] = v.data[last_idx].clone();
+    }
+    let _ = v.data.pop() ?? removed.clone();
+    .Ok(removed)
+}
+
+pub fn thin_vec_truncate<T>(mut v: ThinVec<T>, new_len: u64) {
+    while v.data.len() > new_len {
+        let _ = v.data.pop() ?? break;
+    }
+}
+
+pub fn thin_vec_clear<T>(mut v: ThinVec<T>) {
+    v.data.clear();
+}
+
+pub fn thin_vec_resize<T: Copy>(mut v: ThinVec<T>, new_len: u64, fill: T) {
+    let cur = v.data.len();
+    if new_len <= cur {
+        thin_vec_truncate(mut v, new_len);
+        return;
+    }
+    match thin_vec_try_reserve(mut v, new_len - cur) {
+        .Ok(()) => {}
+        .Err(_) => return,
+    }
+    if new_len > v.data.len() {
+        v.data.reserve(new_len - v.data.len());
+        while v.data.len() < new_len {
+            v.data.push(fill.clone());
+        }
+    }
+}
+
+pub fn thin_vec_extend_from_slice<T: Copy>(mut v: ThinVec<T>, items: [T]) {
+    let add = items.len();
+    if add == 0u64 {
+        return;
+    }
+    match thin_vec_try_reserve(mut v, add) {
+        .Ok(()) => {}
+        .Err(_) => return,
+    }
+    v.data.reserve(add);
+    let i: u64 = 0u64;
+    while i < add {
+        v.data.push(items[i].clone());
+        i = i + 1u64;
+    }
+}
+
+pub fn thin_vec_dedup<T: Copy + Eq>(mut v: ThinVec<T>) {
+    let n = v.data.len();
+    if n <= 1u64 {
+        return;
+    }
+    let w: u64 = 1u64;
+    let r: u64 = 1u64;
+    while r < n {
+        if v.data[r] != v.data[w - 1u64] {
+            if w != r {
+                v.data[w] = v.data[r].clone();
+            }
+            w = w + 1u64;
+        }
+        r = r + 1u64;
+    }
+    while v.data.len() > w {
+        let _ = v.data.pop() ?? break;
+    }
+}
+
+pub fn thin_vec_split_off<T: Copy>(mut v: ThinVec<T>, at: u64) -> Result<ThinVec<T>, ThinVecError> {
+    let n = v.data.len();
+    if at > n {
+        return .Err(.OutOfBounds);
+    }
+    if at == n {
+        return .Ok(thin_vec_with_max_cap(v.max_cap));
+    }
+    let right_len = n - at;
+    let right_buf: Vec<T> = Vec.with_capacity(right_len);
+    let i = at;
+    while i < n {
+        right_buf.push(v.data[i].clone());
+        i = i + 1u64;
+    }
+    while v.data.len() > at {
+        let _ = v.data.pop() ?? break;
+    }
+    .Ok(ThinVec { data: right_buf, max_cap: v.max_cap, cap_hint: right_len, allocated: true })
+}
+
+pub fn thin_vec_shrink_to_fit<T: Copy>(mut v: ThinVec<T>) {
+    let n = v.data.len();
+    if n == 0u64 {
+        v.data = Vec.new();
+        v.cap_hint = 0u64;
+        v.allocated = false;
+    } else {
+        let tight: Vec<T> = Vec.with_capacity(n);
+        let i: u64 = 0u64;
+        while i < n {
+            tight.push(v.data[i].clone());
+            i = i + 1u64;
+        }
+        v.data = tight;
+        v.cap_hint = n;
+        v.allocated = true;
+    }
+}
+
+pub fn thin_vec_to_vec<T: Copy>(v: ThinVec<T>) -> Vec<T> {
+    let n = v.data.len();
+    let out: Vec<T> = Vec.with_capacity(n);
+    let i: u64 = 0u64;
+    while i < n {
+        out.push(v.data[i].clone());
+        i = i + 1u64;
+    }
+    out
+}
+
+pub fn thin_vec_eq<T: Eq>(a: ThinVec<T>, b: ThinVec<T>) -> bool {
+    let la = a.data.len();
+    if la != b.data.len() {
+        return false;
+    }
+    let i: u64 = 0u64;
+    while i < la {
+        if a.data[i] != b.data[i] {
+            return false;
+        }
+        i = i + 1u64;
+    }
+    true
+}
+
+pub fn thin_vec_clone<T: Copy>(v: ThinVec<T>) -> ThinVec<T> {
+    let n = v.data.len();
+    if n == 0u64 {
+        thin_vec_with_max_cap(v.max_cap)
+    } else {
+        let copy: Vec<T> = Vec.with_capacity(n);
+        let i: u64 = 0u64;
+        while i < n {
+            copy.push(v.data[i].clone());
+            i = i + 1u64;
+        }
+        ThinVec { data: copy, max_cap: v.max_cap, cap_hint: n, allocated: true }
+    }
+}
