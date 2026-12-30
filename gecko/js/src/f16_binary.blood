@@ -45,8 +45,136 @@ pub fn ta_bpe(kind: str) -> u64 {
         "u8" | "u8c" | "i8" => 1u64,
         "i16" | "u16" | "f16" => 2u64,
         "i32" | "u32" | "f32" => 4u64,
-        "f64" => 8u64,
+        "f64" | "bi64" | "bu64" => 8u64,
         _ => 1u64,
+    }
+}
+
+priv fn u64_to_i64_bits(u: u64) -> i64 {
+    if u <= 0x7FFF_FFFF_FFFF_FFFFu64 {
+        u.to_i64()
+    } else {
+        (u - 0x8000_0000_0000_0000u64).to_i64() + (-0x7FFF_FFFF_FFFF_FFFFi64 - 1i64)
+    }
+}
+
+priv fn i64_to_u64_bits(v: i64) -> u64 {
+    if v >= 0i64 {
+        v.to_u64()
+    } else {
+        (v - (-0x7FFF_FFFF_FFFF_FFFFi64 - 1i64)).to_u64() + 0x8000_0000_0000_0000u64
+    }
+}
+
+priv fn ta_is_bigint(kind: str) -> bool {
+    kind == "bi64" || kind == "bu64"
+}
+
+priv fn ta_clamp_idx(raw: i64, n: i64) -> u64 {
+    let adj = if raw < 0i64 { n + raw } else { raw }
+    if adj < 0i64 { 0u64 } else if adj > n { n.to_u64() } else { adj.to_u64() }
+}
+
+priv fn ta_read_jsval(mut vm: JsVm, kind: str, bi: u64, off: u64) -> JsVal {
+    if ta_is_bigint(kind) {
+        let bits = dv_read_u64(vm.array_buffers[bi].view_of(), off, 8u64, true)
+        return .Obj(make_bigint_obj(mut vm, u64_to_i64_bits(bits)))
+    }
+    .Num(ta_read_elem(vm.array_buffers[bi].view_of(), kind, off))
+}
+
+priv fn ta_write_jsval(mut vm: JsVm, kind: str, bi: u64, off: u64, val: JsVal) {
+    if ta_is_bigint(kind) {
+        let iv = match bigint_get_i64(vm, val) {
+            .Some(b) => b,
+            .None => {
+                let nf = js_val_to_num(val)
+                if nf == nf { nf.to_i64() } else { 0i64 }
+            }
+        }
+        dv_write_u64(mut vm.array_buffers[bi], off, 8u64, i64_to_u64_bits(iv), true)
+        return
+    }
+    ta_write_elem(mut vm.array_buffers[bi], kind, off, js_val_to_num(val))
+}
+
+priv fn ta_call_cb(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, cb: JsVal, cb_args: [JsVal]) -> JsVal {
+    match cb {
+        .Func(cid) => vm_call_closure_sync(mut vm, mut doc, cid, cb_args),
+        .BoundFunc(bid) => vm_call_bound_sync(mut vm, mut doc, bid, cb_args),
+        _ => .Undefined,
+    }
+}
+
+priv fn ta_same_value_zero(vm: JsVm, a: JsVal, b: JsVal) -> bool {
+    if bigint_get_i64(vm, a) is .Some(ba) {
+        if bigint_get_i64(vm, b) is .Some(bb) {
+            return ba == bb
+        }
+        return false
+    }
+    match (a, b) {
+        (.Num(x), .Num(y)) => (x == y) || (x != x && y != y),
+        _ => js_strict_eq(a, b),
+    }
+}
+
+priv fn ta_sort_buf(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, kind: str, bi: u64, byte_off: u64, elem_len: u64, cmp_opt: Option<JsVal>) {
+    if elem_len <= 1u64 {
+        return
+    }
+    let bpe = ta_bpe(kind)
+    // Insertion sort over raw element chunks (stable per ECMA-262, zero extra allocs beyond 1 element).
+    for i in 1u64..elem_len {
+        let cur_val = ta_read_jsval(mut vm, kind, bi, byte_off + i * bpe)
+        let cur_bytes: Vec<u8> = []
+        for k in 0u64..bpe {
+            cur_bytes.push(vm.array_buffers[bi][byte_off + i * bpe + k])
+        }
+        let j = i
+        while j > 0u64 {
+            let prev_off = byte_off + (j - 1u64) * bpe
+            let prev_val = ta_read_jsval(mut vm, kind, bi, prev_off)
+            let swap: bool = match cmp_opt {
+                .Some(cmp_fn) => {
+                    let rv = ta_call_cb(mut vm, mut doc, cmp_fn, [prev_val, cur_val.clone()])
+                    if vm.fuel_hit || vm.uncaught_err.is_some() {
+                        return
+                    }
+                    match bigint_get_i64(vm, rv) {
+                        .Some(bv) => bv > 0i64,
+                        .None => js_val_to_num(rv) > 0.0,
+                    }
+                }
+                .None => {
+                    if ta_is_bigint(kind) {
+                        let pa = bigint_get_i64(vm, prev_val) ?? 0i64
+                        let cb = bigint_get_i64(vm, cur_val) ?? 0i64
+                        if kind == "bu64" {
+                            i64_to_u64_bits(pa) > i64_to_u64_bits(cb)
+                        } else {
+                            pa > cb
+                        }
+                    } else {
+                        let pa = js_val_to_num(prev_val)
+                        let cb = js_val_to_num(cur_val)
+                        (pa != pa && cb == cb) || (pa == pa && cb == cb && pa > cb)
+                    }
+                }
+            }
+            if !swap {
+                break
+            }
+            let dst_off = byte_off + j * bpe
+            for k in 0u64..bpe {
+                vm.array_buffers[bi][dst_off + k] = vm.array_buffers[bi][prev_off + k]
+            }
+            j -= 1u64
+        }
+        let put_off = byte_off + j * bpe
+        for k in 0u64..bpe {
+            vm.array_buffers[bi][put_off + k] = cur_bytes[k]
+        }
     }
 }
 
@@ -127,7 +255,7 @@ pub fn ta_get_meta(vm: JsVm, oid: u32) -> Option<(str, u64, u64, u64)> {
     .Some((kind, bi, off_f.to_u64(), len_f.to_u64()))
 }
 
-pub fn ta_get_index(vm: JsVm, oid: u32, idx: i64) -> JsVal {
+pub fn ta_get_index(mut vm: JsVm, oid: u32, idx: i64) -> JsVal {
     if idx < 0i64 {
         return .Undefined
     }
@@ -141,7 +269,7 @@ pub fn ta_get_index(vm: JsVm, oid: u32, idx: i64) -> JsVal {
     if abs_off + bpe > vm.array_buffers[bi].len() {
         return .Undefined
     }
-    .Num(ta_read_elem(vm.array_buffers[bi].view_of(), kind, abs_off))
+    ta_read_jsval(mut vm, kind, bi, abs_off)
 }
 
 pub fn ta_set_index(mut vm: JsVm, oid: u32, idx: i64, val: JsVal) {
@@ -158,7 +286,7 @@ pub fn ta_set_index(mut vm: JsVm, oid: u32, idx: i64, val: JsVal) {
     if abs_off + bpe > vm.array_buffers[bi].len() {
         return
     }
-    ta_write_elem(mut vm.array_buffers[bi], kind, abs_off, js_val_to_num(val))
+    ta_write_jsval(mut vm, kind, bi, abs_off, val)
 }
 
 pub fn typed_array_construct(mut vm: JsVm, kind: str, args: [JsVal]) -> Result<JsVal, str> {
@@ -182,10 +310,14 @@ pub fn typed_array_construct(mut vm: JsVm, kind: str, args: [JsVal]) -> Result<J
             }
             let n = vm.arrs[ai].items.len()
             let data: Vec<u8> = Vec.filled(n * bpe, 0u8)
-            for i in 0u64..n {
-                ta_write_elem(mut data, kind, i * bpe, js_val_to_num(vm.arrs[ai].items[i].clone()))
+            let oid = make_typed_array_from_bytes(mut vm, kind, move data)
+            if ta_get_meta(vm, oid) is .Some((_, bi, _, _)) {
+                for i in 0u64..n {
+                    let elem = vm.arrs[ai].items[i].clone()
+                    ta_write_jsval(mut vm, kind, bi, i * bpe, elem)
+                }
             }
-            .Ok(.Obj(make_typed_array_from_bytes(mut vm, kind, move data)))
+            .Ok(.Obj(oid))
         }
         .Obj(src) => {
             if obj_get_own(vm, src, "__ab_id") is .Some(.Num(bid_f)) {
@@ -240,34 +372,28 @@ pub fn typed_array_construct(mut vm: JsVm, kind: str, args: [JsVal]) -> Result<J
     }
 }
 
-pub fn typed_array_call_method(mut vm: JsVm, oid: u32, method: str, args: [JsVal]) -> Result<JsVal, str> {
+pub fn typed_array_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, oid: u32, method: str, args: [JsVal]) -> Result<JsVal, str> {
     let .Some((kind, bi, byte_off, elem_len)) = ta_get_meta(vm, oid) else {
         return .Err("TypeError: incompatible TypedArray receiver")
     }
     let bpe = ta_bpe(kind)
+    let n = elem_len.to_i64()
     if method == "subarray" {
         let .Some(.Obj(buf_oid)) = obj_get_own(vm, oid, "buffer") else {
             return .Err("TypeError: incompatible TypedArray receiver")
         }
-        let n = elem_len.to_i64()
-        let lo_raw = if args.len() > 0u64 && !(args[0u64] is .Undefined) { js_val_to_num(args[0u64].clone()).to_i64() } else { 0i64 }
-        let hi_raw = if args.len() > 1u64 && !(args[1u64] is .Undefined) { js_val_to_num(args[1u64].clone()).to_i64() } else { n }
-        let lo = if lo_raw < 0i64 { if n + lo_raw < 0i64 { 0i64 } else { n + lo_raw } } else if lo_raw > n { n } else { lo_raw }
-        let hi = if hi_raw < 0i64 { if n + hi_raw < 0i64 { 0i64 } else { n + hi_raw } } else if hi_raw > n { n } else { hi_raw }
-        let sub_lo = lo.to_u64()
-        let sub_len = if hi > lo { (hi - lo).to_u64() } else { 0u64 }
-        return .Ok(.Obj(make_typed_array_view(mut vm, kind, buf_oid, bi.to_u32(), byte_off + sub_lo * bpe, sub_len)))
+        let lo = ta_clamp_idx(if args.len() > 0u64 && !(args[0u64] is .Undefined) { js_val_to_num(args[0u64].clone()).to_i64() } else { 0i64 }, n)
+        let hi = ta_clamp_idx(if args.len() > 1u64 && !(args[1u64] is .Undefined) { js_val_to_num(args[1u64].clone()).to_i64() } else { n }, n)
+        let sub_len = if hi > lo { hi - lo } else { 0u64 }
+        return .Ok(.Obj(make_typed_array_view(mut vm, kind, buf_oid, bi.to_u32(), byte_off + lo * bpe, sub_len)))
     }
     if method == "slice" {
-        let n = elem_len.to_i64()
-        let lo_raw = if args.len() > 0u64 && !(args[0u64] is .Undefined) { js_val_to_num(args[0u64].clone()).to_i64() } else { 0i64 }
-        let hi_raw = if args.len() > 1u64 && !(args[1u64] is .Undefined) { js_val_to_num(args[1u64].clone()).to_i64() } else { n }
-        let lo = if lo_raw < 0i64 { if n + lo_raw < 0i64 { 0i64 } else { n + lo_raw } } else if lo_raw > n { n } else { lo_raw }
-        let hi = if hi_raw < 0i64 { if n + hi_raw < 0i64 { 0i64 } else { n + hi_raw } } else if hi_raw > n { n } else { hi_raw }
+        let lo = ta_clamp_idx(if args.len() > 0u64 && !(args[0u64] is .Undefined) { js_val_to_num(args[0u64].clone()).to_i64() } else { 0i64 }, n)
+        let hi = ta_clamp_idx(if args.len() > 1u64 && !(args[1u64] is .Undefined) { js_val_to_num(args[1u64].clone()).to_i64() } else { n }, n)
         let copy: Vec<u8> = []
         if hi > lo {
-            let start_b = byte_off + lo.to_u64() * bpe
-            let end_b = byte_off + hi.to_u64() * bpe
+            let start_b = byte_off + lo * bpe
+            let end_b = byte_off + hi * bpe
             for i in start_b..end_b {
                 copy.push(vm.array_buffers[bi][i])
             }
@@ -283,13 +409,13 @@ pub fn typed_array_call_method(mut vm: JsVm, oid: u32, method: str, args: [JsVal
             return .Err("RangeError: offset is out of bounds")
         }
         let dst_off = off_f.to_u64()
-        let vals: Vec<f64> = []
+        let vals: Vec<JsVal> = []
         match args[0u64] {
             .Arr(aid) => {
                 let ai = aid.to_u64()
                 if ai < vm.arrs.len() {
                     for i in 0u64..vm.arrs[ai].items.len() {
-                        vals.push(js_val_to_num(vm.arrs[ai].items[i].clone()))
+                        vals.push(vm.arrs[ai].items[i].clone())
                     }
                 }
             }
@@ -297,7 +423,7 @@ pub fn typed_array_call_method(mut vm: JsVm, oid: u32, method: str, args: [JsVal
                 if ta_get_meta(vm, src) is .Some((sk, sbi, soff, slen)) {
                     let sbpe = ta_bpe(sk)
                     for i in 0u64..slen {
-                        vals.push(ta_read_elem(vm.array_buffers[sbi].view_of(), sk, soff + i * sbpe))
+                        vals.push(ta_read_jsval(mut vm, sk, sbi, soff + i * sbpe))
                     }
                 }
             }
@@ -307,41 +433,245 @@ pub fn typed_array_call_method(mut vm: JsVm, oid: u32, method: str, args: [JsVal
             return .Err("RangeError: offset is out of bounds")
         }
         for i in 0u64..vals.len() {
-            ta_write_elem(mut vm.array_buffers[bi], kind, byte_off + (dst_off + i) * bpe, vals[i])
+            ta_write_jsval(mut vm, kind, bi, byte_off + (dst_off + i) * bpe, vals[i].clone())
         }
         return .Ok(.Undefined)
     }
     if method == "at" {
-        let n = elem_len.to_i64()
         let raw = if args.len() > 0u64 { js_val_to_num(args[0u64].clone()).to_i64() } else { 0i64 }
         let pos = if raw < 0i64 { n + raw } else { raw }
         if pos < 0i64 || pos >= n {
             return .Ok(.Undefined)
         }
-        return .Ok(.Num(ta_read_elem(vm.array_buffers[bi].view_of(), kind, byte_off + pos.to_u64() * bpe)))
+        return .Ok(ta_read_jsval(mut vm, kind, bi, byte_off + pos.to_u64() * bpe))
     }
     if method == "join" {
         let sep = if args.len() > 0u64 && !(args[0u64] is .Undefined) { js_val_to_str(args[0u64].clone()) } else { "," }
         let parts: Vec<str> = []
         for i in 0u64..elem_len {
-            let v = ta_read_elem(vm.array_buffers[bi].view_of(), kind, byte_off + i * bpe)
-            parts.push(js_val_to_str(.Num(v)))
+            let v = ta_read_jsval(mut vm, kind, bi, byte_off + i * bpe)
+            if bigint_get_i64(vm, v) is .Some(bv) {
+                parts.push(if kind == "bu64" { "${i64_to_u64_bits(bv)}" } else { "$bv" })
+            } else {
+                parts.push(js_val_to_str(v))
+            }
         }
         return .Ok(.Str(std.text.join(parts, sep)))
     }
     if method == "fill" {
-        let fill_val = if args.len() > 0u64 { js_val_to_num(args[0u64].clone()) } else { 0.0 }
-        let n = elem_len.to_i64()
-        let lo_raw = if args.len() > 1u64 && !(args[1u64] is .Undefined) { js_val_to_num(args[1u64].clone()).to_i64() } else { 0i64 }
-        let hi_raw = if args.len() > 2u64 && !(args[2u64] is .Undefined) { js_val_to_num(args[2u64].clone()).to_i64() } else { n }
-        let lo = if lo_raw < 0i64 { if n + lo_raw < 0i64 { 0i64 } else { n + lo_raw } } else if lo_raw > n { n } else { lo_raw }
-        let hi = if hi_raw < 0i64 { if n + hi_raw < 0i64 { 0i64 } else { n + hi_raw } } else if hi_raw > n { n } else { hi_raw }
+        let fill_val: JsVal = if args.len() > 0u64 { args[0u64].clone() } else { .Num(0.0) }
+        let lo = ta_clamp_idx(if args.len() > 1u64 && !(args[1u64] is .Undefined) { js_val_to_num(args[1u64].clone()).to_i64() } else { 0i64 }, n)
+        let hi = ta_clamp_idx(if args.len() > 2u64 && !(args[2u64] is .Undefined) { js_val_to_num(args[2u64].clone()).to_i64() } else { n }, n)
         if hi > lo {
-            for i in lo.to_u64()..hi.to_u64() {
-                ta_write_elem(mut vm.array_buffers[bi], kind, byte_off + i * bpe, fill_val)
+            for i in lo..hi {
+                ta_write_jsval(mut vm, kind, bi, byte_off + i * bpe, fill_val)
             }
         }
         return .Ok(.Obj(oid))
+    }
+    if method == "copyWithin" {
+        let to = ta_clamp_idx(if args.len() > 0u64 && !(args[0u64] is .Undefined) { js_val_to_num(args[0u64].clone()).to_i64() } else { 0i64 }, n)
+        let from = ta_clamp_idx(if args.len() > 1u64 && !(args[1u64] is .Undefined) { js_val_to_num(args[1u64].clone()).to_i64() } else { 0i64 }, n)
+        let end = ta_clamp_idx(if args.len() > 2u64 && !(args[2u64] is .Undefined) { js_val_to_num(args[2u64].clone()).to_i64() } else { n }, n)
+        if end > from && to < elem_len {
+            let max_dst = elem_len - to
+            let avail_src = end - from
+            let count = if avail_src < max_dst { avail_src } else { max_dst }
+            let nbytes = count * bpe
+            let tmp: Vec<u8> = Vec.with_capacity(nbytes)
+            for k in 0u64..nbytes {
+                tmp.push(vm.array_buffers[bi][byte_off + from * bpe + k])
+            }
+            for k in 0u64..nbytes {
+                vm.array_buffers[bi][byte_off + to * bpe + k] = tmp[k]
+            }
+        }
+        return .Ok(.Obj(oid))
+    }
+    if method == "reverse" {
+        let i: u64 = 0u64
+        let j = elem_len
+        while i + 1u64 < j {
+            j -= 1u64
+            let lo_b = byte_off + i * bpe
+            let hi_b = byte_off + j * bpe
+            for k in 0u64..bpe {
+                let tmp = vm.array_buffers[bi][lo_b + k]
+                vm.array_buffers[bi][lo_b + k] = vm.array_buffers[bi][hi_b + k]
+                vm.array_buffers[bi][hi_b + k] = tmp
+            }
+            i += 1u64
+        }
+        return .Ok(.Obj(oid))
+    }
+    if method == "toReversed" {
+        let rev: Vec<u8> = Vec.with_capacity(elem_len * bpe)
+        let i = elem_len
+        while i > 0u64 {
+            i -= 1u64
+            let off_b = byte_off + i * bpe
+            for k in 0u64..bpe {
+                rev.push(vm.array_buffers[bi][off_b + k])
+            }
+        }
+        return .Ok(.Obj(make_typed_array_from_bytes(mut vm, kind, move rev)))
+    }
+    if method == "sort" {
+        let cmp_opt: Option<JsVal> = if args.len() > 0u64 && (args[0u64] is .Func(_) || args[0u64] is .BoundFunc(_)) {
+            .Some(args[0u64].clone())
+        } else {
+            .None
+        }
+        ta_sort_buf(mut vm, mut doc, kind, bi, byte_off, elem_len, cmp_opt)
+        return .Ok(.Obj(oid))
+    }
+    if method == "toSorted" {
+        let nbytes = elem_len * bpe
+        let copy: Vec<u8> = Vec.with_capacity(nbytes)
+        for k in 0u64..nbytes {
+            copy.push(vm.array_buffers[bi][byte_off + k])
+        }
+        let dst = make_typed_array_from_bytes(mut vm, kind, move copy)
+        if ta_get_meta(vm, dst) is .Some((_, dbi, doff, dlen)) {
+            let cmp_opt: Option<JsVal> = if args.len() > 0u64 && (args[0u64] is .Func(_) || args[0u64] is .BoundFunc(_)) {
+                .Some(args[0u64].clone())
+            } else {
+                .None
+            }
+            ta_sort_buf(mut vm, mut doc, kind, dbi, doff, dlen, cmp_opt)
+        }
+        return .Ok(.Obj(dst))
+    }
+    if method == "with" {
+        let raw = if args.len() > 0u64 { js_val_to_num(args[0u64].clone()).to_i64() } else { 0i64 }
+        let pos = if raw < 0i64 { n + raw } else { raw }
+        if pos < 0i64 || pos >= n {
+            return .Err("RangeError: invalid TypedArray index")
+        }
+        let nbytes = elem_len * bpe
+        let copy: Vec<u8> = Vec.with_capacity(nbytes)
+        for k in 0u64..nbytes {
+            copy.push(vm.array_buffers[bi][byte_off + k])
+        }
+        let dst = make_typed_array_from_bytes(mut vm, kind, move copy)
+        if ta_get_meta(vm, dst) is .Some((_, dbi, doff, _)) {
+            let nv: JsVal = if args.len() > 1u64 { args[1u64].clone() } else { .Num(0.0) }
+            ta_write_jsval(mut vm, kind, dbi, doff + pos.to_u64() * bpe, nv)
+        }
+        return .Ok(.Obj(dst))
+    }
+    if method == "indexOf" || method == "includes" {
+        let want: JsVal = if args.len() > 0u64 { args[0u64].clone() } else { .Undefined }
+        let is_inc = method == "includes"
+        let start_raw = if args.len() > 1u64 && !(args[1u64] is .Undefined) { js_val_to_num(args[1u64].clone()).to_i64() } else { 0i64 }
+        let start = ta_clamp_idx(start_raw, n)
+        for i in start..elem_len {
+            let cur = ta_read_jsval(mut vm, kind, bi, byte_off + i * bpe)
+            let hit = if is_inc { ta_same_value_zero(vm, cur, want) } else { js_strict_eq(cur, want) || (bigint_get_i64(vm, cur) is .Some(a) && bigint_get_i64(vm, want) is .Some(b) && a == b) }
+            if hit {
+                return .Ok(if is_inc { .Bool(true) } else { .Num(i.to_f64()) })
+            }
+        }
+        return .Ok(if is_inc { .Bool(false) } else { .Num(-1.0) })
+    }
+    if method == "forEach" {
+        if args.len() > 0u64 && (args[0u64] is .Func(_) || args[0u64] is .BoundFunc(_)) {
+            let cb = args[0u64].clone()
+            for i in 0u64..elem_len {
+                let v = ta_read_jsval(mut vm, kind, bi, byte_off + i * bpe)
+                let _ = ta_call_cb(mut vm, mut doc, cb, [v, .Num(i.to_f64()), .Obj(oid)])
+                if vm.fuel_hit || vm.uncaught_err.is_some() { break }
+            }
+        }
+        return .Ok(.Undefined)
+    }
+    if method == "map" {
+        let data: Vec<u8> = Vec.filled(elem_len * bpe, 0u8)
+        let dst = make_typed_array_from_bytes(mut vm, kind, move data)
+        if args.len() > 0u64 && (args[0u64] is .Func(_) || args[0u64] is .BoundFunc(_)) {
+            let cb = args[0u64].clone()
+            if ta_get_meta(vm, dst) is .Some((_, dbi, doff, _)) {
+                for i in 0u64..elem_len {
+                    let v = ta_read_jsval(mut vm, kind, bi, byte_off + i * bpe)
+                    let mv = ta_call_cb(mut vm, mut doc, cb, [v, .Num(i.to_f64()), .Obj(oid)])
+                    if vm.fuel_hit || vm.uncaught_err.is_some() { break }
+                    ta_write_jsval(mut vm, kind, dbi, doff + i * bpe, mv)
+                }
+            }
+        }
+        return .Ok(.Obj(dst))
+    }
+    if method == "filter" {
+        let kept: Vec<JsVal> = []
+        if args.len() > 0u64 && (args[0u64] is .Func(_) || args[0u64] is .BoundFunc(_)) {
+            let cb = args[0u64].clone()
+            for i in 0u64..elem_len {
+                let v = ta_read_jsval(mut vm, kind, bi, byte_off + i * bpe)
+                let keep = ta_call_cb(mut vm, mut doc, cb, [v.clone(), .Num(i.to_f64()), .Obj(oid)])
+                if vm.fuel_hit || vm.uncaught_err.is_some() { break }
+                if js_val_is_truthy(keep) {
+                    kept.push(move v)
+                }
+            }
+        }
+        let data: Vec<u8> = Vec.filled(kept.len() * bpe, 0u8)
+        let dst = make_typed_array_from_bytes(mut vm, kind, move data)
+        if ta_get_meta(vm, dst) is .Some((_, dbi, doff, _)) {
+            for i in 0u64..kept.len() {
+                ta_write_jsval(mut vm, kind, dbi, doff + i * bpe, kept[i].clone())
+            }
+        }
+        return .Ok(.Obj(dst))
+    }
+    if method == "reduce" {
+        if args.len() == 0u64 || !(args[0u64] is .Func(_) || args[0u64] is .BoundFunc(_)) {
+            return .Err("TypeError: reduce callback is not a function")
+        }
+        if elem_len == 0u64 && args.len() < 2u64 {
+            return .Err("TypeError: Reduce of empty TypedArray with no initial value")
+        }
+        let cb = args[0u64].clone()
+        let acc: JsVal = if args.len() >= 2u64 {
+            args[1u64].clone()
+        } else {
+            ta_read_jsval(mut vm, kind, bi, byte_off)
+        }
+        let start_i: u64 = if args.len() >= 2u64 { 0u64 } else { 1u64 }
+        for i in start_i..elem_len {
+            let v = ta_read_jsval(mut vm, kind, bi, byte_off + i * bpe)
+            acc = ta_call_cb(mut vm, mut doc, cb, [move acc, v, .Num(i.to_f64()), .Obj(oid)])
+            if vm.fuel_hit || vm.uncaught_err.is_some() { break }
+        }
+        return .Ok(move acc)
+    }
+    if method == "find" || method == "findIndex" {
+        let want_idx = method == "findIndex"
+        if args.len() > 0u64 && (args[0u64] is .Func(_) || args[0u64] is .BoundFunc(_)) {
+            let cb = args[0u64].clone()
+            for i in 0u64..elem_len {
+                let v = ta_read_jsval(mut vm, kind, bi, byte_off + i * bpe)
+                let hit = ta_call_cb(mut vm, mut doc, cb, [v.clone(), .Num(i.to_f64()), .Obj(oid)])
+                if vm.fuel_hit || vm.uncaught_err.is_some() { break }
+                if js_val_is_truthy(hit) {
+                    return .Ok(if want_idx { .Num(i.to_f64()) } else { move v })
+                }
+            }
+        }
+        return .Ok(if want_idx { .Num(-1.0) } else { .Undefined })
+    }
+    if method == "every" || method == "some" {
+        let is_every = method == "every"
+        if args.len() > 0u64 && (args[0u64] is .Func(_) || args[0u64] is .BoundFunc(_)) {
+            let cb = args[0u64].clone()
+            for i in 0u64..elem_len {
+                let v = ta_read_jsval(mut vm, kind, bi, byte_off + i * bpe)
+                let ok = js_val_is_truthy(ta_call_cb(mut vm, mut doc, cb, [v, .Num(i.to_f64()), .Obj(oid)]))
+                if vm.fuel_hit || vm.uncaught_err.is_some() { break }
+                if is_every && !ok { return .Ok(.Bool(false)) }
+                if !is_every && ok { return .Ok(.Bool(true)) }
+            }
+        }
+        return .Ok(.Bool(is_every))
     }
     if kind == "u8" {
         return u8array_call_method(mut vm, oid, method, args)
@@ -578,6 +908,24 @@ pub fn dataview_call_method(mut vm: JsVm, oid: u32, method: str, args: [JsVal]) 
             let (bi, off) = dv_check_bounds(vm, oid, args, 8u64)?
             let bits = std.f64.to_bits(val_arg)
             dv_write_u64(mut vm.array_buffers[bi], off, 8u64, bits, set_le)
+            .Ok(.Undefined)
+        }
+        "getBigInt64" | "getBigUint64" => {
+            let (bi, off) = dv_check_bounds(vm, oid, args, 8u64)?
+            let bits = dv_read_u64(vm.array_buffers[bi].view_of(), off, 8u64, get_le)
+            .Ok(.Obj(make_bigint_obj(mut vm, u64_to_i64_bits(bits))))
+        }
+        "setBigInt64" | "setBigUint64" => {
+            let (bi, off) = dv_check_bounds(vm, oid, args, 8u64)?
+            let iv: i64 = if args.len() > 1u64 {
+                match bigint_get_i64(vm, args[1u64].clone()) {
+                    .Some(b) => b,
+                    .None => if val_arg == val_arg { val_arg.to_i64() } else { 0i64 },
+                }
+            } else {
+                0i64
+            }
+            dv_write_u64(mut vm.array_buffers[bi], off, 8u64, i64_to_u64_bits(iv), set_le)
             .Ok(.Undefined)
         }
         _ => .Ok(.Undefined),
