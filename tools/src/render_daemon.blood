@@ -143,6 +143,7 @@ pub struct ActiveViewportState {
     pub raw_len: u64
     pub last_scroll_x: i64
     pub last_scroll_y: i64
+    pub dpr_bp: i64
 }
 
 pub struct RenderDaemonState {
@@ -163,6 +164,8 @@ pub struct RenderDaemonState {
     pub cache_dir: str
     pub disk_cache_enabled: bool
     pub viewport: Option<ActiveViewportState>
+    pub pending_dpr_bp: i64
+    pub pending_bmp: bool
 }
 
 priv fn default_shell_cache_dir() -> str needs { std.sys.Env } {
@@ -502,6 +505,8 @@ pub fn render_daemon_state_new(cache_dir: str, disk_cache_enabled: bool) -> Rend
         cache_dir: cache_dir.clone(),
         disk_cache_enabled: disk_cache_enabled,
         viewport: .None,
+        pending_dpr_bp: 10000,
+        pending_bmp: false,
     }
     let (def_fonts, fkey) = build_daemon_default_fonts(mut st)
     fireblood_gecko_render.render_session_attach_fonts(mut st.session, move def_fonts, fkey)
@@ -911,6 +916,109 @@ priv fn paint_active_viewport(
     cv
 }
 
+priv fn scale_dpr_i64_rd(v: i64, dpr_bp: i64) -> i64 {
+    if (dpr_bp <= 10000) { return v }
+    if (v >= 0) { (v * dpr_bp + 5000) / 10000 } else { -((-v * dpr_bp + 5000) / 10000) }
+}
+
+priv fn scale_dpr_u32_rd(v: u32, dpr_bp: i64) -> u32 {
+    if (dpr_bp <= 10000) { return v }
+    let s = scale_dpr_i64_rd(v.to_u64().to_i64(), dpr_bp)
+    if (s < 1) { 1u32 } else if (s > 4096) { 4096u32 } else { s.to_u64().to_u32() }
+}
+
+priv fn encode_frame_bytes(cv: fireblood_gecko_render.Canvas, want_bmp: bool) -> Vec<u8> {
+    if (want_bmp) {
+        fireblood_gecko_render.encode_canvas_bmp(cv)
+    } else {
+        fireblood_gecko_render.encode_canvas_png(cv)
+    }
+}
+
+priv fn paint_active_tile(
+    mut av: ActiveViewportState,
+    mut default_fonts: fireblood_gecko_render.RenderFonts,
+    tw_phys: u32,
+    th_phys: u32,
+    tx_phys: i64,
+    ty_phys: i64,
+    skip_fixed: bool,
+) -> fireblood_gecko_render.Canvas {
+    let has_sticky = ty_phys != 0 && tree_has_sticky_box(av.tree)
+    let saved_ys: Vec<i64> = []
+    if (has_sticky) {
+        let n = av.tree.boxes.len()
+        saved_ys = Vec.with_capacity<i64>(n)
+        for i in 0u64..n {
+            saved_ys.push(av.tree.boxes[i].y)
+        }
+        let vh_phys = scale_dpr_i64_rd(av.height.to_u64().to_i64(), av.dpr_bp)
+        fireblood_gecko_render.apply_sticky_offsets(mut av.tree, ty_phys, vh_phys)
+    }
+    let cv = if (!av.custom_fonts.is_empty()) {
+        fireblood_gecko_render.paint_layout_tile(mut av.tree, av.doc, av.ext, mut av.custom_fonts[0u64], tw_phys, th_phys, av.bg, tx_phys, ty_phys, skip_fixed)
+    } else {
+        fireblood_gecko_render.paint_layout_tile(mut av.tree, av.doc, av.ext, mut default_fonts, tw_phys, th_phys, av.bg, tx_phys, ty_phys, skip_fixed)
+    }
+    let js_canvases = collect_js_canvases(av.js_vm.view_of())
+    if (!js_canvases.is_empty()) {
+        let fixed_mask = fireblood_gecko_render.compute_fixed_box_mask(av.tree)
+        fireblood_gecko_render.shift_tree_non_fixed(mut av.tree, fixed_mask.view_of(), -tx_phys, -ty_phys)
+        fireblood_gecko_render.blit_js_canvases_to_canvas(mut cv, av.tree, js_canvases.view_of())
+        fireblood_gecko_render.shift_tree_non_fixed(mut av.tree, fixed_mask.view_of(), tx_phys, ty_phys)
+    }
+    if (has_sticky) {
+        for i in 0u64..saved_ys.len() {
+            av.tree.boxes[i].y = saved_ys[i]
+        }
+    }
+    cv
+}
+
+pub fn render_daemon_scroll_tile(
+    mut state: RenderDaemonState,
+    tile_x: i64,
+    tile_y: i64,
+    tile_w: u32,
+    tile_h: u32,
+    want_bmp: bool,
+) -> Result<(DaemonRenderOutcome, u32, u32), str> needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let .Some(av) = std.mem.replace(mut state.viewport, .None) else {
+        return .Err("no active viewport for tile")
+    }
+    let dpr_bp = if (av.dpr_bp >= 10000 && av.dpr_bp <= 30000) { av.dpr_bp } else { 10000 }
+    let tw_css: u32 = if (tile_w > 0u32) { tile_w } else { av.width }
+    let ty_max = if (av.doc_h > 1) { av.doc_h - 1 } else { 0 }
+    let ty_css = if (tile_y < 0) { 0 } else if (tile_y > ty_max) { ty_max } else { tile_y }
+    let tx_max = if (av.doc_w > tw_css.to_u64().to_i64()) { av.doc_w - tw_css.to_u64().to_i64() } else { 0 }
+    let tx_css = if (tile_x < 0) { 0 } else if (tile_x > tx_max) { tx_max } else { tile_x }
+    let avail_h = if (av.doc_h > ty_css) { av.doc_h - ty_css } else { 1 }
+    let req_th = if (tile_h > 0u32) { tile_h.to_u64().to_i64() } else { 1024 }
+    let th_css_i = if (req_th < avail_h) { req_th } else { avail_h }
+    let th_css_i2 = if (th_css_i < 1) { 1 } else if (th_css_i > 2048) { 2048 } else { th_css_i }
+    let tw_phys = scale_dpr_u32_rd(tw_css, dpr_bp)
+    let th_phys = scale_dpr_u32_rd(th_css_i2.to_u64().to_u32(), dpr_bp)
+    let tx_phys = scale_dpr_i64_rd(tx_css, dpr_bp)
+    let ty_phys = scale_dpr_i64_rd(ty_css, dpr_bp)
+    let cv = paint_active_tile(mut av, mut state.session.fonts, tw_phys, th_phys, tx_phys, ty_phys, ty_css > 0)
+    let doc_w = av.doc_w
+    let doc_h = av.doc_h
+    state.viewport = .Some(move av)
+    let img = encode_frame_bytes(cv, want_bmp)
+    let t1 = std.sys.Clock.now()
+    .Ok((DaemonRenderOutcome {
+        png: move img,
+        cache_hit: "tile",
+        elapsed_us: if (t1 >= t0) { (t1 - t0) / 1000u64 } else { 0u64 },
+        cssom_hits: state.session.cssom_hits,
+        doc_w: doc_w,
+        doc_h: doc_h,
+        scroll_x: tx_css,
+        scroll_y: ty_css,
+    }, tw_phys, th_phys))
+}
+
 priv fn store_and_paint_viewport(
     mut state: RenderDaemonState,
     move doc: fireblood_gecko_html5.HtmlDocument,
@@ -933,6 +1041,14 @@ priv fn store_and_paint_viewport(
     let (doc_w, doc_h) = fireblood_gecko_render.doc_scroll_bounds(tree, width, height)
     let sx = clamp_scroll_i64(scroll_x, doc_w, width)
     let sy = clamp_scroll_i64(scroll_y, doc_h, height)
+    let dpr_bp = if (state.pending_dpr_bp >= 10000 && state.pending_dpr_bp <= 30000) { state.pending_dpr_bp } else { 10000 }
+    if (dpr_bp > 10000) {
+        fireblood_gecko_render.scale_tree_for_dpr(mut tree, mut ext, dpr_bp)
+    }
+    let vw_phys = scale_dpr_u32_rd(width, dpr_bp)
+    let vh_phys = scale_dpr_u32_rd(height, dpr_bp)
+    let sx_phys = scale_dpr_i64_rd(sx, dpr_bp)
+    let sy_phys = scale_dpr_i64_rd(sy, dpr_bp)
     let av = ActiveViewportState {
         doc: move doc,
         ext: move ext,
@@ -952,8 +1068,10 @@ priv fn store_and_paint_viewport(
         raw_len: raw_len,
         last_scroll_x: sx,
         last_scroll_y: sy,
+        dpr_bp: dpr_bp,
     }
-    let cv = paint_active_viewport(mut av, mut state.session.fonts, width, height, sx, sy, sx != 0 || sy != 0)
+    let draw_sb = !state.pending_bmp && (sx != 0 || sy != 0)
+    let cv = paint_active_viewport(mut av, mut state.session.fonts, vw_phys, vh_phys, sx_phys, sy_phys, draw_sb)
     state.viewport = .Some(move av)
     (move cv, doc_w, doc_h, sx, sy)
 }
@@ -1115,6 +1233,7 @@ pub fn render_daemon_init_js(
         raw_len: html.len(),
         last_scroll_x: 0,
         last_scroll_y: 0,
+        dpr_bp: 10000,
     }
     let cv = paint_active_viewport(mut av, mut state.session.fonts, width, height, 0, 0, doc_h > height.to_u64().to_i64())
     state.viewport = .Some(move av)
@@ -1189,7 +1308,15 @@ pub fn render_daemon_hit_test(
     }
     let sx = clamp_scroll_i64(scroll_x, av.doc_w, av.width)
     let sy = clamp_scroll_i64(scroll_y, av.doc_h, av.height)
-    fireblood_gecko_render.hit_test_at_scroll(av.tree, av.doc, vx, vy, sx, sy)
+    let dpr_bp = if (av.dpr_bp >= 10000 && av.dpr_bp <= 30000) { av.dpr_bp } else { 10000 }
+    fireblood_gecko_render.hit_test_at_scroll(
+        av.tree,
+        av.doc,
+        scale_dpr_i64_rd(vx, dpr_bp),
+        scale_dpr_i64_rd(vy, dpr_bp),
+        scale_dpr_i64_rd(sx, dpr_bp),
+        scale_dpr_i64_rd(sy, dpr_bp),
+    )
 }
 
 priv fn render_daemon_execute(
@@ -1218,8 +1345,8 @@ pub fn render_daemon_execute_scrolled(
     let raw_len = html.len()
     let dkey = shell_cache_key(raw_hash, raw_len, width, height, dark)
 
-    // Tier 0 (RAM exact PNG hit): zero parse/layout/paint/PNG-encode (only at origin scroll 0,0).
-    if (scroll_x == 0 && scroll_y == 0) {
+    // Tier 0 (RAM exact PNG hit): zero parse/layout/paint/PNG-encode (only at origin scroll 0,0, 1x PNG).
+    if (!state.pending_bmp && state.pending_dpr_bp <= 10000 && scroll_x == 0 && scroll_y == 0) {
         if (ram_png_cache_lookup(mut state.ram_png, raw_hash, raw_len, width, height, dark) is .Some(hit_png)) {
             let (dw, dh) = match state.viewport {
                 .Some(av) if av.raw_hash == raw_hash && av.raw_len == raw_len && av.width == width && av.height == height && av.dark == dark => (av.doc_w, av.doc_h)
@@ -1239,8 +1366,8 @@ pub fn render_daemon_execute_scrolled(
         }
     }
 
-    // Tier 1 (Disk OCTS v1 exact snapshot hit across daemon restarts, origin scroll 0,0).
-    if (scroll_x == 0 && scroll_y == 0 && state.disk_cache_enabled && !state.cache_dir.is_empty()) {
+    // Tier 1 (Disk OCTS v1 exact snapshot hit across daemon restarts, origin scroll 0,0, 1x PNG).
+    if (!state.pending_bmp && state.pending_dpr_bp <= 10000 && scroll_x == 0 && scroll_y == 0 && state.disk_cache_enabled && !state.cache_dir.is_empty()) {
         let spath = shell_snapshot_path(state.cache_dir, dkey)
         let snap_opt: Option<fireblood_gecko_render.ShellSnapshot> = try {
             fireblood_gecko_render.shell_cache_load_snapshot(spath)?
@@ -1283,7 +1410,7 @@ pub fn render_daemon_execute_scrolled(
     let has_emoji = fireblood_gecko_render.has_potential_emoji_utf8(html)
     let has_embedded = html.contains("@font-face") && html.contains("data:")
     let needs_alt = state.use_pure_resolve && !fireblood_gecko_render.extract_alt_sans_font_families(ext, sans_stack).is_empty()
-    let use_default_session = !has_emoji && !has_embedded && !needs_alt && sans_stack.is_empty() && serif_stack.is_empty() && mono_stack.is_empty()
+    let use_default_session = state.pending_dpr_bp <= 10000 && !has_emoji && !has_embedded && !needs_alt && sans_stack.is_empty() && serif_stack.is_empty() && mono_stack.is_empty()
 
     let (canvas, hit_label, doc_w, doc_h, sx, sy) = if (use_default_session) {
         if (scroll_x == 0 && scroll_y == 0) {
@@ -1315,6 +1442,7 @@ pub fn render_daemon_execute_scrolled(
                 raw_len: raw_len,
                 last_scroll_x: 0,
                 last_scroll_y: 0,
+                dpr_bp: 10000,
             })
             (move res.canvas, lbl, dw, dh, 0i64, 0i64)
         } else {
@@ -1336,11 +1464,11 @@ pub fn render_daemon_execute_scrolled(
         (move cv, "cold", dw, dh, csx, csy)
     }
 
-    if (sx == 0 && sy == 0) {
+    if (!state.pending_bmp && state.pending_dpr_bp <= 10000 && sx == 0 && sy == 0) {
         save_disk_snapshot(state, dkey, url, raw_hash, raw_len, width, height, dark, canvas)
     }
-    let png = fireblood_gecko_render.encode_canvas_png(canvas)
-    if (sx == 0 && sy == 0) {
+    let png = encode_frame_bytes(canvas, state.pending_bmp)
+    if (!state.pending_bmp && state.pending_dpr_bp <= 10000 && sx == 0 && sy == 0) {
         ram_png_cache_put(mut state.ram_png, raw_hash, raw_len, width, height, dark, png.clone())
     }
     let t1 = std.sys.Clock.now()
@@ -1478,7 +1606,7 @@ priv fn rd_json_i64_or(obj: view std.json.Value, key: str, fb: i64) -> i64 {
     fb
 }
 
-priv fn rd_ok_json(
+priv fn rd_ok_json_ext(
     req_id: str,
     hit: str,
     elapsed_us: u64,
@@ -1489,9 +1617,11 @@ priv fn rd_ok_json(
     doc_h: i64,
     scroll_x: i64,
     scroll_y: i64,
+    is_tile: bool,
+    mime: str,
 ) -> str {
     let ms = (elapsed_us + 500u64) / 1000u64
-    let b = std.bytes.Bytes.with_capacity(req_id.len() + 256u64)
+    let b = std.bytes.Bytes.with_capacity(req_id.len() + 288u64)
     b.push_str("{\"ok\":true,\"req_id\":")
     rd_push_json_str(mut b, req_id)
     b.push_str(",\"cache_hit\":")
@@ -1514,8 +1644,27 @@ priv fn rd_ok_json(
     b.push_i64(scroll_x)
     b.push_str(",\"scroll_y\":")
     b.push_i64(scroll_y)
+    b.push_str(",\"tile\":")
+    b.push_str(if (is_tile) { "true" } else { "false" })
+    b.push_str(",\"mime\":")
+    rd_push_json_str(mut b, mime)
     b.push_str("}")
     b.to_str() catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"encode error\"}" }
+}
+
+priv fn rd_ok_json(
+    req_id: str,
+    hit: str,
+    elapsed_us: u64,
+    cssom_hits: u64,
+    width: u32,
+    height: u32,
+    doc_w: i64,
+    doc_h: i64,
+    scroll_x: i64,
+    scroll_y: i64,
+) -> str {
+    rd_ok_json_ext(req_id, hit, elapsed_us, cssom_hits, width, height, doc_w, doc_h, scroll_x, scroll_y, false, "image/png")
 }
 
 priv fn rd_hit_test_json(req_id: str, h: fireblood_gecko_render.HitResult) -> str {
@@ -1614,8 +1763,28 @@ pub fn run_render_daemon_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs,
             let sy = rd_json_i64_or(obj, "scroll_y", 0)
             let rw = rd_json_u64_or(obj, "width", 0u64)
             let rh = rd_json_u64_or(obj, "height", 0u64)
+            let is_tile = rd_json_bool_or(obj, "tile", false)
+            let fmt = rd_json_str_or(obj, "format", "png")
+            let want_bmp = fmt == "bmp"
+            let mime = if (want_bmp) { "image/bmp" } else { "image/png" }
             let width: u32 = if (rw == 0u64) { 0u32 } else if (rw < 64u64) { 64u32 } else if (rw > 4096u64) { 4096u32 } else { rw.to_u32() }
             let height: u32 = if (rh == 0u64) { 0u32 } else if (rh < 64u64) { 64u32 } else if (rh > 4096u64) { 4096u32 } else { rh.to_u32() }
+            if (is_tile) {
+                let ty = rd_json_i64_or(obj, "tile_y", sy)
+                let tx = rd_json_i64_or(obj, "tile_x", sx)
+                let rth = rd_json_u64_or(obj, "tile_h", rh)
+                let th: u32 = if (rth == 0u64) { 1024u32 } else if (rth < 64u64) { 64u32 } else if (rth > 2048u64) { 2048u32 } else { rth.to_u32() }
+                match render_daemon_scroll_tile(mut state, tx, ty, width, th, want_bmp) {
+                    .Ok((res, tw_phys, th_phys)) => {
+                        let js = rd_ok_json_ext(req_id, res.cache_hit, res.elapsed_us, res.cssom_hits, tw_phys, th_phys, res.doc_w, res.doc_h, res.scroll_x, res.scroll_y, true, mime)
+                        if (!rd_write_response(js, res.png.view_of())) { return 0u8 }
+                    }
+                    .Err(e) => {
+                        if (!rd_write_response(rd_error_json(req_id, e), empty_png.view_of())) { return 0u8 }
+                    }
+                }
+                continue
+            }
             match render_daemon_scroll(mut state, sx, sy, width, height) {
                 .Ok(res) => {
                     let vw = if (width > 0u32) { width } else { match state.viewport { .Some(av) => av.width, .None => 1280u32 } }
@@ -1717,12 +1886,23 @@ pub fn run_render_daemon_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs,
         let enable_js = rd_json_bool_or(obj, "enable_js", false)
         let sx = rd_json_i64_or(obj, "scroll_x", 0)
         let sy = rd_json_i64_or(obj, "scroll_y", 0)
+        let dpr_raw = rd_json_u64_or(obj, "dpr_bp", 10000u64).to_i64()
+        let dpr_bp = if (dpr_raw < 10000) { 10000 } else if (dpr_raw > 30000) { 30000 } else { dpr_raw }
+        let fmt = rd_json_str_or(obj, "format", "png")
+        let want_bmp = fmt == "bmp"
+        let mime = if (want_bmp) { "image/bmp" } else { "image/png" }
+        state.pending_dpr_bp = dpr_bp
+        state.pending_bmp = want_bmp
         let res = if (enable_js) {
             render_daemon_init_js(mut state, html, width, height, dark)
         } else {
             render_daemon_execute_scrolled(mut state, html, url, width, height, dark, sx, sy)
         }
-        let js = rd_ok_json(req_id, res.cache_hit, res.elapsed_us, res.cssom_hits, width, height, res.doc_w, res.doc_h, res.scroll_x, res.scroll_y)
+        state.pending_dpr_bp = 10000
+        state.pending_bmp = false
+        let out_w = scale_dpr_u32_rd(width, dpr_bp)
+        let out_h = scale_dpr_u32_rd(height, dpr_bp)
+        let js = rd_ok_json_ext(req_id, res.cache_hit, res.elapsed_us, res.cssom_hits, out_w, out_h, res.doc_w, res.doc_h, res.scroll_x, res.scroll_y, false, mime)
         if (!rd_write_response(js, res.png.view_of())) {
             return 0u8
         }
