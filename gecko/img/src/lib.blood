@@ -1,7 +1,7 @@
 namespace fireblood_gecko_img
 
 // Pure-Blood, zero-C image decoding crate: RFC 4648 Base64, percent-encoding,
-// `data:` URI parsing, RFC 1950/1951 zlib/DEFLATE, PNG/JPEG/GIF/BMP/ICO/WebP(VP8L),
+// `data:` URI parsing, RFC 1950/1951 zlib/DEFLATE, PNG/JPEG/GIF/BMP/ICO/WebP(VP8L)/SVG,
 // and RGBA image resizing.
 
 pub const IMG_CRATE_VERSION: str = "0.2.2"
@@ -114,7 +114,258 @@ priv fn decode_gif_wired(bytes: [u8]) -> Option<DecodedImage> {
     .None
 }
 
-/// Auto-detects PNG, JPEG, GIF87a/89a, BMP (CORE/INFO/V2-V5, RLE/BITFIELDS), ICO/CUR, or WebP and decodes to RGBA8.
+priv fn is_xml_ws(b: u8) -> bool {
+    b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 || b == 32u8
+}
+
+priv fn svg_ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 65u8 && b <= 90u8) { b + 32u8 } else { b }
+}
+
+priv fn skip_xml_bom(bytes: [u8]) -> u64 {
+    if (bytes.len() >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8) {
+        3u64
+    } else {
+        0u64
+    }
+}
+
+priv fn find_svg_open_tag_range(bytes: [u8]) -> Option<(u64, u64)> {
+    let n = bytes.len()
+    let i = skip_xml_bom(bytes)
+    let prolog_steps = 0u64
+    while (prolog_steps < 64u64 && i < n) {
+        while (i < n && is_xml_ws(bytes[i])) {
+            i += 1u64
+        }
+        if (i + 2u64 <= n && bytes[i] == '<' && bytes[i + 1u64] == '?') {
+            i += 2u64
+            let found = false
+            while (i + 1u64 < n) {
+                if (bytes[i] == '?' && bytes[i + 1u64] == '>') {
+                    i += 2u64
+                    found = true
+                    break
+                }
+                i += 1u64
+            }
+            if (!found) { return .None }
+            prolog_steps += 1u64
+            continue
+        }
+        if (i + 4u64 <= n && bytes[i] == '<' && bytes[i + 1u64] == '!' && bytes[i + 2u64] == '-' && bytes[i + 3u64] == '-') {
+            i += 4u64
+            let found = false
+            while (i + 2u64 < n) {
+                if (bytes[i] == '-' && bytes[i + 1u64] == '-' && bytes[i + 2u64] == '>') {
+                    i += 3u64
+                    found = true
+                    break
+                }
+                i += 1u64
+            }
+            if (!found) { return .None }
+            prolog_steps += 1u64
+            continue
+        }
+        if (i + 2u64 <= n && bytes[i] == '<' && bytes[i + 1u64] == '!') {
+            i += 2u64
+            let found = false
+            while (i < n) {
+                if (bytes[i] == '>') {
+                    i += 1u64
+                    found = true
+                    break
+                }
+                i += 1u64
+            }
+            if (!found) { return .None }
+            prolog_steps += 1u64
+            continue
+        }
+        break
+    }
+    if (i + 4u64 > n || bytes[i] != '<') {
+        return .None
+    }
+    if (svg_ascii_lower_byte(bytes[i + 1u64]) != 's'
+        || svg_ascii_lower_byte(bytes[i + 2u64]) != 'v'
+        || svg_ascii_lower_byte(bytes[i + 3u64]) != 'g') {
+        return .None
+    }
+    if (i + 4u64 < n) {
+        let next = bytes[i + 4u64]
+        if (!is_xml_ws(next) && next != '/' && next != '>') {
+            return .None
+        }
+    }
+    let attr_start = i + 4u64
+    let j = attr_start
+    let quote: u8 = 0u8
+    while (j < n) {
+        let b = bytes[j]
+        if (quote != 0u8) {
+            if (b == quote) { quote = 0u8 }
+        } else if (b == '"' || b == '\'') {
+            quote = b
+        } else if (b == '>') {
+            return .Some((attr_start, j))
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn svg_slice_str(bytes: [u8], start: u64, end: u64) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for k in start..end {
+        out.push_byte(bytes[k])
+    }
+    try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn parse_svg_len_attr(raw: str) -> Option<f64> {
+    let s = ascii_lower_str_img(raw.trim())
+    if (s.is_empty() || s.ends_with("%")) {
+        return .None
+    }
+    let num_s = if (s.ends_with("px")) {
+        s[0u64..s.len() - 2u64].trim()
+    } else {
+        s
+    }
+    let v = std.num.parse_f64(num_s) catch { std.Malformed { .. } => return .None }
+    if (v > 0.0 && v == v) {
+        .Some(v)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_svg_viewbox_dims(raw: str) -> Option<(f64, f64)> {
+    let norm = raw.replace(",", " ")
+    let parts = norm.split(" ")
+    let nums: Vec<f64> = []
+    for i in 0u64..parts.len() {
+        let p = parts[i].trim()
+        if (p.is_empty()) { continue }
+        let v = std.num.parse_f64(p) catch { std.Malformed { .. } => return .None }
+        nums.push(v)
+    }
+    if (nums.len() == 4u64 && nums[2u64] > 0.0 && nums[3u64] > 0.0) {
+        .Some((nums[2u64], nums[3u64]))
+    } else {
+        .None
+    }
+}
+
+priv fn clamp_svg_dims(raw_w: f64, raw_h: f64) -> (u64, u64) {
+    let max_d = MAX_IMAGE_DIM.to_f64()
+    let wf = raw_w
+    let hf = raw_h
+    if (wf > max_d || hf > max_d) {
+        let s = if (wf > hf) { max_d / wf } else { max_d / hf }
+        wf *= s
+        hf *= s
+    }
+    let w = (wf + 0.5).to_i64()
+    let h = (hf + 0.5).to_i64()
+    let wu: u64 = if (w < 1i64) { 1u64 } else if (w > MAX_IMAGE_DIM.to_i64()) { MAX_IMAGE_DIM.to_u64() } else { w.to_u64() }
+    let hu: u64 = if (h < 1i64) { 1u64 } else if (h > MAX_IMAGE_DIM.to_i64()) { MAX_IMAGE_DIM.to_u64() } else { h.to_u64() }
+    (wu, hu)
+}
+
+priv fn extract_svg_intrinsic_dims(bytes: [u8], attr_start: u64, attr_end: u64) -> (u64, u64) {
+    let w_opt: Option<f64> = .None
+    let h_opt: Option<f64> = .None
+    let vb_opt: Option<(f64, f64)> = .None
+    let i = attr_start
+    while (i < attr_end) {
+        while (i < attr_end && (is_xml_ws(bytes[i]) || bytes[i] == '/')) {
+            i += 1u64
+        }
+        let ns = i
+        while (i < attr_end && !is_xml_ws(bytes[i]) && bytes[i] != '=' && bytes[i] != '/') {
+            i += 1u64
+        }
+        let ne = i
+        while (i < attr_end && is_xml_ws(bytes[i])) {
+            i += 1u64
+        }
+        if (i >= attr_end || bytes[i] != '=') {
+            continue
+        }
+        i += 1u64
+        while (i < attr_end && is_xml_ws(bytes[i])) {
+            i += 1u64
+        }
+        if (i >= attr_end) { break }
+        let q = bytes[i]
+        let vs = i
+        let ve = i
+        if (q == '"' || q == '\'') {
+            i += 1u64
+            vs = i
+            while (i < attr_end && bytes[i] != q) {
+                i += 1u64
+            }
+            ve = i
+            if (i < attr_end) { i += 1u64 }
+        } else {
+            while (i < attr_end && !is_xml_ws(bytes[i]) && bytes[i] != '/') {
+                i += 1u64
+            }
+            ve = i
+        }
+        if (ne > ns) {
+            if (svg_slice_str(bytes, ns, ne) is .Some(raw_name) && svg_slice_str(bytes, vs, ve) is .Some(raw_val)) {
+                let name = ascii_lower_str_img(raw_name)
+                if (name == "width") {
+                    w_opt = parse_svg_len_attr(raw_val)
+                } else if (name == "height") {
+                    h_opt = parse_svg_len_attr(raw_val)
+                } else if (name == "viewbox") {
+                    vb_opt = parse_svg_viewbox_dims(raw_val)
+                }
+            }
+        }
+    }
+    match (w_opt, h_opt, vb_opt) {
+        (.Some(w), .Some(h), _) => clamp_svg_dims(w, h)
+        (.Some(w), .None, .Some((vw, vh))) => clamp_svg_dims(w, w * vh / vw)
+        (.None, .Some(h), .Some((vw, vh))) => clamp_svg_dims(h * vw / vh, h)
+        (.None, .None, .Some((vw, vh))) => clamp_svg_dims(vw, vh)
+        (.Some(w), .None, .None) => clamp_svg_dims(w, w)
+        (.None, .Some(h), .None) => clamp_svg_dims(h, h)
+        _ => (300u64, 150u64)
+    }
+}
+
+priv fn decode_svg_wired(bytes: [u8]) -> Option<DecodedImage> {
+    let .Some((s, e)) = find_svg_open_tag_range(bytes) else {
+        return .None
+    }
+    let (tw, th) = extract_svg_intrinsic_dims(bytes, s, e)
+    let start = skip_xml_bom(bytes)
+    while (start < bytes.len() && is_xml_ws(bytes[start])) {
+        start += 1u64
+    }
+    let payload = if (start > 0u64) { bytes[start..bytes.len()] } else { bytes }
+    match fireblood_gecko_svg_dom_raster.render_svg_to_rgba(payload, tw, th) {
+        .Ok(img) => .Some(DecodedImage {
+            width: img.width.to_u32(),
+            height: img.height.to_u32(),
+            rgba: move img.pixels,
+        })
+        .Err(_) => .None
+    }
+}
+
+/// Auto-detects PNG, JPEG, GIF87a/89a, BMP (CORE/INFO/V2-V5, RLE/BITFIELDS), ICO/CUR, WebP, or SVG and decodes to RGBA8.
 pub fn decode_image_bytes(bytes: [u8]) -> Option<DecodedImage> {
     if (bytes.len() >= 8 && bytes[0] == 137 && bytes[1] == 80 && bytes[2] == 78 && bytes[3] == 71) {
         return decode_png_wired(bytes)
@@ -134,6 +385,9 @@ pub fn decode_image_bytes(bytes: [u8]) -> Option<DecodedImage> {
     if (bytes.len() >= 20 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F' && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P') {
         return decode_webp_wired(bytes)
     }
+    if (find_svg_open_tag_range(bytes).is_some()) {
+        return decode_svg_wired(bytes)
+    }
     .None
 }
 
@@ -149,6 +403,10 @@ pub fn decode_image_data_uri(uri: str) -> Option<DecodedImage> {
         .Some(.Bmp(bytes)) => decode_bmp_wired(bytes.view_of())
         .Some(.Ico(bytes)) => decode_ico_wired(bytes.view_of())
         .Some(.Webp(bytes)) => decode_webp_wired(bytes.view_of())
+        .Some(.Svg(svg_text)) => {
+            let b = std.bytes.of_str(svg_text)
+            decode_svg_wired(b.view_of())
+        }
         _ => .None
     }
 }
