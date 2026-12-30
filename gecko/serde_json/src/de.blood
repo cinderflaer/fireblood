@@ -1,0 +1,362 @@
+namespace fireblood_gecko_serde_json
+
+// Streaming RFC 8259 JSON parser supporting full Unicode escapes, UTF-16 surrogate pairs,
+// strict number grammar, exact line/column error reporting, and recursion depth limit (128).
+
+pub const MAX_RECURSION_DEPTH: u64 = 128u64
+
+priv struct Parser {
+    priv src: Vec<u8>
+    priv pos: u64
+    priv len: u64
+    priv line: u64
+    priv col: u64
+    priv depth: u64
+}
+
+priv fn Parser.new(data: Vec<u8>) -> Parser {
+    let len = data.len()
+    Parser { src: data.clone(), pos: 0u64, len, line: 1u64, col: 1u64, depth: 0u64 }
+}
+
+priv fn Parser.peek(val: Parser) -> Option<u8> {
+    if val.pos < val.len { .Some(val.src[val.pos]) } else { .None }
+}
+
+priv fn Parser.advance(mut val: Parser) -> Option<u8> {
+    if val.pos >= val.len {
+        return .None
+    }
+    let b = val.src[val.pos]
+    val.pos += 1u64
+    if b == 10u8 {
+        val.line += 1u64
+        val.col = 1u64
+    } else {
+        val.col += 1u64
+    }
+    .Some(b)
+}
+
+priv fn Parser.skip_ws(mut val: Parser) {
+    while val.pos < val.len {
+        let b = val.src[val.pos]
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            let _ = val.advance()
+        } else {
+            return
+        }
+    }
+}
+
+priv fn Parser.err(val: Parser, code: ErrorCode, msg: str) -> JsonError {
+    json_err(code, val.line, val.col, msg)
+}
+
+priv fn hex_digit(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_i64() }
+    else if b >= 65u8 && b <= 70u8 { (b - 65u8).to_i64() + 10 }
+    else if b >= 97u8 && b <= 102u8 { (b - 97u8).to_i64() + 10 }
+    else { -1 }
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn Parser.parse_hex4(mut val: Parser) -> Result<u32, JsonError> {
+    let acc: u32 = 0u32
+    for _ in 0u64..4u64 {
+        let .Some(b) = val.advance() else {
+            return .Err(val.err(.UnexpectedEndOfHexEscape, "unexpected EOF in \\u escape"))
+        }
+        let d = hex_digit(b)
+        if d < 0 {
+            return .Err(val.err(.InvalidEscape, "invalid hex digit in \\u escape"))
+        }
+        acc = (acc << 4u32) | d.to_u32()
+    }
+    .Ok(acc)
+}
+
+priv fn Parser.parse_string(mut val: Parser) -> Result<str, JsonError> {
+    let _ = val.advance() // consume opening '"'
+    let out = std.bytes.Bytes.new()
+    loop {
+        let .Some(b) = val.advance() else {
+            return .Err(val.err(.EofWhileParsingString, "unterminated string"))
+        }
+        if b == 34u8 {
+            let s = out.to_str() catch {
+                std.Malformed { .. } => return .Err(val.err(.InvalidUtf8, "invalid UTF-8 in string"))
+            }
+            return .Ok(s)
+        }
+        if b < 0x20u8 {
+            return .Err(val.err(.ControlCharacterWhileParsingString, "unescaped control character"))
+        }
+        if b == 92u8 {
+            let .Some(esc) = val.advance() else {
+                return .Err(val.err(.EofWhileParsingString, "unterminated escape"))
+            }
+            match esc {
+                34u8 => out.push_byte(34u8)
+                92u8 => out.push_byte(92u8)
+                47u8 => out.push_byte(47u8)
+                98u8 => out.push_byte(8u8)
+                102u8 => out.push_byte(12u8)
+                110u8 => out.push_byte(10u8)
+                114u8 => out.push_byte(13u8)
+                116u8 => out.push_byte(9u8)
+                117u8 => {
+                    let hi = val.parse_hex4()?
+                    if hi >= 0xD800u32 && hi <= 0xDBFFu32 {
+                        let .Some(b1) = val.advance() else {
+                            return .Err(val.err(.LoneLeadingSurrogateInHexEscape, "lone leading surrogate"))
+                        }
+                        let .Some(b2) = val.advance() else {
+                            return .Err(val.err(.LoneLeadingSurrogateInHexEscape, "lone leading surrogate"))
+                        }
+                        if b1 != 92u8 || b2 != 117u8 {
+                            return .Err(val.err(.LoneLeadingSurrogateInHexEscape, "expected \\u low surrogate"))
+                        }
+                        let lo = val.parse_hex4()?
+                        if lo < 0xDC00u32 || lo > 0xDFFFu32 {
+                            return .Err(val.err(.InvalidUnicodeCodePoint, "invalid low surrogate"))
+                        }
+                        let cp = 0x10000u32 + (((hi - 0xD800u32) << 10u32) | (lo - 0xDC00u32))
+                        push_utf8_cp(mut out, cp)
+                    } else if hi >= 0xDC00u32 && hi <= 0xDFFFu32 {
+                        return .Err(val.err(.LoneLeadingSurrogateInHexEscape, "unexpected trailing surrogate"))
+                    } else {
+                        push_utf8_cp(mut out, hi)
+                    }
+                }
+                _ => return .Err(val.err(.InvalidEscape, "invalid escape sequence"))
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn Parser.expect_lit(mut val: Parser, lit: str) -> Result<(), JsonError> {
+    let lb = std.bytes.of_str(lit)
+    for i in 0u64..lb.len() {
+        let .Some(b) = val.advance() else {
+            return .Err(val.err(.EofWhileParsingValue, "unexpected EOF in literal"))
+        }
+        if b != lb[i] {
+            return .Err(val.err(.ExpectedSomeIdent, "invalid literal"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn Parser.parse_number(mut val: Parser) -> Result<Number, JsonError> {
+    let start = val.pos
+    let neg = false
+    if val.peek() == .Some(45u8) {
+        neg = true
+        let _ = val.advance()
+    }
+    let .Some(d0) = val.peek() else {
+        return .Err(val.err(.InvalidNumber, "empty number"))
+    }
+    if d0 == 48u8 {
+        let _ = val.advance()
+        if val.peek() is .Some(next) && next >= 48u8 && next <= 57u8 {
+            return .Err(val.err(.InvalidNumber, "leading zero not allowed"))
+        }
+    } else if d0 >= 49u8 && d0 <= 57u8 {
+        while val.peek() is .Some(d) && d >= 48u8 && d <= 57u8 {
+            let _ = val.advance()
+        }
+    } else {
+        return .Err(val.err(.InvalidNumber, "expected digit"))
+    }
+    let is_float = false
+    if val.peek() == .Some(46u8) {
+        is_float = true
+        let _ = val.advance()
+        let frac_start = val.pos
+        while val.peek() is .Some(d) && d >= 48u8 && d <= 57u8 {
+            let _ = val.advance()
+        }
+        if val.pos == frac_start {
+            return .Err(val.err(.InvalidNumber, "expected fractional digit"))
+        }
+    }
+    if val.peek() is .Some(eb) && (eb == 101u8 || eb == 69u8) {
+        is_float = true
+        let _ = val.advance()
+        if val.peek() is .Some(sb) && (sb == 43u8 || sb == 45u8) {
+            let _ = val.advance()
+        }
+        let exp_start = val.pos
+        while val.peek() is .Some(d) && d >= 48u8 && d <= 57u8 {
+            let _ = val.advance()
+        }
+        if val.pos == exp_start {
+            return .Err(val.err(.InvalidNumber, "expected exponent digit"))
+        }
+    }
+    let end = val.pos
+    let nb = std.bytes.Bytes.with_capacity(end - start)
+    let k = start
+    while k < end {
+        nb.push_byte(val.src[k])
+        k += 1u64
+    }
+    let text = nb.to_str() catch {
+        std.Malformed { .. } => return .Err(val.err(.InvalidNumber, "invalid number utf8"))
+    }
+    if !is_float {
+        if !neg {
+            let u_opt: Option<u64> = try { .Some(std.num.parse_u64(text)?) } catch {
+                std.Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            }
+            if u_opt is .Some(u) {
+                return .Ok(number_from_u64(u))
+            }
+        } else {
+            let i_opt: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch {
+                std.Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            }
+            if i_opt is .Some(iv) {
+                return .Ok(number_from_i64(iv))
+            }
+        }
+    }
+    let fv = std.num.parse_f64(text) catch {
+        std.Malformed { .. } => return .Err(val.err(.InvalidNumber, "invalid float"))
+    }
+    match number_from_f64(fv) {
+        .Some(num) => .Ok(num)
+        .None => .Err(val.err(.NumberOutOfRange, "number out of finite f64 range"))
+    }
+}
+
+priv fn Parser.parse_array(mut val: Parser) -> Result<Value, JsonError> {
+    if val.depth >= MAX_RECURSION_DEPTH {
+        return .Err(val.err(.RecursionLimitExceeded, "recursion limit exceeded"))
+    }
+    val.depth += 1u64
+    let _ = val.advance() // '['
+    let items: Vec<Value> = []
+    val.skip_ws()
+    if val.peek() == .Some(93u8) {
+        let _ = val.advance()
+        val.depth -= 1u64
+        return .Ok(.Array(items))
+    }
+    loop {
+        let v = val.parse_value()?
+        items.push(v)
+        val.skip_ws()
+        let .Some(sep) = val.advance() else {
+            return .Err(val.err(.EofWhileParsingList, "unterminated array"))
+        }
+        if sep == 93u8 {
+            val.depth -= 1u64
+            return .Ok(.Array(items))
+        }
+        if sep != 44u8 {
+            return .Err(val.err(.ExpectedListCommaOrEnd, "expected ',' or ']'"))
+        }
+        val.skip_ws()
+        if val.peek() == .Some(93u8) {
+            return .Err(val.err(.TrailingComma, "trailing comma in array"))
+        }
+    }
+}
+
+priv fn Parser.parse_object(mut val: Parser) -> Result<Value, JsonError> {
+    if val.depth >= MAX_RECURSION_DEPTH {
+        return .Err(val.err(.RecursionLimitExceeded, "recursion limit exceeded"))
+    }
+    val.depth += 1u64
+    let _ = val.advance() // '{'
+    let entries: Vec<ObjectEntry> = []
+    val.skip_ws()
+    if val.peek() == .Some(125u8) {
+        let _ = val.advance()
+        val.depth -= 1u64
+        return .Ok(.Object(entries))
+    }
+    loop {
+        val.skip_ws()
+        if val.peek() != .Some(34u8) {
+            if val.peek() == .Some(125u8) {
+                return .Err(val.err(.TrailingComma, "trailing comma in object"))
+            }
+            return .Err(val.err(.KeyMustBeAString, "object key must be a string"))
+        }
+        let k = val.parse_string()?
+        val.skip_ws()
+        if val.advance() != .Some(58u8) {
+            return .Err(val.err(.ExpectedColon, "expected ':' after object key"))
+        }
+        let v = val.parse_value()?
+        object_insert(mut entries, k, move v)
+        val.skip_ws()
+        let .Some(sep) = val.advance() else {
+            return .Err(val.err(.EofWhileParsingObject, "unterminated object"))
+        }
+        if sep == 125u8 {
+            val.depth -= 1u64
+            return .Ok(.Object(entries))
+        }
+        if sep != 44u8 {
+            return .Err(val.err(.ExpectedObjectCommaOrEnd, "expected ',' or '}'"))
+        }
+    }
+}
+
+priv fn Parser.parse_value(mut val: Parser) -> Result<Value, JsonError> {
+    val.skip_ws()
+    let .Some(b) = val.peek() else {
+        return .Err(val.err(.EofWhileParsingValue, "unexpected EOF while parsing value"))
+    }
+    match b {
+        110u8 => { val.expect_lit("null")?; .Ok(.Null) }
+        116u8 => { val.expect_lit("true")?; .Ok(.Bool(true)) }
+        102u8 => { val.expect_lit("false")?; .Ok(.Bool(false)) }
+        34u8 => .Ok(.Str(val.parse_string()?))
+        91u8 => val.parse_array()
+        123u8 => val.parse_object()
+        45u8 => .Ok(.Num(val.parse_number()?))
+        _ if b >= 48u8 && b <= 57u8 => .Ok(.Num(val.parse_number()?))
+        _ => .Err(val.err(.ExpectedSomeValue, "expected JSON value"))
+    }
+}
+
+pub fn from_bytes(data: Vec<u8>) -> Result<Value, JsonError> {
+    let p = Parser.new(data)
+    let v = p.parse_value()?
+    p.skip_ws()
+    if p.pos != p.len {
+        return .Err(p.err(.TrailingCharacters, "trailing characters after JSON value"))
+    }
+    .Ok(v)
+}
+
+pub fn from_str(s: str) -> Result<Value, JsonError> {
+    from_bytes(std.bytes.of_str(s))
+}
