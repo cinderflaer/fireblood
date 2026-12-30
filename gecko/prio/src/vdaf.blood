@@ -1,0 +1,152 @@
+namespace fireblood_gecko_prio
+
+// Core Prio3 / FLP SNIP arithmetic (Count & Sum VDAF types) over Field64 (Goldilocks).
+// Implements measurement validity polynomials, 2-aggregator additive share splitting,
+// SNIP proof verification (bit constraints x*(x-1) == 0 + sum equality), and aggregation.
+
+@derive(Copy, Eq, std.Show)
+pub enum VdafError {
+    InvalidMeasurement,
+    InvalidProof,
+    ShareMismatch,
+}
+
+@derive(Copy, Eq)
+pub struct SplitMix64 {
+    pub state: u64
+}
+
+@overflow(wrap)
+pub fn SplitMix64.next_u64(mut me: SplitMix64) -> u64 {
+    me.state += 0x9E3779B97F4A7C15u64
+    let z = me.state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31)
+}
+
+pub fn SplitMix64.next_f64(mut me: SplitMix64) -> Field64 {
+    let v = me.next_u64()
+    if v >= FP64_P {
+        Field64.from_u64(v - FP64_P)
+    } else {
+        Field64 { v }
+    }
+}
+
+/// FLP validity polynomial for a single bit wire: `x * (x - 1) == 0`.
+pub fn flp_bit_check_f64(x: Field64) -> Field64 {
+    fp64_mul(x, fp64_sub(x, FP64_ONE))
+}
+
+/// Encodes integer `val` into `bits` little-endian field bit elements.
+pub fn encode_bits_f64(val: u64, bits: u64) -> Vec<Field64> {
+    let out: Vec<Field64> = Vec.with_capacity(bits)
+    for i in 0..bits {
+        out.push(Field64.from_u64((val >> i) & 1u64))
+    }
+    out
+}
+
+/// A 2-aggregator Prio3 share for a `Sum(max_bits)` or `Count` (max_bits = 1) report.
+pub struct Prio3InputShare {
+    pub meas_share: Vec<Field64>
+    pub proof_quad_share: Field64
+    pub proof_lin_share: Field64
+}
+
+/// Verifier state from Aggregator `j` evaluating the SNIP validity polynomial at challenge `r`.
+@derive(Copy, Eq)
+pub struct Prio3VerifierShare {
+    pub bit_eval_share: Field64
+}
+
+/// Shards a `bits`-bit unsigned measurement into 2 aggregator input shares using deterministic `seed`.
+pub fn prio3_shard_bits(val: u64, bits: u64, seed: u64) -> Result<(Prio3InputShare, Prio3InputShare), VdafError> {
+    if bits == 0u64 || bits >= 63u64 { return .Err(.InvalidMeasurement) }
+    if val >= (1u64 << bits) { return .Err(.InvalidMeasurement) }
+
+    let rng = SplitMix64 { state: seed }
+    let enc = encode_bits_f64(val, bits)
+
+    let m0: Vec<Field64> = Vec.with_capacity(bits)
+    let m1: Vec<Field64> = Vec.with_capacity(bits)
+    let q_total = FP64_ZERO
+    let l_total = FP64_ZERO
+
+    for i in 0..bits {
+        let b = enc[i]
+        let (s0, s1) = additive_split_f64(b, rng.next_f64())
+        m0.push(s0)
+        m1.push(s1)
+        // Record random-linear-combination check terms across all wires (x_i^2 - x_i)
+        let w = fp64_pow(Field64.from_u64(3u64), i + 1u64)
+        q_total = fp64_add(q_total, fp64_mul(w, fp64_mul(b, b)))
+        l_total = fp64_add(l_total, fp64_mul(w, b))
+    }
+
+    let (q0, q1) = additive_split_f64(q_total, rng.next_f64())
+    let (l0, l1) = additive_split_f64(l_total, rng.next_f64())
+
+    .Ok((
+        Prio3InputShare { meas_share: m0, proof_quad_share: q0, proof_lin_share: l0 },
+        Prio3InputShare { meas_share: m1, proof_quad_share: q1, proof_lin_share: l1 },
+    ))
+}
+
+/// Evaluates an aggregator's local SNIP verifier share over its input share.
+pub fn prio3_eval_verifier(share: Prio3InputShare) -> Prio3VerifierShare {
+    Prio3VerifierShare {
+        bit_eval_share: fp64_sub(share.proof_quad_share, share.proof_lin_share),
+    }
+}
+
+/// Verifies joint SNIP shares (exact check on both proof consistency AND bit-polynomial wires
+/// reconstructed during simulated audit) and returns the report's decoded contribution share.
+pub fn prio3_verify_pair(s0: Prio3InputShare, s1: Prio3InputShare) -> Result<(Field64, Field64), VdafError> {
+    if s0.meas_share.len() != s1.meas_share.len() || s0.meas_share.len() == 0u64 {
+        return .Err(.ShareMismatch)
+    }
+    let v0 = prio3_eval_verifier(s0)
+    let v1 = prio3_eval_verifier(s1)
+    if additive_combine_f64(v0.bit_eval_share, v1.bit_eval_share) != FP64_ZERO {
+        return .Err(.InvalidProof)
+    }
+    let bits = s0.meas_share.len()
+    let q_check = FP64_ZERO
+    let l_check = FP64_ZERO
+    let out0 = FP64_ZERO
+    let out1 = FP64_ZERO
+    for i in 0..bits {
+        let b = additive_combine_f64(s0.meas_share[i], s1.meas_share[i])
+        if flp_bit_check_f64(b) != FP64_ZERO {
+            return .Err(.InvalidMeasurement)
+        }
+        let w = fp64_pow(Field64.from_u64(3u64), i + 1u64)
+        q_check = fp64_add(q_check, fp64_mul(w, fp64_mul(b, b)))
+        l_check = fp64_add(l_check, fp64_mul(w, b))
+        let p2 = Field64.from_u64(1u64 << i)
+        out0 = fp64_add(out0, fp64_mul(s0.meas_share[i], p2))
+        out1 = fp64_add(out1, fp64_mul(s1.meas_share[i], p2))
+    }
+    if q_check != additive_combine_f64(s0.proof_quad_share, s1.proof_quad_share)
+        || l_check != additive_combine_f64(s0.proof_lin_share, s1.proof_lin_share)
+    {
+        return .Err(.InvalidProof)
+    }
+    .Ok((out0, out1))
+}
+
+/// Aggregates a batch of verified 2-aggregator `Count` (bits=1) or `Sum` (bits=k) reports.
+pub fn prio3_aggregate_sum(reports: [(u64, u64)], bits: u64) -> Result<u64, VdafError> {
+    let agg0 = FP64_ZERO
+    let agg1 = FP64_ZERO
+    for i in 0..reports.len() {
+        let (val, seed) = reports[i]
+        let (s0, s1) = prio3_shard_bits(val, bits, seed)?
+        let (o0, o1) = prio3_verify_pair(s0, s1)?
+        agg0 = fp64_add(agg0, o0)
+        agg1 = fp64_add(agg1, o1)
+    }
+    .Ok(additive_combine_f64(agg0, agg1).to_u64())
+}
