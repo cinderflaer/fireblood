@@ -1,0 +1,774 @@
+namespace fireblood_gecko_apple_plist
+
+// Pure-Blood port of `plist` (Apple XML Plist 1.0 & Binary Plist `bplist00` parser + encoder).
+// Zero unsafe, deps: []. Strict cycle, depth, overflow, and bounds checks on every input.
+
+pub const MAX_PLIST_DEPTH: u64 = 64u64
+pub const MAX_BPLIST_OBJECTS: u64 = 65536u64
+
+@derive(Copy, Eq)
+pub enum PlistError {
+    Empty
+    InvalidXml
+    UnexpectedTag
+    InvalidEntity
+    InvalidNumber
+    InvalidBase64
+    InvalidHeader
+    InvalidTrailer
+    InvalidOffset
+    InvalidObject
+    InvalidUtf16
+    TooManyObjects
+    MaxDepthExceeded
+    CycleDetected
+    UnsupportedType
+}
+
+pub struct PlistEntry {
+    pub key: str
+    pub value: PlistValue
+}
+
+pub enum PlistValue {
+    Dict(Vec<PlistEntry>)
+    Array(Vec<PlistValue>)
+    Str(str)
+    Int(i64)
+    Real(f64)
+    Bool(bool)
+    Data(Vec<u8>)
+    Date(str)
+}
+
+pub fn plist_get(v: PlistValue, key: str) -> Option<view PlistValue> {
+    match v {
+        .Dict(entries) => {
+            for i in 0u64..entries.len() {
+                if entries[i].key == key {
+                    return .Some(entries[i].value)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) fails { PlistError } {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        if cp >= 0xD800u32 && cp <= 0xDFFFu32 { fail .InvalidUtf16 }
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        fail .InvalidUtf16
+    }
+}
+
+// ---------- Base64 helper for XML <data> ----------
+
+priv fn b64_val(b: u8) -> Option<u32> {
+    if b >= 65u8 && b <= 90u8 { .Some((b - 65u8).to_u32()) }
+    else if b >= 97u8 && b <= 122u8 { .Some((b - 71u8).to_u32()) }
+    else if b >= 48u8 && b <= 57u8 { .Some((b + 4u8).to_u32()) }
+    else if b == 43u8 { .Some(62u32) }
+    else if b == 47u8 { .Some(63u32) }
+    else { .None }
+}
+
+priv fn decode_b64_ws(s: str) -> Vec<u8> fails { PlistError } {
+    let out: Vec<u8> = []
+    let buf: u32 = 0u32
+    let bits: u32 = 0u32
+    let pad = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { continue }
+        if b == 61u8 { pad = true; continue } // '='
+        if pad { fail .InvalidBase64 }
+        let .Some(v) = b64_val(b) else { fail .InvalidBase64 }
+        buf = (buf << 6u32) | v
+        bits += 6u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            out.push(((buf >> bits) & 0xFFu32).to_u8())
+        }
+    }
+    out
+}
+
+// ---------- Pure-Blood IEEE 754 bit <-> f64 (zero unsafe) ----------
+
+priv fn pow2_i32(exp: i32) -> f64 {
+    let r: f64 = 1.0
+    if exp >= 0i32 {
+        let e = exp
+        let base: f64 = 2.0
+        while e > 0i32 {
+            if (e & 1i32) != 0i32 { r *= base }
+            base *= base
+            e = e >> 1i32
+        }
+        r
+    } else {
+        let e = -exp
+        let base: f64 = 2.0
+        while e > 0i32 {
+            if (e & 1i32) != 0i32 { r *= base }
+            base *= base
+            e = e >> 1i32
+        }
+        1.0 / r
+    }
+}
+
+priv fn f64_from_be_bits(bits: u64) -> f64 {
+    let neg = (bits >> 63u64) != 0u64
+    let exp = ((bits >> 52u64) & 0x7FFu64).to_i32()
+    let mant = bits & 0x000FFFFFFFFFFFFFu64
+    if exp == 0x7FFi32 {
+        if mant != 0u64 { return 0.0 / 0.0 }
+        return if neg { -1.0 / 0.0 } else { 1.0 / 0.0 }
+    }
+    if exp == 0i32 {
+        if mant == 0u64 { return if neg { -0.0 } else { 0.0 } }
+        let v = mant.to_f64() * pow2_i32(-1074i32)
+        return if neg { -v } else { v }
+    }
+    let full = (mant | 0x0010000000000000u64).to_f64()
+    let v = full * pow2_i32(exp - 1023i32 - 52i32)
+    if neg { -v } else { v }
+}
+
+priv fn f32_from_be_bits(bits: u32) -> f64 {
+    let neg = (bits >> 31u32) != 0u32
+    let exp = ((bits >> 23u32) & 0xFFu32).to_i32()
+    let mant = bits & 0x007FFFFFu32
+    if exp == 0xFFi32 {
+        if mant != 0u32 { return 0.0 / 0.0 }
+        return if neg { -1.0 / 0.0 } else { 1.0 / 0.0 }
+    }
+    if exp == 0i32 {
+        if mant == 0u32 { return if neg { -0.0 } else { 0.0 } }
+        let v = mant.to_f64() * pow2_i32(-149i32)
+        return if neg { -v } else { v }
+    }
+    let full = (mant | 0x00800000u32).to_f64()
+    let v = full * pow2_i32(exp - 127i32 - 23i32)
+    if neg { -v } else { v }
+}
+
+priv fn f64_to_be_bits(v: f64) -> u64 {
+    if v != v { return 0x7FF8000000000000u64 } // NaN
+    if v == 0.0 { return if (1.0 / v) < 0.0 { 0x8000000000000000u64 } else { 0u64 } }
+    let neg = v < 0.0
+    let a = if neg { -v } else { v }
+    let sign_bit: u64 = if neg { 0x8000000000000000u64 } else { 0u64 }
+    if a > 1.7976931348623157e308 { return sign_bit | 0x7FF0000000000000u64 }
+    let exp: i32 = 0i32
+    let m = a
+    while m >= 2.0 { m *= 0.5; exp += 1i32 }
+    while m < 1.0 && exp > -1022i32 { m *= 2.0; exp -= 1i32 }
+    if exp < -1022i32 { return sign_bit }
+    let e_bits = (exp + 1023i32).to_u64()
+    let scaled = (m - 1.0) * pow2_i32(52i32)
+    let mant = (scaled + 0.5).to_u64()
+    if mant >= 0x0010000000000000u64 {
+        return sign_bit | ((e_bits + 1u64) << 52u64)
+    }
+    sign_bit | (e_bits << 52u64) | mant
+}
+
+// ---------- Apple XML Plist 1.0 parser ----------
+
+@derive(Copy)
+priv struct XCur {
+    data: [u8]
+    pos: u64
+    depth: u64
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn XCur.skip_ws(mut c: XCur) {
+    while c.pos < c.data.len() && is_ws(c.data[c.pos]) {
+        c.pos += 1u64
+    }
+}
+
+priv fn XCur.starts_with(c: XCur, lit: str) -> bool {
+    if c.data.len() - c.pos < lit.len() { return false }
+    for i in 0u64..lit.len() {
+        if c.data[c.pos + i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+priv fn XCur.skip_ws_and_comments(mut c: XCur) fails { PlistError } {
+    loop {
+        c.skip_ws()
+        if c.starts_with("<!--") {
+            c.pos += 4u64
+            let closed = false
+            while c.pos + 2u64 < c.data.len() {
+                if c.data[c.pos] == 45u8 && c.data[c.pos + 1u64] == 45u8 && c.data[c.pos + 2u64] == 62u8 {
+                    c.pos += 3u64
+                    closed = true
+                    break
+                }
+                c.pos += 1u64
+            }
+            if !closed { fail .InvalidXml }
+        } else if c.starts_with("<?") {
+            c.pos += 2u64
+            let closed = false
+            while c.pos + 1u64 < c.data.len() {
+                if c.data[c.pos] == 63u8 && c.data[c.pos + 1u64] == 62u8 {
+                    c.pos += 2u64
+                    closed = true
+                    break
+                }
+                c.pos += 1u64
+            }
+            if !closed { fail .InvalidXml }
+        } else if c.starts_with("<!DOCTYPE") {
+            c.pos += 9u64
+            while c.pos < c.data.len() && c.data[c.pos] != 62u8 {
+                c.pos += 1u64
+            }
+            if c.pos >= c.data.len() { fail .InvalidXml }
+            c.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn decode_xml_entity(raw: [u8]) -> u32 fails { PlistError } {
+    let s = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail .InvalidEntity }
+    if s == "amp" { return 38u32 }
+    if s == "lt" { return 60u32 }
+    if s == "gt" { return 62u32 }
+    if s == "quot" { return 34u32 }
+    if s == "apos" { return 39u32 }
+    if s.len() >= 2u64 && s.byte(0u64) == 35u8 {
+        if s.len() >= 3u64 && (s.byte(1u64) == 120u8 || s.byte(1u64) == 88u8) {
+            let v: u32 = 0u32
+            for i in 2u64..s.len() {
+                let b = s.byte(i)
+                let d: u32 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u32() }
+                else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u32() }
+                else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u32() }
+                else { fail .InvalidEntity }
+                v = (v << 4u32) | d
+            }
+            return v
+        } else {
+            let v: u32 = 0u32
+            for i in 1u64..s.len() {
+                let b = s.byte(i)
+                if b < 48u8 || b > 57u8 { fail .InvalidEntity }
+                v = v * 10u32 + (b - 48u8).to_u32()
+            }
+            return v
+        }
+    }
+    fail .InvalidEntity
+}
+
+priv fn XCur.read_tag_name(mut c: XCur) -> str fails { PlistError } {
+    let start = c.pos
+    while c.pos < c.data.len() {
+        let b = c.data[c.pos]
+        if is_ws(b) || b == 62u8 || b == 47u8 { break }
+        c.pos += 1u64
+    }
+    if c.pos == start { fail .InvalidXml }
+    std.text.from_utf8_slice(c.data[start..c.pos]) catch { std.Malformed { .. } => fail .InvalidXml }
+}
+
+priv fn XCur.read_open_tag(mut c: XCur) -> (str, bool) fails { PlistError } {
+    c.skip_ws_and_comments()?
+    if c.pos >= c.data.len() || c.data[c.pos] != 60u8 { fail .InvalidXml }
+    c.pos += 1u64
+    if c.pos < c.data.len() && c.data[c.pos] == 47u8 { fail .UnexpectedTag }
+    let name = c.read_tag_name()?
+    while c.pos < c.data.len() && c.data[c.pos] != 62u8 && c.data[c.pos] != 47u8 {
+        c.pos += 1u64
+    }
+    let self_close = false
+    if c.pos < c.data.len() && c.data[c.pos] == 47u8 {
+        self_close = true
+        c.pos += 1u64
+    }
+    if c.pos >= c.data.len() || c.data[c.pos] != 62u8 { fail .InvalidXml }
+    c.pos += 1u64
+    (name, self_close)
+}
+
+priv fn XCur.read_close_tag(mut c: XCur, expected: str) fails { PlistError } {
+    c.skip_ws_and_comments()?
+    if !c.starts_with("</") { fail .UnexpectedTag }
+    c.pos += 2u64
+    let name = c.read_tag_name()?
+    c.skip_ws()
+    if c.pos >= c.data.len() || c.data[c.pos] != 62u8 { fail .InvalidXml }
+    c.pos += 1u64
+    if name != expected { fail .UnexpectedTag }
+}
+
+priv fn XCur.read_text_until_close(mut c: XCur, expected: str) -> str fails { PlistError } {
+    let out = std.bytes.Bytes.new()
+    while c.pos < c.data.len() {
+        let b = c.data[c.pos]
+        if b == 60u8 { break }
+        if b == 38u8 { // '&'
+            c.pos += 1u64
+            let start = c.pos
+            while c.pos < c.data.len() && c.data[c.pos] != 59u8 { c.pos += 1u64 }
+            if c.pos >= c.data.len() { fail .InvalidEntity }
+            let cp = decode_xml_entity(c.data[start..c.pos])?
+            c.pos += 1u64
+            push_utf8_cp(mut out, cp)?
+        } else {
+            out.push_byte(b)
+            c.pos += 1u64
+        }
+    }
+    c.read_close_tag(expected)?
+    out.to_str() catch { std.Malformed { .. } => fail .InvalidXml }
+}
+
+priv fn XCur.parse_value(mut c: XCur) -> PlistValue fails { PlistError } {
+    c.depth += 1u64
+    if c.depth > MAX_PLIST_DEPTH { fail .MaxDepthExceeded }
+    let (tag, self_close) = c.read_open_tag()?
+    let val = if tag == "true" {
+        if !self_close { c.read_close_tag("true")? }
+        PlistValue.Bool(true)
+    } else if tag == "false" {
+        if !self_close { c.read_close_tag("false")? }
+        PlistValue.Bool(false)
+    } else if tag == "string" {
+        if self_close { PlistValue.Str("") }
+        else { PlistValue.Str(c.read_text_until_close("string")?) }
+    } else if tag == "date" {
+        if self_close { fail .InvalidXml }
+        PlistValue.Date(c.read_text_until_close("date")?)
+    } else if tag == "data" {
+        if self_close { PlistValue.Data([]) }
+        else { PlistValue.Data(decode_b64_ws(c.read_text_until_close("data")?)?) }
+    } else if tag == "integer" {
+        if self_close { fail .InvalidNumber }
+        let s = c.read_text_until_close("integer")?
+        let n = std.num.parse_i64(s.trim()) catch { _ => fail .InvalidNumber }
+        PlistValue.Int(n)
+    } else if tag == "real" {
+        if self_close { fail .InvalidNumber }
+        let s = c.read_text_until_close("real")?
+        let f = std.num.parse_f64(s.trim()) catch { _ => fail .InvalidNumber }
+        PlistValue.Real(f)
+    } else if tag == "array" {
+        let items: Vec<PlistValue> = []
+        if !self_close {
+            loop {
+                c.skip_ws_and_comments()?
+                if c.starts_with("</") {
+                    c.read_close_tag("array")?
+                    break
+                }
+                items.push(c.parse_value()?)
+            }
+        }
+        PlistValue.Array(items)
+    } else if tag == "dict" {
+        let entries: Vec<PlistEntry> = []
+        if !self_close {
+            loop {
+                c.skip_ws_and_comments()?
+                if c.starts_with("</") {
+                    c.read_close_tag("dict")?
+                    break
+                }
+                let (kt, ksc) = c.read_open_tag()?
+                if kt != "key" { fail .UnexpectedTag }
+                let k = if ksc { "" } else { c.read_text_until_close("key")? }
+                let v = c.parse_value()?
+                entries.push(PlistEntry { key: k, value: v })
+            }
+        }
+        PlistValue.Dict(entries)
+    } else {
+        fail .UnexpectedTag
+    }
+    c.depth -= 1u64
+    val
+}
+
+pub fn parse_xml_plist(input: str) -> PlistValue fails { PlistError } {
+    if input.is_empty() { fail .Empty }
+    let raw_vec = std.bytes.of_str(input)
+    let c = XCur { data: raw_vec.view_of(), pos: 0u64, depth: 0u64 }
+    let (root, sc) = c.read_open_tag()?
+    if root != "plist" { fail .UnexpectedTag }
+    if sc { fail .Empty }
+    let val = c.parse_value()?
+    c.read_close_tag("plist")?
+    val
+}
+
+// ---------- Apple Binary Plist (`bplist00`) parser & encoder ----------
+
+priv fn rd_be_uint(data: [u8], off: u64, nbytes: u64) -> u64 fails { PlistError } {
+    if off > data.len() || nbytes > data.len() - off || nbytes > 8u64 {
+        fail .InvalidOffset
+    }
+    let v: u64 = 0u64
+    for i in 0u64..nbytes {
+        v = (v << 8u64) | data[off + i].to_u64()
+    }
+    v
+}
+
+priv struct BPlistCtx {
+    data: [u8]
+    offset_size: u64
+    ref_size: u64
+    num_objects: u64
+    offset_table_off: u64
+    active: Vec<bool>
+    depth: u64
+}
+
+priv fn BPlistCtx.obj_offset(mut ctx: BPlistCtx, idx: u64) -> u64 fails { PlistError } {
+    if idx >= ctx.num_objects { fail .InvalidOffset }
+    let pos = ctx.offset_table_off + idx * ctx.offset_size
+    let off = rd_be_uint(ctx.data, pos, ctx.offset_size)?
+    if off < 8u64 || off >= ctx.offset_table_off { fail .InvalidOffset }
+    off
+}
+
+priv fn BPlistCtx.read_len(mut ctx: BPlistCtx, pos: u64, info: u8) -> (u64, u64) fails { PlistError } {
+    if info < 0xFu8 { return (info.to_u64(), pos) }
+    if pos >= ctx.data.len() { fail .InvalidObject }
+    let m = ctx.data[pos]
+    if (m >> 4u8) != 1u8 { fail .InvalidObject }
+    let nbytes = 1u64 << (m & 0xFu8).to_u64()
+    if nbytes > 8u64 { fail .InvalidObject }
+    let len = rd_be_uint(ctx.data, pos + 1u64, nbytes)?
+    (len, pos + 1u64 + nbytes)
+}
+
+priv fn BPlistCtx.decode_obj(mut ctx: BPlistCtx, idx: u64) -> PlistValue fails { PlistError } {
+    if idx >= ctx.num_objects { fail .InvalidOffset }
+    if ctx.active[idx] { fail .CycleDetected }
+    ctx.depth += 1u64
+    if ctx.depth > MAX_PLIST_DEPTH { fail .MaxDepthExceeded }
+    ctx.active[idx] = true
+
+    let off = ctx.obj_offset(idx)?
+    let marker = ctx.data[off]
+    let hi = marker >> 4u8
+    let lo = marker & 0xFu8
+    let val = if hi == 0u8 {
+        if lo == 0x8u8 { PlistValue.Bool(false) }
+        else if lo == 0x9u8 { PlistValue.Bool(true) }
+        else { fail .UnsupportedType }
+    } else if hi == 1u8 {
+        let nbytes = 1u64 << lo.to_u64()
+        let raw = rd_be_uint(ctx.data, off + 1u64, nbytes)?
+        PlistValue.Int(raw.to_i64())
+    } else if hi == 2u8 {
+        if lo == 2u8 {
+            let bits = rd_be_uint(ctx.data, off + 1u64, 4u64)?.to_u32()
+            PlistValue.Real(f32_from_be_bits(bits))
+        } else if lo == 3u8 {
+            let bits = rd_be_uint(ctx.data, off + 1u64, 8u64)?
+            PlistValue.Real(f64_from_be_bits(bits))
+        } else {
+            fail .InvalidObject
+        }
+    } else if hi == 3u8 && lo == 3u8 {
+        let bits = rd_be_uint(ctx.data, off + 1u64, 8u64)?
+        PlistValue.Date("${f64_from_be_bits(bits)}")
+    } else if hi == 4u8 {
+        let (len, dpos) = ctx.read_len(off + 1u64, lo)?
+        if dpos > ctx.offset_table_off || len > ctx.offset_table_off - dpos { fail .InvalidOffset }
+        let out: Vec<u8> = Vec.with_capacity<u8>(len)
+        for i in 0u64..len { out.push(ctx.data[dpos + i]) }
+        PlistValue.Data(out)
+    } else if hi == 5u8 {
+        let (len, spos) = ctx.read_len(off + 1u64, lo)?
+        if spos > ctx.offset_table_off || len > ctx.offset_table_off - spos { fail .InvalidOffset }
+        let s = std.text.from_utf8_slice(ctx.data[spos..(spos + len)]) catch { std.Malformed { .. } => fail .InvalidUtf16 }
+        PlistValue.Str(s)
+    } else if hi == 6u8 {
+        let (nunits, spos) = ctx.read_len(off + 1u64, lo)?
+        let nbytes = nunits * 2u64
+        if spos > ctx.offset_table_off || nbytes > ctx.offset_table_off - spos { fail .InvalidOffset }
+        let out = std.bytes.Bytes.with_capacity(nbytes)
+        let i: u64 = 0u64
+        while i < nunits {
+            let u1 = rd_be_uint(ctx.data, spos + i * 2u64, 2u64)?.to_u32()
+            i += 1u64
+            if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                if i >= nunits { fail .InvalidUtf16 }
+                let u2 = rd_be_uint(ctx.data, spos + i * 2u64, 2u64)?.to_u32()
+                i += 1u64
+                if u2 < 0xDC00u32 || u2 > 0xDFFFu32 { fail .InvalidUtf16 }
+                let cp = 0x10000u32 + (((u1 - 0xD800u32) << 10u32) | (u2 - 0xDC00u32))
+                push_utf8_cp(mut out, cp)?
+            } else if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+                fail .InvalidUtf16
+            } else {
+                push_utf8_cp(mut out, u1)?
+            }
+        }
+        PlistValue.Str(out.to_str() catch { std.Malformed { .. } => fail .InvalidUtf16 })
+    } else if hi == 0xAu8 {
+        let (cnt, rpos) = ctx.read_len(off + 1u64, lo)?
+        let rbytes = cnt * ctx.ref_size
+        if rpos > ctx.offset_table_off || rbytes > ctx.offset_table_off - rpos { fail .InvalidOffset }
+        let items: Vec<PlistValue> = Vec.with_capacity<PlistValue>(cnt)
+        for i in 0u64..cnt {
+            let ref_idx = rd_be_uint(ctx.data, rpos + i * ctx.ref_size, ctx.ref_size)?
+            items.push(ctx.decode_obj(ref_idx)?)
+        }
+        PlistValue.Array(items)
+    } else if hi == 0xDu8 {
+        let (cnt, rpos) = ctx.read_len(off + 1u64, lo)?
+        let rbytes = cnt * 2u64 * ctx.ref_size
+        if rpos > ctx.offset_table_off || rbytes > ctx.offset_table_off - rpos { fail .InvalidOffset }
+        let entries: Vec<PlistEntry> = Vec.with_capacity<PlistEntry>(cnt)
+        let vals_start = rpos + cnt * ctx.ref_size
+        for i in 0u64..cnt {
+            let k_idx = rd_be_uint(ctx.data, rpos + i * ctx.ref_size, ctx.ref_size)?
+            let v_idx = rd_be_uint(ctx.data, vals_start + i * ctx.ref_size, ctx.ref_size)?
+            let kval = ctx.decode_obj(k_idx)?
+            let .Str(ks) = kval else { fail .InvalidObject }
+            let vv = ctx.decode_obj(v_idx)?
+            entries.push(PlistEntry { key: ks, value: vv })
+        }
+        PlistValue.Dict(entries)
+    } else {
+        fail .UnsupportedType
+    }
+
+    ctx.active[idx] = false
+    ctx.depth -= 1u64
+    val
+}
+
+pub fn parse_bplist(data: [u8]) -> PlistValue fails { PlistError } {
+    if data.len() < 40u64 { fail .InvalidHeader }
+    let magic = "bplist00"
+    for i in 0u64..8u64 {
+        if data[i] != magic.byte(i) { fail .InvalidHeader }
+    }
+    let tr = data.len() - 32u64
+    let offset_size = data[tr + 6u64].to_u64()
+    let ref_size = data[tr + 7u64].to_u64()
+    if offset_size == 0u64 || offset_size > 8u64 || ref_size == 0u64 || ref_size > 8u64 {
+        fail .InvalidTrailer
+    }
+    let num_objects = rd_be_uint(data, tr + 8u64, 8u64)?
+    let top_object = rd_be_uint(data, tr + 16u64, 8u64)?
+    let off_table = rd_be_uint(data, tr + 24u64, 8u64)?
+    if num_objects == 0u64 || num_objects > MAX_BPLIST_OBJECTS { fail .TooManyObjects }
+    if top_object >= num_objects { fail .InvalidTrailer }
+    if off_table < 8u64 || off_table > tr { fail .InvalidTrailer }
+    if num_objects > (tr - off_table) / offset_size { fail .InvalidTrailer }
+
+    let active: Vec<bool> = Vec.filled<bool>(num_objects, false)
+    let ctx = BPlistCtx {
+        data: data,
+        offset_size: offset_size,
+        ref_size: ref_size,
+        num_objects: num_objects,
+        offset_table_off: off_table,
+        active: active,
+        depth: 0u64,
+    }
+    ctx.decode_obj(top_object)?
+}
+
+// ---------- Binary Plist encoder ----------
+
+priv fn push_be_uint(mut out: std.bytes.Bytes, v: u64, nbytes: u64) {
+    let i = nbytes
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(((v >> (i * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn push_bplist_header(mut out: std.bytes.Bytes, hi: u8, len: u64) {
+    if len < 15u64 {
+        out.push_byte((hi << 4u8) | len.to_u8())
+    } else {
+        out.push_byte((hi << 4u8) | 0xFu8)
+        if len <= 0xFFu64 {
+            out.push_byte(0x10u8)
+            out.push_byte(len.to_u8())
+        } else if len <= 0xFFFFu64 {
+            out.push_byte(0x11u8)
+            push_be_uint(mut out, len, 2u64)
+        } else {
+            out.push_byte(0x12u8)
+            push_be_uint(mut out, len, 4u64)
+        }
+    }
+}
+
+priv fn is_ascii_str(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) >= 0x80u8 { return false }
+    }
+    true
+}
+
+priv fn enc_obj(val: PlistValue, mut out: std.bytes.Bytes, mut offsets: Vec<u64>, ref_size: u64) -> u64 {
+    let idx = offsets.len()
+    offsets.push(0u64)
+    let start_off: u64 = 0u64
+    match val {
+        .Bool(b) => {
+            start_off = out.len()
+            out.push_byte(if b { 0x09u8 } else { 0x08u8 })
+        }
+        .Int(n) => {
+            start_off = out.len()
+            if n >= 0i64 && n <= 0xFFi64 {
+                out.push_byte(0x10u8); out.push_byte(n.to_u8())
+            } else if n >= 0i64 && n <= 0xFFFFi64 {
+                out.push_byte(0x11u8); push_be_uint(mut out, n.to_u64(), 2u64)
+            } else {
+                out.push_byte(0x13u8); push_be_uint(mut out, n.to_u64(), 8u64)
+            }
+        }
+        .Real(f) => {
+            start_off = out.len()
+            out.push_byte(0x23u8)
+            push_be_uint(mut out, f64_to_be_bits(f), 8u64)
+        }
+        .Date(s) => {
+            start_off = out.len()
+            push_bplist_header(mut out, 5u8, s.len())
+            out.push_str(s)
+        }
+        .Data(bytes) => {
+            start_off = out.len()
+            push_bplist_header(mut out, 4u8, bytes.len())
+            out.push_bytes(bytes.view_of())
+        }
+        .Str(s) => {
+            start_off = out.len()
+            if is_ascii_str(s) {
+                push_bplist_header(mut out, 5u8, s.len())
+                out.push_str(s)
+            } else {
+                let units: Vec<u16> = []
+                for cp in s.chars() {
+                    if cp <= 0xFFFFu32 {
+                        units.push(cp.to_u16())
+                    } else {
+                        let v = cp - 0x10000u32
+                        units.push((0xD800u32 | (v >> 10u32)).to_u16())
+                        units.push((0xDC00u32 | (v & 0x3FFu32)).to_u16())
+                    }
+                }
+                push_bplist_header(mut out, 6u8, units.len())
+                for u in units {
+                    push_be_uint(mut out, u.to_u64(), 2u64)
+                }
+            }
+        }
+        .Array(items) => {
+            let refs: Vec<u64> = Vec.with_capacity<u64>(items.len())
+            for i in 0u64..items.len() {
+                refs.push(enc_obj(items[i], mut out, mut offsets, ref_size))
+            }
+            start_off = out.len()
+            push_bplist_header(mut out, 0xAu8, refs.len())
+            for r in refs {
+                push_be_uint(mut out, r, ref_size)
+            }
+        }
+        .Dict(entries) => {
+            let krefs: Vec<u64> = Vec.with_capacity<u64>(entries.len())
+            let vrefs: Vec<u64> = Vec.with_capacity<u64>(entries.len())
+            for i in 0u64..entries.len() {
+                krefs.push(enc_obj(PlistValue.Str(entries[i].key.clone()), mut out, mut offsets, ref_size))
+                vrefs.push(enc_obj(entries[i].value, mut out, mut offsets, ref_size))
+            }
+            start_off = out.len()
+            push_bplist_header(mut out, 0xDu8, entries.len())
+            for r in krefs { push_be_uint(mut out, r, ref_size) }
+            for r in vrefs { push_be_uint(mut out, r, ref_size) }
+        }
+    }
+    offsets[idx] = start_off
+    idx
+}
+
+priv fn count_objs(v: PlistValue) -> u64 {
+    match v {
+        .Array(items) => {
+            let c: u64 = 1u64
+            for i in 0u64..items.len() { c += count_objs(items[i]) }
+            c
+        }
+        .Dict(entries) => {
+            let c: u64 = 1u64
+            for i in 0u64..entries.len() { c += 1u64 + count_objs(entries[i].value) }
+            c
+        }
+        _ => 1u64
+    }
+}
+
+pub fn encode_bplist(val: PlistValue) -> Vec<u8> fails { PlistError } {
+    let total = count_objs(val)
+    if total > MAX_BPLIST_OBJECTS { fail .TooManyObjects }
+    let ref_size: u64 = if total <= 255u64 { 1u64 } else if total <= 65535u64 { 2u64 } else { 4u64 }
+    let out = std.bytes.Bytes.new()
+    out.push_str("bplist00")
+    let offsets: Vec<u64> = []
+    let top = enc_obj(val, mut out, mut offsets, ref_size)
+    let off_table = out.len()
+    let off_size: u64 = if off_table <= 0xFFu64 { 1u64 } else if off_table <= 0xFFFFu64 { 2u64 } else { 4u64 }
+    for o in offsets {
+        push_be_uint(mut out, o, off_size)
+    }
+    // 32-byte trailer
+    for _i in 0u64..6u64 { out.push_byte(0u8) }
+    out.push_byte(off_size.to_u8())
+    out.push_byte(ref_size.to_u8())
+    push_be_uint(mut out, offsets.len(), 8u64)
+    push_be_uint(mut out, top, 8u64)
+    push_be_uint(mut out, off_table, 8u64)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn parse_plist_auto(data: [u8]) -> PlistValue fails { PlistError } {
+    if data.len() >= 8u64
+        && data[0u64] == 98u8 && data[1u64] == 112u8 && data[2u64] == 108u8 && data[3u64] == 105u8
+        && data[4u64] == 115u8 && data[5u64] == 116u8 && data[6u64] == 48u8 && data[7u64] == 48u8 {
+        return parse_bplist(data)?
+    }
+    let s = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => fail .InvalidXml }
+    parse_xml_plist(s)?
+}
