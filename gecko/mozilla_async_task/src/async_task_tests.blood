@@ -1,0 +1,131 @@
+namespace fireblood_gecko_mozilla_async_task
+
+@overflow(wrap)
+priv fn lcg_next(s: u64) -> u64 {
+    s * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+test "async_task state machine idempotency wake-during-poll cancel and refcount" {
+    let s = task_state_new()
+    assert(task_ref_count(s) == 1u64)
+    assert(!task_is_scheduled(s) && !task_is_running(s) && !task_is_completed(s) && !task_is_closed(s))
+
+    // Single-enqueue idempotency
+    let r1 = task_try_schedule(s)
+    assert(r1.should_enqueue && task_is_scheduled(r1.state))
+    let r2 = task_try_schedule(r1.state)
+    assert(!r2.should_enqueue && r2.state == r1.state)
+
+    // Begin run -> wake while running -> finish_poll(false) re-enqueues once
+    let br = task_begin_run(r1.state)
+    assert(br.started && task_is_running(br.state) && !task_is_scheduled(br.state))
+    let wr = task_try_schedule(br.state)
+    assert(!wr.should_enqueue && task_is_scheduled(wr.state) && task_is_running(wr.state))
+    let wr2 = task_try_schedule(wr.state)
+    assert(!wr2.should_enqueue && wr2.state == wr.state)
+    let fr = task_finish_poll(wr.state, false)
+    assert(fr.re_enqueue && task_is_scheduled(fr.state) && !task_is_running(fr.state))
+
+    // Complete clears scheduled & prevents future scheduling
+    let br2 = task_begin_run(fr.state)
+    assert(br2.started)
+    let done = task_finish_poll(br2.state, true)
+    assert(!done.re_enqueue && task_is_completed(done.state) && !task_is_scheduled(done.state))
+    assert(!task_try_schedule(done.state).should_enqueue)
+
+    // Cancel before poll clears scheduled; cancel during poll suppresses re_enqueue
+    let c0 = task_try_schedule(task_state_new()).state
+    let c1 = task_cancel(c0)
+    assert(task_is_closed(c1) && !task_is_scheduled(c1))
+    assert(!task_begin_run(c1).started)
+
+    let run_s = task_begin_run(task_try_schedule(task_state_new()).state).state
+    let woke_run = task_try_schedule(run_s).state
+    let canceled_run = task_cancel(woke_run)
+    let fr_cancel = task_finish_poll(canceled_run, false)
+    assert(!fr_cancel.re_enqueue && task_is_closed(fr_cancel.state) && !task_is_scheduled(fr_cancel.state))
+
+    // Awaiter & Notifying flags
+    let aw = task_set_notifying(task_set_awaiter(task_state_new()))
+    assert(task_has_awaiter(aw) && task_is_notifying(aw))
+    let aw2 = task_clear_notifying(task_clear_awaiter(aw))
+    assert(!task_has_awaiter(aw2) && !task_is_notifying(aw2))
+
+    // Refcount destroy-exact-once
+    let rf = task_inc_ref(task_state_new())
+    assert(task_ref_count(rf) == 2u64)
+    let d1 = task_dec_ref(rf)
+    assert(!d1.should_destroy && task_ref_count(d1.state) == 1u64)
+    let d2 = task_dec_ref(d1.state)
+    assert(d2.should_destroy && task_ref_count(d2.state) == 0u64)
+    let d3 = task_dec_ref(d2.state)
+    assert(!d3.should_destroy && task_ref_count(d3.state) == 0u64)
+}
+
+test "async_task TaskPool executor and 10k-op scheduler invariant oracle" {
+    let pool = TaskPool.new()
+    let t0 = pool.spawn_scheduled()
+    let t1 = pool.spawn()
+    assert(!pool.wake(t0)) // already queued
+    assert(pool.wake(t1))
+    assert(pool.runnable_len() == 2u64)
+
+    assert(pool.pop_next() == .Some(t0))
+    assert(pool.wake(t0) == false) // running; marks rescheduled
+    assert(pool.finish_poll(t0, false)) // re-enqueued after poll
+    assert(pool.runnable_len() == 2u64)
+
+    // Pop t1, cancel before finish -> no re-enqueue
+    assert(pool.pop_next() == .Some(t1))
+    pool.cancel(t1)
+    assert(!pool.finish_poll(t1, false))
+    assert(pool.pop_next() == .Some(t0))
+    assert(!pool.finish_poll(t0, true))
+    assert(pool.pop_next() == .None)
+
+    // Destroy exact once
+    pool.inc_ref(t0)
+    assert(!pool.dec_ref(t0))
+    assert(!pool.is_destroyed(t0))
+    assert(pool.dec_ref(t0))
+    assert(pool.is_destroyed(t0))
+    assert(!pool.dec_ref(t0))
+
+    // 10,000-op randomized wake / poll / cancel scheduler invariant verifier
+    let p = TaskPool.new()
+    let n: u64 = 32u64
+    let i: u64 = 0u64
+    while i < n {
+        let _ = p.spawn()
+        i += 1u64
+    }
+    let active_running: Vec<bool> = Vec.filled(n, false)
+    let rng: u64 = 0xD1B54A32D192ED03u64
+    let step: u64 = 0u64
+    while step < 10000u64 {
+        rng = lcg_next(rng)
+        let id = (rng >> 32) & 31u64
+        let op = (rng >> 40) & 3u64
+        if op == 0u64 {
+            let _ = p.wake(id)
+        } else if op == 1u64 {
+            if p.pop_next() is .Some(tid) {
+                assert(!active_running[tid])
+                active_running[tid] = true
+            }
+        } else if op == 2u64 {
+            if active_running[id] {
+                let complete = ((rng >> 45) & 7u64) == 0u64
+                let _ = p.finish_poll(id, complete)
+                active_running[id] = false
+            }
+        } else {
+            if ((rng >> 48) & 15u64) == 0u64 {
+                p.cancel(id)
+            }
+        }
+        // Invariant: queue never contains more than total tasks (no double-schedule!)
+        assert(p.runnable_len() <= n)
+        step += 1u64
+    }
+}

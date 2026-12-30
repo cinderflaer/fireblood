@@ -1,0 +1,306 @@
+namespace fireblood_gecko_mozilla_async_task
+
+// Pure-Blood port of `async-task` (`engine/third_party/rust/async-task/`):
+// Compact single-word `TaskState` bit-flag lifecycle state machine and
+// deterministic FIFO `TaskPool` executor scheduler. Zero unsafe.
+
+pub const SCHEDULED: u64 = 1u64
+pub const RUNNING: u64 = 2u64
+pub const COMPLETED: u64 = 4u64
+pub const CLOSED: u64 = 8u64
+pub const AWAITER: u64 = 16u64
+pub const NOTIFYING: u64 = 32u64
+pub const REFERENCE: u64 = 64u64
+
+/// Single-word task lifecycle state (`bits[0..6]` = flags, `bits[6..64]` = refcount).
+@derive(Copy, Eq)
+pub struct TaskState {
+    pub bits: u64,
+}
+
+/// Outcome of `task_try_schedule`.
+@derive(Copy, Eq)
+pub struct ScheduleResult {
+    pub state: TaskState,
+    pub should_enqueue: bool,
+}
+
+/// Outcome of `task_begin_run`.
+@derive(Copy, Eq)
+pub struct BeginRunResult {
+    pub state: TaskState,
+    pub started: bool,
+}
+
+/// Outcome of `task_finish_poll`.
+@derive(Copy, Eq)
+pub struct FinishPollResult {
+    pub state: TaskState,
+    pub re_enqueue: bool,
+}
+
+/// Outcome of `task_dec_ref`.
+@derive(Copy, Eq)
+pub struct DecRefResult {
+    pub state: TaskState,
+    pub should_destroy: bool,
+}
+
+/// Creates a fresh unscheduled task state with an initial refcount of `1`.
+pub fn task_state_new() -> TaskState {
+    TaskState { bits: REFERENCE }
+}
+
+pub fn task_ref_count(s: TaskState) -> u64 {
+    s.bits / REFERENCE
+}
+
+pub fn task_is_scheduled(s: TaskState) -> bool {
+    (s.bits & SCHEDULED) != 0u64
+}
+
+pub fn task_is_running(s: TaskState) -> bool {
+    (s.bits & RUNNING) != 0u64
+}
+
+pub fn task_is_completed(s: TaskState) -> bool {
+    (s.bits & COMPLETED) != 0u64
+}
+
+pub fn task_is_closed(s: TaskState) -> bool {
+    (s.bits & CLOSED) != 0u64
+}
+
+pub fn task_has_awaiter(s: TaskState) -> bool {
+    (s.bits & AWAITER) != 0u64
+}
+
+pub fn task_is_notifying(s: TaskState) -> bool {
+    (s.bits & NOTIFYING) != 0u64
+}
+
+/// Marks `SCHEDULED` if runnable and not already scheduled/completed/closed.
+/// Returns `should_enqueue = true` only when transitioning from idle -> scheduled.
+/// If woken while `RUNNING`, records `SCHEDULED` and returns `should_enqueue = false`
+/// so `task_finish_poll` performs the single re-enqueue.
+pub fn task_try_schedule(s: TaskState) -> ScheduleResult {
+    if (s.bits & (COMPLETED | CLOSED | SCHEDULED)) != 0u64 {
+        return ScheduleResult { state: s, should_enqueue: false }
+    }
+    let next = TaskState { bits: s.bits | SCHEDULED }
+    let enqueue = (s.bits & RUNNING) == 0u64
+    ScheduleResult { state: next, should_enqueue: enqueue }
+}
+
+/// Transitions `SCHEDULED -> RUNNING` if not already running/completed/closed.
+pub fn task_begin_run(s: TaskState) -> BeginRunResult {
+    if (s.bits & SCHEDULED) == 0u64 || (s.bits & (RUNNING | COMPLETED | CLOSED)) != 0u64 {
+        return BeginRunResult { state: s, started: false }
+    }
+    let next = TaskState { bits: (s.bits & (0xFFFFFFFFFFFFFFFFu64 ^ SCHEDULED)) | RUNNING }
+    BeginRunResult { state: next, started: true }
+}
+
+/// Completes a poll cycle. Returns `re_enqueue = true` when re-woken during poll
+/// and the task is neither completed nor closed.
+pub fn task_finish_poll(s: TaskState, completed: bool) -> FinishPollResult {
+    if (s.bits & RUNNING) == 0u64 {
+        return FinishPollResult { state: s, re_enqueue: false }
+    }
+    let cleared = s.bits & (0xFFFFFFFFFFFFFFFFu64 ^ RUNNING)
+    if completed {
+        let done = cleared & (0xFFFFFFFFFFFFFFFFu64 ^ SCHEDULED)
+        return FinishPollResult { state: TaskState { bits: done | COMPLETED }, re_enqueue: false }
+    }
+    if (cleared & CLOSED) != 0u64 {
+        let closed = cleared & (0xFFFFFFFFFFFFFFFFu64 ^ SCHEDULED)
+        return FinishPollResult { state: TaskState { bits: closed }, re_enqueue: false }
+    }
+    let re_enq = (cleared & SCHEDULED) != 0u64
+    FinishPollResult { state: TaskState { bits: cleared }, re_enqueue: re_enq }
+}
+
+/// Marks the task `CLOSED`. Clears `SCHEDULED` unless currently `RUNNING`.
+pub fn task_cancel(s: TaskState) -> TaskState {
+    let bits = s.bits | CLOSED
+    if (bits & RUNNING) == 0u64 {
+        bits = bits & (0xFFFFFFFFFFFFFFFFu64 ^ SCHEDULED)
+    }
+    TaskState { bits: bits }
+}
+
+pub fn task_set_awaiter(s: TaskState) -> TaskState {
+    TaskState { bits: s.bits | AWAITER }
+}
+
+pub fn task_clear_awaiter(s: TaskState) -> TaskState {
+    TaskState { bits: s.bits & (0xFFFFFFFFFFFFFFFFu64 ^ AWAITER) }
+}
+
+pub fn task_set_notifying(s: TaskState) -> TaskState {
+    TaskState { bits: s.bits | NOTIFYING }
+}
+
+pub fn task_clear_notifying(s: TaskState) -> TaskState {
+    TaskState { bits: s.bits & (0xFFFFFFFFFFFFFFFFu64 ^ NOTIFYING) }
+}
+
+/// Increments the upper reference count (saturating guard at overflow).
+pub fn task_inc_ref(s: TaskState) -> TaskState {
+    if s.bits > 0xFFFFFFFFFFFFFFFFu64 - REFERENCE {
+        return s
+    }
+    TaskState { bits: s.bits + REFERENCE }
+}
+
+/// Decrements the upper reference count, returning `should_destroy = true` on exact `1 -> 0`.
+pub fn task_dec_ref(s: TaskState) -> DecRefResult {
+    if s.bits < REFERENCE {
+        return DecRefResult { state: s, should_destroy: false }
+    }
+    let next = TaskState { bits: s.bits - REFERENCE }
+    DecRefResult { state: next, should_destroy: task_ref_count(next) == 0u64 }
+}
+
+/// Deterministic arena + FIFO runnable queue built on `TaskState`.
+pub struct TaskPool {
+    states: Vec<TaskState>,
+    destroyed: Vec<bool>,
+    queue: Vec<u64>,
+    q_head: u64,
+    in_queue: Vec<bool>,
+}
+
+pub fn TaskPool.new() -> TaskPool {
+    TaskPool {
+        states: Vec.new(),
+        destroyed: Vec.new(),
+        queue: Vec.new(),
+        q_head: 0u64,
+        in_queue: Vec.new(),
+    }
+}
+
+pub fn TaskPool.len(p: TaskPool) -> u64 {
+    p.states.len()
+}
+
+pub fn TaskPool.runnable_len(p: TaskPool) -> u64 {
+    p.queue.len() - p.q_head
+}
+
+pub fn TaskPool.spawn(mut p: TaskPool) -> u64 {
+    let id = p.states.len()
+    p.states.push(task_state_new())
+    p.destroyed.push(false)
+    p.in_queue.push(false)
+    id
+}
+
+pub fn TaskPool.spawn_scheduled(mut p: TaskPool) -> u64 {
+    let id = p.spawn()
+    let _ = p.wake(id)
+    id
+}
+
+pub fn TaskPool.wake(mut p: TaskPool, id: u64) -> bool {
+    if id >= p.states.len() || p.destroyed[id] {
+        return false
+    }
+    let res = task_try_schedule(p.states[id])
+    p.states[id] = res.state
+    if res.should_enqueue {
+        // Invariant: task can never be enqueued twice simultaneously.
+        if !p.in_queue[id] {
+            p.in_queue[id] = true
+            p.queue.push(id)
+            return true
+        }
+    }
+    false
+}
+
+priv fn compact_queue(mut p: TaskPool) {
+    if p.q_head >= 64u64 && p.q_head * 2u64 >= p.queue.len() {
+        let rem = p.queue.len() - p.q_head
+        let next_q: Vec<u64> = Vec.with_capacity(rem)
+        let i = p.q_head
+        while i < p.queue.len() {
+            next_q.push(p.queue[i])
+            i += 1u64
+        }
+        p.queue = next_q
+        p.q_head = 0u64
+    }
+}
+
+pub fn TaskPool.pop_next(mut p: TaskPool) -> Option<u64> {
+    while p.q_head < p.queue.len() {
+        let id = p.queue[p.q_head]
+        p.q_head = p.q_head + 1u64
+        p.in_queue[id] = false
+        if p.destroyed[id] {
+            continue
+        }
+        let br = task_begin_run(p.states[id])
+        if br.started {
+            p.states[id] = br.state
+            compact_queue(mut p)
+            return .Some(id)
+        }
+    }
+    compact_queue(mut p)
+    .None
+}
+
+pub fn TaskPool.finish_poll(mut p: TaskPool, id: u64, completed: bool) -> bool {
+    if id >= p.states.len() || p.destroyed[id] {
+        return false
+    }
+    let fr = task_finish_poll(p.states[id], completed)
+    p.states[id] = fr.state
+    if fr.re_enqueue && !p.in_queue[id] {
+        p.in_queue[id] = true
+        p.queue.push(id)
+        return true
+    }
+    false
+}
+
+pub fn TaskPool.cancel(mut p: TaskPool, id: u64) {
+    if id >= p.states.len() || p.destroyed[id] {
+        return
+    }
+    p.states[id] = task_cancel(p.states[id])
+}
+
+pub fn TaskPool.inc_ref(mut p: TaskPool, id: u64) {
+    if id >= p.states.len() || p.destroyed[id] {
+        return
+    }
+    p.states[id] = task_inc_ref(p.states[id])
+}
+
+pub fn TaskPool.dec_ref(mut p: TaskPool, id: u64) -> bool {
+    if id >= p.states.len() || p.destroyed[id] {
+        return false
+    }
+    let dr = task_dec_ref(p.states[id])
+    p.states[id] = dr.state
+    if dr.should_destroy {
+        p.destroyed[id] = true
+        return true
+    }
+    false
+}
+
+pub fn TaskPool.state(p: TaskPool, id: u64) -> Option<TaskState> {
+    if id >= p.states.len() {
+        return .None
+    }
+    .Some(p.states[id])
+}
+
+pub fn TaskPool.is_destroyed(p: TaskPool, id: u64) -> bool {
+    id < p.destroyed.len() && p.destroyed[id]
+}
