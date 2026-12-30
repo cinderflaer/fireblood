@@ -1,0 +1,304 @@
+namespace fireblood_gecko_net_http_alt_svc
+
+// Pure-Blood RFC 7838 HTTP Alternative Services (Alt-Svc) header codec.
+// Clean-room zero-unsafe replacement for GARGO engine/netwerk/protocol/http/AlternateServices.cpp.
+
+pub const DEFAULT_MAX_AGE_SECS: u64 = 86400u64
+pub const MAX_ALT_SVCS: u64 = 32u64
+
+@derive(Copy)
+pub enum AltSvcError {
+    Empty
+    InvalidSyntax
+    InvalidAlpn
+    InvalidAuthority
+    InvalidPort
+    InvalidMaxAge
+    UnterminatedQuote
+    LimitExceeded
+}
+
+pub struct AltSvcEntry {
+    pub protocol_id: str
+    pub host: Option<str>
+    pub port: u16
+    pub max_age: u64
+    pub persist: bool
+}
+
+pub enum AltSvcHeader {
+    Clear
+    Entries(Vec<AltSvcEntry>)
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn trim_ows(s: str) -> str {
+    let sb = std.bytes.of_str(s)
+    let lo: u64 = 0u64
+    let hi = sb.len()
+    while lo < hi && (sb[lo] == 32u8 || sb[lo] == 9u8) { lo += 1u64 }
+    while hi > lo && (sb[hi - 1u64] == 32u8 || sb[hi - 1u64] == 9u8) { hi -= 1u64 }
+    s[lo..hi].clone()
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ab.len() != bb.len() { return false }
+    for i in 0u64..ab.len() {
+        if ascii_lower(ab[i]) != ascii_lower(bb[i]) { return false }
+    }
+    true
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+priv fn percent_decode_alpn(raw: str) -> str fails { AltSvcError } {
+    if raw.is_empty() { fail .InvalidAlpn }
+    let rb = std.bytes.of_str(raw)
+    let out = std.bytes.Bytes.with_capacity(rb.len())
+    let i: u64 = 0u64
+    while i < rb.len() {
+        if rb[i] == 37u8 { // '%'
+            if i + 2u64 >= rb.len() { fail .InvalidAlpn }
+            let .Some(hi) = hex_digit(rb[i + 1u64]) else { fail .InvalidAlpn }
+            let .Some(lo) = hex_digit(rb[i + 2u64]) else { fail .InvalidAlpn }
+            out.push_byte((hi << 4u8) | lo)
+            i += 3u64
+        } else {
+            out.push_byte(rb[i])
+            i += 1u64
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => { fail .InvalidAlpn } }
+}
+
+priv fn parse_u64_strict(s: str) -> u64 fails { AltSvcError } {
+    let b = std.bytes.of_str(s)
+    if b.is_empty() { fail .InvalidMaxAge }
+    let val: u64 = 0u64
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { fail .InvalidMaxAge }
+        let d = (c - 48u8).to_u64()
+        if val > (std.u64.MAX - d) / 10u64 { fail .InvalidMaxAge }
+        val = val * 10u64 + d
+    }
+    val
+}
+
+priv fn parse_port_strict(s: str) -> u16 fails { AltSvcError } {
+    let v = parse_u64_strict(s) catch {
+        AltSvcError.InvalidMaxAge
+        | AltSvcError.Empty
+        | AltSvcError.InvalidSyntax
+        | AltSvcError.InvalidAlpn
+        | AltSvcError.InvalidAuthority
+        | AltSvcError.InvalidPort
+        | AltSvcError.UnterminatedQuote
+        | AltSvcError.LimitExceeded => { fail .InvalidPort }
+    }
+    if v == 0u64 || v > 65535u64 { fail .InvalidPort }
+    v.to_u16()
+}
+
+priv fn split_outside_quotes(s: str, sep: u8) -> Vec<str> fails { AltSvcError } {
+    let sb = std.bytes.of_str(s)
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let in_quote = false
+    let i: u64 = 0u64
+    while i < sb.len() {
+        let c = sb[i]
+        if in_quote {
+            if c == 92u8 { // '\\'
+                if i + 1u64 >= sb.len() { fail .UnterminatedQuote }
+                i += 2u64
+                continue
+            }
+            if c == 34u8 { in_quote = false }
+        } else {
+            if c == 34u8 {
+                in_quote = true
+            } else if c == sep {
+                out.push(s[start..i].clone())
+                start = i + 1u64
+            }
+        }
+        i += 1u64
+    }
+    if in_quote { fail .UnterminatedQuote }
+    out.push(s[start..sb.len()].clone())
+    out
+}
+
+priv fn unquote_string(s: str) -> str fails { AltSvcError } {
+    let t = trim_ows(s)
+    if t.len() < 2u64 || !t.starts_with("\"") || !t.ends_with("\"") {
+        fail .InvalidAuthority
+    }
+    let tb = std.bytes.of_str(t)
+    let out = std.bytes.Bytes.with_capacity(tb.len())
+    let i: u64 = 1u64
+    let end = tb.len() - 1u64
+    while i < end {
+        if tb[i] == 92u8 {
+            if i + 1u64 >= end { fail .UnterminatedQuote }
+            out.push_byte(tb[i + 1u64])
+            i += 2u64
+        } else {
+            out.push_byte(tb[i])
+            i += 1u64
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => { fail .InvalidAuthority } }
+}
+
+priv fn parse_authority(auth: str) -> (Option<str>, u16) fails { AltSvcError } {
+    if auth.is_empty() { fail .InvalidAuthority }
+    let ab = std.bytes.of_str(auth)
+    if ab[0u64] == 91u8 { // IPv6 literal "[...]:port"
+        let close_pos: Option<u64> = .None
+        for i in 1u64..ab.len() {
+            if ab[i] == 93u8 {
+                close_pos = .Some(i)
+                break
+            }
+        }
+        let .Some(cp) = close_pos else { fail .InvalidAuthority }
+        if cp + 2u64 > ab.len() || ab[cp + 1u64] != 58u8 { fail .InvalidAuthority }
+        let host = auth[0u64..cp + 1u64].clone()
+        let port = parse_port_strict(auth[cp + 2u64..ab.len()].clone())?
+        return (.Some(host), port)
+    }
+    // Find last ':'
+    let colon_pos: Option<u64> = .None
+    for i in 0u64..ab.len() {
+        if ab[i] == 58u8 { colon_pos = .Some(i) }
+    }
+    let .Some(cp) = colon_pos else { fail .InvalidAuthority }
+    let port = parse_port_strict(auth[cp + 1u64..ab.len()].clone())?
+    if cp == 0u64 {
+        return (.None, port)
+    }
+    (.Some(auth[0u64..cp].clone()), port)
+}
+
+// RFC 7838 §3: parses Alt-Svc header value ("clear" or comma-separated entries).
+pub fn parse_alt_svc_header(val: str) -> AltSvcHeader fails { AltSvcError } {
+    let t = trim_ows(val)
+    if t.is_empty() { fail .Empty }
+    if eq_ascii_ci(t, "clear") { return AltSvcHeader.Clear }
+
+    let items = split_outside_quotes(t, 44u8)? // ','
+    let entries: Vec<AltSvcEntry> = []
+    for i in 0u64..items.len() {
+        if entries.len() >= MAX_ALT_SVCS { fail .LimitExceeded }
+        let seg = trim_ows(items[i])
+        if seg.is_empty() { fail .InvalidSyntax }
+        let parts = split_outside_quotes(seg, 59u8)? // ';'
+        let first = trim_ows(parts[0u64])
+        let fb = std.bytes.of_str(first)
+        let eq_pos: Option<u64> = .None
+        for j in 0u64..fb.len() {
+            if fb[j] == 61u8 { // '='
+                eq_pos = .Some(j)
+                break
+            }
+        }
+        let .Some(ep) = eq_pos else { fail .InvalidSyntax }
+        let proto = percent_decode_alpn(trim_ows(first[0u64..ep].clone()))?
+        let auth_raw = unquote_string(first[ep + 1u64..fb.len()].clone())?
+        let (host, port) = parse_authority(auth_raw)?
+
+        let max_age: u64 = DEFAULT_MAX_AGE_SECS
+        let persist: bool = false
+        for p in 1u64..parts.len() {
+            let param = trim_ows(parts[p])
+            if param.is_empty() { continue }
+            let pb = std.bytes.of_str(param)
+            let peq: Option<u64> = .None
+            for j in 0u64..pb.len() {
+                if pb[j] == 61u8 {
+                    peq = .Some(j)
+                    break
+                }
+            }
+            let .Some(pk_end) = peq else { continue }
+            let pkey = trim_ows(param[0u64..pk_end].clone())
+            let pval = trim_ows(param[pk_end + 1u64..pb.len()].clone())
+            if eq_ascii_ci(pkey, "ma") {
+                max_age = parse_u64_strict(pval)?
+            } else if eq_ascii_ci(pkey, "persist") {
+                // RFC 7838 §3.1: persist=1 enables persistence; other values ignored.
+                persist = pval == "1"
+            }
+        }
+        entries.push(AltSvcEntry {
+            protocol_id: proto,
+            host: host,
+            port: port,
+            max_age: max_age,
+            persist: persist,
+        })
+    }
+    AltSvcHeader.Entries(entries)
+}
+
+pub fn format_alt_svc_header(hdr: AltSvcHeader) -> str {
+    match hdr {
+        .Clear => "clear"
+        .Entries(entries) => {
+            let out = std.bytes.Bytes.new()
+            for i in 0u64..entries.len() {
+                if i > 0u64 { out.push_str(", ") }
+                let e = entries[i]
+                out.push_str(e.protocol_id)
+                out.push_str("=\"")
+                if e.host is .Some(h) { out.push_str(h) }
+                out.push_str(":")
+                out.push_u64(e.port.to_u64())
+                out.push_str("\"")
+                if e.max_age != DEFAULT_MAX_AGE_SECS {
+                    out.push_str("; ma=")
+                    out.push_u64(e.max_age)
+                }
+                if e.persist {
+                    out.push_str("; persist=1")
+                }
+            }
+            out.to_str() ?? ""
+        }
+    }
+}
+
+pub fn select_h3_alt_svc(hdr: AltSvcHeader) -> Option<AltSvcEntry> {
+    let .Entries(entries) = hdr else { return .None }
+    // Prefer exact "h3", then any "h3-*" draft ALPN, skipping max_age == 0.
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.max_age > 0u64 && e.protocol_id == "h3" {
+            return .Some(e.clone())
+        }
+    }
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.max_age > 0u64 && e.protocol_id.starts_with("h3-") {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+pub fn is_alt_svc_expired(entry: AltSvcEntry, received_epoch_secs: u64, now_epoch_secs: u64) -> bool {
+    if now_epoch_secs < received_epoch_secs { return false }
+    (now_epoch_secs - received_epoch_secs) >= entry.max_age
+}
