@@ -1,0 +1,135 @@
+namespace fireblood_gecko_mozilla_atomic_refcell
+
+@overflow(wrap)
+priv fn lcg_next(state: u64) -> u64 {
+    state * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+test "atomic_refcell BorrowFlag state machine and overflow guards" {
+    let f = BorrowFlag.new()
+    assert(f.is_free())
+    assert(!f.is_borrowed_shared())
+    assert(!f.is_borrowed_mut())
+    assert(f.reader_count() == 0u64)
+
+    // Shared multi-borrow blocks mut
+    assert(f.try_borrow_shared() == .Ok(()))
+    assert(f.try_borrow_shared() == .Ok(()))
+    assert(f.reader_count() == 2u64)
+    assert(f.is_borrowed_shared())
+    assert(!f.is_free())
+    assert(f.try_borrow_mut() == .Err(.AlreadyBorrowed))
+    assert(f.release_mut() == .Err(.InvalidRelease))
+
+    // Release back to zero re-enables mut
+    assert(f.release_shared() == .Ok(()))
+    assert(f.reader_count() == 1u64)
+    assert(f.try_borrow_mut() == .Err(.AlreadyBorrowed))
+    assert(f.release_shared() == .Ok(()))
+    assert(f.is_free())
+    assert(f.release_shared() == .Err(.InvalidRelease))
+
+    // Mut blocks shared and mut; double release rejected
+    assert(f.try_borrow_mut() == .Ok(()))
+    assert(f.is_borrowed_mut())
+    assert(!f.is_borrowed_shared())
+    assert(f.reader_count() == 0u64)
+    assert(f.try_borrow_shared() == .Err(.AlreadyMutablyBorrowed))
+    assert(f.try_borrow_mut() == .Err(.AlreadyMutablyBorrowed))
+    assert(f.release_shared() == .Err(.InvalidRelease))
+    assert(f.release_mut() == .Ok(()))
+    assert(f.is_free())
+    assert(f.release_mut() == .Err(.InvalidRelease))
+
+    // Overflow & MAX_FAILED_BORROWS guards
+    let near_max = BorrowFlag.from_raw(HIGH_BIT - 1u64)
+    assert(near_max.try_borrow_shared() == .Err(.BorrowCountOverflow))
+    assert(near_max.reader_count() == HIGH_BIT - 1u64)
+
+    let failed_cap = BorrowFlag.from_raw(MAX_FAILED_BORROWS)
+    assert(failed_cap.try_borrow_shared() == .Err(.BorrowCountOverflow))
+}
+
+test "atomic_refcell RefCellBox BorrowTable and 10k-op invariant oracle" {
+    let cell = RefCellBox.new(42u64)
+    assert(cell.is_free())
+    assert(cell.try_get_shared() == .Ok(42u64))
+    assert(cell.reader_count() == 1u64)
+    assert(cell.try_set_mut(99u64) == .Err(.AlreadyBorrowed))
+    assert(cell.try_replace(99u64) == .Err(.AlreadyBorrowed))
+    assert(cell.release_shared() == .Ok(()))
+    assert(cell.try_replace(100u64) == .Ok(42u64))
+    assert(cell.is_free())
+    assert(cell.try_set_mut(200u64) == .Ok(()))
+    assert(cell.is_borrowed_mut())
+    assert(cell.try_get_shared() == .Err(.AlreadyMutablyBorrowed))
+    assert(cell.release_mut() == .Ok(()))
+    assert(cell.into_inner() == .Ok(200u64))
+
+    // BorrowTable node isolation & bounds checks
+    let tbl = BorrowTable.new(16u64)
+    assert(tbl.len() == 16u64)
+    assert(tbl.try_borrow_mut(3u64) == .Ok(()))
+    assert(tbl.is_borrowed_mut(3u64))
+    assert(tbl.is_free(4u64))
+    assert(tbl.try_borrow_shared(4u64) == .Ok(()))
+    assert(tbl.try_borrow_shared(3u64) == .Err(.AlreadyMutablyBorrowed))
+    assert(tbl.try_borrow_mut(4u64) == .Err(.AlreadyBorrowed))
+    assert(tbl.try_borrow_shared(99u64) == .Err(.InvalidRelease))
+    assert(tbl.release_mut(99u64) == .Err(.InvalidRelease))
+    assert(!tbl.is_free(99u64))
+    tbl.reset_all()
+    assert(tbl.is_free(3u64) && tbl.is_free(4u64))
+
+    // 10,000-op randomized differential borrow-invariant oracle
+    let oracle_readers: Vec<u64> = Vec.filled(8u64, 0u64)
+    let oracle_mut: Vec<bool> = Vec.filled(8u64, false)
+    let stbl = BorrowTable.new(8u64)
+    let rng: u64 = 0x9E3779B97F4A7C15u64
+    let step: u64 = 0
+    while step < 10000u64 {
+        rng = lcg_next(rng)
+        let idx = (rng >> 32) & 7u64
+        let op = (rng >> 35) & 3u64
+        if op == 0u64 {
+            let res = stbl.try_borrow_shared(idx)
+            if oracle_mut[idx] {
+                assert(res == .Err(.AlreadyMutablyBorrowed))
+            } else {
+                assert(res == .Ok(()))
+                oracle_readers[idx] = oracle_readers[idx] + 1u64
+            }
+        } else if op == 1u64 {
+            let res = stbl.try_borrow_mut(idx)
+            if oracle_mut[idx] {
+                assert(res == .Err(.AlreadyMutablyBorrowed))
+            } else if oracle_readers[idx] > 0u64 {
+                assert(res == .Err(.AlreadyBorrowed))
+            } else {
+                assert(res == .Ok(()))
+                oracle_mut[idx] = true
+            }
+        } else if op == 2u64 {
+            let res = stbl.release_shared(idx)
+            if oracle_readers[idx] > 0u64 {
+                assert(res == .Ok(()))
+                oracle_readers[idx] = oracle_readers[idx] - 1u64
+            } else {
+                assert(res == .Err(.InvalidRelease))
+            }
+        } else {
+            let res = stbl.release_mut(idx)
+            if oracle_mut[idx] {
+                assert(res == .Ok(()))
+                oracle_mut[idx] = false
+            } else {
+                assert(res == .Err(.InvalidRelease))
+            }
+        }
+        // Core Stylo invariant: NEVER mut && readers > 0
+        assert(!(stbl.is_borrowed_mut(idx) && stbl.reader_count(idx) > 0u64))
+        assert(stbl.is_borrowed_mut(idx) == oracle_mut[idx])
+        assert(stbl.reader_count(idx) == oracle_readers[idx])
+        step += 1u64
+    }
+}
