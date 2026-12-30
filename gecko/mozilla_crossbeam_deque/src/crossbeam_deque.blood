@@ -1,0 +1,409 @@
+namespace fireblood_gecko_mozilla_crossbeam_deque
+
+// Pure-Blood port of `crossbeam-deque` (`engine/third_party/rust/crossbeam-deque/`):
+// Chase-Lev work-stealing `WorkerDeque<T>` (both `Flavor.Fifo` and `Flavor.Lifo`),
+// `StealResult<T>`, and global `InjectorQueue<T>` with power-of-two ring growth,
+// shrink-on-idle (`MIN_CAP = 32`), and capped batch stealing (`MAX_BATCH = 32`).
+// Zero unsafe, zero dependencies.
+
+pub const MIN_CAP: u64 = 32
+pub const MAX_BATCH: u64 = 32
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// Queue ordering flavor for a `WorkerDeque<T>`.
+@derive(Copy, Eq)
+pub enum Flavor {
+    Fifo,
+    Lifo,
+}
+
+/// Result of a non-blocking steal attempt.
+@derive(Copy, Eq)
+pub enum StealResult<T> {
+    Empty,
+    Success(T),
+    Retry,
+}
+
+/// Returns `true` when `r` is `StealResult.Empty`.
+pub fn StealResult.is_empty<T>(r: StealResult<T>) -> bool {
+    r is .Empty
+}
+
+/// Returns `true` when `r` is `StealResult.Success`.
+pub fn StealResult.is_success<T>(r: StealResult<T>) -> bool {
+    r is .Success(_)
+}
+
+/// Returns `true` when `r` is `StealResult.Retry`.
+pub fn StealResult.is_retry<T>(r: StealResult<T>) -> bool {
+    r is .Retry
+}
+
+/// Converts a `StealResult<T>` into an `Option<T>`.
+pub fn StealResult.success<T>(move r: StealResult<T>) -> Option<T> {
+    match r {
+        .Success(v) => .Some(v),
+        .Empty => .None,
+        .Retry => .None,
+    }
+}
+
+// ============================================================================
+// WorkerDeque<T> (Chase-Lev dynamic circular work-stealing deque)
+// ============================================================================
+
+/// Single-owner work-stealing deque supporting FIFO and LIFO owner pop modes.
+/// Stealers always take oldest tasks from the front; owners push to the back.
+pub struct WorkerDeque<T> {
+    buf: Vec<Option<T>>,
+    head: u64,
+    len: u64,
+    cap: u64,
+    flavor: Flavor,
+}
+
+priv fn make_worker<T: std.Storable>(flavor: Flavor) -> WorkerDeque<T> {
+    let buf: Vec<Option<T>> = Vec.with_capacity(MIN_CAP)
+    let i: u64 = 0
+    while i < MIN_CAP {
+        buf.push(.None)
+        i += 1
+    }
+    WorkerDeque {
+        buf: buf,
+        head: 0,
+        len: 0,
+        cap: MIN_CAP,
+        flavor: flavor,
+    }
+}
+
+/// Creates a FIFO worker deque (owner pops oldest from front).
+pub fn WorkerDeque.new_fifo<T: std.Storable>() -> WorkerDeque<T> {
+    make_worker(.Fifo)
+}
+
+/// Creates a LIFO worker deque (owner pops newest from back).
+pub fn WorkerDeque.new_lifo<T: std.Storable>() -> WorkerDeque<T> {
+    make_worker(.Lifo)
+}
+
+/// Returns the worker's scheduling flavor.
+pub fn WorkerDeque.flavor<T>(w: WorkerDeque<T>) -> Flavor { w.flavor }
+
+/// Returns the number of queued tasks.
+pub fn WorkerDeque.len<T>(w: WorkerDeque<T>) -> u64 { w.len }
+
+/// Returns `true` if no tasks are queued.
+pub fn WorkerDeque.is_empty<T>(w: WorkerDeque<T>) -> bool { w.len == 0 }
+
+/// Returns the current power-of-two ring capacity.
+pub fn WorkerDeque.capacity<T>(w: WorkerDeque<T>) -> u64 { w.cap }
+
+/// Pushes a task onto the back of the deque, doubling capacity when full.
+pub fn WorkerDeque.push<T: std.Storable>(mut w: WorkerDeque<T>, move task: T) {
+    if w.len == w.cap {
+        w.resize(w.cap << 1)
+    }
+    let mask = w.cap - 1
+    let tail = (w.head + w.len) & mask
+    let _ = std.mem.replace(mut w.buf[tail], .Some(task))
+    w.len += 1
+}
+
+/// Pops a task for the owning worker: from front in FIFO mode, from back in LIFO mode.
+/// Shrinks capacity by half on idle when `cap > MIN_CAP` and `len * 4 < cap`.
+pub fn WorkerDeque.pop<T: std.Storable>(mut w: WorkerDeque<T>) -> Option<T> {
+    if w.len == 0 {
+        return .None
+    }
+    let mask = w.cap - 1
+    let item: Option<T> = match w.flavor {
+        .Fifo => {
+            let v = std.mem.replace(mut w.buf[w.head], .None)
+            w.head = (w.head + 1) & mask
+            v
+        },
+        .Lifo => {
+            let back = (w.head + w.len - 1) & mask
+            std.mem.replace(mut w.buf[back], .None)
+        },
+    }
+    w.len -= 1
+    w.maybe_shrink()
+    item
+}
+
+/// Steals the oldest task from the front of `w`.
+pub fn WorkerDeque.steal<T: std.Storable>(mut w: WorkerDeque<T>) -> StealResult<T> {
+    if w.len == 0 {
+        return .Empty
+    }
+    let mask = w.cap - 1
+    let item = std.mem.replace(mut w.buf[w.head], .None)
+    w.head = (w.head + 1) & mask
+    w.len -= 1
+    w.maybe_shrink()
+    let .Some(v) = item else {
+        return .Empty
+    }
+    .Success(v)
+}
+
+/// Steals `ceil(len / 2)` tasks (capped at `MAX_BATCH = 32`) from `src`'s front
+/// into `dst`, preserving stolen order (FIFO pops oldest first; LIFO reverses on
+/// push so `dst.pop()` also yields the oldest stolen task first).
+pub fn WorkerDeque.steal_batch<T: std.Storable>(mut src: WorkerDeque<T>, mut dst: WorkerDeque<T>) -> StealResult<()> {
+    if src.len == 0 {
+        return .Empty
+    }
+    let batch = min_u64((src.len + 1) / 2, MAX_BATCH)
+    src.transfer_batch_to(mut dst, batch)
+    .Success(())
+}
+
+/// Steals a batch (up to `ceil(len / 2)` capped at `MAX_BATCH = 32`), returning
+/// the oldest stolen task directly and placing the remainder into `dst`.
+pub fn WorkerDeque.steal_batch_and_pop<T: std.Storable>(mut src: WorkerDeque<T>, mut dst: WorkerDeque<T>) -> StealResult<T> {
+    if src.len == 0 {
+        return .Empty
+    }
+    let total = min_u64((src.len + 1) / 2, MAX_BATCH)
+    let first = src.take_front()
+    let rem = total - 1
+    if rem > 0 {
+        src.transfer_batch_to(mut dst, rem)
+    }
+    src.maybe_shrink()
+    let .Some(v) = first else {
+        return .Empty
+    }
+    .Success(v)
+}
+
+priv fn WorkerDeque.take_front<T: std.Storable>(mut w: WorkerDeque<T>) -> Option<T> {
+    if w.len == 0 {
+        return .None
+    }
+    let mask = w.cap - 1
+    let item = std.mem.replace(mut w.buf[w.head], .None)
+    w.head = (w.head + 1) & mask
+    w.len -= 1
+    item
+}
+
+priv fn WorkerDeque.transfer_batch_to<T: std.Storable>(mut src: WorkerDeque<T>, mut dst: WorkerDeque<T>, count: u64) {
+    let stolen: Vec<Option<T>> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        stolen.push(src.take_front())
+        i += 1
+    }
+    src.maybe_shrink()
+    let n = stolen.len()
+    match dst.flavor {
+        .Fifo => {
+            let j: u64 = 0
+            while j < n {
+                if std.mem.replace(mut stolen[j], .None) is .Some(v) {
+                    dst.push(v)
+                }
+                j += 1
+            }
+        },
+        .Lifo => {
+            let j = n
+            while j > 0 {
+                j -= 1
+                if std.mem.replace(mut stolen[j], .None) is .Some(v) {
+                    dst.push(v)
+                }
+            }
+        },
+    }
+}
+
+priv fn WorkerDeque.maybe_shrink<T: std.Storable>(mut w: WorkerDeque<T>) {
+    if w.cap > MIN_CAP && w.len * 4 < w.cap {
+        let next = w.cap >> 1
+        let target = if next < MIN_CAP { MIN_CAP } else { next }
+        w.resize(target)
+    }
+}
+
+priv fn WorkerDeque.resize<T: std.Storable>(mut w: WorkerDeque<T>, new_cap: u64) {
+    let fresh: Vec<Option<T>> = Vec.with_capacity(new_cap)
+    let mask = w.cap - 1
+    let i: u64 = 0
+    while i < w.len {
+        let idx = (w.head + i) & mask
+        let item = std.mem.replace(mut w.buf[idx], .None)
+        fresh.push(item)
+        i += 1
+    }
+    for _ in w.len..new_cap {
+        fresh.push(.None)
+    }
+    w.buf = fresh
+    w.head = 0
+    w.cap = new_cap
+}
+
+// ============================================================================
+// InjectorQueue<T> (global MPMC FIFO work queue)
+// ============================================================================
+
+/// Global FIFO task injector queue feeding idle worker deques.
+pub struct InjectorQueue<T> {
+    buf: Vec<Option<T>>,
+    head: u64,
+    len: u64,
+    cap: u64,
+}
+
+/// Creates an empty global injector queue.
+pub fn InjectorQueue.new<T: std.Storable>() -> InjectorQueue<T> {
+    let buf: Vec<Option<T>> = Vec.with_capacity(MIN_CAP)
+    let i: u64 = 0
+    while i < MIN_CAP {
+        buf.push(.None)
+        i += 1
+    }
+    InjectorQueue {
+        buf: buf,
+        head: 0,
+        len: 0,
+        cap: MIN_CAP,
+    }
+}
+
+/// Returns the number of queued global tasks.
+pub fn InjectorQueue.len<T>(q: InjectorQueue<T>) -> u64 { q.len }
+
+/// Returns `true` when the injector holds no tasks.
+pub fn InjectorQueue.is_empty<T>(q: InjectorQueue<T>) -> bool { q.len == 0 }
+
+/// Pushes a task onto the back of the global injector queue.
+pub fn InjectorQueue.push<T: std.Storable>(mut q: InjectorQueue<T>, move task: T) {
+    if q.len == q.cap {
+        q.resize(q.cap << 1)
+    }
+    let mask = q.cap - 1
+    let tail = (q.head + q.len) & mask
+    let _ = std.mem.replace(mut q.buf[tail], .Some(task))
+    q.len += 1
+}
+
+/// Steals the oldest task from the front of the injector.
+pub fn InjectorQueue.steal<T: std.Storable>(mut q: InjectorQueue<T>) -> StealResult<T> {
+    if q.len == 0 {
+        return .Empty
+    }
+    let item = q.take_front()
+    q.maybe_shrink()
+    let .Some(v) = item else {
+        return .Empty
+    }
+    .Success(v)
+}
+
+/// Steals `ceil(len / 2)` tasks (capped at `MAX_BATCH = 32`) into `dst`.
+pub fn InjectorQueue.steal_batch<T: std.Storable>(mut q: InjectorQueue<T>, mut dst: WorkerDeque<T>) -> StealResult<()> {
+    if q.len == 0 {
+        return .Empty
+    }
+    let batch = min_u64((q.len + 1) / 2, MAX_BATCH)
+    q.transfer_batch_to(mut dst, batch)
+    .Success(())
+}
+
+/// Steals a batch (capped at `MAX_BATCH = 32`), returning the oldest task directly
+/// and placing the remaining stolen tasks into `dst`.
+pub fn InjectorQueue.steal_batch_and_pop<T: std.Storable>(mut q: InjectorQueue<T>, mut dst: WorkerDeque<T>) -> StealResult<T> {
+    if q.len == 0 {
+        return .Empty
+    }
+    let total = min_u64((q.len + 1) / 2, MAX_BATCH)
+    let first = q.take_front()
+    let rem = total - 1
+    if rem > 0 {
+        q.transfer_batch_to(mut dst, rem)
+    }
+    q.maybe_shrink()
+    let .Some(v) = first else {
+        return .Empty
+    }
+    .Success(v)
+}
+
+priv fn InjectorQueue.take_front<T: std.Storable>(mut q: InjectorQueue<T>) -> Option<T> {
+    if q.len == 0 {
+        return .None
+    }
+    let mask = q.cap - 1
+    let item = std.mem.replace(mut q.buf[q.head], .None)
+    q.head = (q.head + 1) & mask
+    q.len -= 1
+    item
+}
+
+priv fn InjectorQueue.transfer_batch_to<T: std.Storable>(mut q: InjectorQueue<T>, mut dst: WorkerDeque<T>, count: u64) {
+    let stolen: Vec<Option<T>> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        stolen.push(q.take_front())
+        i += 1
+    }
+    q.maybe_shrink()
+    let n = stolen.len()
+    match dst.flavor {
+        .Fifo => {
+            let j: u64 = 0
+            while j < n {
+                if std.mem.replace(mut stolen[j], .None) is .Some(v) {
+                    dst.push(v)
+                }
+                j += 1
+            }
+        },
+        .Lifo => {
+            let j = n
+            while j > 0 {
+                j -= 1
+                if std.mem.replace(mut stolen[j], .None) is .Some(v) {
+                    dst.push(v)
+                }
+            }
+        },
+    }
+}
+
+priv fn InjectorQueue.maybe_shrink<T: std.Storable>(mut q: InjectorQueue<T>) {
+    if q.cap > MIN_CAP && q.len * 4 < q.cap {
+        let next = q.cap >> 1
+        let target = if next < MIN_CAP { MIN_CAP } else { next }
+        q.resize(target)
+    }
+}
+
+priv fn InjectorQueue.resize<T: std.Storable>(mut q: InjectorQueue<T>, new_cap: u64) {
+    let fresh: Vec<Option<T>> = Vec.with_capacity(new_cap)
+    let mask = q.cap - 1
+    let i: u64 = 0
+    while i < q.len {
+        let idx = (q.head + i) & mask
+        let item = std.mem.replace(mut q.buf[idx], .None)
+        fresh.push(item)
+        i += 1
+    }
+    for _ in q.len..new_cap {
+        fresh.push(.None)
+    }
+    q.buf = fresh
+    q.head = 0
+    q.cap = new_cap
+}

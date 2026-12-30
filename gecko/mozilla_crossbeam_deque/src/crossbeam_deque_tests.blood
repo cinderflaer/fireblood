@@ -1,0 +1,236 @@
+namespace fireblood_gecko_mozilla_crossbeam_deque
+
+@overflow(wrap)
+priv fn xorshift64(state: u64) -> u64 {
+    let x = state ^ (state << 13)
+    let y = x ^ (x >> 7)
+    y ^ (y << 17)
+}
+
+test "worker_deque fifo vs lifo steal steal_batch and shrink" {
+    // FIFO worker
+    let wf: WorkerDeque<u64> = WorkerDeque.new_fifo()
+    assert(wf.flavor() == .Fifo)
+    assert(wf.is_empty())
+    assert(wf.capacity() == MIN_CAP)
+    assert(wf.pop().is_none())
+    assert(wf.steal().is_empty())
+
+    wf.push(1)
+    wf.push(2)
+    wf.push(3)
+    wf.push(4)
+    assert(wf.len() == 4)
+    assert(wf.pop() == .Some(1))
+    assert(wf.steal() == .Success(2))
+    assert(wf.pop() == .Some(3))
+    assert(wf.pop() == .Some(4))
+    assert(wf.is_empty())
+
+    // LIFO worker
+    let wl: WorkerDeque<u64> = WorkerDeque.new_lifo()
+    assert(wl.flavor() == .Lifo)
+    wl.push(10)
+    wl.push(20)
+    wl.push(30)
+    wl.push(40)
+    // Owner pops newest (40), stealer steals oldest (10)
+    assert(wl.pop() == .Some(40))
+    assert(wl.steal() == .Success(10))
+    assert(wl.pop() == .Some(30))
+    assert(wl.pop() == .Some(20))
+    assert(wl.is_empty())
+
+    // steal_batch half-split & MAX_BATCH = 32 cap
+    let src: WorkerDeque<u64> = WorkerDeque.new_fifo()
+    let dst_fifo: WorkerDeque<u64> = WorkerDeque.new_fifo()
+    src.push(1)
+    src.push(2)
+    src.push(3)
+    src.push(4)
+    assert(src.steal_batch(mut dst_fifo).is_success())
+    assert(dst_fifo.len() == 2)
+    assert(src.len() == 2)
+    assert(dst_fifo.pop() == .Some(1))
+    assert(dst_fifo.pop() == .Some(2))
+    assert(src.pop() == .Some(3))
+    assert(src.pop() == .Some(4))
+
+    // steal_batch_and_pop exact upstream doctest semantics
+    src.push(1)
+    src.push(2)
+    src.push(3)
+    src.push(4)
+    assert(src.steal_batch_and_pop(mut dst_fifo) == .Success(1))
+    assert(dst_fifo.pop() == .Some(2))
+    assert(dst_fifo.is_empty())
+    assert(src.pop() == .Some(3))
+    assert(src.pop() == .Some(4))
+
+    // Large push triggers growth; steal_batch caps at MAX_BATCH=32
+    let dst_lifo: WorkerDeque<u64> = WorkerDeque.new_lifo()
+    let i: u64 = 0
+    while i < 100 {
+        src.push(i)
+        i += 1
+    }
+    assert(src.capacity() == 128)
+    assert(src.steal_batch(mut dst_lifo).is_success())
+    assert(dst_lifo.len() == MAX_BATCH)
+    assert(src.len() == 100 - MAX_BATCH)
+    // Oldest stolen task pops first on LIFO destination too
+    assert(dst_lifo.pop() == .Some(0))
+    assert(dst_lifo.pop() == .Some(1))
+
+    // Drain src and verify shrink back to MIN_CAP = 32
+    while !src.is_empty() {
+        let _ = src.pop()
+    }
+    assert(src.capacity() == MIN_CAP)
+
+    // InjectorQueue batch steal & wrap-around growth/shrink
+    let inj: InjectorQueue<u64> = InjectorQueue.new()
+    assert(inj.is_empty())
+    assert(inj.steal().is_empty())
+    let k: u64 = 0
+    while k < 80 {
+        inj.push(k)
+        k += 1
+    }
+    let w_recv: WorkerDeque<u64> = WorkerDeque.new_fifo()
+    assert(inj.steal_batch_and_pop(mut w_recv) == .Success(0))
+    assert(w_recv.len() == MAX_BATCH - 1)
+    assert(w_recv.pop() == .Some(1))
+    assert(inj.len() == 80 - MAX_BATCH)
+    while !inj.is_empty() {
+        assert(inj.steal().is_success())
+    }
+    assert(inj.is_empty())
+}
+
+test "4-worker + injector 10000-op exact-once conservation schedule" {
+    let inj: InjectorQueue<u64> = InjectorQueue.new()
+    let w0: WorkerDeque<u64> = WorkerDeque.new_lifo()
+    let w1: WorkerDeque<u64> = WorkerDeque.new_fifo()
+    let w2: WorkerDeque<u64> = WorkerDeque.new_lifo()
+    let w3: WorkerDeque<u64> = WorkerDeque.new_fifo()
+
+    let next_id: u64 = 0
+    let seen: Vec<u64> = []
+    let rng: u64 = 0xa0761d6478bd642f
+    let op: u64 = 0
+    while op < 10000 {
+        rng = xorshift64(rng)
+        let action = rng % 100
+        rng = xorshift64(rng)
+        let wid = rng % 4
+
+        if action < 45 {
+            // Push task to injector or worker
+            if action < 15 {
+                inj.push(next_id)
+            } else if wid == 0 {
+                w0.push(next_id)
+            } else if wid == 1 {
+                w1.push(next_id)
+            } else if wid == 2 {
+                w2.push(next_id)
+            } else {
+                w3.push(next_id)
+            }
+            seen.push(0)
+            next_id += 1
+        } else if action < 70 {
+            // Owner pop
+            let got: Option<u64> = if wid == 0 {
+                w0.pop()
+            } else if wid == 1 {
+                w1.pop()
+            } else if wid == 2 {
+                w2.pop()
+            } else {
+                w3.pop()
+            }
+            if got is .Some(id) {
+                seen[id] = seen[id] + 1
+                assert(seen[id] == 1)
+            }
+        } else if action < 85 {
+            // Single steal
+            let sr: StealResult<u64> = if wid == 0 {
+                inj.steal()
+            } else if wid == 1 {
+                w0.steal()
+            } else if wid == 2 {
+                w1.steal()
+            } else {
+                w2.steal()
+            }
+            if sr is .Success(id) {
+                seen[id] = seen[id] + 1
+                assert(seen[id] == 1)
+            }
+        } else if action < 93 {
+            // Batch steal from injector/peer into worker
+            if wid == 0 {
+                let _ = inj.steal_batch(mut w0)
+            } else if wid == 1 {
+                let _ = w0.steal_batch(mut w1)
+            } else if wid == 2 {
+                let _ = w1.steal_batch(mut w2)
+            } else {
+                let _ = w2.steal_batch(mut w3)
+            }
+        } else {
+            // steal_batch_and_pop
+            let sr: StealResult<u64> = if wid == 0 {
+                inj.steal_batch_and_pop(mut w0)
+            } else if wid == 1 {
+                w3.steal_batch_and_pop(mut w1)
+            } else if wid == 2 {
+                w0.steal_batch_and_pop(mut w2)
+            } else {
+                w1.steal_batch_and_pop(mut w3)
+            }
+            if sr is .Success(id) {
+                seen[id] = seen[id] + 1
+                assert(seen[id] == 1)
+            }
+        }
+        op += 1
+    }
+
+    // Drain everything remaining
+    while !inj.is_empty() {
+        if inj.steal() is .Success(id) {
+            seen[id] = seen[id] + 1
+        }
+    }
+    while !w0.is_empty() {
+        if w0.pop() is .Some(id) {
+            seen[id] = seen[id] + 1
+        }
+    }
+    while !w1.is_empty() {
+        if w1.pop() is .Some(id) {
+            seen[id] = seen[id] + 1
+        }
+    }
+    while !w2.is_empty() {
+        if w2.pop() is .Some(id) {
+            seen[id] = seen[id] + 1
+        }
+    }
+    while !w3.is_empty() {
+        if w3.pop() is .Some(id) {
+            seen[id] = seen[id] + 1
+        }
+    }
+
+    assert(seen.len() == next_id)
+    let t: u64 = 0
+    while t < next_id {
+        assert(seen[t] == 1)
+        t += 1
+    }
+}
