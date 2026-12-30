@@ -1,0 +1,394 @@
+namespace fireblood_gecko_accept_negotiation
+
+pub const NEG_MAX_ITEMS: u64 = 256
+
+@derive(Copy, Eq)
+pub enum NegotiateError {
+    InvalidQValue
+    InvalidMediaRange
+    InvalidLinkHeader
+    TooManyItems
+}
+
+@derive(Eq)
+pub struct MediaRange {
+    pub main_type: str
+    pub sub_type: str
+    /// Non-`q` parameters in lowercase key order.
+    pub params: Vec<(str, str)>
+    /// Scaled milli-quality (`0..=1000`, e.g., `q=0.85` => `850`).
+    pub q: u16
+}
+
+@derive(Eq)
+pub struct EncodingPref {
+    pub coding: str
+    pub q: u16
+}
+
+@derive(Eq)
+pub struct LangPref {
+    pub tag: str
+    pub q: u16
+}
+
+priv fn ascii_lower_s(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push(if b >= 0x41 && b <= 0x5A { b + 32 } else { b })
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+/// Strict RFC 9110 §12.4.2 quality value parser returning scaled milli-q (`0..=1000`).
+/// Accepts `"0"`, `"1"`, `"0.d"`, `"0.dd"`, `"0.ddd"`, `"1.0"`, `"1.00"`, `"1.000"`.
+pub fn parse_qvalue(raw: str) -> Result<u16, NegotiateError> {
+    let s = raw.trim()
+    if s.len() == 0 || s.len() > 5 {
+        return .Err(NegotiateError.InvalidQValue)
+    }
+    let first = s.byte(0)
+    if first != 0x30 && first != 0x31 {
+        return .Err(NegotiateError.InvalidQValue)
+    }
+    if s.len() == 1 {
+        return .Ok(if first == 0x31 { 1000 } else { 0 })
+    }
+    if s.byte(1) != 0x2E { // '.'
+        return .Err(NegotiateError.InvalidQValue)
+    }
+    let frac_len = s.len() - 2
+    if frac_len > 3 {
+        return .Err(NegotiateError.InvalidQValue)
+    }
+    let frac: u16 = 0
+    let scale: u16 = 100
+    for i in 0..frac_len {
+        let b = s.byte(2 + i)
+        if b < 0x30 || b > 0x39 {
+            return .Err(NegotiateError.InvalidQValue)
+        }
+        frac += (b - 0x30).to_u16() * scale
+        scale = scale / 10
+    }
+    if first == 0x31 {
+        if frac != 0 {
+            return .Err(NegotiateError.InvalidQValue)
+        }
+        return .Ok(1000)
+    }
+    .Ok(frac)
+}
+
+priv fn split_params_respecting_quotes(s: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let bytes = std.bytes.of_str(s)
+    let in_q = false
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if in_q {
+            if b == 0x5C && i + 1 < bytes.len() {
+                i += 2
+                continue
+            }
+            if b == 0x22 {
+                in_q = false
+            }
+        } else {
+            if b == 0x22 {
+                in_q = true
+            } else if b == 0x2C { // ','
+                parts.push(s[start..i].trim())
+                start = i + 1
+            }
+        }
+        i += 1
+    }
+    parts.push(s[start..s.len()].trim())
+    parts
+}
+
+/// Parses RFC 9110 §12.5.1 `Accept` media ranges with specificity-preserving parameters.
+pub fn parse_accept(header: str) -> Result<Vec<MediaRange>, NegotiateError> {
+    let out: Vec<MediaRange> = []
+    if header.trim().len() == 0 {
+        return .Ok(out)
+    }
+    for raw_item in split_params_respecting_quotes(header) {
+        if raw_item.len() == 0 {
+            continue
+        }
+        if out.len() >= NEG_MAX_ITEMS {
+            return .Err(NegotiateError.TooManyItems)
+        }
+        let segs = raw_item.split(";")
+        let mt = ascii_lower_s(segs[0].trim())
+        let slash = mt.find("/") catch { NotFound => return .Err(NegotiateError.InvalidMediaRange) }
+        let main_type = mt[0..slash].trim()
+        let sub_type = mt[slash + 1..mt.len()].trim()
+        if main_type.len() == 0 || sub_type.len() == 0 || (main_type == "*" && sub_type != "*") {
+            return .Err(NegotiateError.InvalidMediaRange)
+        }
+        let params: Vec<(str, str)> = []
+        let q: u16 = 1000
+        for pi in 1..segs.len() {
+            let p = segs[pi].trim()
+            if p.len() == 0 { continue }
+            let eq = p.find("=") catch { NotFound => continue }
+            let k = ascii_lower_s(p[0..eq].trim())
+            let v = p[eq + 1..p.len()].trim()
+            if v.starts_with("\"") && v.ends_with("\"") && v.len() >= 2 {
+                v = v[1..v.len() - 1].clone()
+            }
+            if k == "q" {
+                q = parse_qvalue(v)?
+                break // RFC 9110: accept-ext follows q
+            } else {
+                params.push((k, ascii_lower_s(v)))
+            }
+        }
+        out.push(MediaRange { main_type, sub_type, params, q })
+    }
+    .Ok(out)
+}
+
+/// Negotiates the best available media type from `offered` against an `Accept` header.
+/// Precedence: specificity (`type/sub;param` > `type/sub` > `type/*` > `*/*`), then `q`.
+pub fn negotiate_media_type(accept_header: str, offered: [str]) -> Result<Option<str>, NegotiateError> {
+    let ranges = parse_accept(accept_header)?
+    if ranges.len() == 0 {
+        return .Ok(if offered.len() > 0 { .Some(offered[0].clone()) } else { .None })
+    }
+    let best: Option<str> = .None
+    let best_q: u16 = 0
+    let best_spec: i32 = -1
+
+    for cand in offered {
+        let segs = cand.split(";")
+        let mt = ascii_lower_s(segs[0].trim())
+        let slash = mt.find("/") catch { NotFound => continue }
+        let c_main = mt[0..slash].trim()
+        let c_sub = mt[slash + 1..mt.len()].trim()
+        let c_params: Vec<(str, str)> = []
+        for pi in 1..segs.len() {
+            let p = segs[pi].trim()
+            let eq = p.find("=") catch { NotFound => continue }
+            c_params.push((ascii_lower_s(p[0..eq].trim()), ascii_lower_s(p[eq + 1..p.len()].trim())))
+        }
+
+        let matched_q: u16 = 0
+        let matched_spec: i32 = -1
+        for ri in 0..ranges.len() {
+            let r = ranges[ri]
+            let spec: i32 = -1
+            if r.main_type == "*" && r.sub_type == "*" {
+                spec = 0
+            } else if r.main_type == c_main && r.sub_type == "*" {
+                spec = 1
+            } else if r.main_type == c_main && r.sub_type == c_sub {
+                let all_ok = for pr in r.params {
+                    let found = for pc in c_params {
+                        if pc.0 == pr.0 && pc.1 == pr.1 { break true }
+                    } else { false }
+                    if !found { break false }
+                } else { true }
+                if all_ok {
+                    spec = 2 + r.params.len().to_i32()
+                }
+            }
+            if spec > matched_spec {
+                matched_spec = spec
+                matched_q = r.q
+            }
+        }
+        if matched_spec >= 0 && matched_q > 0 {
+            if matched_q > best_q || (matched_q == best_q && matched_spec > best_spec) {
+                best_q = matched_q
+                best_spec = matched_spec
+                best = .Some(cand.clone())
+            }
+        }
+    }
+    .Ok(best)
+}
+
+/// Parses RFC 9110 §12.5.3 `Accept-Encoding` header.
+pub fn parse_accept_encoding(header: str) -> Result<Vec<EncodingPref>, NegotiateError> {
+    let out: Vec<EncodingPref> = []
+    if header.trim().len() == 0 {
+        return .Ok(out)
+    }
+    for raw in header.split(",") {
+        let item = raw.trim()
+        if item.len() == 0 { continue }
+        if out.len() >= NEG_MAX_ITEMS {
+            return .Err(NegotiateError.TooManyItems)
+        }
+        let segs = item.split(";")
+        let coding = ascii_lower_s(segs[0].trim())
+        let q: u16 = 1000
+        for pi in 1..segs.len() {
+            let p = segs[pi].trim()
+            let eq = p.find("=") catch { NotFound => continue }
+            if ascii_lower_s(p[0..eq].trim()) == "q" {
+                q = parse_qvalue(p[eq + 1..p.len()])?
+                break
+            }
+        }
+        out.push(EncodingPref { coding, q })
+    }
+    .Ok(out)
+}
+
+/// Negotiates the best content coding (e.g., `["zstd", "br", "gzip", "identity"]`).
+/// Respects explicit `q=0` rejections even when `*` is present.
+pub fn negotiate_encoding(header: str, offered: [str]) -> Result<Option<str>, NegotiateError> {
+    let prefs = parse_accept_encoding(header)?
+    if prefs.len() == 0 {
+        return .Ok(if offered.len() > 0 { .Some(offered[0].clone()) } else { .None })
+    }
+    let best: Option<str> = .None
+    let best_q: u16 = 0
+    for cand in offered {
+        let lc = ascii_lower_s(cand)
+        let exact_q: Option<u16> = .None
+        let wild_q: Option<u16> = .None
+        for p in prefs {
+            if p.coding == lc {
+                exact_q = .Some(p.q)
+            } else if p.coding == "*" {
+                wild_q = .Some(p.q)
+            }
+        }
+        let q: u16 = match exact_q {
+            .Some(v) => v
+            .None => match wild_q {
+                .Some(w) => w
+                .None => if lc == "identity" { 1 } else { 0 }
+            }
+        }
+        if q > best_q {
+            best_q = q
+            best = .Some(cand.clone())
+        }
+    }
+    .Ok(best)
+}
+
+/// Parses RFC 9110 §12.5.4 `Accept-Language` header into lowercase BCP 47 preferences.
+pub fn parse_accept_language(header: str) -> Result<Vec<LangPref>, NegotiateError> {
+    let out: Vec<LangPref> = []
+    if header.trim().len() == 0 {
+        return .Ok(out)
+    }
+    for raw in header.split(",") {
+        let item = raw.trim()
+        if item.len() == 0 { continue }
+        if out.len() >= NEG_MAX_ITEMS {
+            return .Err(NegotiateError.TooManyItems)
+        }
+        let segs = item.split(";")
+        let tag = ascii_lower_s(segs[0].trim())
+        let q: u16 = 1000
+        for pi in 1..segs.len() {
+            let p = segs[pi].trim()
+            let eq = p.find("=") catch { NotFound => continue }
+            if ascii_lower_s(p[0..eq].trim()) == "q" {
+                q = parse_qvalue(p[eq + 1..p.len()])?
+                break
+            }
+        }
+        out.push(LangPref { tag, q })
+    }
+    .Ok(out)
+}
+
+/// RFC 4647 §3.3.1 basic language range match (`en` matches `en`, `en-US`, not `eng`).
+pub fn lang_basic_match(range: str, tag: str) -> bool {
+    let r = ascii_lower_s(range)
+    let t = ascii_lower_s(tag)
+    if r == "*" || r == t {
+        return true
+    }
+    t.starts_with("$r-")
+}
+
+/// RFC 4647 §3.3.2 extended language range match (`de-*-DE` matches `de-DE`, `de-Latn-DE`).
+pub fn lang_extended_match(range: str, tag: str) -> bool {
+    let r_parts = ascii_lower_s(range).split("-")
+    let t_parts = ascii_lower_s(tag).split("-")
+    if r_parts.len() == 0 || t_parts.len() == 0 {
+        return false
+    }
+    if r_parts[0] != "*" && r_parts[0] != t_parts[0] {
+        return false
+    }
+    let ri: u64 = 1
+    let ti: u64 = 1
+    while ri < r_parts.len() {
+        if r_parts[ri] == "*" {
+            ri += 1
+            continue
+        }
+        if ti >= t_parts.len() {
+            return false
+        }
+        if r_parts[ri] == t_parts[ti] {
+            ri += 1
+            ti += 1
+            continue
+        }
+        if t_parts[ti].len() == 1 {
+            return false // singleton stops extended matching per RFC 4647 §3.3.2
+        }
+        ti += 1
+    }
+    true
+}
+
+/// RFC 4647 §3.4 lookup negotiation picking the best supported BCP 47 tag.
+pub fn negotiate_language(header: str, available: [str], fallback: str) -> Result<str, NegotiateError> {
+    let prefs = parse_accept_language(header)?
+    let sorted_idx: Vec<u64> = []
+    for i in 0..prefs.len() { sorted_idx.push(i) }
+    // Selection sort descending by q (stable order preserves client preference on ties).
+    for i in 0..sorted_idx.len() {
+        let best_j = i
+        for j in (i + 1)..sorted_idx.len() {
+            if prefs[sorted_idx[j]].q > prefs[sorted_idx[best_j]].q {
+                best_j = j
+            }
+        }
+        if best_j != i {
+            let tmp = sorted_idx[i]
+            sorted_idx[i] = sorted_idx[best_j]
+            sorted_idx[best_j] = tmp
+        }
+    }
+
+    for idx in sorted_idx {
+        let p = prefs[idx]
+        if p.q == 0 || p.tag == "*" {
+            continue
+        }
+        // RFC 4647 progressive truncation lookup: `zh-Hant-CN` -> `zh-Hant` -> `zh`.
+        let cur = p.tag.clone()
+        while cur.len() > 0 {
+            for avail in available {
+                if ascii_lower_s(avail) == cur {
+                    return .Ok(avail.clone())
+                }
+            }
+            let dash = -1i64
+            for k in 0..cur.len() {
+                if cur.byte(k) == 0x2D { dash = k.to_i64() }
+            }
+            if dash < 0 { break }
+            cur = cur[0..dash.to_u64()].clone()
+        }
+    }
+    .Ok(fallback.clone())
+}
