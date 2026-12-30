@@ -1,0 +1,447 @@
+namespace fireblood_gecko_dns_dnssec_rrsig
+
+// Pure-Blood RFC 4034/4035/6605/8080 DNSSEC DNSKEY/DS/RRSIG codec & cryptographic verifier.
+// Composes existing Pure-Blood P-256, P-384, Ed25519, and RSA verifiers (zero unsafe).
+
+pub const ALG_RSASHA256: u8 = 8u8
+pub const ALG_ECDSAP256SHA256: u8 = 13u8
+pub const ALG_ECDSAP384SHA384: u8 = 14u8
+pub const ALG_ED25519: u8 = 15u8
+
+pub const DS_DIGEST_SHA256: u8 = 2u8
+pub const DS_DIGEST_SHA384: u8 = 4u8
+
+pub const DNSKEY_FLAG_ZSK: u16 = 256u16
+pub const DNSKEY_FLAG_KSK: u16 = 257u16
+
+pub const MAX_RRSET_SIZE: u64 = 1024u64
+pub const MAX_DOMAIN_WIRE_LEN: u64 = 255u64
+pub const MAX_LABEL_LEN: u64 = 63u64
+
+@derive(Copy)
+pub enum DnssecError {
+    Truncated
+    TrailingBytes
+    InvalidName
+    InvalidProtocol
+    UnsupportedAlgorithm
+    UnsupportedDigest
+    InvalidKeyLength
+    InvalidSignatureLength
+    KeyTagMismatch
+    AlgorithmMismatch
+    NotYetValid
+    Expired
+    InvalidSignature
+    EmptyRrset
+    LimitExceeded
+}
+
+pub struct DnskeyRecord {
+    pub flags: u16
+    pub protocol: u8
+    pub algorithm: u8
+    pub public_key: Vec<u8>
+    pub raw_rdata: Vec<u8>
+}
+
+pub struct DsRecord {
+    pub key_tag: u16
+    pub algorithm: u8
+    pub digest_type: u8
+    pub digest: Vec<u8>
+}
+
+pub struct RrsigRecord {
+    pub type_covered: u16
+    pub algorithm: u8
+    pub labels: u8
+    pub original_ttl: u32
+    pub sig_expiration: u32
+    pub sig_inception: u32
+    pub key_tag: u16
+    pub signer_name: str
+    pub signer_wire: Vec<u8>
+    pub signature: Vec<u8>
+    pub raw_header: Vec<u8>
+}
+
+pub struct CanonicalRr {
+    pub owner_wire: Vec<u8>
+    pub rr_type: u16
+    pub rr_class: u16
+    pub rdata: Vec<u8>
+}
+
+priv fn read_u16_be(b: [u8], pos: u64) -> u16 fails { DnssecError } {
+    if pos + 2u64 > b.len() { fail .Truncated }
+    (b[pos].to_u16() << 8u16) | b[pos + 1u64].to_u16()
+}
+
+priv fn read_u32_be(b: [u8], pos: u64) -> u32 fails { DnssecError } {
+    if pos + 4u64 > b.len() { fail .Truncated }
+    (b[pos].to_u32() << 24u32)
+        | (b[pos + 1u64].to_u32() << 16u32)
+        | (b[pos + 2u64].to_u32() << 8u32)
+        | b[pos + 3u64].to_u32()
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ct_eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0u8
+    for i in 0u64..a.len() {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0u8
+}
+
+// RFC 4034 Appendix B: DNSKEY key tag algorithm (1's complement sum).
+pub fn compute_key_tag(rdata: [u8]) -> u16 {
+    let ac: u32 = 0u32
+    for i in 0u64..rdata.len() {
+        if (i & 1u64) == 1u64 {
+            ac += rdata[i].to_u32()
+        } else {
+            ac += rdata[i].to_u32() << 8u32
+        }
+    }
+    ac += (ac >> 16u32) & 0xFFFFu32
+    (ac & 0xFFFFu32).to_u16()
+}
+
+pub fn canonicalize_name_wire(name: str) -> Vec<u8> fails { DnssecError } {
+    let out = std.bytes.Bytes.new()
+    if name == "." {
+        out.push_byte(0u8)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    if name.is_empty() { fail .InvalidName }
+    let trimmed = if name.ends_with(".") {
+        name[0u64..name.len() - 1u64]
+    } else {
+        name[0u64..name.len()]
+    }
+    if trimmed.is_empty() {
+        out.push_byte(0u8)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let nb = std.bytes.of_str(trimmed)
+    let wire_len: u64 = 0u64
+    let i: u64 = 0u64
+    let n = nb.len()
+    while i < n {
+        let start = i
+        while i < n && nb[i] != 46u8 {
+            if nb[i] == 0u8 { fail .InvalidName }
+            i += 1u64
+        }
+        let llen = i - start
+        if llen == 0u64 || llen > MAX_LABEL_LEN { fail .InvalidName }
+        wire_len += 1u64 + llen
+        if wire_len >= MAX_DOMAIN_WIRE_LEN { fail .InvalidName }
+        out.push_byte(llen.to_u8())
+        for j in start..i {
+            out.push_byte(ascii_lower(nb[j]))
+        }
+        if i < n { i += 1u64 }
+    }
+    out.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_canon_name_wire(data: [u8], start: u64) -> (str, Vec<u8>, u64) fails { DnssecError } {
+    let pos = start
+    let wire_len: u64 = 0u64
+    let labels: u64 = 0u64
+    let wire = std.bytes.Bytes.new()
+    let text = std.bytes.Bytes.new()
+    while true {
+        if pos >= data.len() { fail .Truncated }
+        let lb = data[pos]
+        if lb == 0u8 {
+            wire_len += 1u64
+            if wire_len > MAX_DOMAIN_WIRE_LEN { fail .InvalidName }
+            wire.push_byte(0u8)
+            pos += 1u64
+            break
+        }
+        if (lb & 0xC0u8) != 0u8 { fail .InvalidName }
+        let llen = lb.to_u64()
+        if llen > MAX_LABEL_LEN { fail .InvalidName }
+        wire_len += 1u64 + llen
+        if wire_len > MAX_DOMAIN_WIRE_LEN { fail .InvalidName }
+        wire.push_byte(lb)
+        pos += 1u64
+        if pos + llen > data.len() { fail .Truncated }
+        if labels > 0u64 { text.push_byte(46u8) }
+        for i in 0u64..llen {
+            let c = ascii_lower(data[pos + i])
+            if c == 0u8 || c == 46u8 { fail .InvalidName }
+            wire.push_byte(c)
+            text.push_byte(c)
+        }
+        pos += llen
+        labels += 1u64
+    }
+    let name_str = if labels == 0u64 {
+        "."
+    } else {
+        text.to_str() catch { std.Malformed { .. } => { fail .InvalidName } }
+    }
+    (name_str, std.bytes.Bytes.into_vec(move wire), pos)
+}
+
+pub fn parse_dnskey_rdata(rdata: [u8]) -> DnskeyRecord fails { DnssecError } {
+    if rdata.len() < 5u64 { fail .Truncated }
+    let flags = read_u16_be(rdata, 0u64)?
+    let protocol = rdata[2u64]
+    if protocol != 3u8 { fail .InvalidProtocol }
+    let algorithm = rdata[3u64]
+    let public_key = rdata[4u64..rdata.len()].to_vec()
+    DnskeyRecord {
+        flags: flags,
+        protocol: protocol,
+        algorithm: algorithm,
+        public_key: public_key,
+        raw_rdata: rdata.to_vec(),
+    }
+}
+
+pub fn parse_ds_rdata(rdata: [u8]) -> DsRecord fails { DnssecError } {
+    if rdata.len() < 5u64 { fail .Truncated }
+    let key_tag = read_u16_be(rdata, 0u64)?
+    let algorithm = rdata[2u64]
+    let digest_type = rdata[3u64]
+    let digest = rdata[4u64..rdata.len()].to_vec()
+    if digest_type == DS_DIGEST_SHA256 && digest.len() != 32u64 { fail .UnsupportedDigest }
+    if digest_type == DS_DIGEST_SHA384 && digest.len() != 48u64 { fail .UnsupportedDigest }
+    DsRecord {
+        key_tag: key_tag,
+        algorithm: algorithm,
+        digest_type: digest_type,
+        digest: digest,
+    }
+}
+
+pub fn compute_ds_digest(owner: str, dnskey_rdata: [u8], digest_type: u8) -> Vec<u8> fails { DnssecError } {
+    let owner_wire = canonicalize_name_wire(owner)?
+    let buf = std.bytes.Bytes.with_capacity(owner_wire.len() + dnskey_rdata.len())
+    buf.push_bytes(owner_wire.view_of())
+    buf.push_bytes(dnskey_rdata)
+    let input = std.bytes.Bytes.into_vec(move buf)
+    if digest_type == DS_DIGEST_SHA256 {
+        let d = std.crypto.sha256(input.view_of())
+        let out: Vec<u8> = Vec.with_capacity(32u64)
+        for i in 0u64..32u64 { out.push(d[i]) }
+        return out
+    }
+    if digest_type == DS_DIGEST_SHA384 {
+        let d = std.crypto.sha384(input.view_of())
+        let out: Vec<u8> = Vec.with_capacity(48u64)
+        for i in 0u64..48u64 { out.push(d[i]) }
+        return out
+    }
+    fail .UnsupportedDigest
+}
+
+pub fn verify_ds_matches_dnskey(owner: str, ds: DsRecord, dnskey: DnskeyRecord) -> bool {
+    if ds.algorithm != dnskey.algorithm { return false }
+    if ds.key_tag != compute_key_tag(dnskey.raw_rdata.view_of()) { return false }
+    let computed = try {
+        compute_ds_digest(owner, dnskey.raw_rdata.view_of(), ds.digest_type)?
+    } catch {
+        DnssecError.Truncated
+        | DnssecError.TrailingBytes
+        | DnssecError.InvalidName
+        | DnssecError.InvalidProtocol
+        | DnssecError.UnsupportedAlgorithm
+        | DnssecError.UnsupportedDigest
+        | DnssecError.InvalidKeyLength
+        | DnssecError.InvalidSignatureLength
+        | DnssecError.KeyTagMismatch
+        | DnssecError.AlgorithmMismatch
+        | DnssecError.NotYetValid
+        | DnssecError.Expired
+        | DnssecError.InvalidSignature
+        | DnssecError.EmptyRrset
+        | DnssecError.LimitExceeded => { return false }
+    }
+    ct_eq_bytes(computed.view_of(), ds.digest.view_of())
+}
+
+pub fn parse_rrsig_rdata(rdata: [u8]) -> RrsigRecord fails { DnssecError } {
+    if rdata.len() < 19u64 { fail .Truncated }
+    let type_covered = read_u16_be(rdata, 0u64)?
+    let algorithm = rdata[2u64]
+    let labels = rdata[3u64]
+    let original_ttl = read_u32_be(rdata, 4u64)?
+    let sig_expiration = read_u32_be(rdata, 8u64)?
+    let sig_inception = read_u32_be(rdata, 12u64)?
+    let key_tag = read_u16_be(rdata, 16u64)?
+    let (signer_name, signer_wire, sig_off) = decode_canon_name_wire(rdata, 18u64)?
+    if sig_off >= rdata.len() { fail .Truncated }
+    let hdr = std.bytes.Bytes.with_capacity(18u64 + signer_wire.len())
+    hdr.push_bytes(rdata[0u64..18u64])
+    hdr.push_bytes(signer_wire.view_of())
+    let signature = rdata[sig_off..rdata.len()].to_vec()
+    RrsigRecord {
+        type_covered: type_covered,
+        algorithm: algorithm,
+        labels: labels,
+        original_ttl: original_ttl,
+        sig_expiration: sig_expiration,
+        sig_inception: sig_inception,
+        key_tag: key_tag,
+        signer_name: signer_name,
+        signer_wire: signer_wire,
+        signature: signature,
+        raw_header: std.bytes.Bytes.into_vec(move hdr),
+    }
+}
+
+priv fn cmp_bytes_lex(a: [u8], b: [u8]) -> i32 {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+priv fn lowercase_wire_name(raw: [u8]) -> Vec<u8> fails { DnssecError } {
+    let (_, w, end_pos) = decode_canon_name_wire(raw, 0u64)?
+    if end_pos != raw.len() { fail .TrailingBytes }
+    w
+}
+
+// RFC 4034 §6.2 & §3.1.8.1 canonical signed data construction.
+pub fn build_rrsig_signed_data(rrsig: RrsigRecord, rrset: [CanonicalRr]) -> Vec<u8> fails { DnssecError } {
+    if rrset.is_empty() { fail .EmptyRrset }
+    if rrset.len() > MAX_RRSET_SIZE { fail .LimitExceeded }
+    let rdatas: Vec<Vec<u8>> = Vec.with_capacity(rrset.len())
+    let owner_canon = lowercase_wire_name(rrset[0u64].owner_wire.view_of())?
+    let rr_type = rrset[0u64].rr_type
+    let rr_class = rrset[0u64].rr_class
+    for i in 0u64..rrset.len() {
+        rdatas.push(rrset[i].rdata.clone())
+    }
+    // RFC 4034 §6.3: sort canonical RRset strictly by RDATA bytes.
+    for i in 1u64..rdatas.len() {
+        let cur = rdatas[i].clone()
+        let j = i
+        while j > 0u64 && cmp_bytes_lex(rdatas[j - 1u64].view_of(), cur.view_of()) > 0i32 {
+            rdatas[j] = rdatas[j - 1u64].clone()
+            j -= 1u64
+        }
+        rdatas[j] = cur
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(rrsig.raw_header.view_of())
+    for i in 0u64..rdatas.len() {
+        let rd = rdatas[i].view_of()
+        if rd.len() > 65535u64 { fail .LimitExceeded }
+        out.push_bytes(owner_canon.view_of())
+        out.push_u16_be(rr_type)
+        out.push_u16_be(rr_class)
+        out.push_u32_be(rrsig.original_ttl)
+        out.push_u16_be(rd.len().to_u16())
+        out.push_bytes(rd)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// RFC 1982 32-bit serial number validity window check.
+@overflow(wrap)
+pub fn verify_rrsig_time(rrsig: RrsigRecord, now_epoch: u32) fails { DnssecError } {
+    if (now_epoch - rrsig.sig_inception).to_i32() < 0i32 { fail .NotYetValid }
+    if (rrsig.sig_expiration - now_epoch).to_i32() < 0i32 { fail .Expired }
+}
+
+priv fn split_rsa_dnskey(pub_key: [u8]) -> (Vec<u8>, Vec<u8>) fails { DnssecError } {
+    if pub_key.len() < 3u64 { fail .InvalidKeyLength }
+    let first = pub_key[0u64].to_u64()
+    let (exp_len, exp_off): (u64, u64) = if first == 0u64 {
+        let el = read_u16_be(pub_key, 1u64)?.to_u64()
+        (el, 3u64)
+    } else {
+        (first, 1u64)
+    }
+    if exp_len == 0u64 || exp_off + exp_len >= pub_key.len() { fail .InvalidKeyLength }
+    let e = pub_key[exp_off..exp_off + exp_len].to_vec()
+    let n = pub_key[exp_off + exp_len..pub_key.len()].to_vec()
+    (n, e)
+}
+
+pub fn verify_rrsig(
+    rrsig: RrsigRecord,
+    dnskey: DnskeyRecord,
+    rrset: [CanonicalRr],
+    now_epoch: u32,
+) fails { DnssecError } {
+    if rrsig.algorithm != dnskey.algorithm { fail .AlgorithmMismatch }
+    if rrsig.key_tag != compute_key_tag(dnskey.raw_rdata.view_of()) { fail .KeyTagMismatch }
+    verify_rrsig_time(rrsig, now_epoch)?
+    let msg = build_rrsig_signed_data(rrsig, rrset)?
+
+    if rrsig.algorithm == ALG_ECDSAP256SHA256 {
+        if dnskey.public_key.len() != 64u64 { fail .InvalidKeyLength }
+        if rrsig.signature.len() != 64u64 { fail .InvalidSignatureLength }
+        let sec1 = std.bytes.Bytes.with_capacity(65u64)
+        sec1.push_byte(0x04u8)
+        sec1.push_bytes(dnskey.public_key.view_of())
+        let pub_v = std.bytes.Bytes.into_vec(move sec1)
+        let ok = fireblood_gecko_ecdsa_p256.ecdsa_p256_verify(
+            pub_v.view_of(),
+            msg.view_of(),
+            rrsig.signature[0u64..32u64],
+            rrsig.signature[32u64..64u64],
+        ).is_ok()
+        if !ok { fail .InvalidSignature }
+        return
+    }
+    if rrsig.algorithm == ALG_ECDSAP384SHA384 {
+        if dnskey.public_key.len() != 96u64 { fail .InvalidKeyLength }
+        if rrsig.signature.len() != 96u64 { fail .InvalidSignatureLength }
+        let sec1 = std.bytes.Bytes.with_capacity(97u64)
+        sec1.push_byte(0x04u8)
+        sec1.push_bytes(dnskey.public_key.view_of())
+        let pub_v = std.bytes.Bytes.into_vec(move sec1)
+        if !fireblood_gecko_ecdsa_p384.ecdsa_p384_verify_sha384(
+            pub_v.view_of(),
+            msg.view_of(),
+            rrsig.signature.view_of(),
+        ) {
+            fail .InvalidSignature
+        }
+        return
+    }
+    if rrsig.algorithm == ALG_ED25519 {
+        if dnskey.public_key.len() != 32u64 { fail .InvalidKeyLength }
+        if rrsig.signature.len() != 64u64 { fail .InvalidSignatureLength }
+        if !fireblood_gecko_ed25519_x25519.ed25519_verify(
+            dnskey.public_key.view_of(),
+            msg.view_of(),
+            rrsig.signature.view_of(),
+        ) {
+            fail .InvalidSignature
+        }
+        return
+    }
+    if rrsig.algorithm == ALG_RSASHA256 {
+        let (n, e) = split_rsa_dnskey(dnskey.public_key.view_of())?
+        let ok = fireblood_gecko_rsa_verify.rsa_verify_pkcs1_v15(
+            n.view_of(),
+            e.view_of(),
+            fireblood_gecko_rsa_verify.RsaHash.Sha256,
+            msg.view_of(),
+            rrsig.signature.view_of(),
+        ).is_ok()
+        if !ok { fail .InvalidSignature }
+        return
+    }
+    fail .UnsupportedAlgorithm
+}
