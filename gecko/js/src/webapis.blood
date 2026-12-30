@@ -1,0 +1,375 @@
+namespace fireblood_gecko_js
+
+// Clean-room Web APIs: MutationObserver, TextEncoder/TextDecoder, atob/btoa,
+// structuredClone, crypto.getRandomValues (deterministic sandboxed PRNG), and DOMParser.
+
+priv const MAX_MO_RECORDS: u64 = 256u64
+priv const MAX_CLONE_DEPTH: u32 = 32u32
+
+pub struct MutationObserverEntry {
+    pub callback_cid: u32
+    pub target_nodes: Vec<u32>
+    pub watch_attributes: bool
+    pub watch_child_list: bool
+    pub watch_subtree: bool
+    pub watch_char_data: bool
+    pub records: Vec<u32>
+    pub pending_flush: bool
+}
+
+pub fn mo_notify(
+    mut vm: JsVm,
+    doc: fireblood_gecko_html5.HtmlDocument,
+    target_node: u32,
+    kind: str,
+    attr_name: str,
+) {
+    if vm.mutation_observers.is_empty() {
+        return
+    }
+    for oi in 0..vm.mutation_observers.len() {
+        let mo = vm.mutation_observers[oi]
+        if mo.target_nodes.is_empty() {
+            continue
+        }
+        let kind_ok = (kind == "attributes" && mo.watch_attributes)
+            || (kind == "childList" && mo.watch_child_list)
+            || (kind == "characterData" && mo.watch_char_data)
+        if !kind_ok {
+            continue
+        }
+        let matched = for ti in 0..mo.target_nodes.len() {
+            let tn = mo.target_nodes[ti]
+            if tn == target_node {
+                break true
+            }
+            if mo.watch_subtree && dom_node_contains(doc, tn, target_node) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched || vm.mutation_observers[oi].records.len() >= MAX_MO_RECORDS {
+            continue
+        }
+        let rec = alloc_obj(mut vm)
+        obj_set(mut vm, rec, "type", .Str(kind.clone()))
+        obj_set(mut vm, rec, "target", .DomNode(target_node))
+        if kind == "attributes" {
+            obj_set(mut vm, rec, "attributeName", .Str(attr_name.clone()))
+        } else {
+            obj_set(mut vm, rec, "attributeName", .Null)
+        }
+        vm.mutation_observers[oi].records.push(rec)
+        if !vm.mutation_observers[oi].pending_flush && vm.microtasks.len() < 256u64 {
+            vm.mutation_observers[oi].pending_flush = true
+            vm.microtasks.push(MicrotaskEntry {
+                kind: MT_MUTATION_OBSERVER,
+                callback_cid: oi.to_u32(),
+                has_callback: true,
+                ok: true,
+                val: .Undefined,
+                target_promise: 0u32,
+            })
+        }
+    }
+}
+
+pub fn mo_flush_observer(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, mo_idx: u64) {
+    if mo_idx >= vm.mutation_observers.len() {
+        return
+    }
+    vm.mutation_observers[mo_idx].pending_flush = false
+    if vm.mutation_observers[mo_idx].records.is_empty() {
+        return
+    }
+    let recs: Vec<JsVal> = []
+    for i in 0..vm.mutation_observers[mo_idx].records.len() {
+        recs.push(.Obj(vm.mutation_observers[mo_idx].records[i]))
+    }
+    vm.mutation_observers[mo_idx].records.clear()
+    let cid = vm.mutation_observers[mo_idx].callback_cid
+    let arr_id = alloc_arr(mut vm, move recs)
+    let _ = vm_call_closure_sync(mut vm, mut doc, cid, [.Arr(arr_id), .MutationObserver(mo_idx.to_u32())])
+}
+
+pub fn mo_call_method(mut vm: JsVm, mo_id: u32, method: str, args: [JsVal]) -> Result<JsVal, str> {
+    let idx = mo_id.to_u64()
+    if idx >= vm.mutation_observers.len() {
+        return .Ok(.Undefined)
+    }
+    match method {
+        "observe" => {
+            if args.len() >= 1u64 && args[0u64] is .DomNode(nid) {
+                let exists = for i in 0..vm.mutation_observers[idx].target_nodes.len() {
+                    if vm.mutation_observers[idx].target_nodes[i] == nid {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !exists {
+                    vm.mutation_observers[idx].target_nodes.push(nid)
+                }
+                if args.len() >= 2u64 && args[1u64] is .Obj(opts) {
+                    if obj_get_own(vm, opts, "attributes") is .Some(v) {
+                        vm.mutation_observers[idx].watch_attributes = js_val_is_truthy(v)
+                    }
+                    if obj_get_own(vm, opts, "childList") is .Some(v) {
+                        vm.mutation_observers[idx].watch_child_list = js_val_is_truthy(v)
+                    }
+                    if obj_get_own(vm, opts, "subtree") is .Some(v) {
+                        vm.mutation_observers[idx].watch_subtree = js_val_is_truthy(v)
+                    }
+                    if obj_get_own(vm, opts, "characterData") is .Some(v) {
+                        vm.mutation_observers[idx].watch_char_data = js_val_is_truthy(v)
+                    }
+                }
+            }
+            .Ok(.Undefined)
+        }
+        "disconnect" => {
+            vm.mutation_observers[idx].target_nodes.clear()
+            vm.mutation_observers[idx].records.clear()
+            vm.mutation_observers[idx].pending_flush = false
+            .Ok(.Undefined)
+        }
+        "takeRecords" => {
+            let out: Vec<JsVal> = []
+            for i in 0..vm.mutation_observers[idx].records.len() {
+                out.push(.Obj(vm.mutation_observers[idx].records[i]))
+            }
+            vm.mutation_observers[idx].records.clear()
+            .Ok(.Arr(alloc_arr(mut vm, move out)))
+        }
+        _ => .Ok(.Undefined),
+    }
+}
+
+// RFC 4648 Base64 alphabet for btoa / atob.
+priv fn b64_enc_char(v: u8) -> u8 {
+    if v < 26u8 {
+        65u8 + v
+    } else if v < 52u8 {
+        97u8 + (v - 26u8)
+    } else if v < 62u8 {
+        48u8 + (v - 52u8)
+    } else if v == 62u8 {
+        43u8
+    } else {
+        47u8
+    }
+}
+
+priv fn b64_dec_val(b: u8) -> i64 {
+    if b >= 65u8 && b <= 90u8 {
+        (b - 65u8).to_i64()
+    } else if b >= 97u8 && b <= 122u8 {
+        (b - 97u8 + 26u8).to_i64()
+    } else if b >= 48u8 && b <= 57u8 {
+        (b - 48u8 + 52u8).to_i64()
+    } else if b == 43u8 {
+        62
+    } else if b == 47u8 {
+        63
+    } else {
+        -1
+    }
+}
+
+pub fn js_btoa(input: str) -> str {
+    let raw = std.bytes.of_str(input)
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = raw[i].to_u32()
+        let has1 = i + 1u64 < n
+        let has2 = i + 2u64 < n
+        let b1 = if has1 { raw[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if has2 { raw[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(b64_enc_char(((triple >> 18) & 63u32).to_u8()))
+        out.push_byte(b64_enc_char(((triple >> 12) & 63u32).to_u8()))
+        out.push_byte(if has1 { b64_enc_char(((triple >> 6) & 63u32).to_u8()) } else { 61u8 })
+        out.push_byte(if has2 { b64_enc_char((triple & 63u32).to_u8()) } else { 61u8 })
+        i += 3u64
+    }
+    fireblood_gecko_html5.bytes_to_str_lossy(out)
+}
+
+pub fn js_atob(input: str) -> str {
+    let raw = std.bytes.of_str(input)
+    let clean: Vec<u8> = []
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            clean.push(b)
+        }
+    }
+    let n = clean.len()
+    let out = std.bytes.Bytes.with_capacity((n / 4u64) * 3u64)
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        let v0 = b64_dec_val(clean[i])
+        let v1 = b64_dec_val(clean[i + 1u64])
+        let p2 = clean[i + 2u64] == 61u8
+        let p3 = clean[i + 3u64] == 61u8
+        let v2 = if p2 { 0 } else { b64_dec_val(clean[i + 2u64]) }
+        let v3 = if p3 { 0 } else { b64_dec_val(clean[i + 3u64]) }
+        if v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 {
+            break
+        }
+        let triple = ((v0.to_u32()) << 18) | ((v1.to_u32()) << 12) | ((v2.to_u32()) << 6) | (v3.to_u32())
+        out.push_byte(((triple >> 16) & 255u32).to_u8())
+        if !p2 {
+            out.push_byte(((triple >> 8) & 255u32).to_u8())
+        }
+        if !p3 {
+            out.push_byte((triple & 255u32).to_u8())
+        }
+        i += 4u64
+    }
+    fireblood_gecko_html5.bytes_to_str_lossy(out)
+}
+
+pub fn js_structured_clone(mut vm: JsVm, val: JsVal, depth: u32) -> JsVal {
+    if depth >= MAX_CLONE_DEPTH {
+        return .Undefined
+    }
+    match val {
+        .Arr(aid) => {
+            if aid.to_u64() >= vm.arrs.len() {
+                return .Arr(alloc_arr(mut vm, []))
+            }
+            let src_items = vm.arrs[aid.to_u64()].items.clone()
+            let cloned: Vec<JsVal> = Vec.with_capacity(src_items.len())
+            for i in 0..src_items.len() {
+                cloned.push(js_structured_clone(mut vm, src_items[i].clone(), depth + 1u32))
+            }
+            .Arr(alloc_arr(mut vm, move cloned))
+        }
+        .Obj(oid) => {
+            if oid.to_u64() >= vm.objs.len() {
+                return .Obj(alloc_obj(mut vm))
+            }
+            let ks = vm.objs[oid.to_u64()].keys.clone()
+            let vs = vm.objs[oid.to_u64()].vals.clone()
+            let dst = alloc_obj(mut vm)
+            for i in 0..ks.len() {
+                let cv = js_structured_clone(mut vm, vs[i].clone(), depth + 1u32)
+                obj_set(mut vm, dst, ks[i].clone(), move cv)
+            }
+            .Obj(dst)
+        }
+        _ => val.clone(),
+    }
+}
+
+// Deterministic SplitMix64 PRNG for sandboxed crypto.getRandomValues (zero syscalls).
+@overflow(wrap)
+pub fn js_prng_next_u64(mut vm: JsVm) -> u64 {
+    vm.prng_state = vm.prng_state + 0x9E37_79B9_7F4A_7C15u64
+    let z = vm.prng_state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31)
+}
+
+pub fn js_text_encode(mut vm: JsVm, input: str) -> JsVal {
+    let raw = std.bytes.of_str(input)
+    let out: Vec<JsVal> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        out.push(.Num(raw[i].to_f64()))
+    }
+    .Arr(alloc_arr(mut vm, move out))
+}
+
+pub fn js_text_decode(vm: JsVm, input: JsVal) -> str {
+    if input is .Arr(aid) && aid.to_u64() < vm.arrs.len() {
+        let n = vm.arrs[aid.to_u64()].items.len()
+        let buf = std.bytes.Bytes.with_capacity(n)
+        for i in 0..n {
+            let b = clamp_u8_f64(js_val_to_num(vm.arrs[aid.to_u64()].items[i].clone()))
+            buf.push_byte(b)
+        }
+        return fireblood_gecko_html5.bytes_to_str_lossy(buf)
+    }
+    ""
+}
+
+pub fn js_domparser_parse(mut vm: JsVm, html: str) -> u32 {
+    let parsed = fireblood_gecko_html5.parse_html(html)
+    let did = vm.parsed_docs.len().to_u32()
+    vm.parsed_docs.push(move parsed)
+    did
+}
+
+pub fn parsed_doc_get_prop(vm: JsVm, did: u32, prop: str) -> JsVal {
+    let idx = did.to_u64()
+    if idx >= vm.parsed_docs.len() {
+        return .Undefined
+    }
+    let d = vm.parsed_docs[idx]
+    match prop {
+        "title" => match dom_query_selector(d, d.root, "title") {
+            .Some(tid) => .Str(fireblood_gecko_html5.text_content(d, tid)),
+            .None => .Str(""),
+        },
+        "bodyText" => if d.body_node != fireblood_gecko_html5.NO_NODE {
+            .Str(fireblood_gecko_html5.text_content(d, d.body_node))
+        } else {
+            .Str("")
+        },
+        _ => .Undefined,
+    }
+}
+
+pub fn parsed_doc_call_method(mut vm: JsVm, did: u32, method: str, args: [JsVal]) -> JsVal {
+    let idx = did.to_u64()
+    if idx >= vm.parsed_docs.len() {
+        return .Null
+    }
+    let d = vm.parsed_docs[idx]
+    let sel = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+    match method {
+        "querySelectorText" | "querySelector" => {
+            match dom_query_selector(d, d.root, sel) {
+                .Some(nid) => {
+                    let oid = alloc_obj(mut vm)
+                    obj_set(mut vm, oid, "tagName", .Str(dom_ascii_upper(fireblood_gecko_html5.node_tag(d, nid))))
+                    obj_set(mut vm, oid, "textContent", .Str(fireblood_gecko_html5.text_content(d, nid)))
+                    obj_set(mut vm, oid, "id", .Str(fireblood_gecko_html5.node_attr(d, nid, "id") ?? ""))
+                    .Obj(oid)
+                }
+                .None => .Null,
+            }
+        }
+        "querySelectorAll" => {
+            let hits = dom_query_selector_all(d, d.root, sel)
+            let items: Vec<JsVal> = []
+            for i in 0..hits.len() {
+                let nid = hits[i]
+                let oid = alloc_obj(mut vm)
+                obj_set(mut vm, oid, "tagName", .Str(dom_ascii_upper(fireblood_gecko_html5.node_tag(d, nid))))
+                obj_set(mut vm, oid, "textContent", .Str(fireblood_gecko_html5.text_content(d, nid)))
+                obj_set(mut vm, oid, "id", .Str(fireblood_gecko_html5.node_attr(d, nid, "id") ?? ""))
+                items.push(.Obj(oid))
+            }
+            .Arr(alloc_arr(mut vm, move items))
+        }
+        "getElementById" => {
+            match fireblood_gecko_html5.query_by_id(d, sel) {
+                .Some(nid) => {
+                    let oid = alloc_obj(mut vm)
+                    obj_set(mut vm, oid, "tagName", .Str(dom_ascii_upper(fireblood_gecko_html5.node_tag(d, nid))))
+                    obj_set(mut vm, oid, "textContent", .Str(fireblood_gecko_html5.text_content(d, nid)))
+                    obj_set(mut vm, oid, "id", .Str(fireblood_gecko_html5.node_attr(d, nid, "id") ?? ""))
+                    .Obj(oid)
+                }
+                .None => .Null,
+            }
+        }
+        _ => .Null,
+    }
+}

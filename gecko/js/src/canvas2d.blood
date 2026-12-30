@@ -1,0 +1,802 @@
+namespace fireblood_gecko_js
+
+// Clean-room HTML5 CanvasRenderingContext2D backed by fireblood_gecko_tiny_skia.
+// Supports rects, paths (line/quad/cubic/arc/rect), transforms, save/restore,
+// globalAlpha, lineWidth/Cap/Join, and capped ImageData (<= 2048x2048).
+
+pub const MAX_CANVAS_DIM: u32 = 2048u32
+priv const DEFAULT_CANVAS_W: u32 = 300u32
+priv const DEFAULT_CANVAS_H: u32 = 150u32
+priv const PI_F64: f64 = 3.141592653589793
+priv const TWO_PI_F64: f64 = 6.283185307179586
+priv const RAD_TO_DEG: f32 = 57.29577951308232
+
+pub struct Canvas2DState {
+    pub fill_style: str
+    pub stroke_style: str
+    pub fill_r: u8
+    pub fill_g: u8
+    pub fill_b: u8
+    pub fill_a: u8
+    pub stroke_r: u8
+    pub stroke_g: u8
+    pub stroke_b: u8
+    pub stroke_a: u8
+    pub line_width: f32
+    pub global_alpha: f32
+    pub line_cap: fireblood_gecko_tiny_skia.LineCap
+    pub line_join: fireblood_gecko_tiny_skia.LineJoin
+    pub miter_limit: f32
+    pub transform: fireblood_gecko_tiny_skia.Transform
+}
+
+priv fn Canvas2DState.default() -> Canvas2DState {
+    Canvas2DState {
+        fill_style: "#000000",
+        stroke_style: "#000000",
+        fill_r: 0u8,
+        fill_g: 0u8,
+        fill_b: 0u8,
+        fill_a: 255u8,
+        stroke_r: 0u8,
+        stroke_g: 0u8,
+        stroke_b: 0u8,
+        stroke_a: 255u8,
+        line_width: 1.0,
+        global_alpha: 1.0,
+        line_cap: .Butt,
+        line_join: .Miter,
+        miter_limit: 10.0,
+        transform: fireblood_gecko_tiny_skia.Transform.identity(),
+    }
+}
+
+priv fn clone_c2d_state(s: Canvas2DState) -> Canvas2DState {
+    Canvas2DState {
+        fill_style: s.fill_style.clone(),
+        stroke_style: s.stroke_style.clone(),
+        fill_r: s.fill_r,
+        fill_g: s.fill_g,
+        fill_b: s.fill_b,
+        fill_a: s.fill_a,
+        stroke_r: s.stroke_r,
+        stroke_g: s.stroke_g,
+        stroke_b: s.stroke_b,
+        stroke_a: s.stroke_a,
+        line_width: s.line_width,
+        global_alpha: s.global_alpha,
+        line_cap: s.line_cap,
+        line_join: s.line_join,
+        miter_limit: s.miter_limit,
+        transform: s.transform,
+    }
+}
+
+@derive(Copy)
+pub enum C2DPathCmd {
+    Move { x: f32, y: f32 }
+    Line { x: f32, y: f32 }
+    Quad { cx: f32, cy: f32, x: f32, y: f32 }
+    Cubic { c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32 }
+    Rect { x: f32, y: f32, w: f32, h: f32 }
+    Close
+}
+
+pub struct Canvas2DSurface {
+    pub node_id: u32
+    pub width: u32
+    pub height: u32
+    pub pixmap: fireblood_gecko_tiny_skia.Pixmap
+    pub path_cmds: Vec<C2DPathCmd>
+    pub cur_x: f32
+    pub cur_y: f32
+    pub has_cur: bool
+    pub state: Canvas2DState
+    pub state_stack: Vec<Canvas2DState>
+}
+
+priv fn clamp_canvas_dim(v: u32, fallback: u32) -> u32 {
+    if v == 0u32 {
+        fallback
+    } else if v > MAX_CANVAS_DIM {
+        MAX_CANVAS_DIM
+    } else {
+        v
+    }
+}
+
+priv fn parse_canvas_dim_attr(doc: fireblood_gecko_html5.HtmlDocument, node_id: u32, attr: str, fallback: u32) -> u32 {
+    let .Some(raw) = fireblood_gecko_html5.node_attr(doc, node_id, attr) else {
+        return fallback
+    }
+    let n = std.num.parse_f64(raw.trim()) catch { Malformed { .. } => return fallback }
+    if n != n || n <= 0.0 {
+        return fallback
+    }
+    let u = if n > MAX_CANVAS_DIM.to_f64() { MAX_CANVAS_DIM } else { n.to_u32() }
+    clamp_canvas_dim(u, fallback)
+}
+
+priv fn hex_nibble(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_i64()
+    } else if b >= 97u8 && b <= 102u8 {
+        (b - 87u8).to_i64()
+    } else if b >= 65u8 && b <= 70u8 {
+        (b - 55u8).to_i64()
+    } else {
+        -1
+    }
+}
+
+priv fn clamp_u8_f64(v: f64) -> u8 {
+    if v != v || v <= 0.0 {
+        0u8
+    } else if v >= 255.0 {
+        255u8
+    } else {
+        (v + 0.5).to_u8()
+    }
+}
+
+priv fn parse_css_color_rgba(raw: str) -> Option<(u8, u8, u8, u8)> {
+    let s = dom_ascii_lower(raw.trim())
+    if s.is_empty() {
+        return .None
+    }
+    if s.starts_with("#") {
+        let h = s[1u64..s.len()]
+        let n = h.len()
+        if n == 3u64 || n == 4u64 {
+            let r = hex_nibble(h.byte(0u64))
+            let g = hex_nibble(h.byte(1u64))
+            let b = hex_nibble(h.byte(2u64))
+            let a = if n == 4u64 { hex_nibble(h.byte(3u64)) } else { 15 }
+            if r >= 0 && g >= 0 && b >= 0 && a >= 0 {
+                return .Some(((r * 17).to_u8(), (g * 17).to_u8(), (b * 17).to_u8(), (a * 17).to_u8()))
+            }
+            return .None
+        }
+        if n == 6u64 || n == 8u64 {
+            let r0 = hex_nibble(h.byte(0u64))
+            let r1 = hex_nibble(h.byte(1u64))
+            let g0 = hex_nibble(h.byte(2u64))
+            let g1 = hex_nibble(h.byte(3u64))
+            let b0 = hex_nibble(h.byte(4u64))
+            let b1 = hex_nibble(h.byte(5u64))
+            let a0 = if n == 8u64 { hex_nibble(h.byte(6u64)) } else { 15 }
+            let a1 = if n == 8u64 { hex_nibble(h.byte(7u64)) } else { 15 }
+            if r0 >= 0 && r1 >= 0 && g0 >= 0 && g1 >= 0 && b0 >= 0 && b1 >= 0 && a0 >= 0 && a1 >= 0 {
+                return .Some((((r0 << 4) | r1).to_u8(), ((g0 << 4) | g1).to_u8(), ((b0 << 4) | b1).to_u8(), ((a0 << 4) | a1).to_u8()))
+            }
+            return .None
+        }
+        return .None
+    }
+    if (s.starts_with("rgb(") || s.starts_with("rgba(")) && s.ends_with(")") {
+        let lp = s.find("(") catch { NotFound { .. } => return .None }
+        let inside = s[(lp + 1u64)..(s.len() - 1u64)].clone()
+        let parts = inside.split(",")
+        if parts.len() >= 3u64 {
+            let r = std.num.parse_f64(parts[0u64].trim()) catch { Malformed { .. } => return .None }
+            let g = std.num.parse_f64(parts[1u64].trim()) catch { Malformed { .. } => return .None }
+            let b = std.num.parse_f64(parts[2u64].trim()) catch { Malformed { .. } => return .None }
+            let a: f64 = if parts.len() >= 4u64 {
+                let af = std.num.parse_f64(parts[3u64].trim()) catch { Malformed { .. } => 1.0 }
+                af * 255.0
+            } else {
+                255.0
+            }
+            return .Some((clamp_u8_f64(r), clamp_u8_f64(g), clamp_u8_f64(b), clamp_u8_f64(a)))
+        }
+        return .None
+    }
+    match s {
+        "transparent" => .Some((0u8, 0u8, 0u8, 0u8)),
+        "black" => .Some((0u8, 0u8, 0u8, 255u8)),
+        "white" => .Some((255u8, 255u8, 255u8, 255u8)),
+        "red" => .Some((255u8, 0u8, 0u8, 255u8)),
+        "lime" => .Some((0u8, 255u8, 0u8, 255u8)),
+        "green" => .Some((0u8, 128u8, 0u8, 255u8)),
+        "blue" => .Some((0u8, 0u8, 255u8, 255u8)),
+        "yellow" => .Some((255u8, 255u8, 0u8, 255u8)),
+        "cyan" | "aqua" => .Some((0u8, 255u8, 255u8, 255u8)),
+        "magenta" | "fuchsia" => .Some((255u8, 0u8, 255u8, 255u8)),
+        "gray" | "grey" => .Some((128u8, 128u8, 128u8, 255u8)),
+        "silver" => .Some((192u8, 192u8, 192u8, 255u8)),
+        "maroon" => .Some((128u8, 0u8, 0u8, 255u8)),
+        "olive" => .Some((128u8, 128u8, 0u8, 255u8)),
+        "purple" => .Some((128u8, 0u8, 128u8, 255u8)),
+        "teal" => .Some((0u8, 128u8, 128u8, 255u8)),
+        "navy" => .Some((0u8, 0u8, 128u8, 255u8)),
+        "orange" => .Some((255u8, 165u8, 0u8, 255u8)),
+        "pink" => .Some((255u8, 192u8, 203u8, 255u8)),
+        "brown" => .Some((165u8, 42u8, 42u8, 255u8)),
+        "rebeccapurple" => .Some((102u8, 51u8, 153u8, 255u8)),
+        _ => .None,
+    }
+}
+
+pub fn canvas_get_or_create(mut vm: JsVm, doc: fireblood_gecko_html5.HtmlDocument, node_id: u32) -> i64 {
+    for i in 0..vm.canvases.len() {
+        if vm.canvases[i].node_id == node_id {
+            return i.to_i64()
+        }
+    }
+    let w = parse_canvas_dim_attr(doc, node_id, "width", DEFAULT_CANVAS_W)
+    let h = parse_canvas_dim_attr(doc, node_id, "height", DEFAULT_CANVAS_H)
+    let .Some(pm) = fireblood_gecko_tiny_skia.Pixmap.new(w, h) else {
+        return -1
+    }
+    let idx = vm.canvases.len().to_i64()
+    vm.canvases.push(Canvas2DSurface {
+        node_id: node_id,
+        width: w,
+        height: h,
+        pixmap: move pm,
+        path_cmds: [],
+        cur_x: 0.0,
+        cur_y: 0.0,
+        has_cur: false,
+        state: Canvas2DState.default(),
+        state_stack: [],
+    })
+    idx
+}
+
+pub fn JsVm.canvas_rgba_pixels(vm: JsVm, node_id: u32) -> Option<(u32, u32, Vec<u8>)> {
+    for i in 0..vm.canvases.len() {
+        if vm.canvases[i].node_id == node_id {
+            let w = vm.canvases[i].width
+            let h = vm.canvases[i].height
+            let out: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+            for y in 0..h {
+                for x in 0..w {
+                    match vm.canvases[i].pixmap.pixel(x, y) {
+                        .Some(px) => {
+                            let (r, g, b, a) = unpremul_rgba(px)
+                            out.push(r)
+                            out.push(g)
+                            out.push(b)
+                            out.push(a)
+                        }
+                        .None => {
+                            out.push(0u8)
+                            out.push(0u8)
+                            out.push(0u8)
+                            out.push(0u8)
+                        }
+                    }
+                }
+            }
+            return .Some((w, h, move out))
+        }
+    }
+    .None
+}
+
+priv fn unpremul_rgba(px: fireblood_gecko_tiny_skia.PremulColorU8) -> (u8, u8, u8, u8) {
+    let a = px.a
+    if a == 0u8 {
+        return (0u8, 0u8, 0u8, 0u8)
+    }
+    if a == 255u8 {
+        return (px.r, px.g, px.b, 255u8)
+    }
+    let af = a.to_f64() / 255.0
+    (clamp_u8_f64(px.r.to_f64() / af), clamp_u8_f64(px.g.to_f64() / af), clamp_u8_f64(px.b.to_f64() / af), a)
+}
+
+priv fn effective_paint(r: u8, g: u8, b: u8, a: u8, global_alpha: f32) -> fireblood_gecko_tiny_skia.Paint {
+    let ga = if global_alpha < 0.0 { 0.0 } else if global_alpha > 1.0 { 1.0 } else { global_alpha }
+    let eff_a = clamp_u8_f64(a.to_f64() * ga.to_f64())
+    fireblood_gecko_tiny_skia.Paint.solid(fireblood_gecko_tiny_skia.Color.from_rgba8(r, g, b, eff_a))
+}
+
+priv fn build_c2d_path_copy(cmds: [C2DPathCmd]) -> Option<fireblood_gecko_tiny_skia.Path> {
+    let pb = fireblood_gecko_tiny_skia.PathBuilder.new()
+    for i in 0..cmds.len() {
+        match cmds[i] {
+            .Move { x, y } => { pb.move_to(x, y) }
+            .Line { x, y } => { pb.line_to(x, y) }
+            .Quad { cx, cy, x, y } => { pb.quad_to(cx, cy, x, y) }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => { pb.cubic_to(c1x, c1y, c2x, c2y, x, y) }
+            .Rect { x, y, w, h } => {
+                if fireblood_gecko_tiny_skia.Rect.from_xywh(x, y, w, h) is .Some(r) {
+                    pb.push_rect(r)
+                }
+            }
+            .Close => { pb.close() }
+        }
+    }
+    pb.finish()
+}
+
+priv fn c2d_arg_f64(args: [JsVal], idx: u64) -> f64 {
+    if idx < args.len() { js_val_to_num(args[idx].clone()) } else { 0.0 }
+}
+
+priv fn c2d_push_arc(
+    mut s: Canvas2DSurface,
+    cx: f64,
+    cy: f64,
+    r: f64,
+    start_ang: f64,
+    end_ang: f64,
+    ccw: bool,
+) {
+    if r <= 0.0 || cx != cx || cy != cy || r != r || start_ang != start_ang || end_ang != end_ang {
+        return
+    }
+    let sweep = end_ang - start_ang
+    if !ccw && sweep >= TWO_PI_F64 {
+        sweep = TWO_PI_F64
+    } else if ccw && sweep <= -TWO_PI_F64 {
+        sweep = -TWO_PI_F64
+    } else if !ccw && sweep < 0.0 {
+        while sweep < 0.0 { sweep += TWO_PI_F64 }
+    } else if ccw && sweep > 0.0 {
+        while sweep > 0.0 { sweep -= TWO_PI_F64 }
+    }
+    if sweep == 0.0 {
+        return
+    }
+    let abs_s = if sweep < 0.0 { -sweep } else { sweep }
+    let segs: i64 = (abs_s / (PI_F64 * 0.5) + 0.999999).to_i64()
+    if segs < 1 { segs = 1 }
+    if segs > 16 { segs = 16 }
+    let step = sweep / segs.to_f64()
+    let k = (4.0 / 3.0) * (step * 0.25).tan()
+    let sx = (cx + r * start_ang.cos()).to_f32()
+    let sy = (cy + r * start_ang.sin()).to_f32()
+    if s.has_cur {
+        s.path_cmds.push(.Line { x: sx, y: sy })
+    } else {
+        s.path_cmds.push(.Move { x: sx, y: sy })
+        s.has_cur = true
+    }
+    let a = start_ang
+    for _i in 0..segs {
+        let a2 = a + step
+        let ca = a.cos()
+        let sa = a.sin()
+        let cb = a2.cos()
+        let sb = a2.sin()
+        let p1x = (cx + r * (ca - k * sa)).to_f32()
+        let p1y = (cy + r * (sa + k * ca)).to_f32()
+        let p2x = (cx + r * (cb + k * sb)).to_f32()
+        let p2y = (cy + r * (sb - k * cb)).to_f32()
+        let ex = (cx + r * cb).to_f32()
+        let ey = (cy + r * sb).to_f32()
+        s.path_cmds.push(.Cubic { c1x: p1x, c1y: p1y, c2x: p2x, c2y: p2y, x: ex, y: ey })
+        s.cur_x = ex
+        s.cur_y = ey
+        a = a2
+    }
+}
+
+pub fn canvas2d_get_prop(vm: JsVm, cid: u32, prop: str) -> JsVal {
+    let idx = cid.to_u64()
+    if idx >= vm.canvases.len() {
+        return .Undefined
+    }
+    let s = vm.canvases[idx]
+    match prop {
+        "canvas" => .DomNode(s.node_id),
+        "fillStyle" => .Str(s.state.fill_style.clone()),
+        "strokeStyle" => .Str(s.state.stroke_style.clone()),
+        "lineWidth" => .Num(s.state.line_width.to_f64()),
+        "globalAlpha" => .Num(s.state.global_alpha.to_f64()),
+        "miterLimit" => .Num(s.state.miter_limit.to_f64()),
+        "lineCap" => .Str(match s.state.line_cap {
+            .Butt => "butt",
+            .Round => "round",
+            .Square => "square",
+        }),
+        "lineJoin" => .Str(match s.state.line_join {
+            .Miter | .MiterClip => "miter",
+            .Round => "round",
+            .Bevel => "bevel",
+        }),
+        _ => .Undefined,
+    }
+}
+
+pub fn canvas2d_set_prop(mut vm: JsVm, cid: u32, prop: str, move val: JsVal) {
+    let idx = cid.to_u64()
+    if idx >= vm.canvases.len() {
+        return
+    }
+    match prop {
+        "fillStyle" => {
+            let cs = js_val_to_str(val)
+            if parse_css_color_rgba(cs) is .Some((r, g, b, a)) {
+                vm.canvases[idx].state.fill_style = move cs
+                vm.canvases[idx].state.fill_r = r
+                vm.canvases[idx].state.fill_g = g
+                vm.canvases[idx].state.fill_b = b
+                vm.canvases[idx].state.fill_a = a
+            }
+        }
+        "strokeStyle" => {
+            let cs = js_val_to_str(val)
+            if parse_css_color_rgba(cs) is .Some((r, g, b, a)) {
+                vm.canvases[idx].state.stroke_style = move cs
+                vm.canvases[idx].state.stroke_r = r
+                vm.canvases[idx].state.stroke_g = g
+                vm.canvases[idx].state.stroke_b = b
+                vm.canvases[idx].state.stroke_a = a
+            }
+        }
+        "lineWidth" => {
+            let w = js_val_to_num(val)
+            if w == w && w > 0.0 {
+                vm.canvases[idx].state.line_width = w.to_f32()
+            }
+        }
+        "globalAlpha" => {
+            let a = js_val_to_num(val)
+            if a == a && a >= 0.0 && a <= 1.0 {
+                vm.canvases[idx].state.global_alpha = a.to_f32()
+            }
+        }
+        "miterLimit" => {
+            let m = js_val_to_num(val)
+            if m == m && m > 0.0 {
+                vm.canvases[idx].state.miter_limit = m.to_f32()
+            }
+        }
+        "lineCap" => {
+            match dom_ascii_lower(js_val_to_str(val)) {
+                "round" => { vm.canvases[idx].state.line_cap = .Round }
+                "square" => { vm.canvases[idx].state.line_cap = .Square }
+                "butt" => { vm.canvases[idx].state.line_cap = .Butt }
+                _ => {}
+            }
+        }
+        "lineJoin" => {
+            match dom_ascii_lower(js_val_to_str(val)) {
+                "round" => { vm.canvases[idx].state.line_join = .Round }
+                "bevel" => { vm.canvases[idx].state.line_join = .Bevel }
+                "miter" => { vm.canvases[idx].state.line_join = .Miter }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn canvas2d_call_method(mut vm: JsVm, cid: u32, method: str, args: [JsVal]) -> Result<JsVal, str> {
+    let idx = cid.to_u64()
+    if idx >= vm.canvases.len() {
+        return .Ok(.Undefined)
+    }
+    match method {
+        "save" => {
+            if vm.canvases[idx].state_stack.len() < 64u64 {
+                let copy = clone_c2d_state(vm.canvases[idx].state)
+                vm.canvases[idx].state_stack.push(move copy)
+            }
+            .Ok(.Undefined)
+        }
+        "restore" => {
+            if !vm.canvases[idx].state_stack.is_empty() {
+                let prev = vm.canvases[idx].state_stack.pop() catch {
+                    NotFound { .. } => return .Ok(.Undefined)
+                }
+                vm.canvases[idx].state = move prev
+            }
+            .Ok(.Undefined)
+        }
+        "translate" => {
+            let tx = c2d_arg_f64(args, 0u64).to_f32()
+            let ty = c2d_arg_f64(args, 1u64).to_f32()
+            let t = fireblood_gecko_tiny_skia.Transform.from_translate(tx, ty)
+            vm.canvases[idx].state.transform = vm.canvases[idx].state.transform.pre_concat(t)
+            .Ok(.Undefined)
+        }
+        "scale" => {
+            let sx = c2d_arg_f64(args, 0u64).to_f32()
+            let sy = c2d_arg_f64(args, 1u64).to_f32()
+            let t = fireblood_gecko_tiny_skia.Transform.from_scale(sx, sy)
+            vm.canvases[idx].state.transform = vm.canvases[idx].state.transform.pre_concat(t)
+            .Ok(.Undefined)
+        }
+        "rotate" => {
+            let rad = c2d_arg_f64(args, 0u64).to_f32()
+            let t = fireblood_gecko_tiny_skia.Transform.from_rotate(rad * RAD_TO_DEG)
+            vm.canvases[idx].state.transform = vm.canvases[idx].state.transform.pre_concat(t)
+            .Ok(.Undefined)
+        }
+        "transform" => {
+            let t = fireblood_gecko_tiny_skia.Transform.from_row(
+                c2d_arg_f64(args, 0u64).to_f32(),
+                c2d_arg_f64(args, 1u64).to_f32(),
+                c2d_arg_f64(args, 2u64).to_f32(),
+                c2d_arg_f64(args, 3u64).to_f32(),
+                c2d_arg_f64(args, 4u64).to_f32(),
+                c2d_arg_f64(args, 5u64).to_f32(),
+            )
+            vm.canvases[idx].state.transform = vm.canvases[idx].state.transform.pre_concat(t)
+            .Ok(.Undefined)
+        }
+        "setTransform" => {
+            if args.len() >= 6u64 {
+                vm.canvases[idx].state.transform = fireblood_gecko_tiny_skia.Transform.from_row(
+                    c2d_arg_f64(args, 0u64).to_f32(),
+                    c2d_arg_f64(args, 1u64).to_f32(),
+                    c2d_arg_f64(args, 2u64).to_f32(),
+                    c2d_arg_f64(args, 3u64).to_f32(),
+                    c2d_arg_f64(args, 4u64).to_f32(),
+                    c2d_arg_f64(args, 5u64).to_f32(),
+                )
+            } else {
+                vm.canvases[idx].state.transform = fireblood_gecko_tiny_skia.Transform.identity()
+            }
+            .Ok(.Undefined)
+        }
+        "resetTransform" => {
+            vm.canvases[idx].state.transform = fireblood_gecko_tiny_skia.Transform.identity()
+            .Ok(.Undefined)
+        }
+        "fillRect" => {
+            let x = c2d_arg_f64(args, 0u64).to_f32()
+            let y = c2d_arg_f64(args, 1u64).to_f32()
+            let w = c2d_arg_f64(args, 2u64).to_f32()
+            let h = c2d_arg_f64(args, 3u64).to_f32()
+            if fireblood_gecko_tiny_skia.Rect.from_xywh(x, y, w, h) is .Some(rect) {
+                let st = vm.canvases[idx].state
+                let paint = effective_paint(st.fill_r, st.fill_g, st.fill_b, st.fill_a, st.global_alpha)
+                vm.canvases[idx].pixmap.fill_rect(rect, paint, st.transform, .None)
+                vm.dom_mutations += 1u32
+            }
+            .Ok(.Undefined)
+        }
+        "strokeRect" => {
+            let x = c2d_arg_f64(args, 0u64).to_f32()
+            let y = c2d_arg_f64(args, 1u64).to_f32()
+            let w = c2d_arg_f64(args, 2u64).to_f32()
+            let h = c2d_arg_f64(args, 3u64).to_f32()
+            if fireblood_gecko_tiny_skia.Rect.from_xywh(x, y, w, h) is .Some(rect) {
+                let p = fireblood_gecko_tiny_skia.PathBuilder.from_rect(rect)
+                let st = vm.canvases[idx].state
+                let paint = effective_paint(st.stroke_r, st.stroke_g, st.stroke_b, st.stroke_a, st.global_alpha)
+                let stroke = fireblood_gecko_tiny_skia.Stroke {
+                    width: st.line_width,
+                    miter_limit: st.miter_limit,
+                    line_cap: st.line_cap,
+                    line_join: st.line_join,
+                    dash: .None,
+                }
+                vm.canvases[idx].pixmap.stroke_path(p, paint, stroke, st.transform, .None)
+                vm.dom_mutations += 1u32
+            }
+            .Ok(.Undefined)
+        }
+        "clearRect" => {
+            let x = c2d_arg_f64(args, 0u64).to_f32()
+            let y = c2d_arg_f64(args, 1u64).to_f32()
+            let w = c2d_arg_f64(args, 2u64).to_f32()
+            let h = c2d_arg_f64(args, 3u64).to_f32()
+            if fireblood_gecko_tiny_skia.Rect.from_xywh(x, y, w, h) is .Some(rect) {
+                let paint = fireblood_gecko_tiny_skia.Paint {
+                    shader: fireblood_gecko_tiny_skia.Shader.solid(fireblood_gecko_tiny_skia.Color.transparent()),
+                    blend_mode: .Clear,
+                    anti_alias: false,
+                }
+                let tr = vm.canvases[idx].state.transform
+                vm.canvases[idx].pixmap.fill_rect(rect, paint, tr, .None)
+                vm.dom_mutations += 1u32
+            }
+            .Ok(.Undefined)
+        }
+        "beginPath" => {
+            vm.canvases[idx].path_cmds.clear()
+            vm.canvases[idx].has_cur = false
+            .Ok(.Undefined)
+        }
+        "moveTo" => {
+            let x = c2d_arg_f64(args, 0u64).to_f32()
+            let y = c2d_arg_f64(args, 1u64).to_f32()
+            vm.canvases[idx].path_cmds.push(.Move { x: x, y: y })
+            vm.canvases[idx].cur_x = x
+            vm.canvases[idx].cur_y = y
+            vm.canvases[idx].has_cur = true
+            .Ok(.Undefined)
+        }
+        "lineTo" => {
+            let x = c2d_arg_f64(args, 0u64).to_f32()
+            let y = c2d_arg_f64(args, 1u64).to_f32()
+            vm.canvases[idx].path_cmds.push(.Line { x: x, y: y })
+            vm.canvases[idx].cur_x = x
+            vm.canvases[idx].cur_y = y
+            vm.canvases[idx].has_cur = true
+            .Ok(.Undefined)
+        }
+        "quadraticCurveTo" => {
+            let cpx = c2d_arg_f64(args, 0u64).to_f32()
+            let cpy = c2d_arg_f64(args, 1u64).to_f32()
+            let x = c2d_arg_f64(args, 2u64).to_f32()
+            let y = c2d_arg_f64(args, 3u64).to_f32()
+            vm.canvases[idx].path_cmds.push(.Quad { cx: cpx, cy: cpy, x: x, y: y })
+            vm.canvases[idx].cur_x = x
+            vm.canvases[idx].cur_y = y
+            vm.canvases[idx].has_cur = true
+            .Ok(.Undefined)
+        }
+        "bezierCurveTo" => {
+            let c1x = c2d_arg_f64(args, 0u64).to_f32()
+            let c1y = c2d_arg_f64(args, 1u64).to_f32()
+            let c2x = c2d_arg_f64(args, 2u64).to_f32()
+            let c2y = c2d_arg_f64(args, 3u64).to_f32()
+            let x = c2d_arg_f64(args, 4u64).to_f32()
+            let y = c2d_arg_f64(args, 5u64).to_f32()
+            vm.canvases[idx].path_cmds.push(.Cubic { c1x: c1x, c1y: c1y, c2x: c2x, c2y: c2y, x: x, y: y })
+            vm.canvases[idx].cur_x = x
+            vm.canvases[idx].cur_y = y
+            vm.canvases[idx].has_cur = true
+            .Ok(.Undefined)
+        }
+        "arc" => {
+            let cx = c2d_arg_f64(args, 0u64)
+            let cy = c2d_arg_f64(args, 1u64)
+            let r = c2d_arg_f64(args, 2u64)
+            let sa = c2d_arg_f64(args, 3u64)
+            let ea = c2d_arg_f64(args, 4u64)
+            let ccw = if args.len() >= 6u64 { js_val_is_truthy(args[5u64].clone()) } else { false }
+            c2d_push_arc(mut vm.canvases[idx], cx, cy, r, sa, ea, ccw)
+            .Ok(.Undefined)
+        }
+        "rect" => {
+            let x = c2d_arg_f64(args, 0u64).to_f32()
+            let y = c2d_arg_f64(args, 1u64).to_f32()
+            let w = c2d_arg_f64(args, 2u64).to_f32()
+            let h = c2d_arg_f64(args, 3u64).to_f32()
+            vm.canvases[idx].path_cmds.push(.Rect { x: x, y: y, w: w, h: h })
+            vm.canvases[idx].cur_x = x
+            vm.canvases[idx].cur_y = y
+            vm.canvases[idx].has_cur = true
+            .Ok(.Undefined)
+        }
+        "closePath" => {
+            vm.canvases[idx].path_cmds.push(.Close)
+            .Ok(.Undefined)
+        }
+        "fill" => {
+            let rule: fireblood_gecko_tiny_skia.FillRule = if args.len() > 0u64 && dom_ascii_lower(js_val_to_str(args[0u64].clone())) == "evenodd" {
+                .EvenOdd
+            } else {
+                .Winding
+            }
+            if build_c2d_path_copy(vm.canvases[idx].path_cmds.view_of()) is .Some(p) {
+                let st = vm.canvases[idx].state
+                let paint = effective_paint(st.fill_r, st.fill_g, st.fill_b, st.fill_a, st.global_alpha)
+                vm.canvases[idx].pixmap.fill_path(p, paint, rule, st.transform, .None)
+                vm.dom_mutations += 1u32
+            }
+            .Ok(.Undefined)
+        }
+        "stroke" => {
+            if build_c2d_path_copy(vm.canvases[idx].path_cmds.view_of()) is .Some(p) {
+                let st = vm.canvases[idx].state
+                let paint = effective_paint(st.stroke_r, st.stroke_g, st.stroke_b, st.stroke_a, st.global_alpha)
+                let stroke = fireblood_gecko_tiny_skia.Stroke {
+                    width: st.line_width,
+                    miter_limit: st.miter_limit,
+                    line_cap: st.line_cap,
+                    line_join: st.line_join,
+                    dash: .None,
+                }
+                vm.canvases[idx].pixmap.stroke_path(p, paint, stroke, st.transform, .None)
+                vm.dom_mutations += 1u32
+            }
+            .Ok(.Undefined)
+        }
+        "createImageData" => {
+            let w_i = c2d_arg_f64(args, 0u64).to_i64()
+            let h_i = c2d_arg_f64(args, 1u64).to_i64()
+            if w_i <= 0 || h_i <= 0 || w_i > MAX_CANVAS_DIM.to_i64() || h_i > MAX_CANVAS_DIM.to_i64() {
+                return .Err("RangeError: invalid ImageData dimensions")
+            }
+            let total = (w_i * h_i * 4).to_u64()
+            if !charge_bulk_fuel(mut vm, total) {
+                return .Err("FuelExhausted")
+            }
+            let data: Vec<JsVal> = Vec.filled(total, .Num(0.0))
+            let oid = alloc_obj(mut vm)
+            obj_set(mut vm, oid, "width", .Num(w_i.to_f64()))
+            obj_set(mut vm, oid, "height", .Num(h_i.to_f64()))
+            obj_set(mut vm, oid, "data", .Arr(alloc_arr(mut vm, move data)))
+            .Ok(.Obj(oid))
+        }
+        "getImageData" => {
+            let sx = c2d_arg_f64(args, 0u64).to_i64()
+            let sy = c2d_arg_f64(args, 1u64).to_i64()
+            let sw = c2d_arg_f64(args, 2u64).to_i64()
+            let sh = c2d_arg_f64(args, 3u64).to_i64()
+            if sw <= 0 || sh <= 0 || sw > MAX_CANVAS_DIM.to_i64() || sh > MAX_CANVAS_DIM.to_i64() {
+                return .Err("RangeError: invalid getImageData dimensions")
+            }
+            let total = (sw * sh * 4).to_u64()
+            if !charge_bulk_fuel(mut vm, total) {
+                return .Err("FuelExhausted")
+            }
+            let data: Vec<JsVal> = Vec.with_capacity(total)
+            let cw = vm.canvases[idx].width.to_i64()
+            let ch = vm.canvases[idx].height.to_i64()
+            for dy in 0..sh {
+                let py = sy + dy
+                for dx in 0..sw {
+                    let px = sx + dx
+                    if px >= 0 && py >= 0 && px < cw && py < ch {
+                        match vm.canvases[idx].pixmap.pixel(px.to_u32(), py.to_u32()) {
+                            .Some(c) => {
+                                let (r, g, b, a) = unpremul_rgba(c)
+                                data.push(.Num(r.to_f64()))
+                                data.push(.Num(g.to_f64()))
+                                data.push(.Num(b.to_f64()))
+                                data.push(.Num(a.to_f64()))
+                            }
+                            .None => {
+                                data.push(.Num(0.0))
+                                data.push(.Num(0.0))
+                                data.push(.Num(0.0))
+                                data.push(.Num(0.0))
+                            }
+                        }
+                    } else {
+                        data.push(.Num(0.0))
+                        data.push(.Num(0.0))
+                        data.push(.Num(0.0))
+                        data.push(.Num(0.0))
+                    }
+                }
+            }
+            let oid = alloc_obj(mut vm)
+            obj_set(mut vm, oid, "width", .Num(sw.to_f64()))
+            obj_set(mut vm, oid, "height", .Num(sh.to_f64()))
+            obj_set(mut vm, oid, "data", .Arr(alloc_arr(mut vm, move data)))
+            .Ok(.Obj(oid))
+        }
+        "putImageData" => {
+            if args.len() >= 3u64 && args[0u64] is .Obj(im_oid) {
+                let iw = js_val_to_num(obj_get_own(vm, im_oid, "width") ?? .Num(0.0)).to_i64()
+                let ih = js_val_to_num(obj_get_own(vm, im_oid, "height") ?? .Num(0.0)).to_i64()
+                let dx0 = c2d_arg_f64(args, 1u64).to_i64()
+                let dy0 = c2d_arg_f64(args, 2u64).to_i64()
+                if iw > 0 && ih > 0 && iw <= MAX_CANVAS_DIM.to_i64() && ih <= MAX_CANVAS_DIM.to_i64() {
+                    if obj_get_own(vm, im_oid, "data") is .Some(.Arr(aid)) && aid.to_u64() < vm.arrs.len() {
+                        let cw = vm.canvases[idx].width.to_i64()
+                        let ch = vm.canvases[idx].height.to_i64()
+                        let need = (iw * ih * 4).to_u64()
+                        if !charge_bulk_fuel(mut vm, need) {
+                            return .Err("FuelExhausted")
+                        }
+                        let dlen = vm.arrs[aid.to_u64()].items.len()
+                        for y in 0..ih {
+                            let ty = dy0 + y
+                            if ty < 0 || ty >= ch { continue }
+                            for x in 0..iw {
+                                let tx = dx0 + x
+                                if tx < 0 || tx >= cw { continue }
+                                let off = ((y * iw + x) * 4).to_u64()
+                                if off + 3u64 >= dlen { break }
+                                let r = clamp_u8_f64(js_val_to_num(vm.arrs[aid.to_u64()].items[off].clone()))
+                                let g = clamp_u8_f64(js_val_to_num(vm.arrs[aid.to_u64()].items[off + 1u64].clone()))
+                                let b = clamp_u8_f64(js_val_to_num(vm.arrs[aid.to_u64()].items[off + 2u64].clone()))
+                                let a = clamp_u8_f64(js_val_to_num(vm.arrs[aid.to_u64()].items[off + 3u64].clone()))
+                                let pm_c = fireblood_gecko_tiny_skia.Color.premultiply_u8(
+                                    fireblood_gecko_tiny_skia.Color.from_rgba8(r, g, b, a),
+                                )
+                                vm.canvases[idx].pixmap.set_pixel(tx.to_u32(), ty.to_u32(), pm_c)
+                            }
+                        }
+                        vm.dom_mutations += 1u32
+                    }
+                }
+            }
+            .Ok(.Undefined)
+        }
+        _ => .Ok(.Undefined),
+    }
+}
