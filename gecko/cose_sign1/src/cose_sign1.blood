@@ -1,0 +1,417 @@
+namespace fireblood_gecko_cose_sign1
+
+// Full cryptographic RFC 9052 COSE_Sign1 parser, signer, and verifier
+// supporting ES256 (P-256), ES384 (P-384), and EdDSA (Ed25519).
+// Composes existing Pure-Blood CBOR and crypto packages with zero unsafe code.
+
+pub const COSE_TAG_SIGN1: u64 = 18
+
+pub const COSE_HDR_ALG: i64 = 1
+pub const COSE_HDR_CRIT: i64 = 2
+pub const COSE_HDR_CONTENT_TYPE: i64 = 3
+pub const COSE_HDR_KID: i64 = 4
+
+pub const COSE_ALG_ES256: i64 = -7
+pub const COSE_ALG_EDDSA: i64 = -8
+pub const COSE_ALG_ES384: i64 = -35
+
+@derive(Copy, Eq)
+pub enum CoseSign1Error {
+    InvalidCbor
+    WrongTag
+    InvalidStructure
+    MissingAlgorithm
+    DuplicateAlgorithm
+    UnsupportedAlgorithm
+    UnknownCriticalHeader
+    InvalidCriticalHeader
+    MissingPayload
+    PayloadConflict
+    InvalidKey
+    InvalidSignature
+    SignatureMismatch
+}
+
+@derive(Copy, Eq)
+pub struct SignOptions {
+    pub tagged: bool
+    pub detached: bool
+}
+
+pub struct CoseSign1 {
+    pub tagged: bool
+    pub alg: i64
+    pub kid: Option<Vec<u8>>
+    pub protected_raw: Vec<u8>
+    pub payload: Option<Vec<u8>>
+    pub signature: Vec<u8>
+}
+
+priv fn cbor_to_i64(v: fireblood_gecko_cbor_webauthn.CborValue) -> Option<i64> {
+    match v {
+        .Unsigned { val } => if val <= std.i64.MAX.to_u64() { .Some(val.to_i64()) } else { .None },
+        .Negative { raw } => if raw < std.i64.MAX.to_u64() { .Some(-1 - raw.to_i64()) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn i64_to_cbor(v: i64) -> fireblood_gecko_cbor_webauthn.CborValue {
+    if v >= 0 {
+        .Unsigned { val: v.to_u64() }
+    } else {
+        .Negative { raw: (-1 - v).to_u64() }
+    }
+}
+
+priv fn is_known_header_label(label: i64) -> bool {
+    label == COSE_HDR_ALG
+        || label == COSE_HDR_CRIT
+        || label == COSE_HDR_CONTENT_TYPE
+        || label == COSE_HDR_KID
+}
+
+priv fn validate_crit(entries: [(fireblood_gecko_cbor_webauthn.CborValue, fireblood_gecko_cbor_webauthn.CborValue)]) fails { CoseSign1Error } {
+    let .Some(crit_val) = fireblood_gecko_cbor_webauthn.cbor_map_get_int(entries, COSE_HDR_CRIT) else {
+        return
+    }
+    let .Array { items } = crit_val else {
+        fail .InvalidCriticalHeader
+    }
+    if items.len() == 0 {
+        fail .InvalidCriticalHeader
+    }
+    for i in 0..items.len() {
+        let .Some(lbl) = cbor_to_i64(items[i]) else {
+            fail .UnknownCriticalHeader
+        }
+        if !is_known_header_label(lbl) {
+            fail .UnknownCriticalHeader
+        }
+    }
+}
+
+/// Parses a tagged (Tag 18) or untagged RFC 9052 `COSE_Sign1` structure.
+pub fn parse_cose_sign1(raw: [u8]) -> CoseSign1 fails { CoseSign1Error } {
+    let root = match fireblood_gecko_cbor_webauthn.decode_cbor_strict(raw) {
+        .Ok(v) => v,
+        .Err(_) => fail .InvalidCbor,
+    }
+    let (tagged, inner) = match root {
+        .Tag { num, value } => {
+            if num != COSE_TAG_SIGN1 { fail .WrongTag }
+            (true, value)
+        },
+        other => (false, other),
+    }
+    let .Array { items } = inner else { fail .InvalidStructure }
+    if items.len() != 4 { fail .InvalidStructure }
+
+    let .Bytes { val: prot_raw } = items[0] else { fail .InvalidStructure }
+    let .Map { entries: unprot_entries } = items[1] else { fail .InvalidStructure }
+    let payload: Option<Vec<u8>> = match items[2] {
+        .Bytes { val: p } => .Some(p.clone()),
+        .Null => .None,
+        _ => fail .InvalidStructure,
+    }
+    let .Bytes { val: sig_raw } = items[3] else { fail .InvalidStructure }
+
+    let prot_alg: Option<i64> = .None
+    let prot_kid: Option<Vec<u8>> = .None
+    if prot_raw.len() > 0 {
+        let prot_val = match fireblood_gecko_cbor_webauthn.decode_cbor_strict(prot_raw.view_of()) {
+            .Ok(v) => v,
+            .Err(_) => fail .InvalidCbor,
+        }
+        let .Map { entries: pe } = prot_val else { fail .InvalidStructure }
+        let pes = pe.view_of()
+        validate_crit(pes)?
+        if fireblood_gecko_cbor_webauthn.cbor_map_get_int(pes, COSE_HDR_ALG) is .Some(av) {
+            let .Some(a) = cbor_to_i64(av) else { fail .UnsupportedAlgorithm }
+            prot_alg = .Some(a)
+        }
+        if fireblood_gecko_cbor_webauthn.cbor_map_get_int(pes, COSE_HDR_KID) is .Some(kv) {
+            if kv is .Bytes { val: kb } {
+                prot_kid = .Some(kb.clone())
+            }
+        }
+    }
+
+    let ues = unprot_entries.view_of()
+    // RFC 9052 §3.1: `crit` MUST NOT appear in unprotected headers.
+    if fireblood_gecko_cbor_webauthn.cbor_map_get_int(ues, COSE_HDR_CRIT).is_some() {
+        fail .InvalidCriticalHeader
+    }
+    let unprot_alg: Option<i64> = .None
+    if fireblood_gecko_cbor_webauthn.cbor_map_get_int(ues, COSE_HDR_ALG) is .Some(av) {
+        let .Some(a) = cbor_to_i64(av) else { fail .UnsupportedAlgorithm }
+        unprot_alg = .Some(a)
+    }
+    if prot_alg.is_some() && unprot_alg.is_some() {
+        fail .DuplicateAlgorithm
+    }
+    let alg = match prot_alg {
+        .Some(a) => a,
+        .None => match unprot_alg {
+            .Some(a) => a,
+            .None => fail .MissingAlgorithm,
+        },
+    }
+    if alg != COSE_ALG_ES256 && alg != COSE_ALG_ES384 && alg != COSE_ALG_EDDSA {
+        fail .UnsupportedAlgorithm
+    }
+
+    let kid: Option<Vec<u8>> = match prot_kid {
+        .Some(k) => .Some(k),
+        .None => {
+            if fireblood_gecko_cbor_webauthn.cbor_map_get_int(ues, COSE_HDR_KID) is .Some(kv) {
+                if kv is .Bytes { val: kb } {
+                    .Some(kb.clone())
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        },
+    }
+
+    CoseSign1 {
+        tagged,
+        alg,
+        kid,
+        protected_raw: prot_raw.clone(),
+        payload,
+        signature: sig_raw.clone(),
+    }
+}
+
+/// Encodes RFC 9052 §4.4 `Sig_structure = ["Signature1", body_protected, external_aad, payload]`.
+pub fn build_sig_structure1(body_protected: [u8], external_aad: [u8], payload: [u8]) -> Vec<u8> {
+    let bp: Vec<u8> = []
+    for i in 0..body_protected.len() { bp.push(body_protected[i]) }
+    let aad: Vec<u8> = []
+    for i in 0..external_aad.len() { aad.push(external_aad[i]) }
+    let pl: Vec<u8> = []
+    for i in 0..payload.len() { pl.push(payload[i]) }
+    let arr = fireblood_gecko_cbor_webauthn.CborValue.Array {
+        items: [
+            .Text { val: "Signature1" },
+            .Bytes { val: bp },
+            .Bytes { val: aad },
+            .Bytes { val: pl },
+        ],
+    }
+    fireblood_gecko_cbor_webauthn.encode_cbor(arr)
+}
+
+/// Converts a raw RFC 9052 ES256 64-byte `(r || s)` signature to ASN.1 DER.
+pub fn es256_raw_to_der(raw64: [u8]) -> Vec<u8> fails { CoseSign1Error } {
+    if raw64.len() != 64 { fail .InvalidSignature }
+    let r: [u8; 32] = [0u8; 32]
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        r[i] = raw64[i]
+        s[i] = raw64[32 + i]
+    }
+    fireblood_gecko_ecdsa_p256.encode_der_sig(r, s)
+}
+
+/// Converts an ASN.1 DER ES256 signature to raw RFC 9052 64-byte `(r || s)`.
+pub fn es256_der_to_raw(der: [u8]) -> [u8; 64] fails { CoseSign1Error } {
+    let (r, s) = match fireblood_gecko_ecdsa_p256.decode_der_sig(der) {
+        .Ok(pair) => pair,
+        .Err(_) => fail .InvalidSignature,
+    }
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..32u64 {
+        out[i] = r[i]
+        out[32 + i] = s[i]
+    }
+    out
+}
+
+priv fn encode_protected_alg(alg: i64) -> Vec<u8> {
+    let m = fireblood_gecko_cbor_webauthn.CborValue.Map {
+        entries: [
+            (.Unsigned { val: COSE_HDR_ALG.to_u64() }, i64_to_cbor(alg)),
+        ],
+    }
+    fireblood_gecko_cbor_webauthn.encode_cbor(m)
+}
+
+priv fn encode_sign1_wire(
+    tagged: bool,
+    prot_raw: Vec<u8>,
+    kid: Option<Vec<u8>>,
+    payload: Option<Vec<u8>>,
+    sig: Vec<u8>,
+) -> Vec<u8> {
+    let unprot_entries: Vec<(fireblood_gecko_cbor_webauthn.CborValue, fireblood_gecko_cbor_webauthn.CborValue)> = []
+    if kid is .Some(kb) {
+        unprot_entries.push((.Unsigned { val: COSE_HDR_KID.to_u64() }, .Bytes { val: kb.clone() }))
+    }
+    let payload_val: fireblood_gecko_cbor_webauthn.CborValue = match payload {
+        .Some(p) => .Bytes { val: p.clone() },
+        .None => .Null,
+    }
+    let arr = fireblood_gecko_cbor_webauthn.CborValue.Array {
+        items: [
+            .Bytes { val: prot_raw.clone() },
+            .Map { entries: unprot_entries },
+            payload_val,
+            .Bytes { val: sig.clone() },
+        ],
+    }
+    let body = if tagged {
+        fireblood_gecko_cbor_webauthn.CborValue.Tag { num: COSE_TAG_SIGN1, value: arr }
+    } else {
+        arr
+    }
+    fireblood_gecko_cbor_webauthn.encode_cbor(body)
+}
+
+/// Signs a payload producing an RFC 9052 `COSE_Sign1` using ES256 (P-256, raw 64B `r||s`).
+pub fn sign1_es256(
+    priv_key32: [u8],
+    payload: [u8],
+    external_aad: [u8],
+    kid: Option<Vec<u8>>,
+    opts: SignOptions,
+) -> Vec<u8> fails { CoseSign1Error } {
+    if priv_key32.len() != 32 { fail .InvalidKey }
+    let prot_raw = encode_protected_alg(COSE_ALG_ES256)
+    let to_sign = build_sig_structure1(prot_raw.view_of(), external_aad, payload)
+    let (r, s) = match fireblood_gecko_ecdsa_p256.ecdsa_p256_sign(priv_key32, to_sign.view_of()) {
+        .Ok(pair) => pair,
+        .Err(_) => fail .InvalidKey,
+    }
+    let sig: Vec<u8> = Vec.with_capacity(64)
+    for i in 0..32u64 { sig.push(r[i]) }
+    for i in 0..32u64 { sig.push(s[i]) }
+    let wire_pl: Option<Vec<u8>> = if opts.detached {
+        .None
+    } else {
+        let pv: Vec<u8> = Vec.with_capacity(payload.len())
+        for i in 0..payload.len() { pv.push(payload[i]) }
+        .Some(pv)
+    }
+    encode_sign1_wire(opts.tagged, prot_raw, kid, wire_pl, sig)
+}
+
+/// Signs a payload producing an RFC 9052 `COSE_Sign1` using ES384 (P-384, raw 96B `r||s`).
+pub fn sign1_es384(
+    priv_key48: [u8],
+    payload: [u8],
+    external_aad: [u8],
+    kid: Option<Vec<u8>>,
+    opts: SignOptions,
+) -> Vec<u8> fails { CoseSign1Error } {
+    if priv_key48.len() != 48 { fail .InvalidKey }
+    let prot_raw = encode_protected_alg(COSE_ALG_ES384)
+    let to_sign = build_sig_structure1(prot_raw.view_of(), external_aad, payload)
+    let sig96 = try {
+        fireblood_gecko_ecdsa_p384.ecdsa_p384_sign_sha384(priv_key48, to_sign.view_of())?
+    } catch {
+        fireblood_gecko_ecdsa_p384.P384Error.InvalidLength
+        | fireblood_gecko_ecdsa_p384.P384Error.InvalidScalar
+        | fireblood_gecko_ecdsa_p384.P384Error.InvalidPoint
+        | fireblood_gecko_ecdsa_p384.P384Error.InvalidSignature
+        | fireblood_gecko_ecdsa_p384.P384Error.InvalidDer => fail .InvalidKey
+    }
+    let sig: Vec<u8> = Vec.with_capacity(96)
+    for i in 0..96u64 { sig.push(sig96[i]) }
+    let wire_pl: Option<Vec<u8>> = if opts.detached {
+        .None
+    } else {
+        let pv: Vec<u8> = Vec.with_capacity(payload.len())
+        for i in 0..payload.len() { pv.push(payload[i]) }
+        .Some(pv)
+    }
+    encode_sign1_wire(opts.tagged, prot_raw, kid, wire_pl, sig)
+}
+
+/// Signs a payload producing an RFC 9052 `COSE_Sign1` using EdDSA (Ed25519, 64B).
+pub fn sign1_eddsa(
+    seed32: [u8],
+    payload: [u8],
+    external_aad: [u8],
+    kid: Option<Vec<u8>>,
+    opts: SignOptions,
+) -> Vec<u8> fails { CoseSign1Error } {
+    if seed32.len() != 32 { fail .InvalidKey }
+    let prot_raw = encode_protected_alg(COSE_ALG_EDDSA)
+    let to_sign = build_sig_structure1(prot_raw.view_of(), external_aad, payload)
+    let sig64 = try {
+        fireblood_gecko_ed25519_x25519.ed25519_sign(seed32, to_sign.view_of())?
+    } catch {
+        fireblood_gecko_ed25519_x25519.CurveError.InvalidKeyLength
+        | fireblood_gecko_ed25519_x25519.CurveError.InvalidSignatureLength
+        | fireblood_gecko_ed25519_x25519.CurveError.LowOrderPoint
+        | fireblood_gecko_ed25519_x25519.CurveError.InvalidPublicKey
+        | fireblood_gecko_ed25519_x25519.CurveError.InvalidSignature => fail .InvalidKey
+    }
+    let sig: Vec<u8> = Vec.with_capacity(64)
+    for i in 0..64u64 { sig.push(sig64[i]) }
+    let wire_pl: Option<Vec<u8>> = if opts.detached {
+        .None
+    } else {
+        let pv: Vec<u8> = Vec.with_capacity(payload.len())
+        for i in 0..payload.len() { pv.push(payload[i]) }
+        .Some(pv)
+    }
+    encode_sign1_wire(opts.tagged, prot_raw, kid, wire_pl, sig)
+}
+
+/// Verifies an RFC 9052 `COSE_Sign1` message (inline or detached payload) and returns the verified payload.
+pub fn verify_cose_sign1(
+    raw: [u8],
+    public_key: [u8],
+    expected_alg: i64,
+    external_aad: [u8],
+    detached_payload: Option<Vec<u8>>,
+) -> (CoseSign1, Vec<u8>) fails { CoseSign1Error } {
+    let msg = parse_cose_sign1(raw)?
+    if msg.alg != expected_alg { fail .UnsupportedAlgorithm }
+    let payload: Vec<u8> = match msg.payload {
+        .Some(p) => {
+            if detached_payload.is_some() { fail .PayloadConflict }
+            p.clone()
+        },
+        .None => {
+            let .Some(dp) = detached_payload else { fail .MissingPayload }
+            dp.clone()
+        },
+    }
+    let to_sign = build_sig_structure1(msg.protected_raw.view_of(), external_aad, payload.view_of())
+
+    if msg.alg == COSE_ALG_ES256 {
+        if msg.signature.len() != 64 { fail .InvalidSignature }
+        let ok = match fireblood_gecko_ecdsa_p256.ecdsa_p256_verify(
+            public_key,
+            to_sign.view_of(),
+            msg.signature[0..32],
+            msg.signature[32..64],
+        ) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        if !ok { fail .SignatureMismatch }
+        return (msg, payload)
+    }
+    if msg.alg == COSE_ALG_ES384 {
+        if msg.signature.len() != 96 { fail .InvalidSignature }
+        if !fireblood_gecko_ecdsa_p384.ecdsa_p384_verify_sha384(public_key, to_sign.view_of(), msg.signature.view_of()) {
+            fail .SignatureMismatch
+        }
+        return (msg, payload)
+    }
+    if msg.alg == COSE_ALG_EDDSA {
+        if msg.signature.len() != 64 { fail .InvalidSignature }
+        if public_key.len() != 32 { fail .InvalidKey }
+        if !fireblood_gecko_ed25519_x25519.ed25519_verify(public_key, to_sign.view_of(), msg.signature.view_of()) {
+            fail .SignatureMismatch
+        }
+        return (msg, payload)
+    }
+    fail .UnsupportedAlgorithm
+}
