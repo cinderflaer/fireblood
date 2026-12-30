@@ -1,0 +1,335 @@
+namespace fireblood_gecko_ct_sct_verify
+
+// RFC 6962 Certificate Transparency (CT) wire serialization, cryptographic SCT/STH
+// verification (ECDSA-P256-SHA256 & RSASSA-PKCS1-v1_5-SHA256), and CT policy
+// enforcement. Composes fireblood_gecko_ecdsa_p256 and fireblood_gecko_rsa_verify
+// with zero unsafe code.
+
+pub const CT_VERSION_V1: u8 = 0
+pub const CT_SIG_TYPE_CERT_TIMESTAMP: u8 = 0
+pub const CT_SIG_TYPE_TREE_HASH: u8 = 1
+
+pub const CT_ENTRY_X509: u16 = 0
+pub const CT_ENTRY_PRECERT: u16 = 1
+
+pub const CT_HASH_SHA256: u8 = 4
+pub const CT_SIG_RSA: u8 = 1
+pub const CT_SIG_ECDSA: u8 = 3
+
+pub const MAX_SCT_LIST_BYTES: u64 = 65535
+pub const MAX_SCT_COUNT: u64 = 64
+
+@derive(Copy, Eq)
+pub enum CtError {
+    Truncated
+    TrailingBytes
+    UnsupportedVersion
+    InvalidLength
+    InvalidEntry
+    UnsupportedAlgorithm
+    LogIdMismatch
+    BadSignature
+    PolicyInsufficientScts
+    PolicyFutureTimestamp
+}
+
+pub struct DigitallySigned {
+    pub hash_alg: u8
+    pub sig_alg: u8
+    pub signature: Vec<u8>
+}
+
+pub struct Sct {
+    pub version: u8
+    pub log_id: [u8; 32]
+    pub timestamp_ms: u64
+    pub extensions: Vec<u8>
+    pub signature: DigitallySigned
+}
+
+pub enum LogEntry {
+    X509 { cert_der: Vec<u8> }
+    Precert { issuer_key_hash: [u8; 32], tbs_certificate: Vec<u8> }
+}
+
+pub struct SignedTreeHead {
+    pub version: u8
+    pub tree_size: u64
+    pub timestamp_ms: u64
+    pub root_hash: [u8; 32]
+    pub signature: DigitallySigned
+}
+
+pub struct CtLogKey {
+    pub operator_id: u32
+    pub log_id: [u8; 32]
+    /// 65B uncompressed P-256 SEC1 point (for ECDSA) or raw modulus (for RSA).
+    pub key_bytes: Vec<u8>
+    /// Empty for ECDSA; big-endian public exponent (e.g. `[1, 0, 1]`) for RSA.
+    pub rsa_exponent: Vec<u8>
+}
+
+priv fn read_u16_be(data: [u8], off: u64) -> u16 fails { CtError } {
+    if off > data.len() || 2 > data.len() - off { fail .Truncated }
+    (data[off].to_u16() << 8) | data[off + 1].to_u16()
+}
+
+priv fn read_u64_be(data: [u8], off: u64) -> u64 fails { CtError } {
+    if off > data.len() || 8 > data.len() - off { fail .Truncated }
+    let v: u64 = 0
+    for i in 0..8u64 {
+        v = (v << 8) | data[off + i].to_u64()
+    }
+    v
+}
+
+priv fn push_u24_be(mut out: std.bytes.Bytes, v: u64) fails { CtError } {
+    if v > 0xffffffu64 { fail .InvalidLength }
+    out.push_byte(((v >> 16) & 0xff).to_u8())
+    out.push_byte(((v >> 8) & 0xff).to_u8())
+    out.push_byte((v & 0xff).to_u8())
+}
+
+/// Computes RFC 6962 `log_id = SHA-256(SubjectPublicKeyInfo DER)`.
+pub fn compute_log_id_from_spki(spki_der: [u8]) -> [u8; 32] {
+    std.crypto.sha256(spki_der)
+}
+
+/// Encodes a TLS `DigitallySigned` struct (hash_alg, sig_alg, u16 len, signature).
+pub fn encode_digitally_signed(ds: DigitallySigned) -> Vec<u8> fails { CtError } {
+    if ds.signature.len() > 0xffffu64 { fail .InvalidLength }
+    let out = std.bytes.Bytes.with_capacity(4 + ds.signature.len())
+    out.push_byte(ds.hash_alg)
+    out.push_byte(ds.sig_alg)
+    out.push_u16_be(ds.signature.len().to_u16())
+    out.push_bytes(ds.signature.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a TLS `DigitallySigned` struct starting at `pos`, returning `(ds, next_pos)`.
+pub fn decode_digitally_signed_at(data: [u8], pos: u64) -> (DigitallySigned, u64) fails { CtError } {
+    if pos > data.len() || 4 > data.len() - pos { fail .Truncated }
+    let hash_alg = data[pos]
+    let sig_alg = data[pos + 1]
+    let sig_len = read_u16_be(data, pos + 2)?.to_u64()
+    let sig_start = pos + 4
+    if sig_start > data.len() || sig_len > data.len() - sig_start { fail .Truncated }
+    let signature: Vec<u8> = Vec.with_capacity(sig_len)
+    for i in 0..sig_len { signature.push(data[sig_start + i]) }
+    (DigitallySigned { hash_alg, sig_alg, signature }, sig_start + sig_len)
+}
+
+/// Encodes an RFC 6962 v1 `SignedCertificateTimestamp` to binary wire format.
+pub fn encode_sct(sct: Sct) -> Vec<u8> fails { CtError } {
+    if sct.version != CT_VERSION_V1 { fail .UnsupportedVersion }
+    if sct.extensions.len() > 0xffffu64 { fail .InvalidLength }
+    let ds = encode_digitally_signed(sct.signature)?
+    let out = std.bytes.Bytes.with_capacity(43 + sct.extensions.len() + ds.len())
+    out.push_byte(sct.version)
+    out.push_bytes(sct.log_id)
+    out.push_u64_be(sct.timestamp_ms)
+    out.push_u16_be(sct.extensions.len().to_u16())
+    out.push_bytes(sct.extensions.view_of())
+    out.push_bytes(ds.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes an RFC 6962 v1 `SignedCertificateTimestamp`.
+pub fn decode_sct(data: [u8]) -> Sct fails { CtError } {
+    if data.len() < 43 { fail .Truncated }
+    let version = data[0]
+    if version != CT_VERSION_V1 { fail .UnsupportedVersion }
+    let log_id: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { log_id[i] = data[1 + i] }
+    let timestamp_ms = read_u64_be(data, 33)?
+    let ext_len = read_u16_be(data, 41)?.to_u64()
+    let ext_start = 43u64
+    if ext_start > data.len() || ext_len > data.len() - ext_start { fail .Truncated }
+    let extensions: Vec<u8> = Vec.with_capacity(ext_len)
+    for i in 0..ext_len { extensions.push(data[ext_start + i]) }
+    let (signature, next) = decode_digitally_signed_at(data, ext_start + ext_len)?
+    if next != data.len() { fail .TrailingBytes }
+    Sct { version, log_id, timestamp_ms, extensions, signature }
+}
+
+/// Decodes a TLS-framed `SignedCertificateTimestampList` (RFC 6962 §3.3).
+pub fn decode_sct_list(raw: [u8]) -> Vec<Sct> fails { CtError } {
+    if raw.len() < 2 { fail .Truncated }
+    let total_len = read_u16_be(raw, 0)?.to_u64()
+    if total_len == 0 || total_len > MAX_SCT_LIST_BYTES { fail .InvalidLength }
+    if total_len != raw.len() - 2 { fail .InvalidLength }
+    let pos = 2u64
+    let end = 2 + total_len
+    let out: Vec<Sct> = []
+    while pos < end {
+        if out.len() >= MAX_SCT_COUNT { fail .InvalidLength }
+        let sct_len = read_u16_be(raw, pos)?.to_u64()
+        pos += 2
+        if sct_len == 0 || sct_len > end - pos { fail .Truncated }
+        out.push(decode_sct(raw[pos..(pos + sct_len)])?)
+        pos += sct_len
+    }
+    out
+}
+
+/// Encodes an RFC 6962 §3.2 `LogEntry` (`x509_entry` or `precert_entry`).
+pub fn encode_log_entry(entry: LogEntry) -> Vec<u8> fails { CtError } {
+    match entry {
+        .X509 { cert_der } => {
+            if cert_der.len() == 0 { fail .InvalidEntry }
+            let out = std.bytes.Bytes.with_capacity(5 + cert_der.len())
+            out.push_u16_be(CT_ENTRY_X509)
+            push_u24_be(mut out, cert_der.len())?
+            out.push_bytes(cert_der.view_of())
+            std.bytes.Bytes.into_vec(move out)
+        },
+        .Precert { issuer_key_hash, tbs_certificate } => {
+            if tbs_certificate.len() == 0 { fail .InvalidEntry }
+            let out = std.bytes.Bytes.with_capacity(37 + tbs_certificate.len())
+            out.push_u16_be(CT_ENTRY_PRECERT)
+            out.push_bytes(issuer_key_hash)
+            push_u24_be(mut out, tbs_certificate.len())?
+            out.push_bytes(tbs_certificate.view_of())
+            std.bytes.Bytes.into_vec(move out)
+        },
+    }
+}
+
+/// Builds RFC 6962 §3.2 SCT signed input:
+/// `version(1) || certificate_timestamp(0) || timestamp(8) || LogEntry || u16(ext_len) || extensions`.
+pub fn build_sct_signed_data(entry: LogEntry, timestamp_ms: u64, extensions: [u8]) -> Vec<u8> fails { CtError } {
+    if extensions.len() > 0xffffu64 { fail .InvalidLength }
+    let encoded_entry = encode_log_entry(entry)?
+    let out = std.bytes.Bytes.with_capacity(12 + encoded_entry.len() + extensions.len())
+    out.push_byte(CT_VERSION_V1)
+    out.push_byte(CT_SIG_TYPE_CERT_TIMESTAMP)
+    out.push_u64_be(timestamp_ms)
+    out.push_bytes(encoded_entry.view_of())
+    out.push_u16_be(extensions.len().to_u16())
+    out.push_bytes(extensions)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds RFC 6962 §3.5 STH signed input:
+/// `version(1) || tree_hash(1) || timestamp(8) || tree_size(8) || root_hash(32)`.
+pub fn build_sth_signed_data(tree_size: u64, timestamp_ms: u64, root_hash: [u8; 32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(50)
+    out.push_byte(CT_VERSION_V1)
+    out.push_byte(CT_SIG_TYPE_TREE_HASH)
+    out.push_u64_be(timestamp_ms)
+    out.push_u64_be(tree_size)
+    out.push_bytes(root_hash)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn verify_ct_sig(key: CtLogKey, signed_data: [u8], ds: DigitallySigned) fails { CtError } {
+    if ds.hash_alg != CT_HASH_SHA256 { fail .UnsupportedAlgorithm }
+    if ds.sig_alg == CT_SIG_ECDSA {
+        let (r, s) = match fireblood_gecko_ecdsa_p256.decode_der_sig(ds.signature.view_of()) {
+            .Ok(pair) => pair,
+            .Err(_) => fail .BadSignature,
+        }
+        let ok = match fireblood_gecko_ecdsa_p256.ecdsa_p256_verify(key.key_bytes.view_of(), signed_data, r, s) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        if !ok { fail .BadSignature }
+        return
+    }
+    if ds.sig_alg == CT_SIG_RSA {
+        if key.rsa_exponent.len() == 0 { fail .UnsupportedAlgorithm }
+        let ok = match fireblood_gecko_rsa_verify.rsa_verify_pkcs1_v15(
+            key.key_bytes.view_of(),
+            key.rsa_exponent.view_of(),
+            fireblood_gecko_rsa_verify.RsaHash.Sha256,
+            signed_data,
+            ds.signature.view_of(),
+        ) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        if !ok { fail .BadSignature }
+        return
+    }
+    fail .UnsupportedAlgorithm
+}
+
+/// Cryptographically verifies an RFC 6962 v1 SCT against a `LogEntry` and `CtLogKey`.
+pub fn verify_sct(log_key: CtLogKey, entry: LogEntry, sct: Sct) fails { CtError } {
+    if sct.version != CT_VERSION_V1 { fail .UnsupportedVersion }
+    if !std.crypto.ct_eq(sct.log_id, log_key.log_id) { fail .LogIdMismatch }
+    let signed_data = build_sct_signed_data(entry, sct.timestamp_ms, sct.extensions.view_of())?
+    verify_ct_sig(log_key, signed_data.view_of(), sct.signature)?
+}
+
+/// Cryptographically verifies an RFC 6962 v1 `SignedTreeHead` (`STH`).
+pub fn verify_sth(log_key: CtLogKey, sth: SignedTreeHead) fails { CtError } {
+    if sth.version != CT_VERSION_V1 { fail .UnsupportedVersion }
+    let signed_data = build_sth_signed_data(sth.tree_size, sth.timestamp_ms, sth.root_hash)
+    verify_ct_sig(log_key, signed_data.view_of(), sth.signature)?
+}
+
+/// Required distinct valid CT logs based on certificate lifetime in days (Mozilla/Chrome policy).
+pub fn required_sct_count(cert_lifetime_days: u64) -> u64 {
+    if cert_lifetime_days > 180 { 3 } else { 2 }
+}
+
+/// Enforces CT policy: counts distinct valid `log_id`s from distinct operators and rejects future SCTs.
+pub fn enforce_ct_policy(
+    scts: [Sct],
+    logs: [CtLogKey],
+    entry: LogEntry,
+    cert_lifetime_days: u64,
+    now_ms: u64,
+) -> u64 fails { CtError } {
+    let seen_logs: Vec<[u8; 32]> = []
+    let seen_ops: Vec<u32> = []
+    let valid_count: u64 = 0
+    for i in 0..scts.len() {
+        let sct = scts[i]
+        if sct.timestamp_ms > now_ms { fail .PolicyFutureTimestamp }
+        let dup = for j in 0..seen_logs.len() {
+            if std.crypto.ct_eq(seen_logs[j], sct.log_id) { break true }
+        } else {
+            false
+        }
+        if dup { continue }
+        for k in 0..logs.len() {
+            if std.crypto.ct_eq(logs[k].log_id, sct.log_id) {
+                let ok = try {
+                    verify_sct(logs[k], entry, sct)?
+                    true
+                } catch {
+                    CtError.Truncated
+                    | CtError.TrailingBytes
+                    | CtError.UnsupportedVersion
+                    | CtError.InvalidLength
+                    | CtError.InvalidEntry
+                    | CtError.UnsupportedAlgorithm
+                    | CtError.LogIdMismatch
+                    | CtError.BadSignature
+                    | CtError.PolicyInsufficientScts
+                    | CtError.PolicyFutureTimestamp => false,
+                }
+                if ok {
+                    seen_logs.push(sct.log_id)
+                    let op_seen = for m in 0..seen_ops.len() {
+                        if seen_ops[m] == logs[k].operator_id { break true }
+                    } else {
+                        false
+                    }
+                    if !op_seen {
+                        seen_ops.push(logs[k].operator_id)
+                    }
+                    valid_count += 1
+                }
+                break
+            }
+        }
+    }
+    let need = required_sct_count(cert_lifetime_days)
+    if valid_count < need || seen_ops.len() < 2 {
+        fail .PolicyInsufficientScts
+    }
+    valid_count
+}
