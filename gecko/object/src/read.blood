@@ -1,0 +1,393 @@
+namespace fireblood_gecko_object
+
+/// Unified section record modeled on `object::read::Section`.
+pub struct ObjectSection {
+    pub index: u64
+    pub name: str
+    pub kind: SectionKind
+    pub address: u64
+    pub size: u64
+    pub file_offset: u64
+    pub file_size: u64
+    pub align: u64
+}
+
+/// Unified symbol record modeled on `object::read::Symbol`.
+pub struct ObjectSymbol {
+    pub name: str
+    pub address: u64
+    pub size: u64
+    pub kind: SymbolKind
+    pub scope: SymbolScope
+    pub is_global: bool
+    pub is_undefined: bool
+    pub section_index: Option<u64>
+}
+
+pub struct ObjectExport {
+    pub name: str
+    pub address: u64
+}
+
+pub struct ObjectImport {
+    pub library: str
+    pub address: u64
+}
+
+pub struct ObjectArchiveMember {
+    pub name: str
+    pub offset: u64
+    pub size: u64
+}
+
+/// Unified read-only binary object view across ELF, PE, COFF, Mach-O, Fat,
+/// Unix `ar` Archive, and WebAssembly (reusing `gecko/goblin` & `gecko/wasmparser`).
+pub struct ObjectFile {
+    pub format: BinaryFormat
+    pub architecture: Architecture
+    pub endianness: Endianness
+    pub is_64: bool
+    pub entry: u64
+    pub sections: Vec<ObjectSection>
+    pub symbols: Vec<ObjectSymbol>
+    pub dynamic_symbols: Vec<ObjectSymbol>
+    pub exports: Vec<ObjectExport>
+    pub imports: Vec<ObjectImport>
+    pub libraries: Vec<str>
+    pub soname: Option<str>
+    pub interpreter: Option<str>
+    pub build_id_hex: Option<str>
+    pub archive_members: Vec<ObjectArchiveMember>
+    pub has_symtab: bool
+    pub wasm_report: Option<fireblood_gecko_wasmparser.ValidationReport>
+}
+
+priv fn elf_sym_kind(st_type: u8) -> SymbolKind {
+    match st_type {
+        1 => SymbolKind.Data
+        2 => SymbolKind.Text
+        3 => SymbolKind.Section
+        4 => SymbolKind.File
+        6 => SymbolKind.Tls
+        _ => SymbolKind.Unknown
+    }
+}
+
+priv fn elf_sym_to_object(sym: fireblood_gecko_goblin.ElfSym) -> ObjectSymbol {
+    let bind = sym.bind()
+    let is_global = bind == 1 || bind == 2
+    let is_undefined = sym.st_shndx == 0
+    let scope = if bind == 0 {
+        SymbolScope.Compilation
+    } else if bind == 1 || bind == 2 {
+        SymbolScope.Dynamic
+    } else {
+        SymbolScope.Unknown
+    }
+    let sec_idx: Option<u64> = if sym.st_shndx == 0 || sym.st_shndx >= 0xFF00 {
+        .None
+    } else {
+        .Some(sym.st_shndx.to_u64())
+    }
+    ObjectSymbol {
+        name: sym.name.clone()
+        address: sym.st_value
+        size: sym.st_size
+        kind: elf_sym_kind(sym.sym_type())
+        scope
+        is_global
+        is_undefined
+        section_index: sec_idx
+    }
+}
+
+priv fn empty_object(format: BinaryFormat, arch: Architecture, endian: Endianness, is_64: bool) -> ObjectFile {
+    ObjectFile {
+        format
+        architecture: arch
+        endianness: endian
+        is_64
+        entry: 0
+        sections: []
+        symbols: []
+        dynamic_symbols: []
+        exports: []
+        imports: []
+        libraries: []
+        soname: .None
+        interpreter: .None
+        build_id_hex: .None
+        archive_members: []
+        has_symtab: false
+        wasm_report: .None
+    }
+}
+
+/// Sniffs the binary format without full section/symbol parsing.
+pub fn sniff_format(data: [u8]) -> Option<BinaryFormat> {
+    if data.len() >= 4 && data[0] == 0x00 && data[1] == 0x61 && data[2] == 0x73 && data[3] == 0x6D {
+        return .Some(BinaryFormat.Wasm)
+    }
+    match fireblood_gecko_goblin.peek(data) {
+        fireblood_gecko_goblin.ObjectHint.Elf => .Some(BinaryFormat.Elf)
+        fireblood_gecko_goblin.ObjectHint.Pe => .Some(BinaryFormat.Pe)
+        fireblood_gecko_goblin.ObjectHint.MachO32 | fireblood_gecko_goblin.ObjectHint.MachO64 => .Some(BinaryFormat.MachO)
+        fireblood_gecko_goblin.ObjectHint.MachOFat => .Some(BinaryFormat.MachOFat)
+        fireblood_gecko_goblin.ObjectHint.Archive => .Some(BinaryFormat.Archive)
+        fireblood_gecko_goblin.ObjectHint.Unknown => {
+            if looks_like_coff(data) {
+                .Some(BinaryFormat.Coff)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Parses any supported binary object (ELF, PE, COFF, Mach-O, Fat, Archive, Wasm)
+/// into a unified `ObjectFile`.
+pub fn parse_object(data: [u8]) -> Result<ObjectFile, ObjectError> {
+    let .Some(fmt) = sniff_format(data) else {
+        return .Err(ObjectError.UnknownFormat)
+    }
+
+    match fmt {
+        BinaryFormat.Elf => {
+            let elf = try {
+                fireblood_gecko_goblin.parse_elf(data)?
+            } catch {
+                _e => return .Err(ObjectError.Malformed { msg: "invalid ELF binary" })
+            }
+            let obj = empty_object(
+                BinaryFormat.Elf,
+                arch_from_elf_machine(elf.header.e_machine),
+                if elf.header.is_le { Endianness.Little } else { Endianness.Big },
+                elf.header.is_64,
+            )
+            obj.entry = elf.header.e_entry
+            obj.soname = elf.soname.clone()
+            obj.interpreter = elf.interpreter.clone()
+            obj.build_id_hex = elf.build_id_hex.clone()
+            for i in 0..elf.libraries.len() {
+                obj.libraries.push(elf.libraries[i].clone())
+            }
+            for i in 0..elf.section_headers.len() {
+                let sh = elf.section_headers[i]
+                obj.sections.push(ObjectSection {
+                    index: i
+                    name: sh.name.clone()
+                    kind: classify_section_name(sh.name)
+                    address: sh.sh_addr
+                    size: sh.sh_size
+                    file_offset: sh.sh_offset
+                    file_size: sh.sh_size
+                    align: sh.sh_addralign
+                })
+            }
+            for i in 0..elf.syms.len() {
+                obj.symbols.push(elf_sym_to_object(elf.syms[i]))
+            }
+            for i in 0..elf.dynsyms.len() {
+                obj.dynamic_symbols.push(elf_sym_to_object(elf.dynsyms[i]))
+            }
+            .Ok(obj)
+        }
+        BinaryFormat.Pe => {
+            let pe = try {
+                fireblood_gecko_goblin.parse_pe(data)?
+            } catch {
+                _e => return .Err(ObjectError.Malformed { msg: "invalid PE binary" })
+            }
+            let obj = empty_object(
+                BinaryFormat.Pe,
+                arch_from_coff_machine(pe.coff.machine),
+                Endianness.Little,
+                pe.optional.is_pe32_plus,
+            )
+            obj.entry = pe.optional.image_base + pe.optional.address_of_entry_point.to_u64()
+            for i in 0..pe.sections.len() {
+                let s = pe.sections[i]
+                obj.sections.push(ObjectSection {
+                    index: i
+                    name: s.name.clone()
+                    kind: classify_section_name(s.name)
+                    address: pe.optional.image_base + s.virtual_address.to_u64()
+                    size: s.virtual_size.to_u64()
+                    file_offset: s.pointer_to_raw_data.to_u64()
+                    file_size: s.size_of_raw_data.to_u64()
+                    align: pe.optional.section_alignment.to_u64()
+                })
+            }
+            for i in 0..pe.exports.len() {
+                obj.exports.push(ObjectExport {
+                    name: pe.exports[i].name.clone()
+                    address: pe.optional.image_base + pe.exports[i].rva.to_u64()
+                })
+            }
+            for i in 0..pe.imports.len() {
+                obj.imports.push(ObjectImport {
+                    library: pe.imports[i].dll_name.clone()
+                    address: pe.optional.image_base + pe.imports[i].first_thunk_rva.to_u64()
+                })
+                obj.libraries.push(pe.imports[i].dll_name.clone())
+            }
+            .Ok(obj)
+        }
+        BinaryFormat.Coff => {
+            let coff = parse_coff(data)?
+            let obj = empty_object(
+                BinaryFormat.Coff,
+                arch_from_coff_machine(coff.machine),
+                Endianness.Little,
+                false,
+            )
+            for i in 0..coff.sections.len() {
+                let s = coff.sections[i]
+                obj.sections.push(ObjectSection {
+                    index: i
+                    name: s.name.clone()
+                    kind: classify_section_name(s.name)
+                    address: s.virtual_address.to_u64()
+                    size: if s.virtual_size > 0 { s.virtual_size.to_u64() } else { s.raw_data_size.to_u64() }
+                    file_offset: s.raw_data_offset.to_u64()
+                    file_size: s.raw_data_size.to_u64()
+                    align: 1
+                })
+            }
+            for i in 0..coff.symbols.len() {
+                let sym = coff.symbols[i]
+                let is_global = sym.storage_class == 2
+                let is_undef = sym.section_number == 0
+                let sec_idx: Option<u64> = if sym.section_number > 0 {
+                    .Some((sym.section_number - 1).to_u64())
+                } else {
+                    .None
+                }
+                let kind = if sym.sym_type == 0x20 {
+                    SymbolKind.Text
+                } else if sym.storage_class == 103 {
+                    SymbolKind.File
+                } else if sym.section_number > 0 {
+                    SymbolKind.Data
+                } else {
+                    SymbolKind.Unknown
+                }
+                obj.symbols.push(ObjectSymbol {
+                    name: sym.name.clone()
+                    address: sym.value.to_u64()
+                    size: 0
+                    kind
+                    scope: if is_global { SymbolScope.Linkage } else { SymbolScope.Compilation }
+                    is_global
+                    is_undefined: is_undef
+                    section_index: sec_idx
+                })
+            }
+            .Ok(obj)
+        }
+        BinaryFormat.MachO => {
+            let mo = try {
+                fireblood_gecko_goblin.parse_macho(data)?
+            } catch {
+                _e => return .Err(ObjectError.Malformed { msg: "invalid Mach-O binary" })
+            }
+            let obj = empty_object(
+                BinaryFormat.MachO,
+                arch_from_macho_cputype(mo.header.cputype),
+                if mo.header.is_le { Endianness.Little } else { Endianness.Big },
+                mo.header.is_64,
+            )
+            obj.soname = mo.id_dylib.clone()
+            for i in 0..mo.dylibs.len() {
+                obj.libraries.push(mo.dylibs[i].clone())
+            }
+            let sec_idx: u64 = 0
+            for i in 0..mo.segments.len() {
+                let seg = mo.segments[i]
+                for j in 0..seg.sections.len() {
+                    let s = seg.sections[j]
+                    obj.sections.push(ObjectSection {
+                        index: sec_idx
+                        name: s.sectname.clone()
+                        kind: classify_section_name(s.sectname)
+                        address: s.addr
+                        size: s.size
+                        file_offset: s.offset.to_u64()
+                        file_size: s.size
+                        align: 1u64 << s.align.to_u64()
+                    })
+                    sec_idx += 1
+                }
+            }
+            .Ok(obj)
+        }
+        BinaryFormat.MachOFat => {
+            let arches = try {
+                fireblood_gecko_goblin.parse_macho_fat(data)?
+            } catch {
+                _e => return .Err(ObjectError.Malformed { msg: "invalid Mach-O Fat binary" })
+            }
+            let obj = empty_object(BinaryFormat.MachOFat, Architecture.Unknown, Endianness.Big, true)
+            for i in 0..arches.len() {
+                let a = arches[i]
+                obj.archive_members.push(ObjectArchiveMember {
+                    name: "slice_$i"
+                    offset: a.offset.to_u64()
+                    size: a.size.to_u64()
+                })
+            }
+            .Ok(obj)
+        }
+        BinaryFormat.Archive => {
+            let ar = try {
+                fireblood_gecko_goblin.parse_archive(data)?
+            } catch {
+                _e => return .Err(ObjectError.Malformed { msg: "invalid Unix ar archive" })
+            }
+            let obj = empty_object(BinaryFormat.Archive, Architecture.Unknown, Endianness.Little, true)
+            obj.has_symtab = ar.has_symtab
+            for i in 0..ar.members.len() {
+                let mem = ar.members[i]
+                obj.archive_members.push(ObjectArchiveMember {
+                    name: mem.name.clone()
+                    offset: mem.offset
+                    size: mem.size
+                })
+            }
+            .Ok(obj)
+        }
+        BinaryFormat.Wasm => {
+            let report = try {
+                fireblood_gecko_wasmparser.validate_with_features(data, fireblood_gecko_wasmparser.WasmFeatures.wasm2())?
+            } catch {
+                _e => return .Err(ObjectError.Malformed { msg: "invalid WebAssembly module" })
+            }
+            let obj = empty_object(BinaryFormat.Wasm, Architecture.Wasm32, Endianness.Little, false)
+            obj.wasm_report = .Some(report)
+            .Ok(obj)
+        }
+    }
+}
+
+pub fn ObjectFile.section_by_name(val: ObjectFile, name: str) -> Option<view ObjectSection> from { val } {
+    for i in 0..val.sections.len() {
+        if val.sections[i].name == name {
+            return .Some(val.sections[i])
+        }
+    }
+    .None
+}
+
+pub fn ObjectFile.symbol_by_name(val: ObjectFile, name: str) -> Option<view ObjectSymbol> from { val } {
+    for i in 0..val.symbols.len() {
+        if val.symbols[i].name == name {
+            return .Some(val.symbols[i])
+        }
+    }
+    for i in 0..val.dynamic_symbols.len() {
+        if val.dynamic_symbols[i].name == name {
+            return .Some(val.dynamic_symbols[i])
+        }
+    }
+    .None
+}
