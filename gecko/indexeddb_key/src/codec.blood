@@ -1,0 +1,260 @@
+namespace fireblood_gecko_indexeddb_key
+
+// Order-preserving binary encoder, lossless decoder, and W3C `indexedDB.cmp`.
+
+priv fn push_u64_be(v: u64, mut out: Vec<u8>) {
+    out.push(((v >> 56u64) & 0xffu64).to_u8())
+    out.push(((v >> 48u64) & 0xffu64).to_u8())
+    out.push(((v >> 40u64) & 0xffu64).to_u8())
+    out.push(((v >> 32u64) & 0xffu64).to_u8())
+    out.push(((v >> 24u64) & 0xffu64).to_u8())
+    out.push(((v >> 16u64) & 0xffu64).to_u8())
+    out.push(((v >> 8u64) & 0xffu64).to_u8())
+    out.push((v & 0xffu64).to_u8())
+}
+
+priv fn read_u64_be(data: [u8], pos: u64) -> Result<u64, IdbKeyError> {
+    if pos + 8u64 > data.len() {
+        return .Err(.Truncated)
+    }
+    .Ok((data[pos].to_u64() << 56u64)
+        | (data[pos + 1u64].to_u64() << 48u64)
+        | (data[pos + 2u64].to_u64() << 40u64)
+        | (data[pos + 3u64].to_u64() << 32u64)
+        | (data[pos + 4u64].to_u64() << 24u64)
+        | (data[pos + 5u64].to_u64() << 16u64)
+        | (data[pos + 6u64].to_u64() << 8u64)
+        | data[pos + 7u64].to_u64())
+}
+
+// Prefix-free order-preserving UTF-16 code-unit encoding (0x00 reserved for terminator).
+priv fn push_utf16_unit(u: u16, mut out: Vec<u8>) {
+    if u == 0u16 {
+        out.push(0x01u8)
+        out.push(0x01u8)
+    } else if u <= 0x00fdu16 {
+        out.push((u + 1u16).to_u8())
+    } else {
+        out.push(0xffu8)
+        out.push((u >> 8u16).to_u8())
+        out.push((u & 0xffu16).to_u8())
+    }
+}
+
+priv fn encode_string(s: str, mut out: Vec<u8>) {
+    out.push(TAG_STRING)
+    for cp in std.text.chars(s) {
+        if cp < 0x10000u32 {
+            push_utf16_unit(cp.to_u16(), mut out)
+        } else {
+            let v = cp - 0x10000u32
+            let hi = (0xd800u32 + (v >> 10u32)).to_u16()
+            let lo = (0xdc00u32 + (v & 0x3ffu32)).to_u16()
+            push_utf16_unit(hi, mut out)
+            push_utf16_unit(lo, mut out)
+        }
+    }
+    out.push(TAG_TERMINATOR)
+}
+
+// Prefix-free order-preserving byte encoding (0x00 reserved for terminator).
+priv fn encode_binary(bytes: [u8], mut out: Vec<u8>) {
+    out.push(TAG_BINARY)
+    for b in bytes {
+        if b == 0x00u8 {
+            out.push(0x01u8)
+            out.push(0x01u8)
+        } else if b <= 0xfdu8 {
+            out.push(b + 1u8)
+        } else {
+            out.push(0xffu8)
+            out.push(b)
+        }
+    }
+    out.push(TAG_TERMINATOR)
+}
+
+priv fn encode_inner(key: IdbKey, depth: u32, mut out: Vec<u8>) -> Result<(), IdbKeyError> {
+    if depth > MAX_KEY_DEPTH {
+        return .Err(.MaxDepthExceeded)
+    }
+    match key {
+        .Number(x) => {
+            if f64_is_nan(x) { return .Err(.InvalidNaN) }
+            out.push(TAG_NUMBER)
+            push_u64_be(f64_to_order_u64(x), mut out)
+        }
+        .Date(x) => {
+            if f64_is_nan(x) || !f64_is_finite(x) { return .Err(.InvalidDate) }
+            out.push(TAG_DATE)
+            push_u64_be(f64_to_order_u64(x), mut out)
+        }
+        .String(s) => encode_string(s, mut out)
+        .Binary(bs) => encode_binary(bs.view_of(), mut out)
+        .Array(items) => {
+            out.push(TAG_ARRAY)
+            for item in items {
+                encode_inner(item, depth + 1u32, mut out)?
+            }
+            out.push(TAG_TERMINATOR)
+        }
+    }
+    .Ok(())
+}
+
+pub fn encode_key(key: IdbKey) -> Result<Vec<u8>, IdbKeyError> {
+    let out: Vec<u8> = []
+    encode_inner(key, 0u32, mut out)?
+    .Ok(out)
+}
+
+priv fn push_utf8_scalar(cp: u32, mut out: std.bytes.Bytes) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+priv fn decode_string(data: [u8], pos: u64) -> Result<(str, u64), IdbKeyError> {
+    let units: Vec<u16> = []
+    let p = pos
+    let n = data.len()
+    loop {
+        if p >= n { return .Err(.Truncated) }
+        let b = data[p]
+        p += 1u64
+        if b == TAG_TERMINATOR {
+            break
+        } else if b == 0x01u8 {
+            if p >= n || data[p] != 0x01u8 { return .Err(.InvalidEncoding) }
+            p += 1u64
+            units.push(0u16)
+        } else if b == 0xffu8 {
+            if p + 2u64 > n { return .Err(.Truncated) }
+            let u = (data[p].to_u16() << 8u16) | data[p + 1u64].to_u16()
+            if u < 0x00feu16 { return .Err(.InvalidEncoding) }
+            p += 2u64
+            units.push(u)
+        } else {
+            units.push((b - 1u8).to_u16())
+        }
+    }
+
+    // Reassemble UTF-16 code units -> valid UTF-8 string.
+    let out = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    let i: u64 = 0u64
+    while i < units.len() {
+        let u = units[i].to_u32()
+        if u >= 0xd800u32 && u <= 0xdbffu32 {
+            if i + 1u64 >= units.len() { return .Err(.InvalidUtf16) }
+            let lo = units[i + 1u64].to_u32()
+            if lo < 0xdc00u32 || lo > 0xdfffu32 { return .Err(.InvalidUtf16) }
+            let cp = 0x10000u32 + ((u - 0xd800u32) << 10u32) + (lo - 0xdc00u32)
+            push_utf8_scalar(cp, mut out)
+            i += 2u64
+        } else if u >= 0xdc00u32 && u <= 0xdfffu32 {
+            return .Err(.InvalidUtf16)
+        } else {
+            push_utf8_scalar(u, mut out)
+            i += 1u64
+        }
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => return .Err(.InvalidUtf16) }
+    .Ok((s, p))
+}
+
+priv fn decode_binary(data: [u8], pos: u64) -> Result<(Vec<u8>, u64), IdbKeyError> {
+    let out: Vec<u8> = []
+    let p = pos
+    let n = data.len()
+    loop {
+        if p >= n { return .Err(.Truncated) }
+        let b = data[p]
+        p += 1u64
+        if b == TAG_TERMINATOR {
+            break
+        } else if b == 0x01u8 {
+            if p >= n || data[p] != 0x01u8 { return .Err(.InvalidEncoding) }
+            p += 1u64
+            out.push(0x00u8)
+        } else if b == 0xffu8 {
+            if p >= n { return .Err(.Truncated) }
+            let raw = data[p]
+            if raw < 0xfeu8 { return .Err(.InvalidEncoding) }
+            p += 1u64
+            out.push(raw)
+        } else {
+            out.push(b - 1u8)
+        }
+    }
+    .Ok((out, p))
+}
+
+priv fn decode_inner(data: [u8], pos: u64, depth: u32) -> Result<(IdbKey, u64), IdbKeyError> {
+    if depth > MAX_KEY_DEPTH {
+        return .Err(.MaxDepthExceeded)
+    }
+    if pos >= data.len() {
+        return .Err(.Truncated)
+    }
+    let tag = data[pos]
+    let p = pos + 1u64
+    if tag == TAG_NUMBER {
+        let bits = read_u64_be(data, p)?
+        let x = order_u64_to_f64(bits)
+        if f64_is_nan(x) { return .Err(.InvalidNaN) }
+        .Ok((.Number(x), p + 8u64))
+    } else if tag == TAG_DATE {
+        let bits = read_u64_be(data, p)?
+        let x = order_u64_to_f64(bits)
+        if f64_is_nan(x) || !f64_is_finite(x) { return .Err(.InvalidDate) }
+        .Ok((.Date(x), p + 8u64))
+    } else if tag == TAG_STRING {
+        let (s, next) = decode_string(data, p)?
+        .Ok((.String(s), next))
+    } else if tag == TAG_BINARY {
+        let (bs, next) = decode_binary(data, p)?
+        .Ok((.Binary(bs), next))
+    } else if tag == TAG_ARRAY {
+        let items: Vec<IdbKey> = []
+        let cur = p
+        loop {
+            if cur >= data.len() { return .Err(.Truncated) }
+            if data[cur] == TAG_TERMINATOR {
+                cur += 1u64
+                break
+            }
+            let (elem, next) = decode_inner(data, cur, depth + 1u32)?
+            items.push(elem)
+            cur = next
+        }
+        .Ok((.Array(items), cur))
+    } else {
+        .Err(.InvalidEncoding)
+    }
+}
+
+pub fn decode_key(data: [u8]) -> Result<IdbKey, IdbKeyError> {
+    let (key, end) = decode_inner(data, 0u64, 0u32)?
+    if end != data.len() {
+        return .Err(.TrailingBytes)
+    }
+    .Ok(key)
+}
+
+pub fn compare_keys(a: IdbKey, b: IdbKey) -> Result<Ordering, IdbKeyError> {
+    let ea = encode_key(a)?
+    let eb = encode_key(b)?
+    .Ok(compare_bytes_lex(ea.view_of(), eb.view_of()))
+}
