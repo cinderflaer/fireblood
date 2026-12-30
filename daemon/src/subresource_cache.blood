@@ -1,0 +1,296 @@
+namespace fireblood_daemon
+
+// Bounded in-memory LRU subresource cache (48 MiB / 512 entries) keyed by canonical URL
+// for stylesheets, images, and @font-face webfonts shared across same-site navigations.
+
+pub const SUBRES_CACHE_MAX_BYTES: u64 = 50_331_648u64
+pub const SUBRES_CACHE_MAX_ENTRIES: u64 = 512u64
+
+/// Kind of cached subresource payload.
+@derive(Copy, Eq)
+pub enum SubresKind {
+    Css
+    Image
+    Font
+    Other
+}
+
+/// Cached subresource entry stored by canonical URL.
+pub struct SubresEntry {
+    pub canon_url: str
+    pub origin: str
+    pub kind: SubresKind
+    pub mime: str
+    pub data: Vec<u8>
+    pub last_use: u64
+}
+
+/// Snapshot returned on a subresource cache hit.
+pub struct SubresHit {
+    pub canon_url: str
+    pub kind: SubresKind
+    pub mime: str
+    pub data: Vec<u8>
+}
+
+/// Bounded LRU subresource cache with hit/miss/eviction telemetry.
+pub struct SubresourceCache {
+    pub entries: Vec<SubresEntry>
+    pub total_bytes: u64
+    pub max_bytes: u64
+    pub max_entries: u64
+    pub tick: u64
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+}
+
+pub fn subres_cache_new(max_bytes: u64, max_entries: u64) -> SubresourceCache {
+    SubresourceCache {
+        entries: [],
+        total_bytes: 0u64,
+        max_bytes: max_bytes,
+        max_entries: max_entries,
+        tick: 0u64,
+        hits: 0u64,
+        misses: 0u64,
+        evictions: 0u64,
+    }
+}
+
+/// Parse a `SubresKind` from a short MIME string or explicit tag.
+pub fn subres_kind_from_mime(mime: str) -> SubresKind {
+    let low = std.text.ascii_lower_str(mime)
+    if low.starts_with("text/css") {
+        return .Css
+    }
+    if low.starts_with("image/") {
+        return .Image
+    }
+    if low.starts_with("font/") || low.contains("woff") || low.contains("sfnt") || low.contains("opentype") || low.contains("truetype") {
+        return .Font
+    }
+    .Other
+}
+
+/// Canonicalize a subresource URL: lowercase scheme & host, strip default `:80`/`:443` and `#fragment`.
+pub fn canonicalize_subres_url(raw: str) -> (str, str) {
+    let s = raw.trim()
+    let n = s.len()
+    let frag_end = n
+    let fi: u64 = 0u64
+    while (fi < n) {
+        if (s.byte(fi) == 35u8) {
+            frag_end = fi
+            break
+        }
+        fi += 1u64
+    }
+    let body = s[0u64..frag_end]
+    let scheme_end: u64 = 0u64
+    while (scheme_end < body.len() && body.byte(scheme_end) != 58u8) {
+        scheme_end += 1u64
+    }
+    if (scheme_end == 0u64 || scheme_end + 3u64 > body.len()
+        || body.byte(scheme_end + 1u64) != 47u8 || body.byte(scheme_end + 2u64) != 47u8)
+    {
+        return (body.clone(), "")
+    }
+    let scheme = std.text.ascii_lower_str(body[0u64..scheme_end].clone())
+    let auth_start = scheme_end + 3u64
+    let auth_end = body.len()
+    let ai = auth_start
+    while (ai < body.len()) {
+        let b = body.byte(ai)
+        if (b == 47u8 || b == 63u8) {
+            auth_end = ai
+            break
+        }
+        ai += 1u64
+    }
+    let auth = std.text.ascii_lower_str(body[auth_start..auth_end].clone())
+    let auth_norm = if (scheme == "https" && auth.ends_with(":443")) {
+        auth[0u64..(auth.len() - 4u64)].clone()
+    } else if (scheme == "http" && auth.ends_with(":80")) {
+        auth[0u64..(auth.len() - 3u64)].clone()
+    } else {
+        auth
+    }
+    let origin: str = ""
+    origin.push(scheme)
+    origin.push("://")
+    origin.push(auth_norm)
+    let canon: str = origin.clone()
+    if (auth_end < body.len()) {
+        canon.push(body[auth_end..body.len()])
+    } else {
+        canon.push("/")
+    }
+    (canon, origin)
+}
+
+pub fn subres_cache_get(mut cache: SubresourceCache, raw_url: str) -> Option<SubresHit> {
+    let (canon, _) = canonicalize_subres_url(raw_url)
+    cache.tick += 1u64
+    for i in 0u64..cache.entries.len() {
+        if (cache.entries[i].canon_url == canon) {
+            cache.entries[i].last_use = cache.tick
+            cache.hits += 1u64
+            let e = cache.entries[i]
+            return .Some(SubresHit {
+                canon_url: e.canon_url.clone(),
+                kind: e.kind,
+                mime: e.mime.clone(),
+                data: copy_bytes(e.data.view_of()),
+            })
+        }
+    }
+    cache.misses += 1u64
+    .None
+}
+
+pub fn subres_cache_put(
+    mut cache: SubresourceCache,
+    raw_url: str,
+    kind: SubresKind,
+    mime: str,
+    move data: Vec<u8>,
+) {
+    let cost = data.len()
+    if (cost == 0u64 || cost > cache.max_bytes || cache.max_entries == 0u64) {
+        return
+    }
+    let (canon, origin) = canonicalize_subres_url(raw_url)
+    if (canon.is_empty()) {
+        return
+    }
+    cache.tick += 1u64
+    for i in 0u64..cache.entries.len() {
+        if (cache.entries[i].canon_url == canon) {
+            let old = cache.entries[i].data.len()
+            cache.total_bytes = if (old <= cache.total_bytes) { cache.total_bytes - old } else { 0u64 }
+            cache.entries[i].kind = kind
+            cache.entries[i].mime = mime.clone()
+            cache.entries[i].data = move data
+            cache.entries[i].last_use = cache.tick
+            cache.total_bytes += cost
+            return
+        }
+    }
+    while (!cache.entries.is_empty() && (cache.total_bytes + cost > cache.max_bytes || cache.entries.len() >= cache.max_entries)) {
+        let victim: u64 = 0u64
+        let min_tick = cache.entries[0u64].last_use
+        for i in 1u64..cache.entries.len() {
+            if (cache.entries[i].last_use < min_tick) {
+                min_tick = cache.entries[i].last_use
+                victim = i
+            }
+        }
+        let vcost = cache.entries[victim].data.len()
+        cache.total_bytes = if (vcost <= cache.total_bytes) { cache.total_bytes - vcost } else { 0u64 }
+        let last = cache.entries.len() - 1u64
+        if (victim < last) {
+            let moved = cache.entries.pop() catch { NotFound { .. } => break }
+            cache.entries[victim] = move moved
+        } else {
+            let _ = cache.entries.pop() catch { NotFound { .. } => break }
+        }
+        cache.evictions += 1u64
+    }
+    let stamp = cache.tick
+    cache.entries.push(SubresEntry {
+        canon_url: canon,
+        origin: origin,
+        kind: kind,
+        mime: mime.clone(),
+        data: move data,
+        last_use: stamp,
+    })
+    cache.total_bytes += cost
+}
+
+pub fn subres_cache_invalidate_url(mut cache: SubresourceCache, raw_url: str) {
+    let (canon, _) = canonicalize_subres_url(raw_url)
+    let i: u64 = 0u64
+    while (i < cache.entries.len()) {
+        if (cache.entries[i].canon_url == canon) {
+            let cost = cache.entries[i].data.len()
+            cache.total_bytes = if (cost <= cache.total_bytes) { cache.total_bytes - cost } else { 0u64 }
+            let last = cache.entries.len() - 1u64
+            if (i < last) {
+                let moved = cache.entries.pop() catch { NotFound { .. } => break }
+                cache.entries[i] = move moved
+            } else {
+                let _ = cache.entries.pop() catch { NotFound { .. } => break }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+pub fn subres_cache_invalidate_origin(mut cache: SubresourceCache, raw_url: str) {
+    let (_, origin) = canonicalize_subres_url(raw_url)
+    if (origin.is_empty()) {
+        return
+    }
+    let i: u64 = 0u64
+    while (i < cache.entries.len()) {
+        if (cache.entries[i].origin == origin) {
+            let cost = cache.entries[i].data.len()
+            cache.total_bytes = if (cost <= cache.total_bytes) { cache.total_bytes - cost } else { 0u64 }
+            let last = cache.entries.len() - 1u64
+            if (i < last) {
+                let moved = cache.entries.pop() catch { NotFound { .. } => break }
+                cache.entries[i] = move moved
+            } else {
+                let _ = cache.entries.pop() catch { NotFound { .. } => break }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+pub fn subres_cache_clear(mut cache: SubresourceCache) {
+    cache.entries.clear()
+    cache.total_bytes = 0u64
+}
+
+priv fn b64_val(b: u8) -> u32 {
+    if b >= 65u8 && b <= 90u8 { return (b - 65u8).to_u32() }
+    if b >= 97u8 && b <= 122u8 { return (b - 71u8).to_u32() }
+    if b >= 48u8 && b <= 57u8 { return (b + 4u8).to_u32() }
+    if b == 43u8 { return 62u32 }
+    if b == 47u8 { return 63u32 }
+    255u32
+}
+
+/// Strict RFC 4648 base64 decoder for `subres_put` NM payloads.
+pub fn subres_base64_decode(s: str) -> Vec<u8> {
+    let n = s.len()
+    let out: Vec<u8> = Vec.with_capacity((n / 4u64) * 3u64)
+    let i: u64 = 0u64
+    while (i + 4u64 <= n) {
+        let b0 = s.byte(i)
+        let b1 = s.byte(i + 1u64)
+        let b2 = s.byte(i + 2u64)
+        let b3 = s.byte(i + 3u64)
+        let v0 = b64_val(b0)
+        let v1 = b64_val(b1)
+        if (v0 == 255u32 || v1 == 255u32) { break }
+        out.push(((v0 << 2u32) | (v1 >> 4u32)).to_u8())
+        if (b2 != 61u8) {
+            let v2 = b64_val(b2)
+            if (v2 == 255u32) { break }
+            out.push((((v1 & 15u32) << 4u32) | (v2 >> 2u32)).to_u8())
+            if (b3 != 61u8) {
+                let v3 = b64_val(b3)
+                if (v3 == 255u32) { break }
+                out.push((((v2 & 3u32) << 6u32) | v3).to_u8())
+            }
+        }
+        i += 4u64
+    }
+    out
+}
