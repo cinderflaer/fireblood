@@ -7526,8 +7526,9 @@ priv fn layout_node_sized_excl_h(
         content_h = effective_line_height(fonts, st)
     }
 
-    // CSS Multi-Column L1 §3 / §7: balanced multi-column flow (`column-count`, `column-width`,
-    // `column-gap`, `column-rule`) for normal block containers with 2+ child boxes.
+    // CSS Multi-Column L1 §3 / §7 + Fragmentation L3 §4: balanced multi-column flow
+    // (`column-count`, `column-width`, `column-gap`, `column-rule`) with line-level
+    // fragmentation for plain text `<p>`/`<div>` blocks that straddle a column break.
     if (st.display == DisplayMode.Block
         && (st.column_count > 1 || st.column_width > 0)
         && child_boxes.len() > 1
@@ -7548,73 +7549,7 @@ priv fn layout_node_sized_excl_h(
         if (eff_cols >= 2) {
             let col_w = (content_w - mc_gap * (eff_cols - 1)) / eff_cols
             if (col_w > 0) {
-                let total_h: i64 = 0
-                for ci in 0..child_boxes.len() {
-                    let cb = child_boxes[ci].to_u64()
-                    total_h += tree.boxes[cb].h + tree.boxes[cb].style.margin.top + tree.boxes[cb].style.margin.bottom
-                }
-                let target_h = (total_h + eff_cols - 1) / eff_cols
-                let cur_col: i64 = 0
-                let col_y: i64 = 0
-                let max_col_h: i64 = 0
-                for ci in 0..child_boxes.len() {
-                    let cbid = child_boxes[ci]
-                    let cb = cbid.to_u64()
-                    let ch_mt = tree.boxes[cb].style.margin.top
-                    let ch_mb = tree.boxes[cb].style.margin.bottom
-                    let ch_h = tree.boxes[cb].h + ch_mt + ch_mb
-                    if (col_y > 0 && col_y + ch_h > target_h && cur_col + 1 < eff_cols) {
-                        cur_col += 1
-                        col_y = 0
-                    }
-                    let max_right = content_x + cur_col * (col_w + mc_gap) + col_w
-                    let target_x = content_x + cur_col * (col_w + mc_gap) + tree.boxes[cb].style.margin.left
-                    let target_y = content_y + col_y + ch_mt
-                    let dx = target_x - tree.boxes[cb].x
-                    let dy = target_y - tree.boxes[cb].y
-                    if (tree.boxes[cb].w > col_w) {
-                        tree.boxes[cb].w = col_w
-                    }
-                    if (dx != 0 || dy != 0) {
-                        shift_subtree(mut tree, cbid, dx, dy)
-                    }
-                    if (tree.boxes[cb].x + tree.boxes[cb].w > max_right) {
-                        let clipped_w = max_right - tree.boxes[cb].x
-                        tree.boxes[cb].w = if (clipped_w > 0) { clipped_w } else { 0 }
-                    }
-                    col_y += ch_h
-                    if (col_y > max_col_h) { max_col_h = col_y }
-                }
-                content_h = max_col_h
-                if (st.column_rule_w > 0 && st.column_rule_color.a > 0 && max_col_h > 0) {
-                    let rw = st.column_rule_w
-                    let rc = st.column_rule_color
-                    for ri in 1..eff_cols {
-                        let rx = content_x + ri * (col_w + mc_gap) - mc_gap / 2 - rw / 2
-                        let rst = make_text_style(st)
-                        rst.has_bg = true
-                        rst.bg = rc
-                        rst.border_width = 0
-                        let rbid = alloc_box(mut tree, LayoutBox {
-                            node_id: node_id,
-                            tag: "::column-rule",
-                            is_text: false,
-                            is_svg: false,
-                            is_img: false,
-                            is_list_item: false,
-                            is_out_of_flow: false,
-                            text: "",
-                            lines: [],
-                            x: rx,
-                            y: content_y,
-                            w: rw,
-                            h: max_col_h,
-                            style: move rst,
-                            children: [],
-                        })
-                        child_boxes.push(rbid)
-                    }
-                }
+                content_h = balance_multicol_children(mut tree, node_id, st, mut child_boxes, content_x, content_y, col_w, mc_gap, eff_cols)
             }
         }
     }
@@ -7979,6 +7914,393 @@ pub fn layout_document_full_mode(
         }
     }
     tree
+}
+
+// CSS Multi-Column L1 §7 + CSS Fragmentation L3 §4:
+// Fragment splittable plain text `<p>`/`<div>` blocks by visual line row when needed,
+// binary-search the minimum balanced column height across `eff_cols`, and keep whole
+// blocks unsplit when all their rows land in the same column.
+priv struct McAtom {
+    orig_idx: u64
+    orig_bid: u32
+    is_split: bool
+    is_single_box_line: bool
+    line_idx: u64
+    line_total: u64
+    orig_x: i64
+    orig_y: i64
+    h: i64
+    gap_after: i64
+    gap_before: i64
+    box_ids: Vec<u32>
+}
+
+priv fn is_splittable_mc_block(tree: LayoutTree, cbid: u32) -> bool {
+    let b = tree.boxes[cbid.to_u64()]
+    if (b.tag != "p" && b.tag != "div") { return false }
+    if (b.style.has_bg || b.style.border_width > 0 || b.style.border_top_w > 0 || b.style.border_bottom_w > 0) { return false }
+    if (b.style.padding.top != 0 || b.style.padding.bottom != 0 || b.children.is_empty()) { return false }
+    for i in 0..b.children.len() {
+        let g = tree.boxes[b.children[i].to_u64()]
+        if (!g.is_text) { return false }
+    }
+    true
+}
+
+priv fn pack_mc_atoms(atoms: [McAtom], eff_cols: i64, cap: i64) -> (bool, Vec<i64>) {
+    let cols: Vec<i64> = []
+    let cur_col: i64 = 0
+    let col_y: i64 = 0
+    for i in 0..atoms.len() {
+        let a = atoms[i]
+        let gb = if (col_y == 0) { 0 } else { a.gap_before }
+        let need = gb + a.h
+        if (col_y > 0 && col_y + need > cap) {
+            cur_col += 1
+            if (cur_col >= eff_cols) {
+                return (false, cols)
+            }
+            col_y = 0
+            gb = 0
+        }
+        cols.push(cur_col)
+        col_y += gb + a.h + a.gap_after
+    }
+    (true, cols)
+}
+
+priv fn balance_multicol_children(
+    mut tree: LayoutTree,
+    node_id: u32,
+    st: ComputedStyle,
+    mut child_boxes: Vec<u32>,
+    content_x: i64,
+    content_y: i64,
+    col_w: i64,
+    mc_gap: i64,
+    eff_cols: i64,
+) -> i64 {
+    let atoms: Vec<McAtom> = []
+    let max_atom_h: i64 = 0
+    let total_h: i64 = 0
+
+    for ci in 0..child_boxes.len() {
+        let cbid = child_boxes[ci]
+        let cb = cbid.to_u64()
+        let cb_x = tree.boxes[cb].x
+        let cb_y = tree.boxes[cb].y
+        let cb_h = tree.boxes[cb].h
+        let cb_mt = tree.boxes[cb].style.margin.top
+        let cb_mb = tree.boxes[cb].style.margin.bottom
+        if (is_splittable_mc_block(tree, cbid)) {
+            let n_ch = tree.boxes[cb].children.len()
+            if (n_ch == 1 && tree.boxes[tree.boxes[cb].children[0].to_u64()].lines.len() >= 2) {
+                let gbid = tree.boxes[cb].children[0]
+                let gi = gbid.to_u64()
+                let n_lines = tree.boxes[gi].lines.len()
+                let gh = tree.boxes[gi].h
+                let gy = tree.boxes[gi].y
+                let gx = tree.boxes[gi].x
+                for li in 0..n_lines {
+                    let y0 = (li.to_i64() * gh) / n_lines.to_i64()
+                    let y1 = ((li + 1).to_i64() * gh) / n_lines.to_i64()
+                    let lh = if (y1 > y0) { y1 - y0 } else { 1 }
+                    let gbef = if (li == 0) { cb_mt } else { 0 }
+                    let gaft = if (li + 1 == n_lines) { cb_mb } else { 0 }
+                    let bids: Vec<u32> = []
+                    bids.push(gbid)
+                    atoms.push(McAtom {
+                        orig_idx: ci,
+                        orig_bid: cbid,
+                        is_split: true,
+                        is_single_box_line: true,
+                        line_idx: li,
+                        line_total: n_lines,
+                        orig_x: gx,
+                        orig_y: gy + y0,
+                        h: lh,
+                        gap_after: gaft,
+                        gap_before: gbef,
+                        box_ids: move bids,
+                    })
+                    if (lh > max_atom_h) { max_atom_h = lh }
+                    total_h += gbef + lh + gaft
+                }
+            } else {
+                // Group child inline boxes sharing the same visual line row (|y - row_y| <= 2).
+                let row_bids: Vec<u32> = []
+                let row_y0: i64 = 0
+                let row_y1: i64 = 0
+                let first_in_p = true
+                for j in 0..n_ch {
+                    let gbid = tree.boxes[cb].children[j]
+                    let gb = tree.boxes[gbid.to_u64()]
+                    let gy0 = gb.y
+                    let gy1 = gb.y + gb.h
+                    if (!row_bids.is_empty() && gy0 > row_y1 - 2 && gy0 - row_y0 > 2) {
+                        let rh = if (row_y1 > row_y0) { row_y1 - row_y0 } else { 1 }
+                        let gbef = if (first_in_p) { cb_mt } else { 0 }
+                        first_in_p = false
+                        atoms.push(McAtom {
+                            orig_idx: ci,
+                            orig_bid: cbid,
+                            is_split: true,
+                            is_single_box_line: false,
+                            line_idx: 0,
+                            line_total: 0,
+                            orig_x: cb_x,
+                            orig_y: row_y0,
+                            h: rh,
+                            gap_after: 0,
+                            gap_before: gbef,
+                            box_ids: move row_bids,
+                        })
+                        if (rh > max_atom_h) { max_atom_h = rh }
+                        total_h += gbef + rh
+                        row_bids = []
+                    }
+                    if (row_bids.is_empty()) {
+                        row_y0 = gy0
+                        row_y1 = gy1
+                    } else {
+                        if (gy0 < row_y0) { row_y0 = gy0 }
+                        if (gy1 > row_y1) { row_y1 = gy1 }
+                    }
+                    row_bids.push(gbid)
+                }
+                if (!row_bids.is_empty()) {
+                    let rh = if (row_y1 > row_y0) { row_y1 - row_y0 } else { 1 }
+                    let gbef = if (first_in_p) { cb_mt } else { 0 }
+                    atoms.push(McAtom {
+                        orig_idx: ci,
+                        orig_bid: cbid,
+                        is_split: true,
+                        is_single_box_line: false,
+                        line_idx: 0,
+                        line_total: 0,
+                        orig_x: cb_x,
+                        orig_y: row_y0,
+                        h: rh,
+                        gap_after: cb_mb,
+                        gap_before: gbef,
+                        box_ids: move row_bids,
+                    })
+                    if (rh > max_atom_h) { max_atom_h = rh }
+                    total_h += gbef + rh + cb_mb
+                }
+            }
+        } else {
+            let bids: Vec<u32> = []
+            bids.push(cbid)
+            atoms.push(McAtom {
+                orig_idx: ci,
+                orig_bid: cbid,
+                is_split: false,
+                is_single_box_line: false,
+                line_idx: 0,
+                line_total: 0,
+                orig_x: cb_x,
+                orig_y: cb_y,
+                h: cb_h,
+                gap_after: cb_mb,
+                gap_before: cb_mt,
+                box_ids: move bids,
+            })
+            if (cb_h > max_atom_h) { max_atom_h = cb_h }
+            total_h += cb_mt + cb_h + cb_mb
+        }
+    }
+
+    if (atoms.is_empty()) {
+        return 0
+    }
+    // Binary-search minimum balanced column height across `eff_cols`.
+    let lo: i64 = max_atom_h
+    let hi: i64 = if (total_h > lo) { total_h } else { lo }
+    let best_assign: Vec<i64> = []
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2
+        let (ok, assign) = pack_mc_atoms(atoms.view_of(), eff_cols, mid)
+        if (ok) {
+            hi = mid
+            best_assign = move assign
+        } else {
+            lo = mid + 1
+        }
+    }
+    let (_, final_assign) = pack_mc_atoms(atoms.view_of(), eff_cols, lo)
+    if (final_assign.len() == atoms.len()) {
+        best_assign = move final_assign
+    }
+    if (best_assign.len() != atoms.len()) {
+        return total_h
+    }
+
+    // Track which original child indices stay wholly in one column vs split across columns.
+    let n_orig = child_boxes.len()
+    let orig_first_col: Vec<i64> = Vec.filled(n_orig, -1)
+    let orig_split: Vec<bool> = Vec.filled(n_orig, false)
+    for ai in 0..atoms.len() {
+        let oi = atoms[ai].orig_idx
+        let c = best_assign[ai]
+        if (orig_first_col[oi] < 0) {
+            orig_first_col[oi] = c
+        } else if (orig_first_col[oi] != c) {
+            orig_split[oi] = true
+        }
+    }
+
+    let new_children: Vec<u32> = []
+    let col_ys: Vec<i64> = Vec.filled(eff_cols.to_u64(), 0)
+    let max_col_h: i64 = 0
+    let moved_orig: Vec<bool> = Vec.filled(n_orig, false)
+
+    let ai: u64 = 0
+    while (ai < atoms.len()) {
+        let oi = atoms[ai].orig_idx
+        let cbid = atoms[ai].orig_bid
+        let col = best_assign[ai]
+        let cu = col.to_u64()
+        let col_x = content_x + col * (col_w + mc_gap)
+        let max_right = col_x + col_w
+        if (!orig_split[oi]) {
+            if (!moved_orig[oi]) {
+                moved_orig[oi] = true
+                let cb = cbid.to_u64()
+                let ch_mt = tree.boxes[cb].style.margin.top
+                let ch_mb = tree.boxes[cb].style.margin.bottom
+                let gbef = if (col_ys[cu] == 0) { 0 } else { ch_mt }
+                let target_x = col_x + tree.boxes[cb].style.margin.left
+                let target_y = content_y + col_ys[cu] + gbef
+                let dx = target_x - tree.boxes[cb].x
+                let dy = target_y - tree.boxes[cb].y
+                if (tree.boxes[cb].w > col_w) { tree.boxes[cb].w = col_w }
+                if (dx != 0 || dy != 0) { shift_subtree(mut tree, cbid, dx, dy) }
+                if (tree.boxes[cb].x + tree.boxes[cb].w > max_right) {
+                    let cw_cl = max_right - tree.boxes[cb].x
+                    tree.boxes[cb].w = if (cw_cl > 0) { cw_cl } else { 0 }
+                }
+                col_ys[cu] += gbef + tree.boxes[cb].h + ch_mb
+                if (col_ys[cu] > max_col_h) { max_col_h = col_ys[cu] }
+                new_children.push(cbid)
+            }
+            ai += 1
+            continue
+        }
+        // Emit one wrapper fragment for consecutive atoms of the same original block in `col`.
+        let frag_kids: Vec<u32> = []
+        let frag_y = content_y + col_ys[cu]
+        let frag_h: i64 = 0
+        let last_gaft: i64 = 0
+        let gbef0 = if (col_ys[cu] == 0) { 0 } else { atoms[ai].gap_before }
+        frag_y += gbef0
+        let col_cur_y = frag_y
+        while (ai < atoms.len() && atoms[ai].orig_idx == oi && best_assign[ai] == col) {
+            let at = atoms[ai]
+            if (at.is_single_box_line) {
+                let gbid = at.box_ids[0]
+                let gi = gbid.to_u64()
+                let src_line = tree.boxes[gi].lines[at.line_idx].clone()
+                let src_st = tree.boxes[gi].style.clone()
+                let src_nid = tree.boxes[gi].node_id
+                let src_w = tree.boxes[gi].w
+                let one_lines: Vec<str> = []
+                one_lines.push(src_line.clone())
+                let lbid = alloc_box(mut tree, LayoutBox {
+                    node_id: src_nid,
+                    tag: "#text",
+                    is_text: true,
+                    is_svg: false,
+                    is_img: false,
+                    is_list_item: false,
+                    is_out_of_flow: false,
+                    text: move src_line,
+                    lines: move one_lines,
+                    x: col_x,
+                    y: col_cur_y,
+                    w: if (src_w > col_w) { col_w } else { src_w },
+                    h: at.h,
+                    style: move src_st,
+                    children: [],
+                })
+                frag_kids.push(lbid)
+            } else {
+                let dx = col_x - at.orig_x
+                let dy = col_cur_y - at.orig_y
+                for bi in 0..at.box_ids.len() {
+                    let gbid = at.box_ids[bi]
+                    if (dx != 0 || dy != 0) {
+                        shift_subtree(mut tree, gbid, dx, dy)
+                    }
+                    let gi = gbid.to_u64()
+                    if (tree.boxes[gi].x + tree.boxes[gi].w > max_right) {
+                        let cw_cl = max_right - tree.boxes[gi].x
+                        tree.boxes[gi].w = if (cw_cl > 0) { cw_cl } else { 0 }
+                    }
+                    frag_kids.push(gbid)
+                }
+            }
+            col_cur_y += at.h
+            frag_h += at.h
+            last_gaft = at.gap_after
+            ai += 1
+        }
+        let cb_st = tree.boxes[cbid.to_u64()].style.clone()
+        let cb_nid = tree.boxes[cbid.to_u64()].node_id
+        let cb_tag = tree.boxes[cbid.to_u64()].tag.clone()
+        let fbid = alloc_box(mut tree, LayoutBox {
+            node_id: cb_nid,
+            tag: cb_tag,
+            is_text: false,
+            is_svg: false,
+            is_img: false,
+            is_list_item: false,
+            is_out_of_flow: false,
+            text: "",
+            lines: [],
+            x: col_x,
+            y: frag_y,
+            w: col_w,
+            h: frag_h,
+            style: move cb_st,
+            children: move frag_kids,
+        })
+        new_children.push(fbid)
+        col_ys[cu] += gbef0 + frag_h + last_gaft
+        if (col_ys[cu] > max_col_h) { max_col_h = col_ys[cu] }
+    }
+
+    child_boxes = move new_children
+    if (st.column_rule_w > 0 && st.column_rule_color.a > 0 && max_col_h > 0) {
+        let rw = st.column_rule_w
+        let rc = st.column_rule_color
+        for ri in 1..eff_cols {
+            let rx = content_x + ri * (col_w + mc_gap) - mc_gap / 2 - rw / 2
+            let rst = make_text_style(st)
+            rst.has_bg = true
+            rst.bg = rc
+            rst.border_width = 0
+            let rbid = alloc_box(mut tree, LayoutBox {
+                node_id: node_id,
+                tag: "::column-rule",
+                is_text: false,
+                is_svg: false,
+                is_img: false,
+                is_list_item: false,
+                is_out_of_flow: false,
+                text: "",
+                lines: [],
+                x: rx,
+                y: content_y,
+                w: rw,
+                h: max_col_h,
+                style: move rst,
+                children: [],
+            })
+            child_boxes.push(rbid)
+        }
+    }
+    max_col_h
 }
 
 // CSS Positioned Layout L3 §3.5: clamp `position: sticky` boxes to the scrolled
