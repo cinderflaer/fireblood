@@ -1,0 +1,128 @@
+namespace fireblood_gecko_ocsp_der
+
+priv fn sample_cert_id() -> OcspCertId {
+    let oid: Vec<u8> = []
+    for i in 0..OID_SHA256_BYTES.len() { oid.push(OID_SHA256_BYTES[i]) }
+    OcspCertId {
+        hash_alg_oid: oid,
+        issuer_name_hash: [0x11u8; 32].to_vec(),
+        issuer_key_hash: [0x22u8; 32].to_vec(),
+        serial_number: [0x01u8, 0x23u8, 0x45u8, 0x67u8],
+    }
+}
+
+priv fn assert_err(res: Result<SingleResponse, OcspError>, want: OcspError) {
+    match res {
+        .Ok(_) => assert(false),
+        .Err(got) => assert(got == want),
+    }
+}
+
+priv fn try_verify(der: [u8], cid: OcspCertId, pk: [u8], pol: OcspVerifyPolicy) -> Result<SingleResponse, OcspError> {
+    try {
+        .Ok(verify_ocsp_response(der, cid, pk, [], pol)?)
+    } catch {
+        OcspError.Truncated => .Err(.Truncated),
+        OcspError.InvalidDer => .Err(.InvalidDer),
+        OcspError.TrailingBytes => .Err(.TrailingBytes),
+        OcspError.UnsupportedVersion => .Err(.UnsupportedVersion),
+        OcspError.UnsupportedAlgorithm => .Err(.UnsupportedAlgorithm),
+        OcspError.ResponseNotSuccessful => .Err(.ResponseNotSuccessful),
+        OcspError.BadResponseType => .Err(.BadResponseType),
+        OcspError.BadSignature => .Err(.BadSignature),
+        OcspError.CertIdMismatch => .Err(.CertIdMismatch),
+        OcspError.NonceMismatch => .Err(.NonceMismatch),
+        OcspError.NotYetValid => .Err(.NotYetValid),
+        OcspError.Expired => .Err(.Expired),
+        OcspError.Revoked => .Err(.Revoked),
+        OcspError.UnknownStatus => .Err(.UnknownStatus),
+        OcspError.InvalidTime => .Err(.InvalidTime),
+    }
+}
+
+test "ocsp_request_and_generalized_time_roundtrip" {
+    assert(parse_generalized_time(std.bytes.of_str("19700101000000Z").view_of())? == 0)
+    let ts: i64 = 1798650000
+    let enc_gt = encode_generalized_time(ts)?
+    let (gt_tlv, _) = read_tlv(enc_gt.view_of(), 0)?
+    assert(parse_generalized_time(enc_gt[gt_tlv.val_start..gt_tlv.val_end])? == ts)
+
+    let cid = sample_cert_id()
+    let nonce: Vec<u8> = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    let req = OcspRequest { cert_id: cid.clone(), nonce: .Some(nonce.clone()) }
+    let wire = encode_ocsp_request(req)
+    let dec = decode_ocsp_request(wire.view_of())?
+    assert(bytes_eq(dec.cert_id.serial_number.view_of(), cid.serial_number.view_of()))
+    let .Some(got_n) = dec.nonce else { assert(false); return }
+    assert(bytes_eq(got_n.view_of(), nonce.view_of()))
+}
+
+test "ocsp_signed_ecdsa_p256_verify_and_security_matrix" {
+    let sk: [u8; 32] = [0x33u8; 32]
+    let pt = fireblood_gecko_ecdsa_p256.p256_public_key(sk).ok() ?? fireblood_gecko_ecdsa_p256.base_point()
+    let pk = fireblood_gecko_ecdsa_p256.encode_point_uncompressed(pt).ok() ?? [0u8; 65]
+    let cid = sample_cert_id()
+    let nonce: Vec<u8> = [0xaa, 0xbb, 0xcc, 0xdd]
+    let now: i64 = 1798650000
+
+    // 1. Valid Good response with matching nonce
+    let good_der = encode_signed_ocsp_response_es256(
+        sk,
+        cid,
+        .Good,
+        now - 3600,
+        .Some(now + 86400),
+        now - 3600,
+        .Some(nonce.clone()),
+    )?
+    let pol = OcspVerifyPolicy { now_secs: now, max_age_secs: 604800, skew_secs: 300, expected_nonce: .Some(nonce.clone()) }
+    let sr = verify_ocsp_response(good_der.view_of(), cid, pk, [], pol)?
+    assert(sr.cert_status is .Good && sr.this_update == now - 3600)
+
+    // 2. Tampered byte -> BadSignature
+    let bad = good_der.clone()
+    bad[bad.len() - 1] = bad[bad.len() - 1] ^ 0xffu8
+    assert_err(try_verify(bad.view_of(), cid, pk, pol), .BadSignature)
+
+    // 3. Mismatched nonce -> NonceMismatch
+    let bad_n_pol = OcspVerifyPolicy { now_secs: now, max_age_secs: 604800, skew_secs: 300, expected_nonce: .Some([1u8, 2u8]) }
+    assert_err(try_verify(good_der.view_of(), cid, pk, bad_n_pol), .NonceMismatch)
+
+    // 4. Wrong CertID -> CertIdMismatch
+    let other_cid = sample_cert_id()
+    other_cid.serial_number = [0x99u8]
+    assert_err(try_verify(good_der.view_of(), other_cid, pk, pol), .CertIdMismatch)
+
+    // 5. Expired & NotYetValid
+    let exp_pol = OcspVerifyPolicy { now_secs: now + 90000, max_age_secs: 604800, skew_secs: 300, expected_nonce: .Some(nonce.clone()) }
+    assert_err(try_verify(good_der.view_of(), cid, pk, exp_pol), .Expired)
+    let early_pol = OcspVerifyPolicy { now_secs: now - 10000, max_age_secs: 604800, skew_secs: 300, expected_nonce: .Some(nonce.clone()) }
+    assert_err(try_verify(good_der.view_of(), cid, pk, early_pol), .NotYetValid)
+
+    // 6. Revoked & Unknown statuses
+    let rev_der = encode_signed_ocsp_response_es256(
+        sk,
+        cid,
+        .Revoked { revocation_time: now - 7200, reason: .Some(1u8) },
+        now - 3600,
+        .Some(now + 86400),
+        now - 3600,
+        .Some(nonce.clone()),
+    )?
+    assert_err(try_verify(rev_der.view_of(), cid, pk, pol), .Revoked)
+
+    let unk_der = encode_signed_ocsp_response_es256(
+        sk,
+        cid,
+        .Unknown,
+        now - 3600,
+        .Some(now + 86400),
+        now - 3600,
+        .Some(nonce),
+    )?
+    assert_err(try_verify(unk_der.view_of(), cid, pk, pol), .UnknownStatus)
+
+    // 7. Non-successful TryLater response
+    let try_later = wrap_der_tlv(TAG_SEQUENCE, encode_der_enum_u8(3u8).view_of())
+    assert_err(try_verify(try_later.view_of(), cid, pk, pol), .ResponseNotSuccessful)
+}

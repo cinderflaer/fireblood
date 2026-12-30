@@ -1,0 +1,476 @@
+namespace fireblood_gecko_ocsp_der
+
+// RFC 6960 OCSP Request / Response DER codec, cryptographic verifier
+// (ECDSA-P256-SHA256 & RSASSA-PKCS1-v1_5-SHA256), and freshness/nonce policy.
+
+@derive(Copy, Eq)
+pub enum OcspError {
+    Truncated
+    InvalidDer
+    TrailingBytes
+    UnsupportedVersion
+    UnsupportedAlgorithm
+    ResponseNotSuccessful
+    BadResponseType
+    BadSignature
+    CertIdMismatch
+    NonceMismatch
+    NotYetValid
+    Expired
+    Revoked
+    UnknownStatus
+    InvalidTime
+}
+
+@derive(Copy, Eq)
+pub enum OcspStatus {
+    Successful
+    MalformedRequest
+    InternalError
+    TryLater
+    SigRequired
+    Unauthorized
+}
+
+@derive(Copy, Eq)
+pub enum CertStatus {
+    Good
+    Revoked { revocation_time: i64, reason: Option<u8> }
+    Unknown
+}
+
+pub struct OcspCertId {
+    pub hash_alg_oid: Vec<u8>
+    pub issuer_name_hash: Vec<u8>
+    pub issuer_key_hash: Vec<u8>
+    pub serial_number: Vec<u8>
+}
+
+pub struct OcspRequest {
+    pub cert_id: OcspCertId
+    pub nonce: Option<Vec<u8>>
+}
+
+pub struct SingleResponse {
+    pub cert_id: OcspCertId
+    pub cert_status: CertStatus
+    pub this_update: i64
+    pub next_update: Option<i64>
+}
+
+pub struct BasicOcspResponse {
+    pub tbs_raw: Vec<u8>
+    pub responses: Vec<SingleResponse>
+    pub produced_at: i64
+    pub sig_alg_oid: Vec<u8>
+    pub signature: Vec<u8>
+    pub nonce: Option<Vec<u8>>
+}
+
+pub struct OcspResponse {
+    pub status: OcspStatus
+    pub basic: Option<BasicOcspResponse>
+}
+
+pub struct OcspVerifyPolicy {
+    pub now_secs: i64
+    pub max_age_secs: i64
+    pub skew_secs: i64
+    pub expected_nonce: Option<Vec<u8>>
+}
+
+priv fn cert_id_eq(a: OcspCertId, b: OcspCertId) -> bool {
+    bytes_eq(a.hash_alg_oid.view_of(), b.hash_alg_oid.view_of())
+        && bytes_eq(a.issuer_name_hash.view_of(), b.issuer_name_hash.view_of())
+        && bytes_eq(a.issuer_key_hash.view_of(), b.issuer_key_hash.view_of())
+        && bytes_eq(a.serial_number.view_of(), b.serial_number.view_of())
+}
+
+priv fn encode_cert_id(cid: OcspCertId) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(128)
+    body.push_bytes(encode_der_alg_id(cid.hash_alg_oid.view_of(), true).view_of())
+    body.push_bytes(wrap_der_tlv(TAG_OCTET_STRING, cid.issuer_name_hash.view_of()).view_of())
+    body.push_bytes(wrap_der_tlv(TAG_OCTET_STRING, cid.issuer_key_hash.view_of()).view_of())
+    body.push_bytes(wrap_der_tlv(TAG_INTEGER, cid.serial_number.view_of()).view_of())
+    wrap_der_tlv(TAG_SEQUENCE, std.bytes.Bytes.into_vec(move body).view_of())
+}
+
+priv fn decode_cert_id(data: [u8], pos: u64) -> (OcspCertId, u64) fails { OcspError } {
+    let (seq, seq_end) = read_tlv(data, pos)?
+    if seq.tag != TAG_SEQUENCE { fail .InvalidDer }
+    let cur = seq.val_start
+
+    let (alg_seq, after_alg) = read_tlv(data, cur)?
+    if alg_seq.tag != TAG_SEQUENCE { fail .InvalidDer }
+    let (oid_tlv, _) = read_tlv(data, alg_seq.val_start)?
+    if oid_tlv.tag != TAG_OID { fail .InvalidDer }
+    let hash_alg_oid = slice_vec(data, oid_tlv.val_start, oid_tlv.val_end)
+
+    let (name_tlv, after_name) = read_tlv(data, after_alg)?
+    if name_tlv.tag != TAG_OCTET_STRING { fail .InvalidDer }
+    let issuer_name_hash = slice_vec(data, name_tlv.val_start, name_tlv.val_end)
+
+    let (key_tlv, after_key) = read_tlv(data, after_name)?
+    if key_tlv.tag != TAG_OCTET_STRING { fail .InvalidDer }
+    let issuer_key_hash = slice_vec(data, key_tlv.val_start, key_tlv.val_end)
+
+    let (ser_tlv, after_ser) = read_tlv(data, after_key)?
+    if ser_tlv.tag != TAG_INTEGER || after_ser != seq_end { fail .InvalidDer }
+    let serial_number = slice_vec(data, ser_tlv.val_start, ser_tlv.val_end)
+
+    (OcspCertId { hash_alg_oid, issuer_name_hash, issuer_key_hash, serial_number }, seq_end)
+}
+
+priv fn encode_nonce_ext(nonce: [u8]) -> Vec<u8> {
+    let inner = wrap_der_tlv(TAG_OCTET_STRING, nonce)
+    let ext_body = std.bytes.Bytes.with_capacity(32 + inner.len())
+    ext_body.push_bytes(wrap_der_tlv(TAG_OID, OID_OCSP_NONCE_BYTES).view_of())
+    ext_body.push_bytes(wrap_der_tlv(TAG_OCTET_STRING, inner.view_of()).view_of())
+    let ext_seq = wrap_der_tlv(TAG_SEQUENCE, std.bytes.Bytes.into_vec(move ext_body).view_of())
+    wrap_der_tlv(TAG_SEQUENCE, ext_seq.view_of())
+}
+
+priv fn extract_nonce_from_exts(data: [u8], start: u64, end: u64) -> Option<Vec<u8>> fails { OcspError } {
+    let (exts_seq, _) = read_tlv(data, start)?
+    if exts_seq.tag != TAG_SEQUENCE || exts_seq.val_end > end { fail .InvalidDer }
+    let cur = exts_seq.val_start
+    while cur < exts_seq.val_end {
+        let (ext, next) = read_tlv(data, cur)?
+        if ext.tag != TAG_SEQUENCE { fail .InvalidDer }
+        let (oid, after_oid) = read_tlv(data, ext.val_start)?
+        if oid.tag != TAG_OID { fail .InvalidDer }
+        let p = after_oid
+        if p < ext.val_end {
+            let (maybe_crit, after_crit) = read_tlv(data, p)?
+            if maybe_crit.tag == TAG_BOOLEAN {
+                p = after_crit
+            }
+        }
+        let (val_tlv, _) = read_tlv(data, p)?
+        if val_tlv.tag != TAG_OCTET_STRING { fail .InvalidDer }
+        if bytes_eq(data[oid.val_start..oid.val_end], OID_OCSP_NONCE_BYTES) {
+            let (inner, _) = read_tlv(data, val_tlv.val_start)?
+            if inner.tag == TAG_OCTET_STRING && inner.val_end <= val_tlv.val_end {
+                return .Some(slice_vec(data, inner.val_start, inner.val_end))
+            }
+            return .Some(slice_vec(data, val_tlv.val_start, val_tlv.val_end))
+        }
+        cur = next
+    }
+    .None
+}
+
+/// Encodes an RFC 6960 §4.1.1 DER `OCSPRequest`.
+pub fn encode_ocsp_request(req: OcspRequest) -> Vec<u8> {
+    let one_req = wrap_der_tlv(TAG_SEQUENCE, encode_cert_id(req.cert_id).view_of())
+    let req_list = wrap_der_tlv(TAG_SEQUENCE, one_req.view_of())
+    let tbs_body = std.bytes.Bytes.with_capacity(req_list.len() + 64)
+    tbs_body.push_bytes(req_list.view_of())
+    if req.nonce is .Some(n) {
+        let exts = encode_nonce_ext(n.view_of())
+        tbs_body.push_bytes(wrap_der_tlv(TAG_CTX_2_CONSTR, exts.view_of()).view_of())
+    }
+    let tbs_req = wrap_der_tlv(TAG_SEQUENCE, std.bytes.Bytes.into_vec(move tbs_body).view_of())
+    wrap_der_tlv(TAG_SEQUENCE, tbs_req.view_of())
+}
+
+/// Decodes an RFC 6960 §4.1.1 DER `OCSPRequest`.
+pub fn decode_ocsp_request(der: [u8]) -> OcspRequest fails { OcspError } {
+    let (outer, outer_end) = read_tlv(der, 0)?
+    if outer.tag != TAG_SEQUENCE { fail .InvalidDer }
+    if outer_end != der.len() { fail .TrailingBytes }
+    let (tbs, _) = read_tlv(der, outer.val_start)?
+    if tbs.tag != TAG_SEQUENCE { fail .InvalidDer }
+    let cur = tbs.val_start
+    // Optional [0] version
+    if cur < tbs.val_end && der[cur] == TAG_CTX_0_CONSTR {
+        let (ver_wrap, after_ver) = read_tlv(der, cur)?
+        let (ver_int, _) = read_tlv(der, ver_wrap.val_start)?
+        if ver_int.tag != TAG_INTEGER || ver_int.val_end - ver_int.val_start != 1 || der[ver_int.val_start] != 0u8 {
+            fail .UnsupportedVersion
+        }
+        cur = after_ver
+    }
+    // Optional [1] requestorName
+    if cur < tbs.val_end && der[cur] == TAG_CTX_1_CONSTR {
+        let (_, after_rn) = read_tlv(der, cur)?
+        cur = after_rn
+    }
+    let (req_list, after_list) = read_tlv(der, cur)?
+    if req_list.tag != TAG_SEQUENCE { fail .InvalidDer }
+    let (one_req, _) = read_tlv(der, req_list.val_start)?
+    if one_req.tag != TAG_SEQUENCE { fail .InvalidDer }
+    let (cert_id, _) = decode_cert_id(der, one_req.val_start)?
+    let nonce: Option<Vec<u8>> = .None
+    if after_list < tbs.val_end && der[after_list] == TAG_CTX_2_CONSTR {
+        let (ext_wrap, _) = read_tlv(der, after_list)?
+        nonce = extract_nonce_from_exts(der, ext_wrap.val_start, ext_wrap.val_end)?
+    }
+    OcspRequest { cert_id, nonce }
+}
+
+priv fn status_from_u8(v: u8) -> OcspStatus fails { OcspError } {
+    match v {
+        0u8 => .Successful,
+        1u8 => .MalformedRequest,
+        2u8 => .InternalError,
+        3u8 => .TryLater,
+        5u8 => .SigRequired,
+        6u8 => .Unauthorized,
+        _ => fail .InvalidDer,
+    }
+}
+
+priv fn decode_single_response(data: [u8], pos: u64) -> (SingleResponse, u64) fails { OcspError } {
+    let (seq, seq_end) = read_tlv(data, pos)?
+    if seq.tag != TAG_SEQUENCE { fail .InvalidDer }
+    let (cert_id, cur) = decode_cert_id(data, seq.val_start)?
+    let (st_tlv, after_st) = read_tlv(data, cur)?
+    let cert_status: CertStatus = if st_tlv.tag == TAG_CTX_0_PRIM {
+        .Good
+    } else if st_tlv.tag == TAG_CTX_2_PRIM {
+        .Unknown
+    } else if st_tlv.tag == TAG_CTX_1_CONSTR {
+        let (rt_tlv, after_rt) = read_tlv(data, st_tlv.val_start)?
+        if rt_tlv.tag != TAG_GENERALIZED_TIME { fail .InvalidTime }
+        let rev_time = parse_generalized_time(data[rt_tlv.val_start..rt_tlv.val_end])?
+        let reason: Option<u8> = .None
+        if after_rt < st_tlv.val_end && data[after_rt] == TAG_CTX_0_CONSTR {
+            let (rw, _) = read_tlv(data, after_rt)?
+            let (en, _) = read_tlv(data, rw.val_start)?
+            if en.tag == TAG_ENUMERATED && en.val_end - en.val_start == 1 {
+                reason = .Some(data[en.val_start])
+            }
+        }
+        .Revoked { revocation_time: rev_time, reason }
+    } else {
+        fail .InvalidDer
+    }
+    let (tu_tlv, after_tu) = read_tlv(data, after_st)?
+    if tu_tlv.tag != TAG_GENERALIZED_TIME { fail .InvalidTime }
+    let this_update = parse_generalized_time(data[tu_tlv.val_start..tu_tlv.val_end])?
+    let next_update: Option<i64> = .None
+    let p = after_tu
+    if p < seq_end && data[p] == TAG_CTX_0_CONSTR {
+        let (nu_wrap, after_nu) = read_tlv(data, p)?
+        let (nu_tlv, _) = read_tlv(data, nu_wrap.val_start)?
+        if nu_tlv.tag != TAG_GENERALIZED_TIME { fail .InvalidTime }
+        next_update = .Some(parse_generalized_time(data[nu_tlv.val_start..nu_tlv.val_end])?)
+        p = after_nu
+    }
+    (SingleResponse { cert_id, cert_status, this_update, next_update }, seq_end)
+}
+
+/// Decodes an RFC 6960 §4.2.1 DER `OCSPResponse`.
+pub fn decode_ocsp_response(der: [u8]) -> OcspResponse fails { OcspError } {
+    let (outer, outer_end) = read_tlv(der, 0)?
+    if outer.tag != TAG_SEQUENCE { fail .InvalidDer }
+    if outer_end != der.len() { fail .TrailingBytes }
+    let (st_tlv, after_st) = read_tlv(der, outer.val_start)?
+    if st_tlv.tag != TAG_ENUMERATED || st_tlv.val_end - st_tlv.val_start != 1 { fail .InvalidDer }
+    let status = status_from_u8(der[st_tlv.val_start])?
+    if status != .Successful {
+        return OcspResponse { status, basic: .None }
+    }
+    if after_st >= outer.val_end { fail .Truncated }
+    let (rb_wrap, _) = read_tlv(der, after_st)?
+    if rb_wrap.tag != TAG_CTX_0_CONSTR { fail .InvalidDer }
+    let (rb_seq, _) = read_tlv(der, rb_wrap.val_start)?
+    if rb_seq.tag != TAG_SEQUENCE { fail .InvalidDer }
+    let (oid_tlv, after_oid) = read_tlv(der, rb_seq.val_start)?
+    if oid_tlv.tag != TAG_OID { fail .InvalidDer }
+    if !bytes_eq(der[oid_tlv.val_start..oid_tlv.val_end], OID_OCSP_BASIC_BYTES) {
+        fail .BadResponseType
+    }
+    let (resp_oct, _) = read_tlv(der, after_oid)?
+    if resp_oct.tag != TAG_OCTET_STRING { fail .InvalidDer }
+
+    let (basic_seq, _) = read_tlv(der, resp_oct.val_start)?
+    if basic_seq.tag != TAG_SEQUENCE { fail .InvalidDer }
+    let (tbs_tlv, after_tbs) = read_tlv(der, basic_seq.val_start)?
+    if tbs_tlv.tag != TAG_SEQUENCE { fail .InvalidDer }
+    let tbs_raw = slice_vec(der, tbs_tlv.header_start, tbs_tlv.val_end)
+
+    let cur = tbs_tlv.val_start
+    if cur < tbs_tlv.val_end && der[cur] == TAG_CTX_0_CONSTR {
+        let (ver_wrap, after_ver) = read_tlv(der, cur)?
+        let (ver_int, _) = read_tlv(der, ver_wrap.val_start)?
+        if ver_int.tag != TAG_INTEGER || ver_int.val_end - ver_int.val_start != 1 || der[ver_int.val_start] != 0u8 {
+            fail .UnsupportedVersion
+        }
+        cur = after_ver
+    }
+    // responderID ([1] byName or [2] byKey)
+    let (_, after_rid) = read_tlv(der, cur)?
+    let (pa_tlv, after_pa) = read_tlv(der, after_rid)?
+    if pa_tlv.tag != TAG_GENERALIZED_TIME { fail .InvalidTime }
+    let produced_at = parse_generalized_time(der[pa_tlv.val_start..pa_tlv.val_end])?
+
+    let (rsps_seq, after_rsps) = read_tlv(der, after_pa)?
+    if rsps_seq.tag != TAG_SEQUENCE { fail .InvalidDer }
+    let responses: Vec<SingleResponse> = []
+    let rpos = rsps_seq.val_start
+    while rpos < rsps_seq.val_end {
+        let (sr, next) = decode_single_response(der, rpos)?
+        responses.push(sr)
+        rpos = next
+    }
+    let nonce: Option<Vec<u8>> = .None
+    if after_rsps < tbs_tlv.val_end && der[after_rsps] == TAG_CTX_1_CONSTR {
+        let (ext_wrap, _) = read_tlv(der, after_rsps)?
+        nonce = extract_nonce_from_exts(der, ext_wrap.val_start, ext_wrap.val_end)?
+    }
+
+    let (sig_alg_seq, after_sa) = read_tlv(der, after_tbs)?
+    if sig_alg_seq.tag != TAG_SEQUENCE { fail .InvalidDer }
+    let (sa_oid, _) = read_tlv(der, sig_alg_seq.val_start)?
+    if sa_oid.tag != TAG_OID { fail .InvalidDer }
+    let sig_alg_oid = slice_vec(der, sa_oid.val_start, sa_oid.val_end)
+
+    let (sig_bs, _) = read_tlv(der, after_sa)?
+    if sig_bs.tag != TAG_BIT_STRING || sig_bs.val_end - sig_bs.val_start < 1 { fail .InvalidDer }
+    if der[sig_bs.val_start] != 0u8 { fail .InvalidDer }
+    let signature = slice_vec(der, sig_bs.val_start + 1, sig_bs.val_end)
+
+    OcspResponse {
+        status,
+        basic: .Some(BasicOcspResponse { tbs_raw, responses, produced_at, sig_alg_oid, signature, nonce }),
+    }
+}
+
+/// Builds and signs a complete RFC 6960 DER `OCSPResponse` using ECDSA-P256-SHA256.
+pub fn encode_signed_ocsp_response_es256(
+    priv_sk32: [u8],
+    cert_id: OcspCertId,
+    cert_status: CertStatus,
+    this_update: i64,
+    next_update: Option<i64>,
+    produced_at: i64,
+    nonce: Option<Vec<u8>>,
+) -> Vec<u8> fails { OcspError } {
+    let status_der: Vec<u8> = match cert_status {
+        .Good => wrap_der_tlv(TAG_CTX_0_PRIM, []),
+        .Unknown => wrap_der_tlv(TAG_CTX_2_PRIM, []),
+        .Revoked { revocation_time, reason } => {
+            let rb = std.bytes.Bytes.with_capacity(32)
+            rb.push_bytes(encode_generalized_time(revocation_time)?.view_of())
+            if reason is .Some(rc) {
+                rb.push_bytes(wrap_der_tlv(TAG_CTX_0_CONSTR, encode_der_enum_u8(rc).view_of()).view_of())
+            }
+            wrap_der_tlv(TAG_CTX_1_CONSTR, std.bytes.Bytes.into_vec(move rb).view_of())
+        },
+    }
+    let sr_body = std.bytes.Bytes.with_capacity(128)
+    sr_body.push_bytes(encode_cert_id(cert_id).view_of())
+    sr_body.push_bytes(status_der.view_of())
+    sr_body.push_bytes(encode_generalized_time(this_update)?.view_of())
+    if next_update is .Some(nu) {
+        sr_body.push_bytes(wrap_der_tlv(TAG_CTX_0_CONSTR, encode_generalized_time(nu)?.view_of()).view_of())
+    }
+    let sr_seq = wrap_der_tlv(TAG_SEQUENCE, std.bytes.Bytes.into_vec(move sr_body).view_of())
+    let rsps_seq = wrap_der_tlv(TAG_SEQUENCE, sr_seq.view_of())
+
+    let tbs_body = std.bytes.Bytes.with_capacity(256)
+    let key_hash = std.crypto.sha256(priv_sk32)
+    let rid = wrap_der_tlv(TAG_CTX_2_CONSTR, wrap_der_tlv(TAG_OCTET_STRING, key_hash[0..20]).view_of())
+    tbs_body.push_bytes(rid.view_of())
+    tbs_body.push_bytes(encode_generalized_time(produced_at)?.view_of())
+    tbs_body.push_bytes(rsps_seq.view_of())
+    if nonce is .Some(n) {
+        tbs_body.push_bytes(wrap_der_tlv(TAG_CTX_1_CONSTR, encode_nonce_ext(n.view_of()).view_of()).view_of())
+    }
+    let tbs_der = wrap_der_tlv(TAG_SEQUENCE, std.bytes.Bytes.into_vec(move tbs_body).view_of())
+
+    let (r, s) = match fireblood_gecko_ecdsa_p256.ecdsa_p256_sign(priv_sk32, tbs_der.view_of()) {
+        .Ok(pair) => pair,
+        .Err(_) => fail .BadSignature,
+    }
+    let der_sig = fireblood_gecko_ecdsa_p256.encode_der_sig(r, s)
+    let bs_body = std.bytes.Bytes.with_capacity(1 + der_sig.len())
+    bs_body.push_byte(0u8)
+    bs_body.push_bytes(der_sig.view_of())
+    let sig_bs = wrap_der_tlv(TAG_BIT_STRING, std.bytes.Bytes.into_vec(move bs_body).view_of())
+
+    let basic_body = std.bytes.Bytes.with_capacity(tbs_der.len() + 128)
+    basic_body.push_bytes(tbs_der.view_of())
+    basic_body.push_bytes(encode_der_alg_id(OID_ECDSA_SHA256_BYTES, false).view_of())
+    basic_body.push_bytes(sig_bs.view_of())
+    let basic_der = wrap_der_tlv(TAG_SEQUENCE, std.bytes.Bytes.into_vec(move basic_body).view_of())
+
+    let rb_body = std.bytes.Bytes.with_capacity(32 + basic_der.len())
+    rb_body.push_bytes(wrap_der_tlv(TAG_OID, OID_OCSP_BASIC_BYTES).view_of())
+    rb_body.push_bytes(wrap_der_tlv(TAG_OCTET_STRING, basic_der.view_of()).view_of())
+    let rb_wrap = wrap_der_tlv(TAG_CTX_0_CONSTR, wrap_der_tlv(TAG_SEQUENCE, std.bytes.Bytes.into_vec(move rb_body).view_of()).view_of())
+
+    let out = std.bytes.Bytes.with_capacity(16 + rb_wrap.len())
+    out.push_bytes(encode_der_enum_u8(0u8).view_of())
+    out.push_bytes(rb_wrap.view_of())
+    wrap_der_tlv(TAG_SEQUENCE, std.bytes.Bytes.into_vec(move out).view_of())
+}
+
+/// Cryptographically verifies an RFC 6960 DER `OCSPResponse` against `expected_cert_id` and policy.
+pub fn verify_ocsp_response(
+    der: [u8],
+    expected_cert_id: OcspCertId,
+    responder_pub_key: [u8],
+    rsa_exponent: [u8],
+    policy: OcspVerifyPolicy,
+) -> SingleResponse fails { OcspError } {
+    let resp = decode_ocsp_response(der)?
+    if resp.status != .Successful { fail .ResponseNotSuccessful }
+    let .Some(basic) = resp.basic else { fail .InvalidDer }
+
+    if bytes_eq(basic.sig_alg_oid.view_of(), OID_ECDSA_SHA256_BYTES) {
+        let (r, s) = match fireblood_gecko_ecdsa_p256.decode_der_sig(basic.signature.view_of()) {
+            .Ok(pair) => pair,
+            .Err(_) => fail .BadSignature,
+        }
+        let ok = match fireblood_gecko_ecdsa_p256.ecdsa_p256_verify(responder_pub_key, basic.tbs_raw.view_of(), r, s) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        if !ok { fail .BadSignature }
+    } else if bytes_eq(basic.sig_alg_oid.view_of(), OID_RSA_SHA256_BYTES) {
+        if rsa_exponent.len() == 0 { fail .UnsupportedAlgorithm }
+        let ok = match fireblood_gecko_rsa_verify.rsa_verify_pkcs1_v15(
+            responder_pub_key,
+            rsa_exponent,
+            fireblood_gecko_rsa_verify.RsaHash.Sha256,
+            basic.tbs_raw.view_of(),
+            basic.signature.view_of(),
+        ) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        if !ok { fail .BadSignature }
+    } else {
+        fail .UnsupportedAlgorithm
+    }
+
+    if policy.expected_nonce is .Some(want_n) {
+        let .Some(got_n) = basic.nonce else { fail .NonceMismatch }
+        if !std.crypto.ct_eq(want_n.view_of(), got_n.view_of()) { fail .NonceMismatch }
+    }
+
+    let matched: Option<SingleResponse> = .None
+    for i in 0..basic.responses.len() {
+        if cert_id_eq(basic.responses[i].cert_id, expected_cert_id) {
+            matched = .Some(basic.responses[i].clone())
+            break
+        }
+    }
+    let .Some(sr) = matched else { fail .CertIdMismatch }
+
+    if sr.this_update - policy.skew_secs > policy.now_secs { fail .NotYetValid }
+    if sr.next_update is .Some(nu) {
+        if policy.now_secs > nu + policy.skew_secs { fail .Expired }
+    }
+    if policy.max_age_secs > 0 && policy.now_secs - sr.this_update > policy.max_age_secs + policy.skew_secs {
+        fail .Expired
+    }
+    match sr.cert_status {
+        .Good => sr,
+        .Revoked { .. } => fail .Revoked,
+        .Unknown => fail .UnknownStatus,
+    }
+}
