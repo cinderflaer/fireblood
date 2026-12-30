@@ -1,0 +1,496 @@
+namespace fireblood_gecko_media_mp3_id3
+
+// ID3v2.2 / ID3v2.3 / ID3v2.4 and ID3v1 / ID3v1.1 parser with synchsafe validation,
+// unsynchronisation, Latin-1 / UTF-16 BOM / UTF-16BE / UTF-8 text decoding, and APIC extraction.
+
+priv fn read_u24_be(d: [u8], off: u64) -> u32 {
+    (d[off].to_u32() << 16) | (d[off + 1].to_u32() << 8) | d[off + 2].to_u32()
+}
+
+priv fn read_u32_be(d: [u8], off: u64) -> u32 {
+    (d[off].to_u32() << 24)
+        | (d[off + 1].to_u32() << 16)
+        | (d[off + 2].to_u32() << 8)
+        | d[off + 3].to_u32()
+}
+
+/// Decode a 28-bit ID3v2 synchsafe big-endian integer, rejecting bytes with bit 7 set.
+pub fn decode_synchsafe_u32(d: [u8], off: u64) -> Result<u32, Mp3Error> {
+    if off + 4 > d.len() {
+        return .Err(.Truncated)
+    }
+    let b0 = d[off]
+    let b1 = d[off + 1]
+    let b2 = d[off + 2]
+    let b3 = d[off + 3]
+    if ((b0 | b1 | b2 | b3) & 0x80) != 0 {
+        return .Err(.InvalidSynchsafe)
+    }
+    .Ok((b0.to_u32() << 21) | (b1.to_u32() << 14) | (b2.to_u32() << 7) | b3.to_u32())
+}
+
+/// Undo ID3v2 unsynchronisation (`0xFF 0x00` -> `0xFF`).
+pub fn deunsync(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        let b = d[i]
+        out.push(b)
+        if b == 0xFF && i + 1 < d.len() && d[i + 1] == 0x00 {
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn push_cp(mut out: str, cp: u32) {
+    if cp == 0 {
+        return
+    }
+    let buf: Vec<u8> = []
+    if cp <= 0x7F {
+        buf.push(cp.to_u8())
+    } else if cp <= 0x7FF {
+        buf.push((0xC0 | (cp >> 6)).to_u8())
+        buf.push((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        let safe = if cp >= 0xD800 && cp <= 0xDFFF { 0xFFFD } else { cp }
+        buf.push((0xE0 | (safe >> 12)).to_u8())
+        buf.push((0x80 | ((safe >> 6) & 0x3F)).to_u8())
+        buf.push((0x80 | (safe & 0x3F)).to_u8())
+    } else if cp <= 0x10FFFF {
+        buf.push((0xF0 | (cp >> 18)).to_u8())
+        buf.push((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        buf.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        buf.push((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        buf.push(0xEF)
+        buf.push(0xBF)
+        buf.push(0xBD)
+    }
+    try {
+        let s = std.text.from_utf8(buf)?
+        out.push(s)
+    } catch {
+        std.Malformed { .. } => out.push("\u{FFFD}")
+    }
+}
+
+priv fn decode_latin1(d: [u8]) -> str {
+    let end = d.len()
+    while end > 0 && d[end - 1] == 0 {
+        end -= 1
+    }
+    let out: str = ""
+    let i: u64 = 0
+    while i < end {
+        if d[i] == 0 {
+            break
+        }
+        push_cp(mut out, d[i].to_u32())
+        i += 1
+    }
+    out
+}
+
+priv fn decode_utf16(d: [u8], force_be: bool) -> str {
+    let n = d.len()
+    if n < 2 {
+        return ""
+    }
+    let i: u64 = 0
+    let big_endian = force_be
+    if !force_be {
+        if d[0] == 0xFE && d[1] == 0xFF {
+            big_endian = true
+            i = 2
+        } else if d[0] == 0xFF && d[1] == 0xFE {
+            big_endian = false
+            i = 2
+        }
+    }
+    let out: str = ""
+    while i + 1 < n {
+        let cu: u32 = if big_endian {
+            (d[i].to_u32() << 8) | d[i + 1].to_u32()
+        } else {
+            (d[i + 1].to_u32() << 8) | d[i].to_u32()
+        }
+        i += 2
+        if cu == 0 {
+            break
+        }
+        if cu >= 0xD800 && cu <= 0xDBFF && i + 1 < n {
+            let cu2: u32 = if big_endian {
+                (d[i].to_u32() << 8) | d[i + 1].to_u32()
+            } else {
+                (d[i + 1].to_u32() << 8) | d[i].to_u32()
+            }
+            if cu2 >= 0xDC00 && cu2 <= 0xDFFF {
+                i += 2
+                let cp = 0x10000 + (((cu - 0xD800) << 10) | (cu2 - 0xDC00))
+                push_cp(mut out, cp)
+            } else {
+                push_cp(mut out, 0xFFFD)
+            }
+        } else {
+            push_cp(mut out, cu)
+        }
+    }
+    out
+}
+
+priv fn decode_utf8_clean(d: [u8]) -> str {
+    let end = d.len()
+    while end > 0 && d[end - 1] == 0 {
+        end -= 1
+    }
+    let nul_pos = end
+    let i: u64 = 0
+    while i < end {
+        if d[i] == 0 {
+            nul_pos = i
+            break
+        }
+        i += 1
+    }
+    let slice: Vec<u8> = Vec.with_capacity(nul_pos)
+    let k: u64 = 0
+    while k < nul_pos {
+        slice.push(d[k])
+        k += 1
+    }
+    try {
+        std.text.from_utf8(slice)?
+    } catch {
+        std.Malformed { .. } => decode_latin1(d[0..nul_pos])
+    }
+}
+
+priv fn decode_text_frame(payload: [u8]) -> str {
+    if payload.len() <= 1 {
+        return ""
+    }
+    let enc = payload[0]
+    let body = payload[1..payload.len()]
+    if enc == 0 {
+        decode_latin1(body)
+    } else if enc == 1 {
+        decode_utf16(body, false)
+    } else if enc == 2 {
+        decode_utf16(body, true)
+    } else {
+        decode_utf8_clean(body)
+    }
+}
+
+priv fn decode_comm_frame(payload: [u8]) -> str {
+    // 1B encoding + 3B language + null-terminated short desc + comment text
+    if payload.len() <= 4 {
+        return ""
+    }
+    let enc = payload[0]
+    let body = payload[4..payload.len()]
+    let wide = enc == 1 || enc == 2
+    let i: u64 = 0
+    if wide {
+        while i + 1 < body.len() {
+            if body[i] == 0 && body[i + 1] == 0 {
+                i += 2
+                break
+            }
+            i += 2
+        }
+    } else {
+        while i < body.len() {
+            if body[i] == 0 {
+                i += 1
+                break
+            }
+            i += 1
+        }
+    }
+    if i >= body.len() {
+        return ""
+    }
+    let text = body[i..body.len()]
+    if enc == 0 {
+        decode_latin1(text)
+    } else if enc == 1 {
+        decode_utf16(text, false)
+    } else if enc == 2 {
+        decode_utf16(text, true)
+    } else {
+        decode_utf8_clean(text)
+    }
+}
+
+priv fn ascii_id(d: [u8], off: u64, len: u64) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < len {
+        let b = d[off + i]
+        if b >= 32 && b < 127 {
+            push_cp(mut out, b.to_u32())
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn parse_apic(payload: [u8], base_off: u64, is_v22: bool) -> Option<Id3Apic> {
+    if payload.len() < 6 {
+        return .None
+    }
+    let enc = payload[0]
+    let i: u64 = 1
+    let mime: str = ""
+    if is_v22 {
+        if payload.len() < 5 {
+            return .None
+        }
+        mime = ascii_id(payload, 1, 3)
+        i = 4
+    } else {
+        let ms = i
+        while i < payload.len() && payload[i] != 0 {
+            i += 1
+        }
+        mime = ascii_id(payload, ms, i - ms)
+        if i < payload.len() {
+            i += 1
+        }
+    }
+    if i >= payload.len() {
+        return .None
+    }
+    let pic_type = payload[i]
+    i += 1
+    let desc_start = i
+    let wide = enc == 1 || enc == 2
+    if wide {
+        while i + 1 < payload.len() {
+            if payload[i] == 0 && payload[i + 1] == 0 {
+                let desc = decode_utf16(payload[desc_start..i], enc == 2)
+                let data_start = i + 2
+                return .Some(Id3Apic {
+                    mime: mime,
+                    picture_type: pic_type,
+                    description: desc,
+                    data_offset: base_off + data_start,
+                    data_len: payload.len() - data_start,
+                })
+            }
+            i += 2
+        }
+        return .None
+    }
+    while i < payload.len() && payload[i] != 0 {
+        i += 1
+    }
+    if i >= payload.len() {
+        return .None
+    }
+    let desc = if enc == 0 {
+        decode_latin1(payload[desc_start..i])
+    } else {
+        decode_utf8_clean(payload[desc_start..i])
+    }
+    let data_start = i + 1
+    .Some(Id3Apic {
+        mime: mime,
+        picture_type: pic_type,
+        description: desc,
+        data_offset: base_off + data_start,
+        data_len: payload.len() - data_start,
+    })
+}
+
+priv fn apply_frame(mut tag: Id3Tag, id: str, payload: [u8], base_off: u64, is_v22: bool) {
+    if id == "TIT2" || id == "TT2" {
+        tag.title = decode_text_frame(payload)
+    } else if id == "TPE1" || id == "TP1" {
+        tag.artist = decode_text_frame(payload)
+    } else if id == "TALB" || id == "TAL" {
+        tag.album = decode_text_frame(payload)
+    } else if id == "TRCK" || id == "TRK" {
+        tag.track = decode_text_frame(payload)
+    } else if id == "TDRC" || id == "TYER" || id == "TYE" {
+        tag.date = decode_text_frame(payload)
+    } else if id == "TCON" || id == "TCO" {
+        tag.genre = decode_text_frame(payload)
+    } else if id == "COMM" || id == "COM" {
+        tag.comment = decode_comm_frame(payload)
+    } else if id == "TENC" || id == "TSSE" || id == "TEN" {
+        tag.encoder = decode_text_frame(payload)
+    } else if (id == "APIC" || id == "PIC") && tag.apic.is_none() {
+        tag.apic = parse_apic(payload, base_off, is_v22)
+    }
+}
+
+/// Parse an ID3v2.2 / ID3v2.3 / ID3v2.4 header and frames at byte 0 if present.
+pub fn parse_id3v2(data: [u8]) -> Result<Option<Id3Tag>, Mp3Error> {
+    if data.len() < 10 {
+        return .Ok(.None)
+    }
+    if data[0] != 73 || data[1] != 68 || data[2] != 51 {
+        return .Ok(.None)
+    }
+    let major = data[3]
+    let minor = data[4]
+    let flags = data[5]
+    if (major != 2 && major != 3 && major != 4) || minor == 0xFF {
+        return .Err(.InvalidHeader)
+    }
+    let body_size = match decode_synchsafe_u32(data, 6) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => { return .Err(e) }
+    }
+    let tag_bytes = 10 + body_size
+    if tag_bytes > data.len() {
+        return .Err(.Truncated)
+    }
+
+    let raw_body: Vec<u8> = if (flags & 0x80) != 0 && major != 4 {
+        deunsync(data[10..tag_bytes])
+    } else {
+        let copy_v: Vec<u8> = Vec.with_capacity(body_size)
+        let k: u64 = 0
+        while k < body_size {
+            copy_v.push(data[10 + k])
+            k += 1
+        }
+        copy_v
+    }
+    let body = raw_body.view_of()
+    let pos: u64 = 0
+
+    // Skip optional extended header (flag 0x40 in v2.3 / v2.4).
+    if (flags & 0x40) != 0 && (major == 3 || major == 4) {
+        if pos + 4 > body.len() {
+            return .Err(.Truncated)
+        }
+        let ext_sz: u64 = if major == 4 {
+            match decode_synchsafe_u32(body, pos) {
+                .Ok(v) => v.to_u64()
+                .Err(e) => { return .Err(e) }
+            }
+        } else {
+            read_u32_be(body, pos).to_u64() + 4
+        }
+        if ext_sz > body.len() - pos {
+            return .Err(.Truncated)
+        }
+        pos += ext_sz
+    }
+
+    let tag = empty_id3_tag(major, minor, tag_bytes)
+    let is_v22 = major == 2
+    let hdr_len: u64 = if is_v22 { 6 } else { 10 }
+
+    while pos + hdr_len <= body.len() {
+        if body[pos] == 0 {
+            break
+        }
+        let id = ascii_id(body, pos, if is_v22 { 3 } else { 4 })
+        if id.len() < (if is_v22 { 3 } else { 4 }) {
+            break
+        }
+        let fsz: u64 = if is_v22 {
+            read_u24_be(body, pos + 3).to_u64()
+        } else if major == 4 {
+            match decode_synchsafe_u32(body, pos + 4) {
+                .Ok(v) => v.to_u64()
+                .Err(_) => { break }
+            }
+        } else {
+            read_u32_be(body, pos + 4).to_u64()
+        }
+        let frame_flags_lo: u8 = if is_v22 { 0 } else { body[pos + 9] }
+        let payload_start = pos + hdr_len
+        if fsz > body.len() - payload_start {
+            break
+        }
+        if fsz == 0 {
+            pos = payload_start
+            continue
+        }
+        let raw_payload = body[payload_start..payload_start + fsz]
+        if major == 4 && ((flags & 0x80) != 0 || (frame_flags_lo & 0x02) != 0) {
+            let un = deunsync(raw_payload)
+            apply_frame(mut tag, id, un.view_of(), 10 + payload_start, is_v22)
+        } else {
+            apply_frame(mut tag, id, raw_payload, 10 + payload_start, is_v22)
+        }
+        pos = payload_start + fsz
+    }
+
+    .Ok(.Some(tag))
+}
+
+priv fn trim_id3v1_field(d: [u8]) -> str {
+    let end = d.len()
+    while end > 0 && (d[end - 1] == 0 || d[end - 1] == 32) {
+        end -= 1
+    }
+    decode_latin1(d[0..end])
+}
+
+priv fn id3v1_genre_name(idx: u8) -> str {
+    if idx == 0 { return "Blues" }
+    if idx == 1 { return "Classic Rock" }
+    if idx == 2 { return "Country" }
+    if idx == 3 { return "Dance" }
+    if idx == 4 { return "Disco" }
+    if idx == 5 { return "Funk" }
+    if idx == 6 { return "Grunge" }
+    if idx == 7 { return "Hip-Hop" }
+    if idx == 8 { return "Jazz" }
+    if idx == 9 { return "Metal" }
+    if idx == 10 { return "New Age" }
+    if idx == 11 { return "Oldies" }
+    if idx == 12 { return "Other" }
+    if idx == 13 { return "Pop" }
+    if idx == 14 { return "R&B" }
+    if idx == 15 { return "Rap" }
+    if idx == 16 { return "Reggae" }
+    if idx == 17 { return "Rock" }
+    if idx == 18 { return "Techno" }
+    if idx == 19 { return "Industrial" }
+    if idx == 20 { return "Alternative" }
+    if idx == 26 { return "Ambient" }
+    if idx == 32 { return "Classical" }
+    if idx == 52 { return "Electronic" }
+    if idx == 80 { return "Folk" }
+    if idx == 131 { return "Indie" }
+    ""
+}
+
+/// Parse a trailing 128-byte ID3v1 / ID3v1.1 tag if present at EOF.
+pub fn parse_id3v1(data: [u8]) -> Option<Id3Tag> {
+    if data.len() < 128 {
+        return .None
+    }
+    let base = data.len() - 128
+    if data[base] != 84 || data[base + 1] != 65 || data[base + 2] != 71 {
+        return .None
+    }
+    let minor: u8 = if data[base + 125] == 0 && data[base + 126] != 0 { 1 } else { 0 }
+    let tag = empty_id3_tag(1, minor, 128)
+    tag.title = trim_id3v1_field(data[base + 3..base + 33])
+    tag.artist = trim_id3v1_field(data[base + 33..base + 63])
+    tag.album = trim_id3v1_field(data[base + 63..base + 93])
+    tag.date = trim_id3v1_field(data[base + 93..base + 97])
+    if minor == 1 {
+        tag.comment = trim_id3v1_field(data[base + 97..base + 125])
+        let trk: str = ""
+        std.text.push_u64(mut trk, data[base + 126].to_u64())
+        tag.track = trk
+    } else {
+        tag.comment = trim_id3v1_field(data[base + 97..base + 127])
+    }
+    tag.genre = id3v1_genre_name(data[base + 127])
+    .Some(tag)
+}
