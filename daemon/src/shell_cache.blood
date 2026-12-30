@@ -1,0 +1,385 @@
+namespace fireblood_daemon
+
+// HTML Structural Shell Fingerprinting (`XXH3_64bits`) & Subresource-Plan Reuse
+// plus priority-ordered resource hint extraction for instant-open SWR navigation.
+// Zero unsafe.
+
+pub const SHELL_DEFAULT_MAX_ENTRIES: u64 = 128u64
+pub const SHELL_DEFAULT_MAX_HINTS: u64 = 24u64
+
+/// Priority-ordered resource hint kind (lower discriminant = higher priority).
+@derive(Copy, Eq)
+pub enum ShellHintKind {
+    PreloadStyle
+    PreloadFont
+    ModulePreload
+    Preconnect
+    DnsPrefetch
+}
+
+pub struct ShellHint {
+    pub kind: ShellHintKind
+    pub url: str
+}
+
+pub struct ShellCacheEntry {
+    pub url: str
+    pub fingerprint: u64
+    pub hints: Vec<ShellHint>
+    pub last_use: u64
+}
+
+pub struct ShellCacheCheck {
+    pub fingerprint: u64
+    pub shell_reused: bool
+    pub hints: Vec<ShellHint>
+}
+
+/// Bounded LRU cache mapping page URL -> structural shell fingerprint + warm hints.
+pub struct HtmlShellCache {
+    pub entries: Vec<ShellCacheEntry>
+    pub max_entries: u64
+    pub tick: u64
+    pub reuses: u64
+    pub invalidations: u64
+    pub misses: u64
+}
+
+priv fn sh_hint_priority(k: ShellHintKind) -> u8 {
+    match k {
+        .PreloadStyle => 0u8
+        .PreloadFont => 1u8
+        .ModulePreload => 2u8
+        .Preconnect => 3u8
+        .DnsPrefetch => 4u8
+    }
+}
+
+priv fn sh_is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8
+}
+
+/// Case-insensitive HTML §2.3.7 ASCII-whitespace-separated `rel` token check.
+priv fn sh_rel_has_token(raw_rel: str, token: str) -> bool {
+    let low = std.text.ascii_lower_str(raw_rel)
+    let want = std.text.ascii_lower_str(token)
+    let bs = std.bytes.of_str(low)
+    let ws = std.bytes.of_str(want)
+    let n = bs.len()
+    let m = ws.len()
+    if n == 0u64 || m == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && sh_is_ascii_ws(bs[i]) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && !sh_is_ascii_ws(bs[i]) {
+            i += 1u64
+        }
+        if i - start == m {
+            let eq = for k in 0u64..m {
+                if bs[start + k] != ws[k] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if eq {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Rejects `javascript:`, `data:`, `file:`, `ftp:`, and relative/empty strings.
+priv fn sh_is_safe_http_url(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 2048u64 {
+        return false
+    }
+    let low = std.text.ascii_lower_str(t)
+    if !low.starts_with("http://") && !low.starts_with("https://") {
+        return false
+    }
+    let bs = std.bytes.of_str(t)
+    for i in 0u64..bs.len() {
+        if bs[i] <= 32u8 || bs[i] == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sh_is_landmark_tag(tag_low: str) -> bool {
+    tag_low == "header"
+        || tag_low == "nav"
+        || tag_low == "main"
+        || tag_low == "aside"
+        || tag_low == "footer"
+        || tag_low == "section"
+        || tag_low == "article"
+        || tag_low == "form"
+}
+
+priv fn sh_node_depth(doc: fireblood_gecko_html5.HtmlDocument, nid: u32) -> u32 {
+    let d: u32 = 0u32
+    let cur = nid
+    while d < 32u32 && cur != fireblood_gecko_html5.NO_NODE && cur.to_u64() < doc.nodes.len() {
+        let p = doc.nodes[cur.to_u64()].parent
+        if p == fireblood_gecko_html5.NO_NODE {
+            break
+        }
+        cur = p
+        d += 1u32
+    }
+    d
+}
+
+/// Fast `XXH3_64bits` structural shell fingerprint over `<link>` stylesheet/font/preload/
+/// modulepreload URLs + top-level landmark skeleton (`header`/`nav`/`main`/`aside`/`footer`/
+/// `section`/`article`/`form`, tag + `id` + `role`). Ignores volatile text, comments,
+/// timestamps, `data-*`, and `nonce` attributes.
+priv fn html_shell_fingerprint(html: str) -> u64 {
+    let doc = fireblood_gecko_html5.parse_html(html)
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    buf.push_str("OCTO_SHELL_V1\n")
+
+    let seen_links: Vec<str> = []
+    let n = doc.nodes.len()
+    for i in 0u64..n {
+        if doc.nodes[i].kind != .Element {
+            continue
+        }
+        let nid = i.to_u32()
+        let tag = std.text.ascii_lower_str(doc.nodes[i].tag)
+        if tag == "link" {
+            let rel = fireblood_gecko_html5.node_attr(doc, nid, "rel") ?? ""
+            let is_style = sh_rel_has_token(rel, "stylesheet") && !sh_rel_has_token(rel, "alternate")
+            let is_preload = sh_rel_has_token(rel, "preload")
+            let is_modpreload = sh_rel_has_token(rel, "modulepreload")
+            let as_low = std.text.ascii_lower_str((fireblood_gecko_html5.node_attr(doc, nid, "as") ?? "").trim())
+            if is_style || is_modpreload || (is_preload && (as_low == "style" || as_low == "font")) {
+                let href = (fireblood_gecko_html5.node_attr(doc, nid, "href") ?? "").trim()
+                if !sh_is_safe_http_url(href) {
+                    continue
+                }
+                let media = (fireblood_gecko_html5.node_attr(doc, nid, "media") ?? "").trim()
+                let flags = ""
+                if is_style { flags.push("s") }
+                if is_preload { flags.push("p") }
+                if is_modpreload { flags.push("m") }
+                let entry = "L|$flags|$as_low|$href|$media\n"
+                let dup = for j in 0u64..seen_links.len() {
+                    if seen_links[j] == entry { break true }
+                } else {
+                    false
+                }
+                if !dup {
+                    buf.push_str(entry)
+                    seen_links.push(move entry)
+                }
+            }
+        } else if sh_is_landmark_tag(tag) {
+            let depth = sh_node_depth(doc, nid)
+            if depth <= 6u32 {
+                let id_val = (fireblood_gecko_html5.node_attr(doc, nid, "id") ?? "").trim()
+                let role_val = (fireblood_gecko_html5.node_attr(doc, nid, "role") ?? "").trim()
+                buf.push_str("M|")
+                buf.push_u64(depth.to_u64())
+                buf.push_byte(124u8)
+                buf.push_str(tag)
+                buf.push_byte(124u8)
+                buf.push_str(id_val)
+                buf.push_byte(124u8)
+                buf.push_str(role_val)
+                buf.push_byte(10u8)
+            }
+        }
+    }
+
+    xxh3_64bits(buf.view_of())
+}
+
+priv fn sh_hints_contains(hints: [ShellHint], kind: ShellHintKind, url: str) -> bool {
+    for i in 0u64..hints.len() {
+        if hints[i].kind == kind && hints[i].url == url {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts priority-ordered, deduplicated, http(s)-only resource hints from HTML
+/// (`preload style` > `preload font` > `modulepreload` > `preconnect` > `dns-prefetch`).
+priv fn extract_shell_hints(html: str, max_hints: u64) -> Vec<ShellHint> {
+    if max_hints == 0u64 {
+        return []
+    }
+    let doc = fireblood_gecko_html5.parse_html(html)
+    let raw: Vec<ShellHint> = []
+    let n = doc.nodes.len()
+    for i in 0u64..n {
+        if doc.nodes[i].kind != .Element {
+            continue
+        }
+        let nid = i.to_u32()
+        let tag = std.text.ascii_lower_str(doc.nodes[i].tag)
+        if tag != "link" {
+            continue
+        }
+        let href = (fireblood_gecko_html5.node_attr(doc, nid, "href") ?? "").trim()
+        if !sh_is_safe_http_url(href) {
+            continue
+        }
+        let rel = fireblood_gecko_html5.node_attr(doc, nid, "rel") ?? ""
+        let as_low = std.text.ascii_lower_str((fireblood_gecko_html5.node_attr(doc, nid, "as") ?? "").trim())
+        let is_style = sh_rel_has_token(rel, "stylesheet") && !sh_rel_has_token(rel, "alternate")
+        let is_preload = sh_rel_has_token(rel, "preload")
+
+        if (is_preload && as_low == "style") || (is_preload && is_style) {
+            if !sh_hints_contains(raw.view_of(), .PreloadStyle, href) {
+                raw.push(ShellHint { kind: .PreloadStyle, url: href.clone() })
+            }
+        } else if is_preload && as_low == "font" {
+            if !sh_hints_contains(raw.view_of(), .PreloadFont, href) {
+                raw.push(ShellHint { kind: .PreloadFont, url: href.clone() })
+            }
+        } else if sh_rel_has_token(rel, "modulepreload") {
+            if !sh_hints_contains(raw.view_of(), .ModulePreload, href) {
+                raw.push(ShellHint { kind: .ModulePreload, url: href.clone() })
+            }
+        } else if sh_rel_has_token(rel, "preconnect") {
+            if !sh_hints_contains(raw.view_of(), .Preconnect, href) {
+                raw.push(ShellHint { kind: .Preconnect, url: href.clone() })
+            }
+        } else if sh_rel_has_token(rel, "dns-prefetch") {
+            if !sh_hints_contains(raw.view_of(), .DnsPrefetch, href) {
+                raw.push(ShellHint { kind: .DnsPrefetch, url: href.clone() })
+            }
+        }
+    }
+
+    // Stable bucket emission in strict priority order, capped at `max_hints`.
+    let out: Vec<ShellHint> = []
+    for prio in 0u8..5u8 {
+        for i in 0u64..raw.len() {
+            if out.len() >= max_hints {
+                return out
+            }
+            if sh_hint_priority(raw[i].kind) == prio {
+                out.push(ShellHint {
+                    kind: raw[i].kind,
+                    url: raw[i].url.clone(),
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn sh_clone_hints(hints: [ShellHint]) -> Vec<ShellHint> {
+    let out: Vec<ShellHint> = Vec.with_capacity(hints.len())
+    for i in 0u64..hints.len() {
+        out.push(ShellHint { kind: hints[i].kind, url: hints[i].url.clone() })
+    }
+    out
+}
+
+priv fn shell_cache_new(max_entries: u64) -> HtmlShellCache {
+    HtmlShellCache {
+        entries: [],
+        max_entries: max_entries,
+        tick: 0u64,
+        reuses: 0u64,
+        invalidations: 0u64,
+        misses: 0u64,
+    }
+}
+
+/// Revalidates `fresh_html` for `url` against the cached structural shell fingerprint.
+/// Matching fingerprint -> `shell_reused: true` (subresource plan stays warm without re-extracting).
+/// Changed stylesheet URL or landmark skeleton -> `shell_reused: false` (invalidated + refreshed).
+priv fn shell_cache_revalidate(
+    mut cache: HtmlShellCache,
+    url: str,
+    fresh_html: str,
+    max_hints: u64,
+) -> ShellCacheCheck {
+    let fp = html_shell_fingerprint(fresh_html)
+    cache.tick += 1u64
+
+    for i in 0u64..cache.entries.len() {
+        if cache.entries[i].url == url {
+            cache.entries[i].last_use = cache.tick
+            if cache.entries[i].fingerprint == fp {
+                cache.reuses += 1u64
+                return ShellCacheCheck {
+                    fingerprint: fp,
+                    shell_reused: true,
+                    hints: sh_clone_hints(cache.entries[i].hints.view_of()),
+                }
+            }
+            cache.invalidations += 1u64
+            let hints = extract_shell_hints(fresh_html, max_hints)
+            cache.entries[i].fingerprint = fp
+            cache.entries[i].hints = sh_clone_hints(hints.view_of())
+            return ShellCacheCheck {
+                fingerprint: fp,
+                shell_reused: false,
+                hints: move hints,
+            }
+        }
+    }
+
+    cache.misses += 1u64
+    let hints = extract_shell_hints(fresh_html, max_hints)
+    if cache.max_entries > 0u64 {
+        while cache.entries.len() >= cache.max_entries {
+            let victim: u64 = 0u64
+            let min_tick = cache.entries[0u64].last_use
+            for i in 1u64..cache.entries.len() {
+                if cache.entries[i].last_use < min_tick {
+                    min_tick = cache.entries[i].last_use
+                    victim = i
+                }
+            }
+            let last = cache.entries.len() - 1u64
+            if victim < last {
+                let moved = cache.entries.pop() catch { NotFound { .. } => break }
+                cache.entries[victim] = move moved
+            } else {
+                let _ = cache.entries.pop() catch { NotFound { .. } => break }
+            }
+        }
+        cache.entries.push(ShellCacheEntry {
+            url: url.clone(),
+            fingerprint: fp,
+            hints: sh_clone_hints(hints.view_of()),
+            last_use: cache.tick,
+        })
+    }
+    ShellCacheCheck {
+        fingerprint: fp,
+        shell_reused: false,
+        hints: move hints,
+    }
+}
+
+/// Format JSON telemetry fragment for the structural shell reuse cache.
+priv fn shell_cache_stats_json(cache: HtmlShellCache) -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("{\"shell_reuses\":")
+    b.push_u64(cache.reuses)
+    b.push_str(",\"shell_invalidations\":")
+    b.push_u64(cache.invalidations)
+    b.push_str(",\"shell_misses\":")
+    b.push_u64(cache.misses)
+    b.push_str(",\"shell_entries\":")
+    b.push_u64(cache.entries.len())
+    b.push_str("}")
+    b.to_str() catch { std.Malformed { .. } => "{\"shell_reuses\":0,\"shell_invalidations\":0,\"shell_misses\":0,\"shell_entries\":0}" }
+}
