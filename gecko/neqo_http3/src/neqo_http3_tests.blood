@@ -1,0 +1,347 @@
+namespace fireblood_gecko_neqo_http3
+
+// Comprehensive RFC 9114 / RFC 9218 / RFC 9220 test suite mirroring Mozilla
+// neqo-http3 unit tests.
+
+test "settings_roundtrip_and_unknown_ignored" {
+    let s = hsettings_new([
+        hsetting_new(.MaxTableCapacity, 4096u64),
+        hsetting_new(.BlockedStreams, 100u64),
+        hsetting_new(.MaxHeaderListSize, 65536u64),
+        hsetting_new(.EnableConnect, 1u64),
+        hsetting_new(.EnableWebTransport, 1u64),
+        hsetting_new(.EnableH3Datagram, 1u64),
+    ])
+    let enc: Vec<u8> = []
+    assert(hsettings_encode_payload(s, mut enc).is_ok())
+
+    // Inject unknown setting id 0xffffffff = 42.
+    assert(encode_varint_into(mut enc, 0xffffffffu64).is_ok())
+    assert(encode_varint_into(mut enc, 42u64).is_ok())
+
+    let dec = hsettings_empty()
+    assert(hsettings_decode_payload(mut dec, enc.view_of()).is_ok())
+    assert(hsettings_len(dec) == 6u64)
+    assert(hsettings_get(dec, .MaxTableCapacity) == 4096u64)
+    assert(hsettings_get(dec, .BlockedStreams) == 100u64)
+    assert(hsettings_get(dec, .MaxHeaderListSize) == 65536u64)
+    assert(hsettings_get(dec, .EnableConnect) == 1u64)
+    assert(hsettings_get(dec, .EnableWebTransport) == 1u64)
+    assert(hsettings_get(dec, .EnableH3Datagram) == 1u64)
+
+    // Defaults when absent.
+    let empty = hsettings_empty()
+    assert(hsettings_get(empty, .MaxHeaderListSize) == (1u64 << 62u64))
+    assert(hsettings_get(empty, .BlockedStreams) == 0u64)
+}
+
+test "settings_reserved_bool_and_truncation" {
+    // Reserved HTTP/2 settings 0x2..=0x5 rejected with HttpSettings.
+    for rid in 2u64..=5u64 {
+        let buf: Vec<u8> = []
+        assert(encode_varint_into(mut buf, rid).is_ok())
+        assert(encode_varint_into(mut buf, 0u64).is_ok())
+        let dec = hsettings_empty()
+        assert(hsettings_decode_payload(mut dec, buf.view_of()) == .Err(.HttpSettings))
+    }
+    // Boolean settings reject value > 1.
+    for sid in [SETTINGS_ENABLE_WEB_TRANSPORT, SETTINGS_H3_DATAGRAM, SETTINGS_H3_DATAGRAM_DRAFT04, SETTINGS_ENABLE_CONNECT_PROTOCOL] {
+        let buf: Vec<u8> = []
+        assert(encode_varint_into(mut buf, sid).is_ok())
+        assert(encode_varint_into(mut buf, 2u64).is_ok())
+        let dec = hsettings_empty()
+        assert(hsettings_decode_payload(mut dec, buf.view_of()) == .Err(.HttpSettings))
+    }
+    // First datagram setting wins.
+    let dup: Vec<u8> = []
+    assert(encode_varint_into(mut dup, SETTINGS_H3_DATAGRAM).is_ok())
+    assert(encode_varint_into(mut dup, 1u64).is_ok())
+    assert(encode_varint_into(mut dup, SETTINGS_H3_DATAGRAM_DRAFT04).is_ok())
+    assert(encode_varint_into(mut dup, 0u64).is_ok())
+    let ddup = hsettings_empty()
+    assert(hsettings_decode_payload(mut ddup, dup.view_of()).is_ok())
+    assert(hsettings_get(ddup, .EnableH3Datagram) == 1u64)
+
+    // Missing value returns NotEnoughData.
+    let trunc: Vec<u8> = []
+    assert(encode_varint_into(mut trunc, SETTINGS_QPACK_BLOCKED_STREAMS).is_ok())
+    let dtr = hsettings_empty()
+    assert(hsettings_decode_payload(mut dtr, trunc.view_of()) == .Err(.NotEnoughData))
+}
+
+test "zero_rtt_checker_roundtrip" {
+    let server = HttpZeroRttParams {
+        max_table_size_decoder: 4096u64
+        max_blocked_streams: 16u64
+        webtransport_enabled: false
+        http3_datagram: true
+        connect_enabled: true
+    }
+    let token_res = zero_rtt_save(server)
+    let .Ok(token) = token_res else { assert(false); return }
+    assert(zero_rtt_check(server, token.view_of()) == .Accept)
+
+    let stricter = HttpZeroRttParams {
+        max_table_size_decoder: 1024u64
+        max_blocked_streams: 16u64
+        webtransport_enabled: false
+        http3_datagram: true
+        connect_enabled: true
+    }
+    assert(zero_rtt_check(stricter, token.view_of()) == .Reject)
+
+    let no_connect = HttpZeroRttParams {
+        max_table_size_decoder: 4096u64
+        max_blocked_streams: 16u64
+        webtransport_enabled: false
+        http3_datagram: true
+        connect_enabled: false
+    }
+    assert(zero_rtt_check(no_connect, token.view_of()) == .Reject)
+
+    let empty: Vec<u8> = []
+    assert(zero_rtt_check(server, empty.view_of()) == .Fail)
+    // Odd remaining varints in server token fail decode.
+    assert(zero_rtt_check(server, token[1..token.len()]) == .Fail)
+    // Truncating a single-setting token exposes setting id 0x08 as wrong version -> Reject.
+    let short_token: Vec<u8> = [SETTINGS_ZERO_RTT_VERSION.to_u8(), SETTINGS_ENABLE_CONNECT_PROTOCOL.to_u8(), 1u8]
+    assert(zero_rtt_check(server, short_token[1..short_token.len()]) == .Reject)
+}
+
+test "priority_parse_format_and_handler" {
+    assert(priority_format(priority_default()) == "")
+    let p_inc = Priority { urgency: 3u8, incremental: true }
+    assert(priority_format(p_inc) == "i")
+    let p_u5 = Priority { urgency: 5u8, incremental: false }
+    assert(priority_format(p_u5) == "u=5")
+    let p_both = Priority { urgency: 5u8, incremental: true }
+    assert(priority_format(p_both) == "u=5,i")
+    assert(priority_new(8u8, false).is_err())
+
+    // RFC 9218 parsing via gecko/sfv.
+    assert(priority_from_bytes(std.bytes.of_str("u=5, i").view_of()) == .Ok(p_both))
+    assert(priority_from_bytes(std.bytes.of_str("i").view_of()) == .Ok(p_inc))
+    assert(priority_from_bytes(std.bytes.of_str("u=0, i=?0").view_of()) == .Ok(Priority { urgency: 0u8, incremental: false }))
+    // Invalid urgencies default to 3 per neqo-http3.
+    assert(priority_from_bytes(std.bytes.of_str("u=8").view_of()) == .Ok(priority_default()))
+    assert(priority_from_bytes(std.bytes.of_str("u=-1").view_of()) == .Ok(priority_default()))
+    // Malformed SFV fails with HttpFrame.
+    assert(priority_from_bytes(std.bytes.of_str("u=\"bad\"").view_of()) == .Ok(priority_default()))
+    assert(priority_from_bytes(std.bytes.of_str("u=,").view_of()) == .Err(.HttpFrame))
+
+    // PriorityHandler state transitions.
+    let h = priority_handler_new(p_u5, false)
+    assert(!priority_handler_maybe_update(mut h, p_u5))
+    assert(priority_handler_maybe_frame(h, 4u64).is_none())
+    assert(priority_handler_maybe_update(mut h, Priority { urgency: 6u8, incremental: false }))
+    assert(priority_handler_maybe_update(mut h, p_u5))
+    assert(priority_handler_maybe_frame(h, 4u64).is_none())
+
+    let h2 = priority_handler_new(p_u5, true)
+    let f = priority_handler_maybe_frame(h2, 4u64)
+    assert(f == .Some(.PriorityUpdateRequest { element_id: 4u64, priority: p_u5 }))
+    priority_handler_sent(mut h2)
+    assert(priority_handler_maybe_frame(h2, 4u64).is_none())
+}
+
+test "hframe_roundtrip_and_streaming_chunks" {
+    let settings = hsettings_new([
+        hsetting_new(.MaxTableCapacity, 2048u64),
+        hsetting_new(.BlockedStreams, 32u64),
+        hsetting_new(.EnableConnect, 1u64),
+    ])
+    let wire: Vec<u8> = []
+    assert(hframe_encode(.Settings { settings }, mut wire).is_ok())
+    assert(hframe_encode(.Grease { frame_type: grease_frame_type(0x123456u64), payload: [0xdeu8, 0xadu8, 0xbeu8, 0xefu8] }, mut wire).is_ok())
+    assert(hframe_encode(.Headers { header_block: [0x00u8, 0x00u8, 0xd1u8, 0xd7u8] }, mut wire).is_ok())
+    assert(hframe_encode(.Data { len: 1024u64 }, mut wire).is_ok())
+    assert(hframe_encode(.PriorityUpdateRequest { element_id: 4u64, priority: Priority { urgency: 1u8, incremental: true } }, mut wire).is_ok())
+    assert(hframe_encode(.Goaway { stream_id: 12u64 }, mut wire).is_ok())
+
+    // Whole-buffer decode skips GREASE automatically.
+    let all_res = hframe_decode_all(wire.view_of())
+    let .Ok(all_frames) = all_res else { assert(false); return }
+    assert(all_frames.len() == 5u64)
+    assert(all_frames[1] == .Headers { header_block: [0x00u8, 0x00u8, 0xd1u8, 0xd7u8] })
+    assert(all_frames[2] == .Data { len: 1024u64 })
+    assert(all_frames[3] == .PriorityUpdateRequest { element_id: 4u64, priority: Priority { urgency: 1u8, incremental: true } })
+    assert(all_frames[4] == .Goaway { stream_id: 12u64 })
+
+    // Byte-by-byte streaming decode produces identical frames.
+    let r = frame_reader_new()
+    let streamed: Vec<HFrame> = []
+    for i in 0..wire.len() {
+        let step = frame_reader_next(mut r, wire[i..i + 1u64], 0u64, false)
+        let .Ok((opt, _)) = step else { assert(false); return }
+        if opt is .Some(fr) {
+            streamed.push(move fr)
+        }
+    }
+    assert(streamed.len() == 5u64)
+    assert(streamed[0] == all_frames[0])
+    assert(streamed[1] == all_frames[1])
+    assert(streamed[2] == all_frames[2])
+    assert(streamed[3] == all_frames[3])
+    assert(streamed[4] == all_frames[4])
+
+    // Reserved frame types rejected.
+    for rt in [0x2u64, 0x6u64, 0x8u64, 0x9u64] {
+        let r2 = frame_reader_new()
+        let b: Vec<u8> = []
+        assert(encode_varint_into(mut b, rt).is_ok())
+        assert(encode_varint_into(mut b, 0u64).is_ok())
+        assert(frame_reader_next(mut r2, b.view_of(), 0u64, false) == .Err(.HttpFrameUnexpected))
+    }
+
+    // Excessive frame length rejected with HttpExcessiveLoad.
+    let r3 = frame_reader_new()
+    let big: Vec<u8> = []
+    assert(encode_varint_into(mut big, HFRAME_TYPE_SETTINGS).is_ok())
+    assert(encode_varint_into(mut big, MAX_BUFFERED_FRAME_BYTES + 1u64).is_ok())
+    assert(frame_reader_next(mut r3, big.view_of(), 0u64, false) == .Err(.HttpExcessiveLoad))
+
+    // Truncated frame at FIN rejected with HttpFrame.
+    let r4 = frame_reader_new()
+    let partial: Vec<u8> = [HFRAME_TYPE_HEADERS.to_u8(), 4u8, 0x01u8]
+    assert(frame_reader_next(mut r4, partial.view_of(), 0u64, true) == .Err(.HttpFrame))
+}
+
+test "stream_head_reader_roles_and_webtransport" {
+    // Control / QPACK encoder / decoder uni streams.
+    let rc = stream_head_reader_new(.UniDi, .Client)
+    assert(stream_head_reader_feed(mut rc, [0x00u8], false) == .Ok((.Some(.Control), 1u64)))
+    let re = stream_head_reader_new(.UniDi, .Client)
+    assert(stream_head_reader_feed(mut re, [0x02u8], false) == .Ok((.Some(.Decoder), 1u64)))
+    let rd = stream_head_reader_new(.UniDi, .Client)
+    assert(stream_head_reader_feed(mut rd, [0x03u8], false) == .Ok((.Some(.Encoder), 1u64)))
+
+    // Server push rejected with role-specific code.
+    let rpc = stream_head_reader_new(.UniDi, .Client)
+    assert(stream_head_reader_feed(mut rpc, [0x01u8], false) == .Err(.HttpId))
+    let rps = stream_head_reader_new(.UniDi, .Server)
+    assert(stream_head_reader_feed(mut rps, [0x01u8], false) == .Err(.HttpStreamCreation))
+
+    // Premature FIN on critical stream -> HttpClosedCriticalStream.
+    let rfin = stream_head_reader_new(.UniDi, .Client)
+    assert(stream_head_reader_feed(mut rfin, [0x00u8], true) == .Err(.HttpClosedCriticalStream))
+
+    // BiDi request streams.
+    let rhs = stream_head_reader_new(.BiDi, .Server)
+    assert(stream_head_reader_feed(mut rhs, [HFRAME_TYPE_HEADERS.to_u8()], false) == .Ok((.Some(.Http(HFRAME_TYPE_HEADERS)), 1u64)))
+    let rhc = stream_head_reader_new(.BiDi, .Client)
+    assert(stream_head_reader_feed(mut rhc, [HFRAME_TYPE_HEADERS.to_u8()], false) == .Err(.HttpStreamCreation))
+    let rhres = stream_head_reader_new(.BiDi, .Server)
+    assert(stream_head_reader_feed(mut rhres, [0x02u8], false) == .Err(.HttpFrameUnexpected))
+
+    // WebTransport uni/bidi split across byte boundaries.
+    let wt: Vec<u8> = []
+    assert(encode_varint_into(mut wt, WEBTRANSPORT_UNI_STREAM).is_ok())
+    assert(encode_varint_into(mut wt, 0xaaaa_aaaau64).is_ok())
+    let rwt = stream_head_reader_new(.UniDi, .Server)
+    let got_wt: Option<NewStreamType> = .None
+    for i in 0..wt.len() {
+        let res = stream_head_reader_feed(mut rwt, wt[i..i + 1u64], false)
+        let .Ok((opt, _)) = res else { assert(false); return }
+        if opt is .Some(st) {
+            got_wt = .Some(st)
+        }
+    }
+    assert(got_wt == .Some(.WebTransportStream(0xaaaa_aaaau64)))
+}
+
+test "control_stream_state_machine" {
+    let local = control_stream_local_new()
+    assert(control_stream_local_queue_frame(mut local, .Goaway { stream_id: 8u64 }) == .Err(.HttpMissingSettings))
+    assert(control_stream_local_queue_settings(mut local, hsettings_new([hsetting_new(.BlockedStreams, 16u64)])).is_ok())
+    assert(control_stream_local_queue_frame(mut local, .Goaway { stream_id: 8u64 }).is_ok())
+    assert(control_stream_local_queue_frame(mut local, .Goaway { stream_id: 4u64 }).is_ok())
+    let bytes = control_stream_local_take_bytes(mut local)
+    assert(bytes[0] == 0x00u8)
+    assert(!control_stream_local_has_pending(local))
+
+    // Remote receives SETTINGS first, then decreasing GOAWAYs.
+    let remote = control_stream_remote_new(.Client)
+    let frames_res = control_stream_remote_feed(mut remote, bytes[1..bytes.len()], false)
+    let .Ok(frames) = frames_res else { assert(false); return }
+    assert(frames.len() == 3u64)
+    assert(control_stream_remote_has_settings(remote))
+    assert(control_stream_remote_goaway_id(remote) == .Some(4u64))
+
+    // Increasing GOAWAY stream ID -> HttpId.
+    let bad_ga: Vec<u8> = []
+    assert(hframe_encode(.Goaway { stream_id: 8u64 }, mut bad_ga).is_ok())
+    assert(control_stream_remote_feed(mut remote, bad_ga.view_of(), false) == .Err(.HttpId))
+
+    // Duplicate SETTINGS -> HttpFrameUnexpected.
+    let dup_s: Vec<u8> = []
+    assert(hframe_encode(.Settings { settings: hsettings_empty() }, mut dup_s).is_ok())
+    assert(control_stream_remote_feed(mut remote, dup_s.view_of(), false) == .Err(.HttpFrameUnexpected))
+
+    // Missing SETTINGS on fresh control stream -> HttpMissingSettings.
+    let remote2 = control_stream_remote_new(.Client)
+    let ga_first: Vec<u8> = []
+    assert(hframe_encode(.Goaway { stream_id: 0u64 }, mut ga_first).is_ok())
+    assert(control_stream_remote_feed(mut remote2, ga_first.view_of(), false) == .Err(.HttpMissingSettings))
+}
+
+test "headers_checks_rfc9114_and_webtransport" {
+    let get_req = [
+        h3_header(":method", "GET"),
+        h3_header(":scheme", "https"),
+        h3_header(":authority", "example.com:443"),
+        h3_header(":path", "/index.html?a=1"),
+        h3_header("te", "trailers"),
+    ]
+    assert(headers_valid(get_req, .Request) == .Ok(()))
+
+    // IPv6 literal + embedded IPv4 + OPTIONS *
+    let ipv6_req = [
+        h3_header(":method", "OPTIONS"),
+        h3_header(":scheme", "https"),
+        h3_header(":authority", "[2001:db8::192.0.2.1]:443"),
+        h3_header(":path", "*"),
+    ]
+    assert(headers_valid(ipv6_req, .Request) == .Ok(()))
+
+    // Classic CONNECT requires port, forbids :scheme and :path.
+    assert(headers_valid([h3_header(":method", "CONNECT"), h3_header(":authority", "proxy.example:443")], .Request) == .Ok(()))
+    assert(headers_valid([h3_header(":method", "CONNECT"), h3_header(":authority", "[::1]:443")], .Request) == .Ok(()))
+    assert(headers_valid([h3_header(":method", "CONNECT"), h3_header(":authority", "proxy.example")], .Request) == .Err(.InvalidHeader))
+    assert(headers_valid([h3_header(":method", "CONNECT"), h3_header(":authority", "proxy.example:0")], .Request) == .Err(.InvalidHeader))
+
+    // WebTransport Extended CONNECT requires https.
+    let wt_ok = [
+        h3_header(":method", "CONNECT"),
+        h3_header(":protocol", "webtransport"),
+        h3_header(":scheme", "https"),
+        h3_header(":authority", "something.com"),
+        h3_header(":path", "/here"),
+    ]
+    assert(headers_valid(wt_ok, .Request) == .Ok(()))
+    let wt_http = [
+        h3_header(":method", "CONNECT"),
+        h3_header(":protocol", "webtransport"),
+        h3_header(":scheme", "http"),
+        h3_header(":authority", "something.com"),
+        h3_header(":path", "/here"),
+    ]
+    assert(headers_valid(wt_http, .Request) == .Err(.HttpGeneralProtocolStream))
+
+    // Connection-specific headers, CRLF/NUL, uppercase names, bad authority rejected.
+    for bad_name in ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te", "X-Upper", "x y"] {
+        assert(headers_valid([h3_header(":status", "200"), h3_header(bad_name, "x")], .Response) == .Err(.InvalidHeader))
+    }
+    assert(headers_valid([h3_header(":status", "200"), h3_header_bytes("x", [0x31u8, 0x0du8, 0x32u8])], .Response) == .Err(.InvalidHeader))
+    assert(headers_valid([h3_header(":status", "200"), h3_header_bytes("x", [0x31u8, 0x0bu8, 0x7fu8, 0x32u8])], .Response) == .Ok(()))
+
+    // is_interim checks.
+    assert(is_interim([h3_header(":status", "103")]) == .Ok(true))
+    assert(is_interim([h3_header(":status", "200")]) == .Ok(false))
+    assert(is_interim([h3_header(":status", "101")]) == .Err(.HttpGeneralProtocolStream))
+    assert(is_interim([h3_header(":status", "600")]) == .Err(.InvalidHeader))
+    assert(is_interim([h3_header(":status", "+200")]) == .Err(.InvalidHeader))
+
+    // Trailers forbid pseudo-headers.
+    assert(trailers_valid([h3_header("grpc-status", "0")]) == .Ok(()))
+    assert(trailers_valid([h3_header(":status", "200")]) == .Err(.InvalidHeader))
+}

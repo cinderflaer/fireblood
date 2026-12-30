@@ -1,0 +1,363 @@
+namespace fireblood_gecko_neqo_http3
+
+// RFC 9114 §7 HTTP/3 frame codec + incremental streaming FrameReader.
+// Mirrors Mozilla neqo-http3 `frames/hframe.rs` and `frames/reader.rs`.
+
+pub const HFRAME_TYPE_DATA: u64 = 0x0u64
+pub const HFRAME_TYPE_HEADERS: u64 = 0x1u64
+pub const HFRAME_TYPE_CANCEL_PUSH: u64 = 0x3u64
+pub const HFRAME_TYPE_SETTINGS: u64 = 0x4u64
+pub const HFRAME_TYPE_PUSH_PROMISE: u64 = 0x5u64
+pub const HFRAME_TYPE_GOAWAY: u64 = 0x7u64
+pub const HFRAME_TYPE_MAX_PUSH_ID: u64 = 0xdu64
+pub const HFRAME_TYPE_PRIORITY_UPDATE_REQUEST: u64 = 0xf0700u64
+pub const HFRAME_TYPE_PRIORITY_UPDATE_PUSH: u64 = 0xf0701u64
+
+pub const MAX_HEADER_BYTES: u64 = 1048576u64
+pub const MAX_SINGLE_VARINT_FRAME_BYTES: u64 = 8u64
+pub const MAX_BUFFERED_FRAME_BYTES: u64 = 4096u64
+
+pub fn hframe_is_reserved(frame_type: u64) -> bool {
+    frame_type == 0x2u64 || frame_type == 0x6u64 || frame_type == 0x8u64 || frame_type == 0x9u64
+}
+
+pub fn hframe_type_allowed(frame_type: u64) -> Result<(), H3Error> {
+    if hframe_is_reserved(frame_type) {
+        return .Err(.HttpFrameUnexpected)
+    }
+    .Ok(())
+}
+
+pub fn hframe_is_known_type(frame_type: u64) -> bool {
+    frame_type == HFRAME_TYPE_DATA
+        || frame_type == HFRAME_TYPE_HEADERS
+        || frame_type == HFRAME_TYPE_SETTINGS
+        || frame_type == HFRAME_TYPE_GOAWAY
+        || frame_type == HFRAME_TYPE_PRIORITY_UPDATE_REQUEST
+        || frame_type == HFRAME_TYPE_CANCEL_PUSH
+        || frame_type == HFRAME_TYPE_PUSH_PROMISE
+        || frame_type == HFRAME_TYPE_MAX_PUSH_ID
+        || frame_type == HFRAME_TYPE_PRIORITY_UPDATE_PUSH
+}
+
+pub fn hframe_max_data(frame_type: u64) -> u64 {
+    if frame_type == HFRAME_TYPE_HEADERS || frame_type == HFRAME_TYPE_PUSH_PROMISE {
+        MAX_HEADER_BYTES
+    } else if frame_type == HFRAME_TYPE_GOAWAY
+        || frame_type == HFRAME_TYPE_CANCEL_PUSH
+        || frame_type == HFRAME_TYPE_MAX_PUSH_ID {
+        MAX_SINGLE_VARINT_FRAME_BYTES
+    } else if frame_type == HFRAME_TYPE_SETTINGS
+        || frame_type == HFRAME_TYPE_PRIORITY_UPDATE_REQUEST
+        || frame_type == HFRAME_TYPE_PRIORITY_UPDATE_PUSH {
+        MAX_BUFFERED_FRAME_BYTES
+    } else {
+        std.u64.MAX
+    }
+}
+
+@derive(Eq)
+pub enum HFrame {
+    Data { len: u64 }
+    Headers { header_block: Vec<u8> }
+    Settings { settings: HSettings }
+    Goaway { stream_id: u64 }
+    PriorityUpdateRequest { element_id: u64, priority: Priority }
+    Grease { frame_type: u64, payload: Vec<u8> }
+    CancelPush
+    PushPromise
+    MaxPushId
+    PriorityUpdatePush
+}
+
+// Encodes a valid RFC 9114 §7.2 GREASE frame type of the form `0x1f * n + 0x21`.
+pub fn grease_frame_type(seed: u64) -> u64 {
+    (seed >> 7u64) * 0x1fu64 + 0x21u64
+}
+
+pub fn hframe_encode(frame: HFrame, mut out: Vec<u8>) -> Result<(), H3Error> {
+    match frame {
+        .Data { len } => {
+            encode_varint_into(mut out, HFRAME_TYPE_DATA)?
+            encode_varint_into(mut out, len)?
+        }
+        .Headers { header_block } => {
+            encode_varint_into(mut out, HFRAME_TYPE_HEADERS)?
+            encode_varint_into(mut out, header_block.len())?
+            for b in header_block {
+                out.push(b)
+            }
+        }
+        .Settings { settings } => {
+            let payload: Vec<u8> = []
+            hsettings_encode_payload(settings, mut payload)?
+            encode_varint_into(mut out, HFRAME_TYPE_SETTINGS)?
+            encode_varint_into(mut out, payload.len())?
+            for b in payload {
+                out.push(b)
+            }
+        }
+        .Goaway { stream_id } => {
+            let payload: Vec<u8> = []
+            encode_varint_into(mut payload, stream_id)?
+            encode_varint_into(mut out, HFRAME_TYPE_GOAWAY)?
+            encode_varint_into(mut out, payload.len())?
+            for b in payload {
+                out.push(b)
+            }
+        }
+        .PriorityUpdateRequest { element_id, priority } => {
+            let payload: Vec<u8> = []
+            encode_varint_into(mut payload, element_id)?
+            let fmt = priority_format(priority)
+            for i in 0..fmt.len() {
+                payload.push(fmt.byte(i))
+            }
+            encode_varint_into(mut out, HFRAME_TYPE_PRIORITY_UPDATE_REQUEST)?
+            encode_varint_into(mut out, payload.len())?
+            for b in payload {
+                out.push(b)
+            }
+        }
+        .Grease { frame_type, payload } => {
+            if frame_type < 0x21u64 || (frame_type - 0x21u64) % 0x1fu64 != 0u64 {
+                return .Err(.HttpFrame)
+            }
+            encode_varint_into(mut out, frame_type)?
+            encode_varint_into(mut out, payload.len())?
+            for b in payload {
+                out.push(b)
+            }
+        }
+        .CancelPush | .PushPromise | .MaxPushId | .PriorityUpdatePush => {
+            return .Err(.Internal)
+        }
+    }
+    .Ok(())
+}
+
+pub fn hframe_decode_payload(frame_type: u64, frame_len: u64, payload: [u8]) -> Result<Option<HFrame>, H3Error> {
+    if frame_type == HFRAME_TYPE_DATA {
+        return .Ok(.Some(.Data { len: frame_len }))
+    }
+    if frame_type == HFRAME_TYPE_HEADERS {
+        let header_block: Vec<u8> = []
+        for b in payload {
+            header_block.push(b)
+        }
+        return .Ok(.Some(.Headers { header_block }))
+    }
+    if frame_type == HFRAME_TYPE_SETTINGS {
+        let settings = hsettings_empty()
+        match hsettings_decode_payload(mut settings, payload) {
+            .Ok(_) => return .Ok(.Some(.Settings { settings }))
+            .Err(.HttpSettings) => return .Err(.HttpSettings)
+            .Err(_) => return .Err(.HttpFrame)
+        }
+    }
+    if frame_type == HFRAME_TYPE_GOAWAY {
+        let (stream_id, end_pos) = match decode_varint_from(payload, 0u64) {
+            .Ok(pair) => pair
+            .Err(_) => return .Err(.HttpFrame)
+        }
+        if end_pos != payload.len() {
+            return .Err(.HttpFrame)
+        }
+        return .Ok(.Some(.Goaway { stream_id }))
+    }
+    if frame_type == HFRAME_TYPE_PRIORITY_UPDATE_REQUEST {
+        let (element_id, p_pos) = match decode_varint_from(payload, 0u64) {
+            .Ok(pair) => pair
+            .Err(_) => return .Err(.HttpFrame)
+        }
+        let priority = priority_from_bytes(payload[p_pos..payload.len()])?
+        return .Ok(.Some(.PriorityUpdateRequest { element_id, priority }))
+    }
+    if frame_type == HFRAME_TYPE_CANCEL_PUSH {
+        return .Ok(.Some(.CancelPush))
+    }
+    if frame_type == HFRAME_TYPE_PUSH_PROMISE {
+        return .Ok(.Some(.PushPromise))
+    }
+    if frame_type == HFRAME_TYPE_MAX_PUSH_ID {
+        return .Ok(.Some(.MaxPushId))
+    }
+    if frame_type == HFRAME_TYPE_PRIORITY_UPDATE_PUSH {
+        return .Ok(.Some(.PriorityUpdatePush))
+    }
+    .Ok(.None)
+}
+
+@derive(Copy, Eq)
+priv enum FrameReaderState {
+    GetType
+    GetLength
+    GetData
+    DiscardUnknown
+}
+
+pub struct FrameReader {
+    priv state: FrameReaderState
+    priv uint_dec: IncrementalUintDecoder
+    priv frame_type: u64
+    priv frame_len: u64
+    priv remaining: u64
+    priv buf: Vec<u8>
+}
+
+pub fn frame_reader_new() -> FrameReader {
+    FrameReader {
+        state: .GetType
+        uint_dec: inc_uint_new()
+        frame_type: std.u64.MAX
+        frame_len: 0u64
+        remaining: 0u64
+        buf: []
+    }
+}
+
+pub fn frame_reader_new_with_type(frame_type: u64) -> FrameReader {
+    FrameReader {
+        state: .GetLength
+        uint_dec: inc_uint_new()
+        frame_type
+        frame_len: 0u64
+        remaining: 0u64
+        buf: []
+    }
+}
+
+priv fn frame_reader_reset(mut r: FrameReader) {
+    r.state = .GetType
+    inc_uint_reset(mut r.uint_dec)
+    r.frame_type = std.u64.MAX
+    r.frame_len = 0u64
+    r.remaining = 0u64
+    r.buf.clear()
+}
+
+pub fn frame_reader_in_progress(r: FrameReader) -> bool {
+    match r.state {
+        .GetType => inc_uint_in_progress(r.uint_dec)
+        _ => true
+    }
+}
+
+// Consumes bytes from `src[pos..]` until either a complete frame is decoded,
+// input is exhausted, or an error occurs. Returns `(Option<HFrame>, next_pos)`.
+pub fn frame_reader_next(
+    mut r: FrameReader
+    src: [u8]
+    pos: u64
+    fin: bool
+) -> Result<(Option<HFrame>, u64), H3Error> {
+    let cur = pos
+    loop {
+        match r.state {
+            .GetType => {
+                let (ft_opt, next_pos) = inc_uint_consume(mut r.uint_dec, src, cur)
+                cur = next_pos
+                let .Some(ft) = ft_opt else {
+                    if fin && cur >= src.len() && frame_reader_in_progress(r) {
+                        return .Err(.HttpFrame)
+                    }
+                    return .Ok((.None, cur))
+                }
+                hframe_type_allowed(ft)?
+                r.frame_type = ft
+                r.state = .GetLength
+                inc_uint_reset(mut r.uint_dec)
+            }
+            .GetLength => {
+                let (len_opt, next_pos) = inc_uint_consume(mut r.uint_dec, src, cur)
+                cur = next_pos
+                let .Some(flen) = len_opt else {
+                    if fin && cur >= src.len() {
+                        return .Err(.HttpFrame)
+                    }
+                    return .Ok((.None, cur))
+                }
+                r.frame_len = flen
+                if r.frame_type == HFRAME_TYPE_DATA {
+                    let f = HFrame.Data { len: flen }
+                    frame_reader_reset(mut r)
+                    return .Ok((.Some(f), cur))
+                }
+                if flen == 0u64 {
+                    if hframe_is_known_type(r.frame_type) {
+                        let empty: Vec<u8> = []
+                        let decoded = hframe_decode_payload(r.frame_type, 0u64, empty.view_of())?
+                        frame_reader_reset(mut r)
+                        if decoded is .Some(f) {
+                            return .Ok((.Some(f), cur))
+                        }
+                    } else {
+                        frame_reader_reset(mut r)
+                    }
+                } else if hframe_is_known_type(r.frame_type) {
+                    if flen > hframe_max_data(r.frame_type) {
+                        return .Err(.HttpExcessiveLoad)
+                    }
+                    r.buf.clear()
+                    r.remaining = flen
+                    r.state = .GetData
+                } else {
+                    r.remaining = flen
+                    r.state = .DiscardUnknown
+                }
+            }
+            .GetData => {
+                let avail = src.len() - cur
+                if avail == 0u64 {
+                    if fin {
+                        return .Err(.HttpFrame)
+                    }
+                    return .Ok((.None, cur))
+                }
+                let take = if avail < r.remaining { avail } else { r.remaining }
+                for i in 0..take {
+                    r.buf.push(src[cur + i])
+                }
+                cur += take
+                r.remaining -= take
+                if r.remaining == 0u64 {
+                    let decoded = hframe_decode_payload(r.frame_type, r.frame_len, r.buf.view_of())?
+                    frame_reader_reset(mut r)
+                    if decoded is .Some(f) {
+                        return .Ok((.Some(f), cur))
+                    }
+                }
+            }
+            .DiscardUnknown => {
+                let avail = src.len() - cur
+                if avail == 0u64 {
+                    if fin {
+                        return .Err(.HttpFrame)
+                    }
+                    return .Ok((.None, cur))
+                }
+                let skip = if avail < r.remaining { avail } else { r.remaining }
+                cur += skip
+                r.remaining -= skip
+                if r.remaining == 0u64 {
+                    frame_reader_reset(mut r)
+                }
+            }
+        }
+    }
+}
+
+// Decodes all complete frames from a contiguous slice (rejecting trailing partial frame).
+pub fn hframe_decode_all(src: [u8]) -> Result<Vec<HFrame>, H3Error> {
+    let reader = frame_reader_new()
+    let frames: Vec<HFrame> = []
+    let pos: u64 = 0u64
+    loop {
+        let (f_opt, next_pos) = frame_reader_next(mut reader, src, pos, true)?
+        pos = next_pos
+        match f_opt {
+            .Some(f) => frames.push(move f)
+            .None => return .Ok(frames)
+        }
+    }
+}

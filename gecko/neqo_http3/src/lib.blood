@@ -1,0 +1,289 @@
+namespace fireblood_gecko_neqo_http3
+
+// RFC 9114 HTTP/3 error codes, role/stream metadata, incremental QUIC varint
+// decoder, and unidirectional/bidirectional stream-head classification.
+// Clean-room Pure-Blood port mirroring Mozilla neqo-http3 (`lib.rs`,
+// `stream_type_reader.rs`).
+
+pub const HTTP3_UNI_STREAM_TYPE_CONTROL: u64 = 0x0u64
+pub const HTTP3_UNI_STREAM_TYPE_PUSH: u64 = 0x1u64
+pub const QPACK_UNI_STREAM_TYPE_ENCODER: u64 = 0x2u64
+pub const QPACK_UNI_STREAM_TYPE_DECODER: u64 = 0x3u64
+pub const WEBTRANSPORT_UNI_STREAM: u64 = 0x54u64
+pub const WEBTRANSPORT_STREAM: u64 = 0x41u64
+
+@derive(Copy, Eq, std.Show)
+pub enum H3Error {
+    HttpNoError
+    HttpGeneralProtocol
+    HttpGeneralProtocolStream
+    HttpInternal
+    HttpStreamCreation
+    HttpClosedCriticalStream
+    HttpFrameUnexpected
+    HttpFrame
+    HttpExcessiveLoad
+    HttpId
+    HttpSettings
+    HttpMissingSettings
+    HttpRequestRejected
+    HttpRequestCancelled
+    HttpRequestIncomplete
+    HttpMessage
+    HttpConnect
+    HttpVersionFallback
+    InvalidHeader
+    NotEnoughData
+    Internal
+}
+
+pub fn h3_error_code(err: H3Error) -> u64 {
+    match err {
+        .HttpNoError => 0x100u64
+        .HttpGeneralProtocol | .HttpGeneralProtocolStream => 0x101u64
+        .HttpInternal | .Internal => 0x102u64
+        .HttpStreamCreation => 0x103u64
+        .HttpClosedCriticalStream => 0x104u64
+        .HttpFrameUnexpected => 0x105u64
+        .HttpFrame => 0x106u64
+        .HttpExcessiveLoad => 0x107u64
+        .HttpId => 0x108u64
+        .HttpSettings => 0x109u64
+        .HttpMissingSettings => 0x10au64
+        .HttpRequestRejected => 0x10bu64
+        .HttpRequestCancelled => 0x10cu64
+        .HttpRequestIncomplete => 0x10du64
+        .HttpMessage | .InvalidHeader => 0x10eu64
+        .HttpConnect => 0x10fu64
+        .HttpVersionFallback => 0x110u64
+        .NotEnoughData => 0x106u64
+    }
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum H3Role {
+    Client
+    Server
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum H3StreamKind {
+    UniDi
+    BiDi
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum H3MessageType {
+    Request
+    Response
+}
+
+// Streaming RFC 9000 §16 variable-length integer decoder.
+@derive(Copy, Eq)
+pub struct IncrementalUintDecoder {
+    pub value: u64
+    pub remaining: u64
+    pub started: bool
+}
+
+pub fn inc_uint_new() -> IncrementalUintDecoder {
+    IncrementalUintDecoder {
+        value: 0u64
+        remaining: 1u64
+        started: false
+    }
+}
+
+pub fn inc_uint_reset(mut d: IncrementalUintDecoder) {
+    d.value = 0u64
+    d.remaining = 1u64
+    d.started = false
+}
+
+pub fn inc_uint_min_remaining(d: IncrementalUintDecoder) -> u64 {
+    d.remaining
+}
+
+pub fn inc_uint_in_progress(d: IncrementalUintDecoder) -> bool {
+    d.started
+}
+
+// Consumes bytes from `src[pos..]` up to completion of one QUIC varint.
+// Returns `(Option<value>, next_pos)`.
+pub fn inc_uint_consume(mut d: IncrementalUintDecoder, src: [u8], pos: u64) -> (Option<u64>, u64) {
+    let cur = pos
+    if cur >= src.len() {
+        return (.None, cur)
+    }
+    if !d.started {
+        let first = src[cur].to_u64()
+        cur += 1u64
+        let tag = first >> 6u64
+        d.value = first & 0x3fu64
+        let width = 1u64 << tag
+        d.remaining = width - 1u64
+        d.started = true
+        if d.remaining == 0u64 {
+            let v = d.value
+            inc_uint_reset(mut d)
+            return (.Some(v), cur)
+        }
+    }
+    while d.remaining > 0u64 && cur < src.len() {
+        d.value = (d.value << 8u64) | src[cur].to_u64()
+        cur += 1u64
+        d.remaining -= 1u64
+    }
+    if d.remaining == 0u64 {
+        let v = d.value
+        inc_uint_reset(mut d)
+        return (.Some(v), cur)
+    }
+    (.None, cur)
+}
+
+@derive(Copy, Eq)
+pub enum NewStreamType {
+    Control
+    Decoder
+    Encoder
+    WebTransportStream(u64)
+    Http(u64)
+    Unknown
+}
+
+// Maps an initial stream type varint + QUIC stream direction + local endpoint
+// role to a classified HTTP/3 stream type. Returns `.Ok(.None)` for
+// WebTransport streams, which require a second session-ID varint.
+pub fn classify_stream_type(
+    stream_type: u64
+    kind: H3StreamKind
+    role: H3Role
+) -> Result<Option<NewStreamType>, H3Error> {
+    match (stream_type, kind, role) {
+        (t, .UniDi, _) if t == HTTP3_UNI_STREAM_TYPE_CONTROL => .Ok(.Some(.Control))
+        (t, .UniDi, _) if t == QPACK_UNI_STREAM_TYPE_ENCODER => .Ok(.Some(.Decoder))
+        (t, .UniDi, _) if t == QPACK_UNI_STREAM_TYPE_DECODER => .Ok(.Some(.Encoder))
+        (t, .UniDi, _) if t == WEBTRANSPORT_UNI_STREAM => .Ok(.None)
+        (t, .BiDi, _) if t == WEBTRANSPORT_STREAM => .Ok(.None)
+        (t, .UniDi, .Client) if t == HTTP3_UNI_STREAM_TYPE_PUSH => .Err(.HttpId)
+        (t, .UniDi, .Server) if t == HTTP3_UNI_STREAM_TYPE_PUSH => .Err(.HttpStreamCreation)
+        (t, .BiDi, .Server) => {
+            if hframe_is_reserved(t) {
+                return .Err(.HttpFrameUnexpected)
+            }
+            if hframe_is_known_type(t) && t != HFRAME_TYPE_HEADERS {
+                .Err(.HttpFrame)
+            } else {
+                .Ok(.Some(.Http(t)))
+            }
+        }
+        (_, .BiDi, .Client) => .Err(.HttpStreamCreation)
+        _ => .Ok(.Some(.Unknown))
+    }
+}
+
+@derive(Copy, Eq)
+priv enum HeadReaderState {
+    ReadType
+    ReadId
+    Done
+}
+
+@derive(Copy, Eq)
+pub struct NewStreamHeadReader {
+    priv state: HeadReaderState
+    priv role: H3Role
+    priv kind: H3StreamKind
+    priv decoder: IncrementalUintDecoder
+}
+
+pub fn stream_head_reader_new(kind: H3StreamKind, role: H3Role) -> NewStreamHeadReader {
+    NewStreamHeadReader {
+        state: .ReadType
+        role
+        kind
+        decoder: inc_uint_new()
+    }
+}
+
+pub fn stream_head_reader_done(r: NewStreamHeadReader) -> bool {
+    r.state is .Done
+}
+
+pub fn stream_head_reader_reset(mut r: NewStreamHeadReader) {
+    r.state = .Done
+}
+
+priv fn map_stream_fin(decoded: Option<NewStreamType>) -> Result<Option<NewStreamType>, H3Error> {
+    match decoded {
+        .Some(.Control) | .Some(.Encoder) | .Some(.Decoder) => .Err(.HttpClosedCriticalStream)
+        .None => .Err(.HttpStreamCreation)
+        .Some(.Http(_)) => .Err(.HttpFrame)
+        .Some(.Unknown) => .Ok(.Some(.Unknown))
+        .Some(.WebTransportStream(_)) => .Err(.Internal)
+    }
+}
+
+// Feeds bytes from `src` (with optional stream `fin`) into the stream-head
+// reader. Returns `(Option<NewStreamType>, bytes_consumed)`.
+pub fn stream_head_reader_feed(
+    mut r: NewStreamHeadReader
+    src: [u8]
+    fin: bool
+) -> Result<(Option<NewStreamType>, u64), H3Error> {
+    let pos: u64 = 0u64
+    loop {
+        if r.state is .Done {
+            return .Ok((.None, pos))
+        }
+        let (decoded_opt, next_pos) = inc_uint_consume(mut r.decoder, src, pos)
+        pos = next_pos
+        let at_fin = fin && pos >= src.len()
+        let .Some(value) = decoded_opt else {
+            if at_fin {
+                r.state = .Done
+                return .Err(.HttpStreamCreation)
+            }
+            return .Ok((.None, pos))
+        }
+        match r.state {
+            .ReadType => {
+                let final_res = classify_stream_type(value, r.kind, r.role)
+                match final_res {
+                    .Err(e) => {
+                        r.state = .Done
+                        return .Err(e)
+                    }
+                    .Ok(t) => {
+                        if at_fin {
+                            r.state = .Done
+                            let mapped = map_stream_fin(t)?
+                            return .Ok((mapped, pos))
+                        }
+                        match t {
+                            .Some(st) => {
+                                r.state = .Done
+                                return .Ok((.Some(st), pos))
+                            }
+                            .None => {
+                                r.state = .ReadId
+                                inc_uint_reset(mut r.decoder)
+                            }
+                        }
+                    }
+                }
+            }
+            .ReadId => {
+                r.state = .Done
+                if at_fin {
+                    return .Err(.HttpGeneralProtocol)
+                }
+                return .Ok((.Some(.WebTransportStream(value)), pos))
+            }
+            .Done => {
+                return .Ok((.None, pos))
+            }
+        }
+    }
+}
