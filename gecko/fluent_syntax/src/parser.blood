@@ -1,0 +1,833 @@
+namespace fireblood_gecko_fluent_syntax
+
+// Pure-Blood port of Mozilla's `fluent-syntax` FTL 1.0 parser with multiline
+// dedentation, comment attachment, select expressions, call args, and Junk recovery.
+
+@derive(Copy, Eq)
+priv enum CommentLevel {
+    None,
+    Regular,
+    Group,
+    Resource,
+}
+
+@derive(Copy, Eq)
+priv enum TextPos {
+    InitialLineStart,
+    LineStart,
+    Continuation,
+}
+
+@derive(Copy, Eq)
+priv enum TextTerm {
+    LineFeed,
+    Crlf,
+    PlaceableStart,
+    Eof,
+}
+
+priv enum Placeholder {
+    Placeable(Expression),
+    Text {
+        start: u64
+        end: u64
+        indent: u64
+        pos: TextPos
+    },
+}
+
+priv struct FtlParser {
+    src: Vec<u8>
+    ptr: u64
+    len: u64
+}
+
+priv fn fp_new(input: str) -> FtlParser {
+    let bytes = std.bytes.of_str(input)
+    let n = bytes.len()
+    FtlParser { src: move bytes, ptr: 0u64, len: n }
+}
+
+priv fn fp_byte(p: FtlParser, idx: u64) -> Option<u8> {
+    if idx < p.len { .Some(p.src[idx]) } else { .None }
+}
+
+priv fn fp_cur(p: FtlParser) -> Option<u8> {
+    fp_byte(p, p.ptr)
+}
+
+priv fn fp_is_cur(p: FtlParser, b: u8) -> bool {
+    p.ptr < p.len && p.src[p.ptr] == b
+}
+
+priv fn fp_is_at(p: FtlParser, b: u8, pos: u64) -> bool {
+    pos < p.len && p.src[pos] == b
+}
+
+priv fn fp_slice(p: FtlParser, start: u64, end: u64) -> str {
+    if end <= start || start >= p.len { return "" }
+    let e = if end > p.len { p.len } else { end }
+    std.text.from_utf8_slice(p.src[start..e]) ?? ""
+}
+
+priv fn take_if(mut p: FtlParser, b: u8) -> bool {
+    if fp_is_cur(p, b) {
+        p.ptr += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn expect_byte(mut p: FtlParser, b: u8) -> Result<(), ParserError> {
+    if !fp_is_cur(p, b) {
+        return .Err(make_err(.ExpectedToken, p.ptr, p.ptr + 1u64))
+    }
+    p.ptr += 1u64
+    .Ok(())
+}
+
+priv fn skip_blank_inline(mut p: FtlParser) -> u64 {
+    let start = p.ptr
+    while (p.ptr < p.len && p.src[p.ptr] == 32u8) {
+        p.ptr += 1u64
+    }
+    p.ptr - start
+}
+
+priv fn skip_eol(mut p: FtlParser) -> bool {
+    if p.ptr >= p.len { return false }
+    let b = p.src[p.ptr]
+    if b == 10u8 {
+        p.ptr += 1u64
+        true
+    } else if b == 13u8 && fp_is_at(p, 10u8, p.ptr + 1u64) {
+        p.ptr += 2u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn is_eol(p: FtlParser) -> bool {
+    if p.ptr >= p.len { return true }
+    let b = p.src[p.ptr]
+    b == 10u8 || (b == 13u8 && fp_is_at(p, 10u8, p.ptr + 1u64))
+}
+
+priv fn skip_blank_block(mut p: FtlParser) -> u64 {
+    let count: u64 = 0u64
+    loop {
+        let start = p.ptr
+        let _ = skip_blank_inline(mut p)
+        if !skip_eol(mut p) {
+            p.ptr = start
+            break
+        }
+        count += 1u64
+    }
+    count
+}
+
+priv fn skip_blank(mut p: FtlParser) {
+    while (p.ptr < p.len) {
+        let b = p.src[p.ptr]
+        if b == 32u8 || b == 10u8 {
+            p.ptr += 1u64
+        } else if b == 13u8 && fp_is_at(p, 10u8, p.ptr + 1u64) {
+            p.ptr += 2u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn skip_to_next_entry_start(mut p: FtlParser) {
+    while (p.ptr < p.len) {
+        let b = p.src[p.ptr]
+        let new_line = p.ptr == 0u64 || fp_is_at(p, 10u8, p.ptr - 1u64)
+        if new_line && (is_ascii_alpha(b) || b == 45u8 || b == 35u8) {
+            break
+        }
+        p.ptr += 1u64
+    }
+}
+
+priv fn is_ident_start(p: FtlParser) -> bool {
+    let .Some(b) = fp_cur(p) else { return false }
+    is_ascii_alpha(b)
+}
+
+priv fn get_identifier_unchecked(mut p: FtlParser) -> str {
+    let start = p.ptr - 1u64
+    while (p.ptr < p.len) {
+        let b = p.src[p.ptr]
+        if is_ascii_alnum(b) || b == 45u8 || b == 95u8 {
+            p.ptr += 1u64
+        } else {
+            break
+        }
+    }
+    fp_slice(p, start, p.ptr)
+}
+
+priv fn get_identifier(mut p: FtlParser) -> Result<str, ParserError> {
+    if !is_ident_start(p) {
+        return .Err(make_err(.ExpectedCharRange, p.ptr, p.ptr + 1u64))
+    }
+    p.ptr += 1u64
+    .Ok(get_identifier_unchecked(mut p))
+}
+
+priv fn is_callee(name: str) -> bool {
+    let bs = std.bytes.of_str(name)
+    if bs.len() == 0u64 { return false }
+    for i in 0..bs.len() {
+        let c = bs[i]
+        if !(is_ascii_upper(c) || is_ascii_digit(c) || c == 95u8 || c == 45u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn skip_digits(mut p: FtlParser) -> Result<(), ParserError> {
+    let start = p.ptr
+    while (p.ptr < p.len && is_ascii_digit(p.src[p.ptr])) {
+        p.ptr += 1u64
+    }
+    if p.ptr == start {
+        .Err(make_err(.ExpectedCharRange, p.ptr, p.ptr + 1u64))
+    } else {
+        .Ok(())
+    }
+}
+
+priv fn get_number_literal(mut p: FtlParser) -> Result<str, ParserError> {
+    let start = p.ptr
+    let _ = take_if(mut p, 45u8)
+    skip_digits(mut p)?
+    if take_if(mut p, 46u8) {
+        skip_digits(mut p)?
+    }
+    .Ok(fp_slice(p, start, p.ptr))
+}
+
+priv fn skip_unicode_escape(mut p: FtlParser, length: u64) -> Result<(), ParserError> {
+    let start = p.ptr
+    for _ in 0..length {
+        let .Some(b) = fp_cur(p) else { break }
+        if is_ascii_hexdigit(b) {
+            p.ptr += 1u64
+        } else {
+            break
+        }
+    }
+    if p.ptr - start != length {
+        return .Err(make_err(.InvalidUnicodeEscapeSequence, start, p.ptr))
+    }
+    .Ok(())
+}
+
+priv fn get_comment_level(mut p: FtlParser) -> CommentLevel {
+    if take_if(mut p, 35u8) {
+        if take_if(mut p, 35u8) {
+            if take_if(mut p, 35u8) {
+                return .Resource
+            }
+            return .Group
+        }
+        return .Regular
+    }
+    .None
+}
+
+priv fn comment_level_len(lvl: CommentLevel) -> u64 {
+    match lvl {
+        .None => 0u64,
+        .Regular => 1u64,
+        .Group => 2u64,
+        .Resource => 3u64,
+    }
+}
+
+priv fn get_comment_line(mut p: FtlParser) -> str {
+    let start = p.ptr
+    while (!is_eol(p)) {
+        p.ptr += 1u64
+    }
+    fp_slice(p, start, p.ptr)
+}
+
+priv fn get_comment(mut p: FtlParser) -> Result<(Comment, CommentLevel), ParserError> {
+    let level: CommentLevel = .None
+    let lines: Vec<str> = []
+    while (p.ptr < p.len) {
+        let line_level = get_comment_level(mut p)
+        if line_level is .None {
+            if p.ptr > 0u64 { p.ptr -= 1u64 }
+            break
+        }
+        if !(level is .None) && line_level != level {
+            p.ptr -= comment_level_len(line_level)
+            break
+        }
+        level = line_level
+        if p.ptr == p.len {
+            break
+        } else if is_eol(p) {
+            lines.push(get_comment_line(mut p))
+        } else {
+            let sp_res = expect_byte(mut p, 32u8)
+            if sp_res is .Err(e) {
+                if lines.len() == 0u64 {
+                    return .Err(e)
+                }
+                p.ptr -= comment_level_len(line_level)
+                break
+            }
+            lines.push(get_comment_line(mut p))
+        }
+        let _ = skip_eol(mut p)
+    }
+    .Ok((Comment { content: move lines }, level))
+}
+
+priv fn get_attribute_accessor(mut p: FtlParser) -> Result<Option<str>, ParserError> {
+    if take_if(mut p, 46u8) {
+        let id = get_identifier(mut p)?
+        .Ok(.Some(move id))
+    } else {
+        .Ok(.None)
+    }
+}
+
+priv fn is_byte_pattern_cont(b: u8) -> bool {
+    b != 46u8 && b != 125u8 && b != 91u8 && b != 42u8
+}
+
+priv fn is_slice_blank(p: FtlParser, start: u64, end: u64) -> bool {
+    for i in start..end {
+        if p.src[i] != 32u8 { return false }
+    }
+    true
+}
+
+priv fn get_text_slice(mut p: FtlParser) -> Result<(u64, u64, bool, TextTerm), ParserError> {
+    let start = p.ptr
+    if p.ptr >= p.len {
+        return .Ok((start, p.ptr, true, .Eof))
+    }
+    let idx = p.ptr
+    while (idx < p.len) {
+        let ch = p.src[idx]
+        if ch == 125u8 {
+            p.ptr = idx
+            return .Err(make_err(.UnbalancedClosingBrace, p.ptr, p.ptr + 1u64))
+        }
+        if ch == 123u8 {
+            p.ptr = idx
+            return .Ok((start, idx, is_slice_blank(p, start, idx), .PlaceableStart))
+        }
+        if ch == 10u8 {
+            if idx > start && p.src[idx - 1u64] == 13u8 {
+                let text_end = idx - 1u64
+                p.ptr = idx + 1u64
+                return .Ok((start, idx, is_slice_blank(p, start, text_end), .Crlf))
+            }
+            p.ptr = idx + 1u64
+            return .Ok((start, idx + 1u64, is_slice_blank(p, start, idx), .LineFeed))
+        }
+        idx += 1u64
+    }
+    p.ptr = p.len
+    .Ok((start, p.len, is_slice_blank(p, start, p.len), .Eof))
+}
+
+priv fn str_vec_contains(xs: [str], target: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+priv fn get_call_arguments(mut p: FtlParser) -> Result<Option<CallArguments>, ParserError> {
+    skip_blank(mut p)
+    if !take_if(mut p, 40u8) {
+        return .Ok(.None)
+    }
+    let positional: Vec<InlineExpression> = []
+    let named: Vec<NamedArgument> = []
+    let arg_names: Vec<str> = []
+    skip_blank(mut p)
+
+    while (p.ptr < p.len) {
+        if fp_is_cur(p, 41u8) { break }
+        let expr = get_inline_expression(mut p, false)?
+        let is_named = false
+        let named_key: str = ""
+        if expr is .MessageReference { id, attribute } && attribute.is_none() {
+            skip_blank(mut p)
+            if fp_is_cur(p, 58u8) {
+                is_named = true
+                named_key = id.clone()
+            }
+        }
+        if is_named {
+            if str_vec_contains(arg_names.view_of(), named_key) {
+                return .Err(make_err(.DuplicatedNamedArgument, p.ptr, p.ptr + 1u64))
+            }
+            p.ptr += 1u64
+            skip_blank(mut p)
+            let val = get_inline_expression(mut p, true)?
+            arg_names.push(named_key.clone())
+            named.push(NamedArgument { name: move named_key, value: move val })
+        } else {
+            if arg_names.len() > 0u64 {
+                return .Err(make_err(.PositionalArgumentFollowsNamed, p.ptr, p.ptr + 1u64))
+            }
+            positional.push(move expr)
+        }
+        skip_blank(mut p)
+        let _ = take_if(mut p, 44u8)
+        skip_blank(mut p)
+    }
+    expect_byte(mut p, 41u8)?
+    .Ok(.Some(CallArguments { positional: move positional, named: move named }))
+}
+
+priv fn get_inline_expression(mut p: FtlParser, only_literal: bool) -> Result<InlineExpression, ParserError> {
+    let .Some(b) = fp_cur(p) else {
+        return .Err(make_err(if only_literal { .ExpectedLiteral } else { .ExpectedInlineExpression }, p.ptr, p.ptr + 1u64))
+    }
+    if b == 34u8 {
+        p.ptr += 1u64
+        let start = p.ptr
+        while (p.ptr < p.len) {
+            let ch = p.src[p.ptr]
+            if ch == 92u8 {
+                let .Some(esc) = fp_byte(p, p.ptr + 1u64) else {
+                    return .Err(make_err(.UnknownEscapeSequence, p.ptr, p.ptr + 1u64))
+                }
+                if esc == 92u8 || esc == 123u8 || esc == 34u8 {
+                    p.ptr += 2u64
+                } else if esc == 117u8 {
+                    p.ptr += 2u64
+                    skip_unicode_escape(mut p, 4u64)?
+                } else if esc == 85u8 {
+                    p.ptr += 2u64
+                    skip_unicode_escape(mut p, 6u64)?
+                } else {
+                    return .Err(make_err(.UnknownEscapeSequence, p.ptr, p.ptr + 2u64))
+                }
+            } else if ch == 34u8 {
+                break
+            } else if ch == 10u8 {
+                return .Err(make_err(.UnterminatedStringLiteral, p.ptr, p.ptr + 1u64))
+            } else {
+                p.ptr += 1u64
+            }
+        }
+        expect_byte(mut p, 34u8)?
+        return .Ok(.StringLiteral(fp_slice(p, start, p.ptr - 1u64)))
+    }
+    if is_ascii_digit(b) {
+        let num = get_number_literal(mut p)?
+        return .Ok(.NumberLiteral(move num))
+    }
+    if b == 45u8 && !only_literal {
+        p.ptr += 1u64
+        if is_ident_start(p) {
+            p.ptr += 1u64
+            let id = get_identifier_unchecked(mut p)
+            let attr = get_attribute_accessor(mut p)?
+            let args = get_call_arguments(mut p)?
+            return .Ok(.TermReference { id: move id, attribute: move attr, arguments: move args })
+        }
+        p.ptr -= 1u64
+        let num = get_number_literal(mut p)?
+        return .Ok(.NumberLiteral(move num))
+    }
+    if b == 36u8 && !only_literal {
+        p.ptr += 1u64
+        let id = get_identifier(mut p)?
+        return .Ok(.VariableReference(move id))
+    }
+    if is_ascii_alpha(b) && !only_literal {
+        p.ptr += 1u64
+        let id = get_identifier_unchecked(mut p)
+        let args_opt = get_call_arguments(mut p)?
+        if args_opt is .Some(args) {
+            if !is_callee(id) {
+                return .Err(make_err(.ForbiddenCallee, p.ptr, p.ptr + 1u64))
+            }
+            return .Ok(.FunctionReference { id: move id, arguments: move args })
+        }
+        let attr = get_attribute_accessor(mut p)?
+        return .Ok(.MessageReference { id: move id, attribute: move attr })
+    }
+    if b == 123u8 && !only_literal {
+        p.ptr += 1u64
+        let exp = get_placeable(mut p)?
+        return .Ok(.Placeable(Box.new(move exp)))
+    }
+    .Err(make_err(if only_literal { .ExpectedLiteral } else { .ExpectedInlineExpression }, p.ptr, p.ptr + 1u64))
+}
+
+priv fn get_variant_key(mut p: FtlParser) -> Result<VariantKey, ParserError> {
+    skip_blank(mut p)
+    let .Some(b) = fp_cur(p) else { return .Err(make_err(.ExpectedCharRange, p.ptr, p.ptr + 1u64)) }
+    let key: VariantKey = if is_ascii_digit(b) || b == 45u8 {
+        let num = get_number_literal(mut p)?
+        .NumberLiteral(move num)
+    } else {
+        let id = get_identifier(mut p)?
+        .Identifier(move id)
+    }
+    skip_blank(mut p)
+    expect_byte(mut p, 93u8)?
+    .Ok(move key)
+}
+
+priv fn get_variants(mut p: FtlParser) -> Result<Vec<Variant>, ParserError> {
+    let variants: Vec<Variant> = []
+    let has_default = false
+    loop {
+        let is_def = take_if(mut p, 42u8)
+        if is_def {
+            if has_default {
+                return .Err(make_err(.MultipleDefaultVariants, p.ptr, p.ptr + 1u64))
+            }
+            has_default = true
+        }
+        if !take_if(mut p, 91u8) { break }
+        let key = get_variant_key(mut p)?
+        let .Some(val) = get_pattern(mut p)? else {
+            return .Err(make_err(.MissingValue, p.ptr, p.ptr + 1u64))
+        }
+        variants.push(Variant { key: move key, value: move val, is_default: is_def })
+        skip_blank(mut p)
+    }
+    if !has_default {
+        return .Err(make_err(.MissingDefaultVariant, p.ptr, p.ptr + 1u64))
+    }
+    .Ok(move variants)
+}
+
+priv fn get_expression(mut p: FtlParser) -> Result<Expression, ParserError> {
+    let exp = get_inline_expression(mut p, false)?
+    skip_blank(mut p)
+    if !fp_is_cur(p, 45u8) || !fp_is_at(p, 62u8, p.ptr + 1u64) {
+        if exp is .TermReference { attribute, .. } && attribute.is_some() {
+            return .Err(make_err(.TermAttributeAsPlaceable, p.ptr, p.ptr + 1u64))
+        }
+        return .Ok(.Inline(move exp))
+    }
+    match exp {
+        .MessageReference { attribute, .. } => {
+            return .Err(make_err(
+                if attribute.is_none() { .MessageReferenceAsSelector } else { .MessageAttributeAsSelector },
+                p.ptr, p.ptr + 1u64,
+            ))
+        },
+        .TermReference { attribute, .. } => {
+            if attribute.is_none() {
+                return .Err(make_err(.TermReferenceAsSelector, p.ptr, p.ptr + 1u64))
+            }
+        },
+        .StringLiteral(_) => {},
+        .NumberLiteral(_) => {},
+        .VariableReference(_) => {},
+        .FunctionReference { .. } => {},
+        .Placeable(_) => {
+            return .Err(make_err(.ExpectedSimpleExpressionAsSelector, p.ptr, p.ptr + 1u64))
+        },
+    }
+    p.ptr += 2u64
+    let _ = skip_blank_inline(mut p)
+    if !skip_eol(mut p) {
+        return .Err(make_err(.ExpectedCharRange, p.ptr, p.ptr + 1u64))
+    }
+    skip_blank(mut p)
+    let variants = get_variants(mut p)?
+    .Ok(.Select { selector: move exp, variants: move variants })
+}
+
+priv fn get_placeable(mut p: FtlParser) -> Result<Expression, ParserError> {
+    skip_blank(mut p)
+    let exp = get_expression(mut p)?
+    let _ = skip_blank_inline(mut p)
+    expect_byte(mut p, 125u8)?
+    if exp is .Inline(ie) && ie is .TermReference { attribute, .. } && attribute.is_some() {
+        return .Err(make_err(.TermAttributeAsPlaceable, p.ptr, p.ptr + 1u64))
+    }
+    .Ok(move exp)
+}
+
+priv fn get_pattern(mut p: FtlParser) -> Result<Option<Pattern>, ParserError> {
+    let items: Vec<Placeholder> = []
+    let last_non_blank: Option<u64> = .None
+    let common_indent: Option<u64> = .None
+
+    let _ = skip_blank_inline(mut p)
+    let role: TextPos = if skip_eol(mut p) {
+        let _ = skip_blank_block(mut p)
+        .LineStart
+    } else {
+        .InitialLineStart
+    }
+
+    while (p.ptr < p.len) {
+        if take_if(mut p, 123u8) {
+            if role is .LineStart {
+                common_indent = .Some(0u64)
+            }
+            let exp = get_placeable(mut p)?
+            last_non_blank = .Some(items.len())
+            items.push(.Placeable(move exp))
+            role = .Continuation
+        } else {
+            let slice_start = p.ptr
+            let indent: u64 = 0u64
+            if role is .LineStart {
+                indent = skip_blank_inline(mut p)
+                let .Some(b) = fp_cur(p) else { break }
+                if indent == 0u64 {
+                    if b != 13u8 && b != 10u8 { break }
+                } else if !is_byte_pattern_cont(b) {
+                    p.ptr = slice_start
+                    break
+                }
+            }
+            let (s_start, s_end, is_blank, term) = get_text_slice(mut p)?
+            if s_start != s_end {
+                if role is .LineStart && !is_blank {
+                    if common_indent is .Some(ci) {
+                        if indent < ci { common_indent = .Some(indent) }
+                    } else {
+                        common_indent = .Some(indent)
+                    }
+                }
+                if !(role is .LineStart) || !is_blank || term is .LineFeed {
+                    if !is_blank {
+                        last_non_blank = .Some(items.len())
+                    }
+                    items.push(.Text { start: slice_start, end: s_end, indent: indent, pos: role })
+                }
+            }
+            role = match term {
+                .LineFeed => .LineStart,
+                .Crlf => .LineStart,
+                .PlaceableStart => .Continuation,
+                .Eof => .Continuation,
+            }
+        }
+    }
+
+    let .Some(last_idx) = last_non_blank else { return .Ok(.None) }
+    while (items.len() > last_idx + 1u64) {
+        let _ = try { items.pop()? } catch { std.NotFound { .. } => break }
+    }
+    let rev: Vec<Placeholder> = []
+    while (items.len() > 0u64) {
+        let it = try { items.pop()? } catch { std.NotFound { .. } => break }
+        rev.push(move it)
+    }
+    let elems: Vec<PatternElement> = []
+    let taken: u64 = 0u64
+    while (rev.len() > 0u64) {
+        let elem = try { rev.pop()? } catch { std.NotFound { .. } => break }
+        match elem {
+            .Placeable(expression) => {
+                elems.push(.Placeable(move expression))
+            },
+            .Text { start, end, indent, pos } => {
+                let adj_start = if pos is .LineStart {
+                    match common_indent {
+                        .Some(ci) => start + (if indent < ci { indent } else { ci }),
+                        .None => start + indent,
+                    }
+                } else {
+                    start
+                }
+                let raw = fp_slice(p, adj_start, end)
+                let final_val = if taken == last_idx { str_trim_end_sp(raw) } else { move raw }
+                elems.push(.TextElement(move final_val))
+            },
+        }
+        taken += 1u64
+    }
+    .Ok(.Some(Pattern { elements: move elems }))
+}
+
+priv fn get_attributes(mut p: FtlParser) -> Vec<Attribute> {
+    let attrs: Vec<Attribute> = []
+    loop {
+        let line_start = p.ptr
+        let _ = skip_blank_inline(mut p)
+        if !take_if(mut p, 46u8) {
+            p.ptr = line_start
+            break
+        }
+        let id_res = get_identifier(mut p)
+        let .Ok(id) = id_res else {
+            p.ptr = line_start
+            break
+        }
+        let _ = skip_blank_inline(mut p)
+        if expect_byte(mut p, 61u8).is_err() {
+            p.ptr = line_start
+            break
+        }
+        let pat_res = get_pattern(mut p)
+        let .Ok(.Some(pat)) = pat_res else {
+            p.ptr = line_start
+            break
+        }
+        attrs.push(Attribute { id: move id, value: move pat })
+    }
+    attrs
+}
+
+priv fn get_message(mut p: FtlParser, entry_start: u64) -> Result<Message, ParserError> {
+    let id = get_identifier(mut p)?
+    let _ = skip_blank_inline(mut p)
+    expect_byte(mut p, 61u8)?
+    let pattern = get_pattern(mut p)?
+    let _ = skip_blank_block(mut p)
+    let attributes = get_attributes(mut p)
+    if pattern.is_none() && attributes.len() == 0u64 {
+        return .Err(make_err(.ExpectedMessageField, entry_start, p.ptr))
+    }
+    .Ok(Message { id: move id, value: move pattern, attributes: move attributes, comment: .None })
+}
+
+priv fn get_term(mut p: FtlParser, entry_start: u64) -> Result<Term, ParserError> {
+    expect_byte(mut p, 45u8)?
+    let id = get_identifier(mut p)?
+    let _ = skip_blank_inline(mut p)
+    expect_byte(mut p, 61u8)?
+    let _ = skip_blank_inline(mut p)
+    let pattern = get_pattern(mut p)?
+    let _ = skip_blank_block(mut p)
+    let attributes = get_attributes(mut p)
+    let .Some(value) = pattern else {
+        return .Err(make_err(.ExpectedTermField, entry_start, p.ptr))
+    }
+    .Ok(Term { id: move id, value: move value, attributes: move attributes, comment: .None })
+}
+
+priv fn get_entry(mut p: FtlParser, entry_start: u64) -> Result<Entry, ParserError> {
+    let .Some(b) = fp_cur(p) else {
+        return .Err(make_err(.ExpectedCharRange, entry_start, entry_start + 1u64))
+    }
+    if b == 35u8 {
+        let (comment, lvl) = get_comment(mut p)?
+        match lvl {
+            .Regular => .Ok(.CommentEntry(move comment)),
+            .Group => .Ok(.GroupComment(move comment)),
+            .Resource => .Ok(.ResourceComment(move comment)),
+            .None => .Err(make_err(.ExpectedToken, entry_start, entry_start + 1u64)),
+        }
+    } else if b == 45u8 {
+        let t = get_term(mut p, entry_start)?
+        .Ok(.TermEntry(move t))
+    } else {
+        let m = get_message(mut p, entry_start)?
+        .Ok(.MessageEntry(move m))
+    }
+}
+
+pub fn parse_ftl_with_errors(input: str) -> (Resource, Vec<ParserError>) {
+    let p = fp_new(input)
+    let body: Vec<Entry> = []
+    let errors: Vec<ParserError> = []
+    let _ = skip_blank_block(mut p)
+    let last_comment: Option<Comment> = .None
+    let last_blank_count: u64 = 0u64
+
+    while (p.ptr < p.len) {
+        let entry_start = p.ptr
+        let entry_res = get_entry(mut p, entry_start)
+        let pending = last_comment
+        last_comment = .None
+
+        match entry_res {
+            .Ok(.MessageEntry(m)) => {
+                if pending is .Some(cm) {
+                    if last_blank_count < 2u64 {
+                        m.comment = .Some(move cm)
+                    } else {
+                        body.push(.CommentEntry(move cm))
+                    }
+                }
+                body.push(.MessageEntry(move m))
+            },
+            .Ok(.TermEntry(t)) => {
+                if pending is .Some(cm) {
+                    if last_blank_count < 2u64 {
+                        t.comment = .Some(move cm)
+                    } else {
+                        body.push(.CommentEntry(move cm))
+                    }
+                }
+                body.push(.TermEntry(move t))
+            },
+            .Ok(.CommentEntry(new_cm)) => {
+                if pending is .Some(cm) {
+                    body.push(.CommentEntry(move cm))
+                }
+                last_comment = .Some(move new_cm)
+            },
+            .Ok(.GroupComment(gc)) => {
+                if pending is .Some(cm) {
+                    body.push(.CommentEntry(move cm))
+                }
+                body.push(.GroupComment(move gc))
+            },
+            .Ok(.ResourceComment(rc)) => {
+                if pending is .Some(cm) {
+                    body.push(.CommentEntry(move cm))
+                }
+                body.push(.ResourceComment(move rc))
+            },
+            .Ok(.Junk(jk)) => {
+                if pending is .Some(cm) {
+                    body.push(.CommentEntry(move cm))
+                }
+                body.push(.Junk(move jk))
+            },
+            .Err(err) => {
+                if pending is .Some(cm) {
+                    body.push(.CommentEntry(move cm))
+                }
+                skip_to_next_entry_start(mut p)
+                let fixed_err = ParserError {
+                    pos_start: err.pos_start,
+                    pos_end: err.pos_end,
+                    slice_start: entry_start,
+                    slice_end: p.ptr,
+                    has_slice: true,
+                    kind: err.kind,
+                }
+                errors.push(fixed_err)
+                body.push(.Junk(fp_slice(p, entry_start, p.ptr)))
+            },
+        }
+        last_blank_count = skip_blank_block(mut p)
+    }
+
+    if last_comment is .Some(cm) {
+        body.push(.CommentEntry(move cm))
+    }
+    (Resource { body: move body }, move errors)
+}
+
+pub fn parse_ftl(input: str) -> Result<Resource, (Resource, Vec<ParserError>)> {
+    let (res, errs) = parse_ftl_with_errors(input)
+    if errs.len() == 0u64 {
+        .Ok(move res)
+    } else {
+        .Err((move res, move errs))
+    }
+}
