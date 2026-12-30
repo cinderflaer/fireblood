@@ -1,0 +1,392 @@
+namespace fireblood_gecko_mozilla_mls_rs_core
+
+// Pure-Blood port of `mls-rs-core` (`engine/third_party/rust/mls-rs-core/`):
+// RFC 9420 Appendix C Left-Balanced Binary Tree (LBBT) ratchet-tree math,
+// §2.1.2 MLS TLS variable-length integer codec, and §17.1 IANA cipher suites
+// plus §13.5 GREASE detection. Zero unsafe.
+
+pub const MLS_VARINT_MAX: u32 = 1073741823u32 // (1 << 30) - 1
+
+/// Errors from RFC 9420 ratchet-tree operations.
+@derive(Copy, Eq)
+pub enum MlsTreeErr {
+    EmptyTree,
+    NodeOutOfBounds,
+    LeafNode,
+    NoParent,
+}
+
+/// Errors from RFC 9420 §2.1.2 MLS variable-length integer codec.
+@derive(Copy, Eq)
+pub enum MlsWireErr {
+    VarintOutOfRange,
+    InvalidPrefix,
+    Truncated,
+    NonMinimal,
+}
+
+/// IANA RFC 9420 §17.1 MLS cipher suite identifier.
+@derive(Copy, Eq)
+pub struct MlsCipherSuite {
+    pub id: u16,
+}
+
+pub const CS_CURVE25519_AES128: MlsCipherSuite = MlsCipherSuite { id: 1u16 }
+pub const CS_P256_AES128: MlsCipherSuite = MlsCipherSuite { id: 2u16 }
+pub const CS_CURVE25519_CHACHA: MlsCipherSuite = MlsCipherSuite { id: 3u16 }
+pub const CS_CURVE448_AES256: MlsCipherSuite = MlsCipherSuite { id: 4u16 }
+pub const CS_P521_AES256: MlsCipherSuite = MlsCipherSuite { id: 5u16 }
+pub const CS_CURVE448_CHACHA: MlsCipherSuite = MlsCipherSuite { id: 6u16 }
+pub const CS_P384_AES256: MlsCipherSuite = MlsCipherSuite { id: 7u16 }
+
+// ---------------------------------------------------------------------------
+// RFC 9420 Appendix C / §4.1.2 Left-Balanced Binary Tree (LBBT) math
+// ---------------------------------------------------------------------------
+
+/// `floor(log2(x))` for `x > 0`, returning `0` when `x == 0`.
+pub fn log2_floor(x: u32) -> u32 {
+    if x == 0u32 {
+        return 0u32
+    }
+    let k = 0u32
+    let v = x
+    while v > 1u32 {
+        v = v >> 1u32
+        k += 1u32
+    }
+    k
+}
+
+/// Number of nodes in an `n`-leaf LBBT: `0` if `n == 0`, else `2 * (n - 1) + 1`.
+pub fn node_width(leaf_count: u32) -> u32 {
+    if leaf_count == 0u32 {
+        0u32
+    } else {
+        (2u32 * (leaf_count - 1u32)) + 1u32
+    }
+}
+
+/// Map leaf index `l` to node index `2 * l`.
+pub fn leaf_to_node(leaf_idx: u32) -> u32 {
+    leaf_idx * 2u32
+}
+
+/// Map node index `x` to leaf index `x / 2` if `x` is even (a leaf).
+pub fn node_to_leaf(node_idx: u32) -> Option<u32> {
+    if (node_idx & 1u32) == 0u32 {
+        .Some(node_idx >> 1u32)
+    } else {
+        .None
+    }
+}
+
+/// True iff `x` is a leaf node (even index).
+pub fn is_leaf(x: u32) -> bool {
+    (x & 1u32) == 0u32
+}
+
+/// Level of node `x` in the LBBT (trailing 1-bits of `x`).
+pub fn level(x: u32) -> u32 {
+    if (x & 1u32) == 0u32 {
+        return 0u32
+    }
+    let k = 0u32
+    while ((x >> k) & 1u32) == 1u32 {
+        k += 1u32
+    }
+    k
+}
+
+/// Root node index of an `n`-leaf LBBT.
+pub fn root(leaf_count: u32) -> Result<u32, MlsTreeErr> {
+    if leaf_count == 0u32 {
+        return .Err(.EmptyTree)
+    }
+    let w = node_width(leaf_count)
+    .Ok((1u32 << log2_floor(w)) - 1u32)
+}
+
+/// Left child of internal node `x`.
+pub fn left(x: u32) -> Result<u32, MlsTreeErr> {
+    let k = level(x)
+    if k == 0u32 {
+        return .Err(.LeafNode)
+    }
+    .Ok(x ^ (1u32 << (k - 1u32)))
+}
+
+/// Unbounded right child of internal node `x` (may be `>= node_width(n)` in non-power-of-2 trees).
+pub fn right(x: u32) -> Result<u32, MlsTreeErr> {
+    let k = level(x)
+    if k == 0u32 {
+        return .Err(.LeafNode)
+    }
+    .Ok(x ^ (3u32 << (k - 1u32)))
+}
+
+/// Right child of internal node `x` trimmed to the `leaf_count`-leaf LBBT per RFC 9420 §4.1.2.
+pub fn right_in_tree(x: u32, leaf_count: u32) -> Result<u32, MlsTreeErr> {
+    let w = node_width(leaf_count)
+    if w == 0u32 {
+        return .Err(.EmptyTree)
+    }
+    if x >= w {
+        return .Err(.NodeOutOfBounds)
+    }
+    let r = match right(x) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    while r >= w {
+        r = match left(r) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(r)
+}
+
+priv fn parent_step(x: u32) -> u32 {
+    let k = level(x)
+    let b = (x >> (k + 1u32)) & 1u32
+    (x | (1u32 << k)) ^ (b << (k + 1u32))
+}
+
+/// Parent of node `x` in a `leaf_count`-leaf LBBT.
+pub fn parent(x: u32, leaf_count: u32) -> Result<u32, MlsTreeErr> {
+    let r = match root(leaf_count) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let w = node_width(leaf_count)
+    if x >= w {
+        return .Err(.NodeOutOfBounds)
+    }
+    if x == r {
+        return .Err(.NoParent)
+    }
+    let p = parent_step(x)
+    while p >= w {
+        p = parent_step(p)
+    }
+    .Ok(p)
+}
+
+/// Sibling of node `x` in a `leaf_count`-leaf LBBT.
+pub fn sibling(x: u32, leaf_count: u32) -> Result<u32, MlsTreeErr> {
+    let p = match parent(x, leaf_count) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if x < p {
+        right_in_tree(p, leaf_count)
+    } else {
+        left(p)
+    }
+}
+
+/// Direct path from `leaf_idx` (exclusive) up to `root(leaf_count)` (inclusive).
+pub fn direct_path(leaf_idx: u32, leaf_count: u32) -> Result<Vec<u32>, MlsTreeErr> {
+    let r = match root(leaf_count) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if leaf_idx >= leaf_count {
+        return .Err(.NodeOutOfBounds)
+    }
+    let path: Vec<u32> = Vec.new()
+    let cur = leaf_to_node(leaf_idx)
+    while cur != r {
+        cur = match parent(cur, leaf_count) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        path.push(cur)
+    }
+    .Ok(path)
+}
+
+/// Copath of `leaf_idx`: sibling of each node from `leaf_idx` up to (but excluding) the root.
+pub fn copath(leaf_idx: u32, leaf_count: u32) -> Result<Vec<u32>, MlsTreeErr> {
+    let r = match root(leaf_count) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if leaf_idx >= leaf_count {
+        return .Err(.NodeOutOfBounds)
+    }
+    let path: Vec<u32> = Vec.new()
+    let cur = leaf_to_node(leaf_idx)
+    while cur != r {
+        let sib = match sibling(cur, leaf_count) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        path.push(sib)
+        cur = match parent(cur, leaf_count) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(path)
+}
+
+/// Exact RFC 9420 §4.1.2 lowest common ancestor of node indices `x` and `y` in the unbounded LBBT.
+pub fn common_ancestor(x: u32, y: u32) -> u32 {
+    let lx = level(x) + 1u32
+    let ly = level(y) + 1u32
+    if lx <= ly && (x >> ly) == (y >> ly) {
+        return y
+    }
+    if ly <= lx && (x >> lx) == (y >> lx) {
+        return x
+    }
+    let a = x
+    let b = y
+    while a != b {
+        if level(a) < level(b) {
+            a = parent_step(a)
+        } else {
+            b = parent_step(b)
+        }
+    }
+    a
+}
+
+/// Lowest common ancestor of `x` and `y` within a `leaf_count`-leaf trimmed LBBT.
+pub fn common_ancestor_in_tree(x: u32, y: u32, leaf_count: u32) -> Result<u32, MlsTreeErr> {
+    let w = node_width(leaf_count)
+    if w == 0u32 {
+        return .Err(.EmptyTree)
+    }
+    if x >= w || y >= w {
+        return .Err(.NodeOutOfBounds)
+    }
+    let a = x
+    let b = y
+    while a != b {
+        if level(a) < level(b) {
+            a = match parent(a, leaf_count) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+        } else {
+            b = match parent(b, leaf_count) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+        }
+    }
+    .Ok(a)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 9420 §2.1.2 MLS Variable-Length Integer Codec
+// ---------------------------------------------------------------------------
+
+/// Encode `v` in minimal MLS variable-length integer form (1, 2, or 4 bytes).
+pub fn mls_varint_encode(v: u32) -> Result<Vec<u8>, MlsWireErr> {
+    if v > MLS_VARINT_MAX {
+        return .Err(.VarintOutOfRange)
+    }
+    let out: Vec<u8> = Vec.with_capacity(4u64)
+    if v < 64u32 {
+        out.push(v.to_u8())
+    } else if v < 16384u32 {
+        out.push((0x40u32 | (v >> 8u32)).to_u8())
+        out.push((v & 0xFFu32).to_u8())
+    } else {
+        out.push((0x80u32 | (v >> 24u32)).to_u8())
+        out.push(((v >> 16u32) & 0xFFu32).to_u8())
+        out.push(((v >> 8u32) & 0xFFu32).to_u8())
+        out.push((v & 0xFFu32).to_u8())
+    }
+    .Ok(out)
+}
+
+/// Decode a minimal MLS variable-length integer from `bytes`, returning `(value, bytes_consumed)`.
+pub fn mls_varint_decode(bytes: [u8]) -> Result<(u32, u64), MlsWireErr> {
+    let n = bytes.len()
+    if n == 0u64 {
+        return .Err(.Truncated)
+    }
+    let first = bytes[0u64].to_u32()
+    let prefix = first >> 6u32
+    if prefix == 0u32 {
+        .Ok((first & 0x3Fu32, 1u64))
+    } else if prefix == 1u32 {
+        if n < 2u64 {
+            return .Err(.Truncated)
+        }
+        let val = ((first & 0x3Fu32) << 8u32) | bytes[1u64].to_u32()
+        if val < 64u32 {
+            return .Err(.NonMinimal)
+        }
+        .Ok((val, 2u64))
+    } else if prefix == 2u32 {
+        if n < 4u64 {
+            return .Err(.Truncated)
+        }
+        let val = ((first & 0x3Fu32) << 24u32)
+            | (bytes[1u64].to_u32() << 16u32)
+            | (bytes[2u64].to_u32() << 8u32)
+            | bytes[3u64].to_u32()
+        if val < 16384u32 {
+            return .Err(.NonMinimal)
+        }
+        .Ok((val, 4u64))
+    } else {
+        .Err(.InvalidPrefix)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 9420 §17.1 IANA Cipher Suites & §13.5 GREASE values
+// ---------------------------------------------------------------------------
+
+/// True iff `cs` is one of the 7 standard RFC 9420 §17.1 cipher suites (`1..=7`).
+pub fn is_standard_cipher_suite(cs: MlsCipherSuite) -> bool {
+    cs.id >= 1u16 && cs.id <= 7u16
+}
+
+/// Digest length in bytes for standard RFC 9420 cipher suites.
+pub fn hash_len(cs: MlsCipherSuite) -> Option<u32> {
+    match cs.id {
+        1u16 => .Some(32u32), // SHA-256
+        2u16 => .Some(32u32), // SHA-256
+        3u16 => .Some(32u32), // SHA-256
+        4u16 => .Some(64u32), // SHA-512
+        5u16 => .Some(64u32), // SHA-512
+        6u16 => .Some(64u32), // SHA-512
+        7u16 => .Some(48u32), // SHA-384
+        _ => .None,
+    }
+}
+
+/// AEAD key length in bytes for standard RFC 9420 cipher suites.
+pub fn aead_key_len(cs: MlsCipherSuite) -> Option<u32> {
+    match cs.id {
+        1u16 => .Some(16u32), // AES-128-GCM
+        2u16 => .Some(16u32), // AES-128-GCM
+        3u16 => .Some(32u32), // ChaCha20Poly1305
+        4u16 => .Some(32u32), // AES-256-GCM
+        5u16 => .Some(32u32), // AES-256-GCM
+        6u16 => .Some(32u32), // ChaCha20Poly1305
+        7u16 => .Some(32u32), // AES-256-GCM
+        _ => .None,
+    }
+}
+
+/// AEAD nonce length in bytes for standard RFC 9420 cipher suites (`12` for all 7).
+pub fn aead_nonce_len(cs: MlsCipherSuite) -> Option<u32> {
+    if is_standard_cipher_suite(cs) {
+        .Some(12u32)
+    } else {
+        .None
+    }
+}
+
+/// True iff `v` is an RFC 9420 §13.5 / RFC 8701 GREASE value (`0x0A0A, 0x1A1A, ..., 0xFAFA`).
+pub fn is_grease_value(v: u16) -> bool {
+    (v & 0x0F0Fu16) == 0x0A0Au16 && (v >> 8u16) == (v & 0x00FFu16)
+}
