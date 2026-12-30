@@ -1,0 +1,620 @@
+// Pure-Blood Linux `/proc` parser modeled on `procfs-core`
+// (`engine/third_party/rust/procfs-core/`): strict overflow-safe parsers for
+// `/proc/pid/maps`, `/proc/pid/status`, `/proc/meminfo`, and `/proc/pid/stat`
+// (handling `comm` with spaces & nested `)`). Zero unsafe.
+
+@derive(Copy, Eq)
+pub enum ProcError {
+    MalformedLine,
+    InvalidNumber,
+    Overflow,
+    InvalidPerms,
+    InvalidRange,
+    MissingField,
+}
+
+pub struct ProcMapEntry {
+    pub start: u64,
+    pub end: u64,
+    pub read: bool,
+    pub write: bool,
+    pub exec: bool,
+    pub shared: bool,
+    pub offset: u64,
+    pub dev_major: u32,
+    pub dev_minor: u32,
+    pub inode: u64,
+    pub pathname: str,
+}
+
+pub struct ProcStatus {
+    pub name: str,
+    pub state: u8,
+    pub pid: u64,
+    pub ppid: u64,
+    pub threads: u64,
+    pub vm_size_kib: u64,
+    pub vm_rss_kib: u64,
+    pub vm_peak_kib: u64,
+    pub vm_swap_kib: u64,
+    pub rss_anon_kib: u64,
+    pub rss_file_kib: u64,
+}
+
+@derive(Copy, Eq)
+pub struct ProcMemInfo {
+    pub mem_total_kib: u64,
+    pub mem_free_kib: u64,
+    pub mem_available_kib: u64,
+    pub buffers_kib: u64,
+    pub cached_kib: u64,
+    pub swap_total_kib: u64,
+    pub swap_free_kib: u64,
+}
+
+pub struct ProcStat {
+    pub pid: u64,
+    pub comm: str,
+    pub state: u8,
+    pub ppid: i64,
+    pub pgrp: i64,
+    pub session: i64,
+    pub tty_nr: i64,
+    pub utime: u64,
+    pub stime: u64,
+    pub num_threads: i64,
+    pub vsize: u64,
+    pub rss_pages: i64,
+}
+
+fn pfs_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+fn pfs_skip_ws(bs: [u8], pos_in: u64, end: u64) -> u64 {
+    let pos = pos_in;
+    while pos < end && pfs_is_ws(bs[pos]) {
+        pos = pos + 1u64;
+    }
+    pos
+}
+
+fn pfs_next_token(bs: [u8], pos_in: u64, end: u64) -> (u64, u64) {
+    let start = pfs_skip_ws(bs, pos_in, end);
+    let stop = start;
+    while stop < end && !pfs_is_ws(bs[stop]) {
+        stop = stop + 1u64;
+    }
+    (start, stop)
+}
+
+fn pfs_trim_bounds(bs: [u8], s_in: u64, e_in: u64) -> (u64, u64) {
+    let s = pfs_skip_ws(bs, s_in, e_in);
+    let e = e_in;
+    while e > s && pfs_is_ws(bs[e - 1u64]) {
+        e = e - 1u64;
+    }
+    (s, e)
+}
+
+fn pfs_hex_nibble(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u64())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u64())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u64())
+    } else {
+        .None
+    }
+}
+
+fn pfs_parse_hex_u64(bs: [u8], start: u64, end: u64) -> Result<u64, ProcError> {
+    if start >= end {
+        return .Err(.InvalidNumber);
+    }
+    let val: u64 = 0u64;
+    let i = start;
+    let max_shift: u64 = 0x0fffffffffffffffu64;
+    while i < end {
+        let d = match pfs_hex_nibble(bs[i]) {
+            .Some(v) => v,
+            .None => { return .Err(.InvalidNumber); }
+        };
+        if val > max_shift {
+            return .Err(.Overflow);
+        }
+        val = (val << 4u64) | d;
+        i = i + 1u64;
+    }
+    .Ok(val)
+}
+
+fn pfs_parse_dec_u64(bs: [u8], start: u64, end: u64) -> Result<u64, ProcError> {
+    if start >= end {
+        return .Err(.InvalidNumber);
+    }
+    let max_u64: u64 = 0xffffffffffffffffu64;
+    let max_div10: u64 = max_u64 / 10u64;
+    let val: u64 = 0u64;
+    let i = start;
+    while i < end {
+        let b = bs[i];
+        if b < 48u8 || b > 57u8 {
+            return .Err(.InvalidNumber);
+        }
+        let d = (b - 48u8).to_u64();
+        if val > max_div10 || (val == max_div10 && d > 5u64) {
+            return .Err(.Overflow);
+        }
+        val = val * 10u64 + d;
+        i = i + 1u64;
+    }
+    .Ok(val)
+}
+
+fn pfs_parse_dec_i64(bs: [u8], start_in: u64, end: u64) -> Result<i64, ProcError> {
+    if start_in >= end {
+        return .Err(.InvalidNumber);
+    }
+    let neg = bs[start_in] == 45u8;
+    let start = if neg { start_in + 1u64 } else { start_in };
+    let mag = match pfs_parse_dec_u64(bs, start, end) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e); }
+    };
+    if neg {
+        let max_neg: u64 = 0x8000000000000000u64;
+        if mag > max_neg {
+            return .Err(.Overflow);
+        }
+        if mag == max_neg {
+            .Ok(-9223372036854775807i64 - 1i64)
+        } else {
+            .Ok(0i64 - mag.to_i64())
+        }
+    } else {
+        if mag > 0x7fffffffffffffffu64 {
+            return .Err(.Overflow);
+        }
+        .Ok(mag.to_i64())
+    }
+}
+
+fn pfs_parse_kib_value(bs: [u8], val_start: u64, line_end: u64) -> Result<u64, ProcError> {
+    let (ns, ne) = pfs_next_token(bs, val_start, line_end);
+    pfs_parse_dec_u64(bs, ns, ne)
+}
+
+fn pfs_find_byte(bs: [u8], start: u64, end: u64, target: u8) -> Option<u64> {
+    let i = start;
+    while i < end {
+        if bs[i] == target {
+            return .Some(i);
+        }
+        i = i + 1u64;
+    }
+    .None
+}
+
+fn pfs_slice_str(s: str, start: u64, end: u64) -> str {
+    if start >= end { "" } else { s[start..end].clone() }
+}
+
+// ---- /proc/<pid>/maps ----
+
+pub fn parse_proc_maps(text: str) -> Result<Vec<ProcMapEntry>, ProcError> {
+    let bs = std.bytes.of_str(text);
+    let n = bs.len();
+    let out: Vec<ProcMapEntry> = Vec.new();
+    let line_start: u64 = 0u64;
+
+    while line_start < n {
+        let line_end = match pfs_find_byte(bs, line_start, n, 10u8) {
+            .Some(pos) => pos,
+            .None => n,
+        };
+        let (ts, te) = pfs_trim_bounds(bs, line_start, line_end);
+        if ts < te {
+            // 1. start-end
+            let (addr_s, addr_e) = pfs_next_token(bs, ts, te);
+            let dash = match pfs_find_byte(bs, addr_s, addr_e, 45u8) {
+                .Some(p) => p,
+                .None => { return .Err(.MalformedLine); }
+            };
+            let start = match pfs_parse_hex_u64(bs, addr_s, dash) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e); }
+            };
+            let end = match pfs_parse_hex_u64(bs, dash + 1u64, addr_e) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e); }
+            };
+            if end < start {
+                return .Err(.InvalidRange);
+            }
+
+            // 2. perms (4 chars: r/-, w/-, x/-, p/s)
+            let (perm_s, perm_e) = pfs_next_token(bs, addr_e, te);
+            if perm_e - perm_s != 4u64 {
+                return .Err(.InvalidPerms);
+            }
+            let pr = bs[perm_s];
+            let pw = bs[perm_s + 1u64];
+            let px = bs[perm_s + 2u64];
+            let ps = bs[perm_s + 3u64];
+            if (pr != 114u8 && pr != 45u8)
+                || (pw != 119u8 && pw != 45u8)
+                || (px != 120u8 && px != 45u8)
+                || (ps != 112u8 && ps != 115u8)
+            {
+                return .Err(.InvalidPerms);
+            }
+
+            // 3. offset (hex)
+            let (off_s, off_e) = pfs_next_token(bs, perm_e, te);
+            let offset = match pfs_parse_hex_u64(bs, off_s, off_e) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e); }
+            };
+
+            // 4. dev_major:dev_minor (hex:hex)
+            let (dev_s, dev_e) = pfs_next_token(bs, off_e, te);
+            let colon = match pfs_find_byte(bs, dev_s, dev_e, 58u8) {
+                .Some(p) => p,
+                .None => { return .Err(.MalformedLine); }
+            };
+            let dev_major_u64 = match pfs_parse_hex_u64(bs, dev_s, colon) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e); }
+            };
+            let dev_minor_u64 = match pfs_parse_hex_u64(bs, colon + 1u64, dev_e) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e); }
+            };
+            if dev_major_u64 > 0xffffffffu64 || dev_minor_u64 > 0xffffffffu64 {
+                return .Err(.Overflow);
+            }
+
+            // 5. inode (dec)
+            let (ino_s, ino_e) = pfs_next_token(bs, dev_e, te);
+            let inode = match pfs_parse_dec_u64(bs, ino_s, ino_e) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e); }
+            };
+
+            // 6. optional pathname (remainder of trimmed line)
+            let path_s = pfs_skip_ws(bs, ino_e, te);
+            let pathname = pfs_slice_str(text, path_s, te);
+
+            out.push(ProcMapEntry {
+                start,
+                end,
+                read: pr == 114u8,
+                write: pw == 119u8,
+                exec: px == 120u8,
+                shared: ps == 115u8,
+                offset,
+                dev_major: dev_major_u64.to_u32(),
+                dev_minor: dev_minor_u64.to_u32(),
+                inode,
+                pathname,
+            });
+        }
+        line_start = if line_end < n { line_end + 1u64 } else { n };
+    }
+    .Ok(out)
+}
+
+// ---- /proc/<pid>/status ----
+
+pub fn parse_proc_status(text: str) -> Result<ProcStatus, ProcError> {
+    let bs = std.bytes.of_str(text);
+    let n = bs.len();
+    let has_name = false;
+    let has_pid = false;
+    let name = "";
+    let state: u8 = 0u8;
+    let pid: u64 = 0u64;
+    let ppid: u64 = 0u64;
+    let threads: u64 = 0u64;
+    let vm_size_kib: u64 = 0u64;
+    let vm_rss_kib: u64 = 0u64;
+    let vm_peak_kib: u64 = 0u64;
+    let vm_swap_kib: u64 = 0u64;
+    let rss_anon_kib: u64 = 0u64;
+    let rss_file_kib: u64 = 0u64;
+
+    let line_start: u64 = 0u64;
+    while line_start < n {
+        let line_end = match pfs_find_byte(bs, line_start, n, 10u8) {
+            .Some(pos) => pos,
+            .None => n,
+        };
+        if line_start < line_end {
+            match pfs_find_byte(bs, line_start, line_end, 58u8) {
+                .Some(colon) => {
+                    let key = pfs_slice_str(text, line_start, colon);
+                    let (vs, ve) = pfs_trim_bounds(bs, colon + 1u64, line_end);
+                    if key == "Name" {
+                        has_name = true;
+                        name = pfs_slice_str(text, vs, ve);
+                    } else if key == "State" {
+                        if vs < ve { state = bs[vs]; }
+                    } else if key == "Pid" {
+                        has_pid = true;
+                        pid = match pfs_parse_kib_value(bs, vs, ve) {
+                            .Ok(v) => v,
+                            .Err(e) => { return .Err(e); }
+                        };
+                    } else if key == "PPid" {
+                        ppid = match pfs_parse_kib_value(bs, vs, ve) {
+                            .Ok(v) => v,
+                            .Err(e) => { return .Err(e); }
+                        };
+                    } else if key == "Threads" {
+                        threads = match pfs_parse_kib_value(bs, vs, ve) {
+                            .Ok(v) => v,
+                            .Err(e) => { return .Err(e); }
+                        };
+                    } else if key == "VmSize" {
+                        vm_size_kib = match pfs_parse_kib_value(bs, vs, ve) {
+                            .Ok(v) => v,
+                            .Err(e) => { return .Err(e); }
+                        };
+                    } else if key == "VmRSS" {
+                        vm_rss_kib = match pfs_parse_kib_value(bs, vs, ve) {
+                            .Ok(v) => v,
+                            .Err(e) => { return .Err(e); }
+                        };
+                    } else if key == "VmPeak" {
+                        vm_peak_kib = match pfs_parse_kib_value(bs, vs, ve) {
+                            .Ok(v) => v,
+                            .Err(e) => { return .Err(e); }
+                        };
+                    } else if key == "VmSwap" {
+                        vm_swap_kib = match pfs_parse_kib_value(bs, vs, ve) {
+                            .Ok(v) => v,
+                            .Err(e) => { return .Err(e); }
+                        };
+                    } else if key == "RssAnon" {
+                        rss_anon_kib = match pfs_parse_kib_value(bs, vs, ve) {
+                            .Ok(v) => v,
+                            .Err(e) => { return .Err(e); }
+                        };
+                    } else if key == "RssFile" {
+                        rss_file_kib = match pfs_parse_kib_value(bs, vs, ve) {
+                            .Ok(v) => v,
+                            .Err(e) => { return .Err(e); }
+                        };
+                    }
+                }
+                .None => {}
+            }
+        }
+        line_start = if line_end < n { line_end + 1u64 } else { n };
+    }
+
+    if !has_name || !has_pid {
+        return .Err(.MissingField);
+    }
+    .Ok(ProcStatus {
+        name,
+        state,
+        pid,
+        ppid,
+        threads,
+        vm_size_kib,
+        vm_rss_kib,
+        vm_peak_kib,
+        vm_swap_kib,
+        rss_anon_kib,
+        rss_file_kib,
+    })
+}
+
+// ---- /proc/meminfo ----
+
+pub fn parse_proc_meminfo(text: str) -> Result<ProcMemInfo, ProcError> {
+    let bs = std.bytes.of_str(text);
+    let n = bs.len();
+    let has_total = false;
+    let mem_total_kib: u64 = 0u64;
+    let mem_free_kib: u64 = 0u64;
+    let mem_available_kib: u64 = 0u64;
+    let buffers_kib: u64 = 0u64;
+    let cached_kib: u64 = 0u64;
+    let swap_total_kib: u64 = 0u64;
+    let swap_free_kib: u64 = 0u64;
+
+    let line_start: u64 = 0u64;
+    while line_start < n {
+        let line_end = match pfs_find_byte(bs, line_start, n, 10u8) {
+            .Some(pos) => pos,
+            .None => n,
+        };
+        if line_start < line_end {
+            match pfs_find_byte(bs, line_start, line_end, 58u8) {
+                .Some(colon) => {
+                    let key = pfs_slice_str(text, line_start, colon);
+                    let (vs, ve) = pfs_trim_bounds(bs, colon + 1u64, line_end);
+                    if key == "MemTotal" {
+                        has_total = true;
+                        mem_total_kib = match pfs_parse_kib_value(bs, vs, ve) {
+                            .Ok(v) => v,
+                            .Err(e) => { return .Err(e); }
+                        };
+                    } else if key == "MemFree" {
+                        mem_free_kib = match pfs_parse_kib_value(bs, vs, ve) {
+                            .Ok(v) => v,
+                            .Err(e) => { return .Err(e); }
+                        };
+                    } else if key == "MemAvailable" {
+                        mem_available_kib = match pfs_parse_kib_value(bs, vs, ve) {
+                            .Ok(v) => v,
+                            .Err(e) => { return .Err(e); }
+                        };
+                    } else if key == "Buffers" {
+                        buffers_kib = match pfs_parse_kib_value(bs, vs, ve) {
+                            .Ok(v) => v,
+                            .Err(e) => { return .Err(e); }
+                        };
+                    } else if key == "Cached" {
+                        cached_kib = match pfs_parse_kib_value(bs, vs, ve) {
+                            .Ok(v) => v,
+                            .Err(e) => { return .Err(e); }
+                        };
+                    } else if key == "SwapTotal" {
+                        swap_total_kib = match pfs_parse_kib_value(bs, vs, ve) {
+                            .Ok(v) => v,
+                            .Err(e) => { return .Err(e); }
+                        };
+                    } else if key == "SwapFree" {
+                        swap_free_kib = match pfs_parse_kib_value(bs, vs, ve) {
+                            .Ok(v) => v,
+                            .Err(e) => { return .Err(e); }
+                        };
+                    }
+                }
+                .None => {}
+            }
+        }
+        line_start = if line_end < n { line_end + 1u64 } else { n };
+    }
+
+    if !has_total {
+        return .Err(.MissingField);
+    }
+    .Ok(ProcMemInfo {
+        mem_total_kib,
+        mem_free_kib,
+        mem_available_kib,
+        buffers_kib,
+        cached_kib,
+        swap_total_kib,
+        swap_free_kib,
+    })
+}
+
+// ---- /proc/<pid>/stat ----
+
+pub fn parse_proc_stat(text: str) -> Result<ProcStat, ProcError> {
+    let bs = std.bytes.of_str(text);
+    let (ts, te) = pfs_trim_bounds(bs, 0u64, bs.len());
+    if ts >= te {
+        return .Err(.MalformedLine);
+    }
+    let lparen = match pfs_find_byte(bs, ts, te, 40u8) {
+        .Some(p) => p,
+        .None => { return .Err(.MalformedLine); }
+    };
+    // Scan from the END to find the LAST `)` (handles nested parens in comm!).
+    let found_rparen = false;
+    let rparen = te;
+    while rparen > lparen {
+        rparen = rparen - 1u64;
+        if bs[rparen] == 41u8 {
+            found_rparen = true;
+            break;
+        }
+    }
+    if !found_rparen || rparen <= lparen {
+        return .Err(.MalformedLine);
+    }
+
+    let (pid_s, pid_e) = pfs_trim_bounds(bs, ts, lparen);
+    let pid = match pfs_parse_dec_u64(bs, pid_s, pid_e) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e); }
+    };
+    let comm = pfs_slice_str(text, lparen + 1u64, rparen);
+
+    // Collect whitespace-separated tokens after `)`.
+    let state: u8 = 0u8;
+    let ppid: i64 = 0i64;
+    let pgrp: i64 = 0i64;
+    let session: i64 = 0i64;
+    let tty_nr: i64 = 0i64;
+    let utime: u64 = 0u64;
+    let stime: u64 = 0u64;
+    let num_threads: i64 = 0i64;
+    let vsize: u64 = 0u64;
+    let rss_pages: i64 = 0i64;
+
+    let pos = rparen + 1u64;
+    let tok_idx: u64 = 0u64;
+    while pos < te && tok_idx <= 21u64 {
+        let (fs, fe) = pfs_next_token(bs, pos, te);
+        if fs >= fe {
+            break;
+        }
+        if tok_idx == 0u64 {
+            state = bs[fs];
+        } else if tok_idx == 1u64 {
+            ppid = match pfs_parse_dec_i64(bs, fs, fe) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e); }
+            };
+        } else if tok_idx == 2u64 {
+            pgrp = match pfs_parse_dec_i64(bs, fs, fe) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e); }
+            };
+        } else if tok_idx == 3u64 {
+            session = match pfs_parse_dec_i64(bs, fs, fe) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e); }
+            };
+        } else if tok_idx == 4u64 {
+            tty_nr = match pfs_parse_dec_i64(bs, fs, fe) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e); }
+            };
+        } else if tok_idx == 11u64 {
+            utime = match pfs_parse_dec_u64(bs, fs, fe) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e); }
+            };
+        } else if tok_idx == 12u64 {
+            stime = match pfs_parse_dec_u64(bs, fs, fe) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e); }
+            };
+        } else if tok_idx == 17u64 {
+            num_threads = match pfs_parse_dec_i64(bs, fs, fe) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e); }
+            };
+        } else if tok_idx == 20u64 {
+            vsize = match pfs_parse_dec_u64(bs, fs, fe) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e); }
+            };
+        } else if tok_idx == 21u64 {
+            rss_pages = match pfs_parse_dec_i64(bs, fs, fe) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e); }
+            };
+        }
+        pos = fe;
+        tok_idx = tok_idx + 1u64;
+    }
+
+    if tok_idx < 22u64 {
+        return .Err(.MissingField);
+    }
+    .Ok(ProcStat {
+        pid,
+        comm,
+        state,
+        ppid,
+        pgrp,
+        session,
+        tty_nr,
+        utime,
+        stime,
+        num_threads,
+        vsize,
+        rss_pages,
+    })
+}
