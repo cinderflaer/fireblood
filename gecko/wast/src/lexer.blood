@@ -1,0 +1,352 @@
+namespace fireblood_gecko_wast
+
+/// Span within the WAT source text (byte offsets + 1-based line/column).
+@derive(Copy, Eq)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+    pub line: u64
+    pub col: u64
+}
+
+/// Error returned by the WAT lexer, parser, name resolver, or lowering pass.
+@derive(Eq)
+pub struct WastError {
+    pub message: str
+    pub line: u64
+    pub col: u64
+}
+
+pub fn WastError.new(msg: str, line: u64, col: u64) -> WastError {
+    WastError { message: msg.clone(), line, col }
+}
+
+/// Token classification for WebAssembly Text Format (WAT).
+@derive(Eq)
+pub enum TokenKind {
+    LParen
+    RParen
+    Keyword(str)
+    Id(str)
+    StringLit(Vec<u8>)
+    IntLit(i64)
+    FloatLit(f64)
+    Eof
+}
+
+@derive(Eq)
+pub struct Token {
+    pub kind: TokenKind
+    pub span: Span
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+}
+
+/// Returns true for WAT `idchar` bytes (spec §6.3.5).
+priv fn is_id_char(b: u8) -> bool {
+    if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) {
+        return true
+    }
+    match b {
+        33 | 35 | 36 | 37 | 38 | 39 | 42 | 43 | 45 | 46 | 47 => true
+        58 | 60 | 61 | 62 | 63 | 64 | 92 | 94 | 95 | 96 | 124 | 126 => true
+        _ => false
+    }
+}
+
+priv fn hex_digit(b: u8) -> Option<u32> {
+    if b >= 48 && b <= 57 {
+        .Some((b - 48).to_u32())
+    } else if b >= 65 && b <= 70 {
+        .Some((b - 55).to_u32())
+    } else if b >= 97 && b <= 102 {
+        .Some((b - 87).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn push_utf8(mut out: Vec<u8>, code: u32, line: u64, col: u64) -> Result<(), WastError> {
+    if code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) {
+        return .Err(WastError.new("invalid Unicode scalar escape", line, col))
+    }
+    if code <= 0x7F {
+        out.push(code.to_u8())
+    } else if code <= 0x7FF {
+        out.push((0xC0 | (code >> 6)).to_u8())
+        out.push((0x80 | (code & 0x3F)).to_u8())
+    } else if code <= 0xFFFF {
+        out.push((0xE0 | (code >> 12)).to_u8())
+        out.push((0x80 | ((code >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (code & 0x3F)).to_u8())
+    } else {
+        out.push((0xF0 | (code >> 18)).to_u8())
+        out.push((0x80 | ((code >> 12) & 0x3F)).to_u8())
+        out.push((0x80 | ((code >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (code & 0x3F)).to_u8())
+    }
+    .Ok(())
+}
+
+priv fn parse_number_token(raw: str) -> Option<TokenKind> {
+    let bs = std.bytes.of_str(raw)
+    if bs.len() == 0 {
+        return .None
+    }
+    // Strip optional sign and '_' digit separators.
+    let neg = false
+    let start: u64 = 0
+    if bs[0] == 45 { // '-'
+        neg = true
+        start = 1
+    } else if bs[0] == 43 { // '+'
+        start = 1
+    }
+    if start >= bs.len() {
+        return .None
+    }
+    let clean = ""
+    for i in start..bs.len() {
+        if bs[i] != 95 { // '_'
+            let c = bs[i..i + 1]
+            let s = std.text.from_utf8_slice(c) ?? ""
+            clean.push(s)
+        }
+    }
+    if clean == "inf" {
+        let f: f64 = if neg { -1.0 / 0.0 } else { 1.0 / 0.0 }
+        return .Some(TokenKind.FloatLit(f))
+    }
+    if clean == "nan" || clean.starts_with("nan:") {
+        return .Some(TokenKind.FloatLit(0.0 / 0.0))
+    }
+    let cb = std.bytes.of_str(clean)
+    if cb.len() == 0 || cb[0] < 48 || cb[0] > 57 {
+        return .None
+    }
+    // Hex integer: 0x...
+    if cb.len() > 2 && cb[0] == 48 && (cb[1] == 120 || cb[1] == 88) {
+        let val: u64 = 0
+        for i in 2..cb.len() {
+            let .Some(d) = hex_digit(cb[i]) else { return .None }
+            val = (val << 4) | d.to_u64()
+        }
+        let signed = if neg { -(val.to_i64()) } else { val.to_i64() }
+        return .Some(TokenKind.IntLit(signed))
+    }
+    // Float if contains '.' or 'e'/'E'.
+    let is_float = false
+    for i in 0..cb.len() {
+        if cb[i] == 46 || cb[i] == 101 || cb[i] == 69 {
+            is_float = true
+            break
+        }
+    }
+    if is_float {
+        let full = if neg { "-$clean" } else { clean }
+        let fv = std.num.parse_f64(full) catch { Malformed => return .None }
+        return .Some(TokenKind.FloatLit(fv))
+    }
+    let full = if neg { "-$clean" } else { clean }
+    let iv = std.num.parse_i64(full) catch { _ => return .None }
+    .Some(TokenKind.IntLit(iv))
+}
+
+/// Tokenizes WebAssembly Text Format (`.wat`) source into a token vector.
+pub fn tokenize(src: str) -> Result<Vec<Token>, WastError> {
+    let bytes = std.bytes.of_str(src)
+    let out: Vec<Token> = []
+    let pos: u64 = 0
+    let line: u64 = 1
+    let col: u64 = 1
+
+    while pos < bytes.len() {
+        let b = bytes[pos]
+        if is_ws(b) {
+            if b == 10 {
+                line += 1
+                col = 1
+            } else {
+                col += 1
+            }
+            pos += 1
+            continue
+        }
+        // Line comment: `;; ...`
+        if b == 59 && pos + 1 < bytes.len() && bytes[pos + 1] == 59 {
+            pos += 2
+            col += 2
+            while pos < bytes.len() && bytes[pos] != 10 {
+                pos += 1
+                col += 1
+            }
+            continue
+        }
+        // Nested block comment: `(; ... (; ... ;) ... ;)`
+        if b == 40 && pos + 1 < bytes.len() && bytes[pos + 1] == 59 {
+            let start_line = line
+            let start_col = col
+            let depth: u64 = 1
+            pos += 2
+            col += 2
+            while pos < bytes.len() && depth > 0 {
+                if bytes[pos] == 40 && pos + 1 < bytes.len() && bytes[pos + 1] == 59 {
+                    depth += 1
+                    pos += 2
+                    col += 2
+                } else if bytes[pos] == 59 && pos + 1 < bytes.len() && bytes[pos + 1] == 41 {
+                    depth -= 1
+                    pos += 2
+                    col += 2
+                } else if bytes[pos] == 10 {
+                    line += 1
+                    col = 1
+                    pos += 1
+                } else {
+                    col += 1
+                    pos += 1
+                }
+            }
+            if depth != 0 {
+                return .Err(WastError.new("unterminated block comment", start_line, start_col))
+            }
+            continue
+        }
+
+        let sp = Span { start: pos, end: pos + 1, line, col }
+        if b == 40 { // '('
+            out.push(Token { kind: TokenKind.LParen, span: sp })
+            pos += 1
+            col += 1
+            continue
+        }
+        if b == 41 { // ')'
+            out.push(Token { kind: TokenKind.RParen, span: sp })
+            pos += 1
+            col += 1
+            continue
+        }
+
+        // String literal with full WAT escapes (`\t \n \r \" \' \\ \xx \u{...}`).
+        if b == 34 { // '"'
+            let start = pos
+            let start_line = line
+            let start_col = col
+            pos += 1
+            col += 1
+            let buf: Vec<u8> = []
+            let closed = false
+            while pos < bytes.len() {
+                let c = bytes[pos]
+                if c == 34 {
+                    pos += 1
+                    col += 1
+                    closed = true
+                    break
+                }
+                if c == 10 {
+                    return .Err(WastError.new("unterminated string literal", start_line, start_col))
+                }
+                if c == 92 { // '\\'
+                    pos += 1
+                    col += 1
+                    if pos >= bytes.len() {
+                        return .Err(WastError.new("unterminated string escape", line, col))
+                    }
+                    let e = bytes[pos]
+                    if e == 116 { buf.push(9); pos += 1; col += 1 } // \t
+                    else if e == 110 { buf.push(10); pos += 1; col += 1 } // \n
+                    else if e == 114 { buf.push(13); pos += 1; col += 1 } // \r
+                    else if e == 34 { buf.push(34); pos += 1; col += 1 } // \"
+                    else if e == 39 { buf.push(39); pos += 1; col += 1 } // \'
+                    else if e == 92 { buf.push(92); pos += 1; col += 1 } // \\
+                    else if e == 117 { // \u{...}
+                        pos += 1
+                        col += 1
+                        if pos >= bytes.len() || bytes[pos] != 123 {
+                            return .Err(WastError.new("expected '{' after \\u", line, col))
+                        }
+                        pos += 1
+                        col += 1
+                        let code: u32 = 0
+                        let digits: u64 = 0
+                        while pos < bytes.len() && bytes[pos] != 125 {
+                            let .Some(d) = hex_digit(bytes[pos]) else {
+                                return .Err(WastError.new("invalid hex digit in \\u{...}", line, col))
+                            }
+                            if code > 0x10FFFF {
+                                return .Err(WastError.new("unicode escape overflow", line, col))
+                            }
+                            code = (code << 4) | d
+                            digits += 1
+                            pos += 1
+                            col += 1
+                        }
+                        if digits == 0 || pos >= bytes.len() || bytes[pos] != 125 {
+                            return .Err(WastError.new("unterminated \\u{...} escape", line, col))
+                        }
+                        pos += 1
+                        col += 1
+                        push_utf8(mut buf, code, line, col)?
+                    } else if pos + 1 < bytes.len() {
+                        let .Some(h0) = hex_digit(e) else {
+                            return .Err(WastError.new("invalid string escape", line, col))
+                        }
+                        let .Some(h1) = hex_digit(bytes[pos + 1]) else {
+                            return .Err(WastError.new("invalid hex string escape", line, col))
+                        }
+                        buf.push(((h0 << 4) | h1).to_u8())
+                        pos += 2
+                        col += 2
+                    } else {
+                        return .Err(WastError.new("invalid string escape", line, col))
+                    }
+                } else {
+                    buf.push(c)
+                    pos += 1
+                    col += 1
+                }
+            }
+            if !closed {
+                return .Err(WastError.new("unterminated string literal", start_line, start_col))
+            }
+            out.push(Token {
+                kind: TokenKind.StringLit(buf)
+                span: Span { start, end: pos, line: start_line, col: start_col }
+            })
+            continue
+        }
+
+        // Identifier `$name` or Keyword / Number.
+        if is_id_char(b) {
+            let start = pos
+            let start_col = col
+            while pos < bytes.len() && is_id_char(bytes[pos]) {
+                pos += 1
+                col += 1
+            }
+            let lexeme = std.text.from_utf8_slice(bytes[start..pos]) catch {
+                Malformed => return .Err(WastError.new("invalid UTF-8 in token", line, start_col))
+            }
+            let tspan = Span { start, end: pos, line, col: start_col }
+            if b == 36 { // '$'
+                if lexeme.len() == 1 {
+                    return .Err(WastError.new("empty identifier '$'", line, start_col))
+                }
+                out.push(Token { kind: TokenKind.Id(lexeme), span: tspan })
+            } else if parse_number_token(lexeme) is .Some(num_kind) {
+                out.push(Token { kind: num_kind, span: tspan })
+            } else {
+                out.push(Token { kind: TokenKind.Keyword(lexeme), span: tspan })
+            }
+            continue
+        }
+
+        return .Err(WastError.new("unexpected character in WAT source", line, col))
+    }
+
+    out.push(Token { kind: TokenKind.Eof, span: Span { start: pos, end: pos, line, col } })
+    .Ok(out)
+}
