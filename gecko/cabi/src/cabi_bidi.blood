@@ -1,0 +1,290 @@
+namespace fireblood_gecko_cabi
+
+// Hardened C-ABI FFI exports for fireblood_gecko_bidi (UAX #9).
+// Enforces null-pointer guards, <= 64 MiB length cap, strict UTF-8 validation,
+// zero panics across the C ABI, and caller-owned output buffers with required-count reporting.
+
+pub const FB_BIDI_DIR_RTL: i32 = -1i32
+pub const FB_BIDI_DIR_NEUTRAL: i32 = 0i32
+pub const FB_BIDI_DIR_LTR: i32 = 1i32
+// Distinct from FB_BIDI_DIR_RTL (-1): all error codes from base_direction_* are <= -2.
+pub const FB_BIDI_ERR_INVALID: i32 = -2i32
+pub const FB_BIDI_AUTO_LEVEL: u8 = 0xFFu8
+priv const FB_BIDI_MAX_UTF16_UNITS: u64 = 33554432u64 // 64 MiB in UTF-16 code units
+
+@repr(C) @derive(Copy, Eq)
+pub struct FbBidiRun {
+    pub start: u64
+    pub end: u64
+    pub level: u8
+    pub is_rtl: u8
+    pub pad0: u16
+    pub pad1: u32
+}
+
+priv fn bidi_read_u16_le_ptr(addr: u64, idx: u64) -> u16 needs { std.Unsafe } {
+    std.ffi.Ptr.read(std.ffi.Ptr.from_raw<u16>(addr + idx * 2u64))
+}
+
+priv fn bidi_write_i32_ptr(addr: u64, idx: u64, val: i32) needs { std.Unsafe } {
+    std.ffi.MutPtr.write(std.ffi.MutPtr.from_raw<i32>(addr + idx * 4u64), val)
+}
+
+@export("fb_bidi_text_needs_bidi")
+pub fn cabi_bidi_text_needs_bidi(
+    utf8_ptr: Option<std.ffi.Ptr<u8>>,
+    utf8_len: u64,
+) -> i32 {
+    provide { std.Unsafe } {
+        let (rc, text) = read_cabi_utf8(utf8_ptr, utf8_len, true)
+        if rc != FB_HTML5_OK {
+            return rc
+        }
+        if fireblood_gecko_bidi.text_needs_bidi(text) { 1i32 } else { 0i32 }
+    }
+}
+
+priv fn bidi_first_strong_dir_from_str(text: str) -> i32 {
+    let (cps, _starts, _ends) = fireblood_gecko_bidi.decode_utf8_spans(text)
+    let iso_depth: u32 = 0u32
+    for i in 0..cps.len() {
+        let cls = fireblood_gecko_bidi.bidi_class_of(cps[i])
+        if cls == fireblood_gecko_bidi.BC_LRI
+            || cls == fireblood_gecko_bidi.BC_RLI
+            || cls == fireblood_gecko_bidi.BC_FSI {
+            iso_depth += 1u32
+        } else if cls == fireblood_gecko_bidi.BC_PDI {
+            if iso_depth > 0u32 {
+                iso_depth -= 1u32
+            }
+        } else if iso_depth == 0u32 {
+            if cls == fireblood_gecko_bidi.BC_L {
+                return FB_BIDI_DIR_LTR
+            }
+            if cls == fireblood_gecko_bidi.BC_R || cls == fireblood_gecko_bidi.BC_AL {
+                return FB_BIDI_DIR_RTL
+            }
+        }
+    }
+    FB_BIDI_DIR_NEUTRAL
+}
+
+@export("fb_bidi_base_direction_utf8")
+pub fn cabi_bidi_base_direction_utf8(
+    utf8_ptr: Option<std.ffi.Ptr<u8>>,
+    utf8_len: u64,
+) -> i32 {
+    provide { std.Unsafe } {
+        let (rc, text) = read_cabi_utf8(utf8_ptr, utf8_len, true)
+        if rc != FB_HTML5_OK {
+            return if rc == FB_HTML5_ERR_INVALID { FB_BIDI_ERR_INVALID } else { rc }
+        }
+        bidi_first_strong_dir_from_str(text)
+    }
+}
+
+// Zero-allocation UAX #9 P2/P3 base direction scan directly over UTF-16 code units.
+// Matches Gecko's `Bidi::GetBaseDirection(Span<const char16_t>)` return mapping:
+//   1 = LTR, -1 = RTL, 0 = Neutral (or empty), <0 (<= -2) = error.
+@export("fb_bidi_base_direction_utf16")
+pub fn cabi_bidi_base_direction_utf16(
+    utf16_ptr: Option<std.ffi.Ptr<u16>>,
+    len_u16: u64,
+) -> i32 {
+    if len_u16 > FB_BIDI_MAX_UTF16_UNITS {
+        return FB_HTML5_ERR_TOO_LARGE
+    }
+    if len_u16 == 0u64 {
+        return FB_BIDI_DIR_NEUTRAL
+    }
+    let .Some(p) = utf16_ptr else {
+        return FB_BIDI_ERR_INVALID
+    }
+    let addr = std.ffi.Ptr.raw(p)
+    if addr == 0u64 {
+        return FB_BIDI_ERR_INVALID
+    }
+    provide { std.Unsafe } {
+        let i: u64 = 0u64
+        let iso_depth: u32 = 0u32
+        while i < len_u16 {
+            let u0 = bidi_read_u16_le_ptr(addr, i).to_u32()
+            let cp: u32 = u0
+            if u0 >= 0xD800u32 && u0 <= 0xDBFFu32 && i + 1u64 < len_u16 {
+                let u1 = bidi_read_u16_le_ptr(addr, i + 1u64).to_u32()
+                if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+                    cp = 0x10000u32 + (((u0 - 0xD800u32) << 10u32) | (u1 - 0xDC00u32))
+                    i += 1u64
+                }
+            }
+            // Fast path for printable ASCII letters/digits/punctuation.
+            let cls = if cp < 128u32 {
+                if (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) {
+                    fireblood_gecko_bidi.BC_L
+                } else {
+                    fireblood_gecko_bidi.BC_ON
+                }
+            } else {
+                fireblood_gecko_bidi.bidi_class_of(cp)
+            }
+            if cls == fireblood_gecko_bidi.BC_LRI
+                || cls == fireblood_gecko_bidi.BC_RLI
+                || cls == fireblood_gecko_bidi.BC_FSI {
+                iso_depth += 1u32
+            } else if cls == fireblood_gecko_bidi.BC_PDI {
+                if iso_depth > 0u32 {
+                    iso_depth -= 1u32
+                }
+            } else if iso_depth == 0u32 {
+                if cls == fireblood_gecko_bidi.BC_L {
+                    return FB_BIDI_DIR_LTR
+                }
+                if cls == fireblood_gecko_bidi.BC_R || cls == fireblood_gecko_bidi.BC_AL {
+                    return FB_BIDI_DIR_RTL
+                }
+            }
+            i += 1u64
+        }
+    }
+    FB_BIDI_DIR_NEUTRAL
+}
+
+@export("fb_bidi_resolve_utf8")
+pub fn cabi_bidi_resolve_utf8(
+    utf8_ptr: Option<std.ffi.Ptr<u8>>,
+    utf8_len: u64,
+    default_level: u8,
+    out_para_level: Option<std.ffi.MutPtr<u8>>,
+    out_runs: Option<std.ffi.MutPtr<FbBidiRun>>,
+    max_runs: u64,
+    out_run_count: Option<std.ffi.MutPtr<u64>>,
+) -> i32 {
+    provide { std.Unsafe } {
+        let (rc, text) = read_cabi_utf8(utf8_ptr, utf8_len, true)
+        if rc != FB_HTML5_OK {
+            return rc
+        }
+        let dflt: Option<u8> = if default_level == FB_BIDI_AUTO_LEVEL {
+            .None
+        } else if default_level <= fireblood_gecko_bidi.MAX_EXPLICIT_DEPTH {
+            .Some(default_level)
+        } else {
+            return FB_HTML5_ERR_INVALID
+        }
+        let info = fireblood_gecko_bidi.resolve_bidi(text, dflt)
+        if out_para_level is .Some(plp) {
+            if std.ffi.MutPtr.raw(plp) != 0u64 {
+                std.ffi.MutPtr.write(plp, info.para_level)
+            }
+        }
+        let runs = fireblood_gecko_bidi.visual_runs(info)
+        let need = runs.len()
+        if out_run_count is .Some(rcp) {
+            if std.ffi.MutPtr.raw(rcp) != 0u64 {
+                std.ffi.MutPtr.write(rcp, need)
+            }
+        }
+        if need == 0u64 {
+            return FB_HTML5_OK
+        }
+        if need > max_runs {
+            return FB_HTML5_ERR_TRUNCATED
+        }
+        let .Some(rp) = out_runs else {
+            return FB_HTML5_ERR_INVALID
+        }
+        let raddr = std.ffi.MutPtr.raw(rp)
+        if raddr == 0u64 {
+            return FB_HTML5_ERR_INVALID
+        }
+        for i in 0..need {
+            let r = runs[i]
+            let entry = FbBidiRun {
+                start: r.start,
+                end: r.end,
+                level: r.level,
+                is_rtl: if r.is_rtl { 1u8 } else { 0u8 },
+                pad0: 0u16,
+                pad1: 0u32,
+            }
+            std.ffi.MutPtr.write(std.ffi.MutPtr.from_raw<FbBidiRun>(raddr + i * 24u64), entry)
+        }
+    }
+    FB_HTML5_OK
+}
+
+// UAX #9 L2 visual reordering straight over `levels_ptr[0..len]`, writing the visual-to-logical
+// index map into `out_index_map[0..len]`. Matches `ubidi_reorderVisual` / `Bidi::ReorderVisual`.
+@export("fb_bidi_reorder_visual")
+pub fn cabi_bidi_reorder_visual(
+    levels_ptr: Option<std.ffi.Ptr<u8>>,
+    len: u64,
+    out_index_map: Option<std.ffi.MutPtr<i32>>,
+) -> i32 {
+    if len == 0u64 {
+        return FB_HTML5_OK
+    }
+    if len > 0x7FFF_FFFFu64 {
+        return FB_HTML5_ERR_TOO_LARGE
+    }
+    let .Some(lp) = levels_ptr else {
+        return FB_HTML5_ERR_INVALID
+    }
+    let .Some(op) = out_index_map else {
+        return FB_HTML5_ERR_INVALID
+    }
+    let laddr = std.ffi.Ptr.raw(lp)
+    let oaddr = std.ffi.MutPtr.raw(op)
+    if laddr == 0u64 || oaddr == 0u64 {
+        return FB_HTML5_ERR_INVALID
+    }
+    provide { std.Unsafe } {
+        let max_level: u8 = 0u8
+        let min_odd: u8 = 255u8
+        for i in 0..len {
+            let lv = fireblood_gecko_cache2_slab.read_u8(laddr + i)
+            if lv > max_level {
+                max_level = lv
+            }
+            if (lv & 1u8) == 1u8 && lv < min_odd {
+                min_odd = lv
+            }
+            bidi_write_i32_ptr(oaddr, i, i.to_i32())
+        }
+        if min_odd > max_level {
+            return FB_HTML5_OK
+        }
+        let level = max_level
+        loop {
+            let start: u64 = 0u64
+            while start < len {
+                while start < len && fireblood_gecko_cache2_slab.read_u8(laddr + start) < level {
+                    start += 1u64
+                }
+                if start >= len {
+                    break
+                }
+                let end = start + 1u64
+                while end < len && fireblood_gecko_cache2_slab.read_u8(laddr + end) >= level {
+                    end += 1u64
+                }
+                let lo = start
+                let hi = end - 1u64
+                while lo < hi {
+                    let a = std.ffi.Ptr.read(std.ffi.Ptr.from_raw<i32>(oaddr + lo * 4u64))
+                    let b = std.ffi.Ptr.read(std.ffi.Ptr.from_raw<i32>(oaddr + hi * 4u64))
+                    bidi_write_i32_ptr(oaddr, lo, b)
+                    bidi_write_i32_ptr(oaddr, hi, a)
+                    lo += 1u64
+                    hi -= 1u64
+                }
+                start = end
+            }
+            if level <= min_odd {
+                break
+            }
+            level -= 1u8
+        }
+    }
+    FB_HTML5_OK
+}
