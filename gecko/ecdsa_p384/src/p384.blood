@@ -1,0 +1,417 @@
+namespace fireblood_gecko_ecdsa_p384
+
+// FIPS 186-4 / SEC1 NIST P-384 (secp384r1) ECDH, RFC 6979 deterministic
+// ECDSA-P384-SHA384 sign/verify, SEC1 point codec, and canonical ASN.1 DER.
+// Reuses std.crypto.{Sha384, sha384, hmac_sha384, ct_eq}. Zero unsafe.
+
+@derive(Copy, Eq)
+pub enum P384Error {
+    InvalidScalar
+    InvalidPoint
+    InvalidSignature
+    InvalidDer
+    InvalidLength
+}
+
+@derive(Eq)
+pub struct P384Point {
+    pub x: U384
+    pub y: U384
+}
+
+priv struct JPoint {
+    pub x: U384
+    pub y: U384
+    pub z: U384
+    pub inf: bool
+}
+
+priv fn j_inf() -> JPoint {
+    JPoint { x: U384_ZERO, y: R_MOD_P, z: U384_ZERO, inf: true }
+}
+
+priv fn j_from_affine(pt: P384Point) -> JPoint {
+    JPoint {
+        x: fp_to_mont(pt.x),
+        y: fp_to_mont(pt.y),
+        z: R_MOD_P,
+        inf: false,
+    }
+}
+
+priv fn j_to_affine(p: JPoint) -> Option<P384Point> {
+    if p.inf || u384_is_zero(p.z) {
+        return .None
+    }
+    let zi = fp_inv_mont(p.z)
+    let zi2 = fp_sq(zi)
+    let zi3 = fp_mul(zi2, zi)
+    let ax = fp_from_mont(fp_mul(p.x, zi2))
+    let ay = fp_from_mont(fp_mul(p.y, zi3))
+    .Some(P384Point { x: ax, y: ay })
+}
+
+// Jacobian doubling for a = -3 curves (NIST P-384).
+priv fn j_double(p: JPoint) -> JPoint {
+    if p.inf || u384_is_zero(p.y) {
+        return j_inf()
+    }
+    let delta = fp_sq(p.z)
+    let gamma = fp_sq(p.y)
+    let beta = fp_mul(p.x, gamma)
+    let xmd = fp_sub(p.x, delta)
+    let xpd = fp_add(p.x, delta)
+    let alpha0 = fp_mul(xmd, xpd)
+    let alpha = fp_add(fp_add(alpha0, alpha0), alpha0)
+
+    let b4 = fp_add(fp_add(beta, beta), fp_add(beta, beta))
+    let b8 = fp_add(b4, b4)
+    let x3 = fp_sub(fp_sq(alpha), b8)
+    let g2 = fp_sq(gamma)
+    let g8 = fp_add(fp_add(fp_add(g2, g2), fp_add(g2, g2)), fp_add(fp_add(g2, g2), fp_add(g2, g2)))
+    let y3 = fp_sub(fp_mul(alpha, fp_sub(b4, x3)), g8)
+    let z3 = fp_sub(fp_sub(fp_sq(fp_add(p.y, p.z)), gamma), delta)
+    JPoint { x: x3, y: y3, z: z3, inf: false }
+}
+
+// Jacobian addition (handles identity, P == Q, and P == -Q cleanly).
+priv fn j_add(p: JPoint, q: JPoint) -> JPoint {
+    if p.inf { return q }
+    if q.inf { return p }
+    let z1z1 = fp_sq(p.z)
+    let z2z2 = fp_sq(q.z)
+    let u1 = fp_mul(p.x, z2z2)
+    let u2 = fp_mul(q.x, z1z1)
+    let s1 = fp_mul(p.y, fp_mul(q.z, z2z2))
+    let s2 = fp_mul(q.y, fp_mul(p.z, z1z1))
+    if u1 == u2 {
+        if s1 == s2 {
+            return j_double(p)
+        } else {
+            return j_inf()
+        }
+    }
+    let h = fp_sub(u2, u1)
+    let hh = fp_add(h, h)
+    let i = fp_sq(hh)
+    let j = fp_mul(h, i)
+    let r = fp_sub(s2, s1)
+    let r2 = fp_add(r, r)
+    let v = fp_mul(u1, i)
+    let x3 = fp_sub(fp_sub(fp_sq(r2), j), fp_add(v, v))
+    let s1j = fp_mul(s1, j)
+    let y3 = fp_sub(fp_mul(r2, fp_sub(v, x3)), fp_add(s1j, s1j))
+    let z3 = fp_mul(fp_sub(fp_sub(fp_sq(fp_add(p.z, q.z)), z1z1), z2z2), h)
+    JPoint { x: x3, y: y3, z: z3, inf: false }
+}
+
+priv fn j_scalar_mult(base: JPoint, scalar: U384) -> JPoint {
+    let acc = j_inf()
+    let i: u64 = 384u64
+    while i > 0u64 {
+        i -= 1u64
+        acc = j_double(acc)
+        if u384_bit(scalar, i) != 0u64 {
+            acc = j_add(acc, base)
+        }
+    }
+    acc
+}
+
+pub fn p384_base_point() -> P384Point {
+    P384Point { x: GX, y: GY }
+}
+
+pub fn p384_is_valid_scalar(d: U384) -> bool {
+    !u384_is_zero(d) && u384_cmp(d, N) < 0i64
+}
+
+pub fn p384_is_on_curve(pt: P384Point) -> bool {
+    if u384_cmp(pt.x, P) >= 0i64 || u384_cmp(pt.y, P) >= 0i64 {
+        return false
+    }
+    let xm = fp_to_mont(pt.x)
+    let ym = fp_to_mont(pt.y)
+    let lhs = fp_sq(ym)
+    let x2 = fp_sq(xm)
+    let x3 = fp_mul(x2, xm)
+    let ax = fp_add(fp_add(xm, xm), xm)
+    let rhs = fp_add(fp_sub(x3, ax), fp_to_mont(B_CONST))
+    lhs == rhs
+}
+
+pub fn p384_public_key(priv_bytes: [u8]) -> P384Point fails { P384Error } {
+    if priv_bytes.len() != 48u64 {
+        fail .InvalidLength
+    }
+    let d = u384_from_be_bytes(priv_bytes)
+    if !p384_is_valid_scalar(d) {
+        fail .InvalidScalar
+    }
+    let .Some(pub_pt) = j_to_affine(j_scalar_mult(j_from_affine(p384_base_point()), d)) else {
+        fail .InvalidPoint
+    }
+    pub_pt
+}
+
+pub fn p384_encode_uncompressed(pt: P384Point) -> [u8; 97] {
+    let xb = u384_to_be_bytes(pt.x)
+    let yb = u384_to_be_bytes(pt.y)
+    let out = [0u8; 97]
+    out[0u64] = 0x04u8
+    for i in 0u64..48u64 {
+        out[1u64 + i] = xb[i]
+        out[49u64 + i] = yb[i]
+    }
+    out
+}
+
+pub fn p384_encode_compressed(pt: P384Point) -> [u8; 49] {
+    let xb = u384_to_be_bytes(pt.x)
+    let out = [0u8; 49]
+    out[0u64] = if (pt.y.d[0u64] & 1u64) != 0u64 { 0x03u8 } else { 0x02u8 }
+    for i in 0u64..48u64 {
+        out[1u64 + i] = xb[i]
+    }
+    out
+}
+
+pub fn p384_decode_point(raw: [u8]) -> P384Point fails { P384Error } {
+    let n = raw.len()
+    if n == 97u64 && raw[0u64] == 0x04u8 {
+        let x = u384_from_be_bytes(raw[1u64..49u64])
+        let y = u384_from_be_bytes(raw[49u64..97u64])
+        let pt = P384Point { x: x, y: y }
+        if !p384_is_on_curve(pt) {
+            fail .InvalidPoint
+        }
+        pt
+    } else if n == 49u64 && (raw[0u64] == 0x02u8 || raw[0u64] == 0x03u8) {
+        let x = u384_from_be_bytes(raw[1u64..49u64])
+        if u384_cmp(x, P) >= 0i64 {
+            fail .InvalidPoint
+        }
+        let xm = fp_to_mont(x)
+        let x3 = fp_mul(fp_sq(xm), xm)
+        let ax = fp_add(fp_add(xm, xm), xm)
+        let rhs = fp_add(fp_sub(x3, ax), fp_to_mont(B_CONST))
+        let ym = fp_sqrt_mont(rhs)
+        if fp_sq(ym) != rhs {
+            fail .InvalidPoint
+        }
+        let y = fp_from_mont(ym)
+        let want_odd = raw[0u64] == 0x03u8
+        let is_odd = (y.d[0u64] & 1u64) != 0u64
+        let final_y = if is_odd != want_odd {
+            if u384_is_zero(y) { fail .InvalidPoint }
+            fp_sub(P, y)
+        } else {
+            y
+        }
+        P384Point { x: x, y: final_y }
+    } else {
+        fail .InvalidPoint
+    }
+}
+
+// ECDH on NIST P-384 returning the 48-byte big-endian X coordinate of d * peer_pub.
+pub fn ecdh_p384(priv_bytes: [u8], peer_sec1: [u8]) -> [u8; 48] fails { P384Error } {
+    if priv_bytes.len() != 48u64 {
+        fail .InvalidLength
+    }
+    let d = u384_from_be_bytes(priv_bytes)
+    if !p384_is_valid_scalar(d) {
+        fail .InvalidScalar
+    }
+    let peer = p384_decode_point(peer_sec1)?
+    let .Some(shared) = j_to_affine(j_scalar_mult(j_from_affine(peer), d)) else {
+        fail .InvalidPoint
+    }
+    u384_to_be_bytes(shared.x)
+}
+
+priv fn hmac_parts4(key: [u8], p0: [u8], p1: [u8], p2: [u8], p3: [u8]) -> [u8; 48] {
+    let m = std.crypto.HmacSha384.new(key)
+    m.update(p0)
+    m.update(p1)
+    m.update(p2)
+    m.update(p3)
+    m.finish()
+}
+
+priv fn hmac_parts2(key: [u8], p0: [u8], p1: [u8]) -> [u8; 48] {
+    let m = std.crypto.HmacSha384.new(key)
+    m.update(p0)
+    m.update(p1)
+    m.finish()
+}
+
+// RFC 6979 §3.2 deterministic nonce generation for P-384 with SHA-384.
+pub fn rfc6979_k_sha384(priv_bytes: [u8], msg_hash: [u8]) -> U384 fails { P384Error } {
+    if priv_bytes.len() != 48u64 || msg_hash.len() != 48u64 {
+        fail .InvalidLength
+    }
+    let h1 = u384_to_be_bytes(u384_mod_n(u384_from_be_bytes(msg_hash)))
+    let v = [0x01u8; 48]
+    let k = [0x00u8; 48]
+    let b0 = [0x00u8]
+    let b1 = [0x01u8]
+
+    k = hmac_parts4(k, v, b0, priv_bytes, h1)
+    v = std.crypto.hmac_sha384(k, v)
+    k = hmac_parts4(k, v, b1, priv_bytes, h1)
+    v = std.crypto.hmac_sha384(k, v)
+
+    loop {
+        v = std.crypto.hmac_sha384(k, v)
+        let cand = u384_from_be_bytes(v)
+        if p384_is_valid_scalar(cand) {
+            return cand
+        }
+        k = hmac_parts2(k, v, b0)
+        v = std.crypto.hmac_sha384(k, v)
+    }
+}
+
+// Returns raw 96-byte (r || s) deterministic ECDSA-P384-SHA384 signature.
+pub fn ecdsa_p384_sign_sha384(priv_bytes: [u8], msg: [u8]) -> [u8; 96] fails { P384Error } {
+    if priv_bytes.len() != 48u64 {
+        fail .InvalidLength
+    }
+    let d = u384_from_be_bytes(priv_bytes)
+    if !p384_is_valid_scalar(d) {
+        fail .InvalidScalar
+    }
+    let digest = std.crypto.sha384(msg)
+    let z = u384_mod_n(u384_from_be_bytes(digest))
+    let k = rfc6979_k_sha384(priv_bytes, digest)?
+    let .Some(kp) = j_to_affine(j_scalar_mult(j_from_affine(p384_base_point()), k)) else {
+        fail .InvalidPoint
+    }
+    let r = u384_mod_n(kp.x)
+    if u384_is_zero(r) {
+        fail .InvalidSignature
+    }
+    let k_inv = fn_inv(k)
+    let rd = fn_mul(r, d)
+    let s = fn_mul(k_inv, u384_add_mod(z, rd, N))
+    if u384_is_zero(s) {
+        fail .InvalidSignature
+    }
+    let rb = u384_to_be_bytes(r)
+    let sb = u384_to_be_bytes(s)
+    let out = [0u8; 96]
+    for i in 0u64..48u64 {
+        out[i] = rb[i]
+        out[48u64 + i] = sb[i]
+    }
+    out
+}
+
+pub fn ecdsa_p384_verify_sha384(pub_sec1: [u8], msg: [u8], sig96: [u8]) -> bool {
+    if sig96.len() != 96u64 {
+        return false
+    }
+    let pub_res = try { p384_decode_point(pub_sec1)? }
+    let .Some(q) = pub_res.ok() else { return false }
+    let r = u384_from_be_bytes(sig96[0u64..48u64])
+    let s = u384_from_be_bytes(sig96[48u64..96u64])
+    if !p384_is_valid_scalar(r) || !p384_is_valid_scalar(s) {
+        return false
+    }
+    let digest = std.crypto.sha384(msg)
+    let z = u384_mod_n(u384_from_be_bytes(digest))
+    let w = fn_inv(s)
+    let u1 = fn_mul(z, w)
+    let u2 = fn_mul(r, w)
+    let p1 = j_scalar_mult(j_from_affine(p384_base_point()), u1)
+    let p2 = j_scalar_mult(j_from_affine(q), u2)
+    let .Some(pt) = j_to_affine(j_add(p1, p2)) else {
+        return false
+    }
+    let v = u384_mod_n(pt.x)
+    std.crypto.ct_eq(u384_to_be_bytes(v), u384_to_be_bytes(r))
+}
+
+priv fn push_der_int(mut out: Vec<u8>, be48: [u8]) {
+    let start: u64 = 0u64
+    while start < 47u64 && be48[start] == 0u8 {
+        start += 1u64
+    }
+    let need_pad = (be48[start] & 0x80u8) != 0u8
+    let int_len = (48u64 - start) + (if need_pad { 1u64 } else { 0u64 })
+    out.push(0x02u8)
+    out.push(int_len.to_u8())
+    if need_pad {
+        out.push(0x00u8)
+    }
+    for i in start..48u64 {
+        out.push(be48[i])
+    }
+}
+
+pub fn ecdsa_der_encode(sig96: [u8]) -> Vec<u8> fails { P384Error } {
+    if sig96.len() != 96u64 {
+        fail .InvalidLength
+    }
+    let body = Vec.with_capacity<u8>(102u64)
+    push_der_int(mut body, sig96[0u64..48u64])
+    push_der_int(mut body, sig96[48u64..96u64])
+    let out = Vec.with_capacity<u8>(body.len() + 2u64)
+    out.push(0x30u8)
+    out.push(body.len().to_u8())
+    for i in 0u64..body.len() {
+        out.push(body[i])
+    }
+    out
+}
+
+priv fn parse_der_int(der: [u8], pos: u64) -> ([u8; 48], u64) fails { P384Error } {
+    if pos + 2u64 > der.len() || der[pos] != 0x02u8 {
+        fail .InvalidDer
+    }
+    let ilen = der[pos + 1u64].to_u64()
+    if ilen == 0u64 || ilen > 49u64 || pos + 2u64 + ilen > der.len() {
+        fail .InvalidDer
+    }
+    let start = pos + 2u64
+    let b0 = der[start]
+    // Must be positive and minimally encoded.
+    if (b0 & 0x80u8) != 0u8 {
+        fail .InvalidDer
+    }
+    if ilen > 1u64 && b0 == 0x00u8 && (der[start + 1u64] & 0x80u8) == 0u8 {
+        fail .InvalidDer
+    }
+    let s_off = if b0 == 0x00u8 { start + 1u64 } else { start }
+    let mag_len = (start + ilen) - s_off
+    if mag_len == 0u64 || mag_len > 48u64 {
+        fail .InvalidDer
+    }
+    let out = [0u8; 48]
+    for i in 0u64..mag_len {
+        out[48u64 - mag_len + i] = der[s_off + i]
+    }
+    (out, start + ilen)
+}
+
+pub fn ecdsa_der_decode(der: [u8]) -> [u8; 96] fails { P384Error } {
+    if der.len() < 8u64 || der[0u64] != 0x30u8 {
+        fail .InvalidDer
+    }
+    let seq_len = der[1u64].to_u64()
+    if seq_len + 2u64 != der.len() || seq_len > 127u64 {
+        fail .InvalidDer
+    }
+    let (rb, next) = parse_der_int(der, 2u64)?
+    let (sb, end) = parse_der_int(der, next)?
+    if end != der.len() {
+        fail .InvalidDer
+    }
+    let out = [0u8; 96]
+    for i in 0u64..48u64 {
+        out[i] = rb[i]
+        out[48u64 + i] = sb[i]
+    }
+    out
+}
