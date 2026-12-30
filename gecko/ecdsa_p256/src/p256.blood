@@ -1,0 +1,363 @@
+namespace fireblood_gecko_ecdsa_p256
+
+// NIST P-256 (secp256r1) Jacobian projective arithmetic, SEC1 point codec,
+// ECDHE, RFC 6979 deterministic ECDSA-P256-SHA256 & ASN.1 DER (r, s) codec.
+
+@derive(Copy, Eq, std.Show)
+pub enum P256Error {
+    InvalidPrivateKey,
+    InvalidPublicKey,
+    OffCurvePoint,
+    PointAtInfinity,
+    InvalidSignature,
+    InvalidDer,
+}
+
+@derive(Eq)
+pub struct AffinePoint {
+    pub x: U256   // standard (non-Montgomery) GF(p)
+    pub y: U256
+    pub infinity: bool
+}
+
+priv struct JacPoint {
+    x: U256       // Montgomery GF(p)
+    y: U256
+    z: U256
+    infinity: bool
+}
+
+priv fn jac_inf() -> JacPoint {
+    JacPoint { x: U256_ZERO, y: R_MOD_P, z: U256_ZERO, infinity: true }
+}
+
+priv fn jac_from_affine(p: AffinePoint) -> JacPoint {
+    if p.infinity { return jac_inf() }
+    JacPoint { x: fp_to_mont(p.x), y: fp_to_mont(p.y), z: R_MOD_P, infinity: false }
+}
+
+priv fn jac_to_affine(p: JacPoint) -> AffinePoint {
+    if p.infinity || u256_is_zero(p.z) {
+        return AffinePoint { x: U256_ZERO, y: U256_ZERO, infinity: true }
+    }
+    let zinv = fp_inv(p.z)
+    let zinv2 = fp_sq(zinv)
+    let zinv3 = fp_mul(zinv2, zinv)
+    AffinePoint {
+        x: fp_from_mont(fp_mul(p.x, zinv2)),
+        y: fp_from_mont(fp_mul(p.y, zinv3)),
+        infinity: false,
+    }
+}
+
+/// Jacobian point doubling for curve `y^2 = x^3 - 3x + b` (a = -3).
+priv fn jac_double(p: JacPoint) -> JacPoint {
+    if p.infinity || u256_is_zero(p.y) { return jac_inf() }
+    let delta = fp_sq(p.z)
+    let gamma = fp_sq(p.y)
+    let beta = fp_mul(p.x, gamma)
+    let t1 = fp_sub(p.x, delta)
+    let t2 = fp_add(p.x, delta)
+    let alpha = fp_mul(t1, t2)
+    let alpha3 = fp_add(fp_add(alpha, alpha), alpha)
+    let beta4 = fp_add(beta, beta)
+    beta4 = fp_add(beta4, beta4)
+    let beta8 = fp_add(beta4, beta4)
+    let x3 = fp_sub(fp_sq(alpha3), beta8)
+    let yz = fp_add(p.y, p.z)
+    let z3 = fp_sub(fp_sub(fp_sq(yz), gamma), delta)
+    let g2 = fp_sq(gamma)
+    let g4 = fp_add(g2, g2)
+    let g8 = fp_add(g4, g4)
+    g8 = fp_add(g8, g8)
+    let y3 = fp_sub(fp_mul(alpha3, fp_sub(beta4, x3)), g8)
+    JacPoint { x: x3, y: y3, z: z3, infinity: false }
+}
+
+/// Jacobian point addition (complete handling of infinity, doubling & inverse).
+priv fn jac_add(p: JacPoint, q: JacPoint) -> JacPoint {
+    if p.infinity { return q.clone() }
+    if q.infinity { return p.clone() }
+    let z1z1 = fp_sq(p.z)
+    let z2z2 = fp_sq(q.z)
+    let u1 = fp_mul(p.x, z2z2)
+    let u2 = fp_mul(q.x, z1z1)
+    let s1 = fp_mul(p.y, fp_mul(q.z, z2z2))
+    let s2 = fp_mul(q.y, fp_mul(p.z, z1z1))
+    let h = fp_sub(u2, u1)
+    let r = fp_sub(s2, s1)
+    if u256_is_zero(h) {
+        if u256_is_zero(r) {
+            return jac_double(p)
+        }
+        return jac_inf()
+    }
+    let hh = fp_sq(h)
+    let hhh = fp_mul(h, hh)
+    let v = fp_mul(u1, hh)
+    let x3 = fp_sub(fp_sub(fp_sq(r), hhh), fp_add(v, v))
+    let y3 = fp_sub(fp_mul(r, fp_sub(v, x3)), fp_mul(s1, hhh))
+    let z3 = fp_mul(fp_mul(p.z, q.z), h)
+    JacPoint { x: x3, y: y3, z: z3, infinity: false }
+}
+
+priv fn jac_scalar_mul(k: U256, base: AffinePoint) -> JacPoint {
+    let acc = jac_inf()
+    let bp = jac_from_affine(base)
+    let i: u64 = 256u64
+    while i > 0u64 {
+        i -= 1u64
+        acc = jac_double(acc)
+        if u256_bit(k, i) != 0u64 {
+            acc = jac_add(acc, bp)
+        }
+    }
+    acc
+}
+
+pub fn base_point() -> AffinePoint {
+    AffinePoint { x: GX, y: GY, infinity: false }
+}
+
+/// Checks whether `p` is non-infinity, coordinates `< P`, and `y^2 == x^3 - 3x + b (mod p)`.
+pub fn is_on_curve(p: AffinePoint) -> bool {
+    if p.infinity { return false }
+    if u256_cmp(p.x, P) >= 0i64 || u256_cmp(p.y, P) >= 0i64 { return false }
+    let xm = fp_to_mont(p.x)
+    let ym = fp_to_mont(p.y)
+    let bm = fp_to_mont(B_CONST)
+    let lhs = fp_sq(ym)
+    let x2 = fp_sq(xm)
+    let x3 = fp_mul(x2, xm)
+    let x_3 = fp_add(fp_add(xm, xm), xm)
+    let rhs = fp_add(fp_sub(x3, x_3), bm)
+    lhs == rhs
+}
+
+/// Encodes a point as SEC1 uncompressed `0x04 || X || Y` (65 bytes).
+pub fn encode_point_uncompressed(p: AffinePoint) -> Result<[u8; 65], P256Error> {
+    if p.infinity { return .Err(.PointAtInfinity) }
+    let xb = u256_to_be_bytes(p.x)
+    let yb = u256_to_be_bytes(p.y)
+    let out: [u8; 65] = [0u8; 65]
+    out[0] = 0x04u8
+    for i in 0..32u64 {
+        out[1u64 + i] = xb[i]
+        out[33u64 + i] = yb[i]
+    }
+    .Ok(out)
+}
+
+/// Encodes a point as SEC1 compressed `0x02|0x03 || X` (33 bytes).
+pub fn encode_point_compressed(p: AffinePoint) -> Result<[u8; 33], P256Error> {
+    if p.infinity { return .Err(.PointAtInfinity) }
+    let xb = u256_to_be_bytes(p.x)
+    let out: [u8; 33] = [0u8; 33]
+    out[0] = if (p.y.d[0] & 1u64) != 0u64 { 0x03u8 } else { 0x02u8 }
+    for i in 0..32u64 { out[1u64 + i] = xb[i] }
+    .Ok(out)
+}
+
+/// Decodes SEC1 uncompressed (65B) or compressed (33B) point and validates on-curve.
+pub fn decode_point_sec1(data: [u8]) -> Result<AffinePoint, P256Error> {
+    if data.len() == 65u64 && data[0] == 0x04u8 {
+        let x = u256_from_be_bytes(data[1..33])
+        let y = u256_from_be_bytes(data[33..65])
+        let p = AffinePoint { x: x, y: y, infinity: false }
+        if !is_on_curve(p) { return .Err(.OffCurvePoint) }
+        return .Ok(p)
+    }
+    if data.len() == 33u64 && (data[0] == 0x02u8 || data[0] == 0x03u8) {
+        let want_odd = data[0] == 0x03u8
+        let x = u256_from_be_bytes(data[1..33])
+        if u256_cmp(x, P) >= 0i64 { return .Err(.OffCurvePoint) }
+        let xm = fp_to_mont(x)
+        let bm = fp_to_mont(B_CONST)
+        let rhs = fp_add(fp_sub(fp_mul(fp_sq(xm), xm), fp_add(fp_add(xm, xm), xm)), bm)
+        let ym = fp_sqrt(rhs)
+        if fp_sq(ym) != rhs { return .Err(.OffCurvePoint) }
+        let y = fp_from_mont(ym)
+        let is_odd = (y.d[0] & 1u64) != 0u64
+        if is_odd != want_odd {
+            y = fp_sub(U256_ZERO, y)
+        }
+        let p = AffinePoint { x: x, y: y, infinity: false }
+        if !is_on_curve(p) { return .Err(.OffCurvePoint) }
+        return .Ok(p)
+    }
+    .Err(.InvalidPublicKey)
+}
+
+priv fn validate_scalar(priv_bytes: [u8]) -> Result<U256, P256Error> {
+    if priv_bytes.len() != 32u64 { return .Err(.InvalidPrivateKey) }
+    let d = u256_from_be_bytes(priv_bytes)
+    if u256_is_zero(d) || u256_cmp(d, N) >= 0i64 {
+        return .Err(.InvalidPrivateKey)
+    }
+    .Ok(d)
+}
+
+/// Computes the P-256 public key `Q = d * G` for scalar `priv_bytes` (`1 <= d < N`).
+pub fn p256_public_key(priv_bytes: [u8]) -> Result<AffinePoint, P256Error> {
+    let d = validate_scalar(priv_bytes)?
+    let q = jac_to_affine(jac_scalar_mul(d, base_point()))
+    if q.infinity { return .Err(.PointAtInfinity) }
+    .Ok(q)
+}
+
+/// Computes the ECDHE P-256 shared secret `X(d * peer_pub)` (32 bytes big-endian).
+pub fn ecdh_p256(priv_bytes: [u8], peer_pub_sec1: [u8]) -> Result<[u8; 32], P256Error> {
+    let d = validate_scalar(priv_bytes)?
+    let peer = decode_point_sec1(peer_pub_sec1)?
+    let shared = jac_to_affine(jac_scalar_mul(d, peer))
+    if shared.infinity { return .Err(.PointAtInfinity) }
+    .Ok(u256_to_be_bytes(shared.x))
+}
+
+/// RFC 6979 §3.2 deterministic nonce generation for P-256 + SHA-256.
+pub fn rfc6979_nonce_sha256(priv_bytes: [u8], h1_bytes: [u8; 32]) -> Result<U256, P256Error> {
+    let _ = validate_scalar(priv_bytes)?
+    let h1 = fn_reduce(u256_from_be_bytes(h1_bytes))
+    let h1_octets = u256_to_be_bytes(h1)
+
+    let v: [u8; 32] = [0x01u8; 32]
+    let k: [u8; 32] = [0x00u8; 32]
+
+    let buf = std.bytes.Bytes.with_capacity(32u64 + 1u64 + 32u64 + 32u64)
+    buf.push_bytes(v)
+    buf.push_byte(0x00u8)
+    buf.push_bytes(priv_bytes)
+    buf.push_bytes(h1_octets)
+    k = std.crypto.hmac_sha256(k, buf)
+    v = std.crypto.hmac_sha256(k, v)
+
+    buf.clear()
+    buf.push_bytes(v)
+    buf.push_byte(0x01u8)
+    buf.push_bytes(priv_bytes)
+    buf.push_bytes(h1_octets)
+    k = std.crypto.hmac_sha256(k, buf)
+    v = std.crypto.hmac_sha256(k, v)
+
+    for _ in 0..1024u64 {
+        v = std.crypto.hmac_sha256(k, v)
+        let cand = u256_from_be_bytes(v)
+        if !u256_is_zero(cand) && u256_cmp(cand, N) < 0i64 {
+            return .Ok(cand)
+        }
+        buf.clear()
+        buf.push_bytes(v)
+        buf.push_byte(0x00u8)
+        k = std.crypto.hmac_sha256(k, buf)
+        v = std.crypto.hmac_sha256(k, v)
+    }
+    .Err(.InvalidPrivateKey)
+}
+
+/// Deterministic RFC 6979 ECDSA-P256-SHA256 signing. Returns `(r, s)` as 32-byte BE arrays.
+pub fn ecdsa_p256_sign(priv_bytes: [u8], msg: [u8]) -> Result<([u8; 32], [u8; 32]), P256Error> {
+    let d = validate_scalar(priv_bytes)?
+    let h1_bytes = std.crypto.sha256(msg)
+    let k = rfc6979_nonce_sha256(priv_bytes, h1_bytes)?
+    let z = fn_reduce(u256_from_be_bytes(h1_bytes))
+
+    let kp = jac_to_affine(jac_scalar_mul(k, base_point()))
+    if kp.infinity { return .Err(.PointAtInfinity) }
+    let r = fn_reduce(kp.x)
+    if u256_is_zero(r) { return .Err(.InvalidSignature) }
+
+    let k_inv = fn_inv(fn_to_mont(k))
+    let rd = fn_mul(fn_to_mont(r), fn_to_mont(d))
+    let z_rd = fn_add(fn_to_mont(z), rd)
+    let s = fn_from_mont(fn_mul(k_inv, z_rd))
+    if u256_is_zero(s) { return .Err(.InvalidSignature) }
+
+    .Ok((u256_to_be_bytes(r), u256_to_be_bytes(s)))
+}
+
+/// Verifies an ECDSA-P256-SHA256 signature `(r, s)` against SEC1 public key `pub_sec1`.
+pub fn ecdsa_p256_verify(
+    pub_sec1: [u8],
+    msg: [u8],
+    r_bytes: [u8],
+    s_bytes: [u8],
+) -> Result<(), P256Error> {
+    if r_bytes.len() != 32u64 || s_bytes.len() != 32u64 {
+        return .Err(.InvalidSignature)
+    }
+    let pub_pt = decode_point_sec1(pub_sec1)?
+    let r = u256_from_be_bytes(r_bytes)
+    let s = u256_from_be_bytes(s_bytes)
+    if u256_is_zero(r) || u256_cmp(r, N) >= 0i64 { return .Err(.InvalidSignature) }
+    if u256_is_zero(s) || u256_cmp(s, N) >= 0i64 { return .Err(.InvalidSignature) }
+
+    let h1 = std.crypto.sha256(msg)
+    let z = fn_reduce(u256_from_be_bytes(h1))
+    let w = fn_inv(fn_to_mont(s))
+    let u1 = fn_from_mont(fn_mul(fn_to_mont(z), w))
+    let u2 = fn_from_mont(fn_mul(fn_to_mont(r), w))
+
+    let p1 = jac_scalar_mul(u1, base_point())
+    let p2 = jac_scalar_mul(u2, pub_pt)
+    let sum = jac_to_affine(jac_add(p1, p2))
+    if sum.infinity { return .Err(.InvalidSignature) }
+
+    let v = fn_reduce(sum.x)
+    if v != r { return .Err(.InvalidSignature) }
+    .Ok(())
+}
+
+priv fn push_der_int_32(val: [u8; 32], mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    while i < 31u64 && val[i] == 0u8 { i += 1u64 }
+    let need_zero = (val[i] & 0x80u8) != 0u8
+    let len = (32u64 - i) + if need_zero { 1u64 } else { 0u64 }
+    out.push_byte(0x02u8)
+    out.push_byte(len.to_u8())
+    if need_zero { out.push_byte(0x00u8) }
+    for j in i..32u64 { out.push_byte(val[j]) }
+}
+
+/// Encodes `(r, s)` as canonical ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }`.
+pub fn encode_der_sig(r: [u8; 32], s: [u8; 32]) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(72u64)
+    push_der_int_32(r, mut body)
+    push_der_int_32(s, mut body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 2u64)
+    out.push_byte(0x30u8)
+    out.push_byte(body.len().to_u8())
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_der_int_32(data: [u8], pos: u64) -> Result<([u8; 32], u64), P256Error> {
+    if pos + 2u64 > data.len() || data[pos] != 0x02u8 { return .Err(.InvalidDer) }
+    let len = data[pos + 1u64].to_u64()
+    if len == 0u64 || len > 33u64 || pos + 2u64 + len > data.len() {
+        return .Err(.InvalidDer)
+    }
+    let start = pos + 2u64
+    if (data[start] & 0x80u8) != 0u8 { return .Err(.InvalidDer) }
+    if len > 1u64 && data[start] == 0u8 && (data[start + 1u64] & 0x80u8) == 0u8 {
+        return .Err(.InvalidDer)
+    }
+    let actual_start = if data[start] == 0u8 && len > 1u64 { start + 1u64 } else { start }
+    let actual_len = (start + len) - actual_start
+    if actual_len > 32u64 { return .Err(.InvalidDer) }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..actual_len {
+        out[32u64 - actual_len + i] = data[actual_start + i]
+    }
+    .Ok((out, start + len))
+}
+
+/// Decodes a canonical ASN.1 DER `(r, s)` ECDSA signature.
+pub fn decode_der_sig(der: [u8]) -> Result<([u8; 32], [u8; 32]), P256Error> {
+    if der.len() < 8u64 || der[0] != 0x30u8 { return .Err(.InvalidDer) }
+    let seq_len = der[1].to_u64()
+    if 2u64 + seq_len != der.len() { return .Err(.InvalidDer) }
+    let (r, p1) = read_der_int_32(der, 2u64)?
+    let (s, p2) = read_der_int_32(der, p1)?
+    if p2 != der.len() { return .Err(.InvalidDer) }
+    .Ok((r, s))
+}
