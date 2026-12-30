@@ -1,0 +1,486 @@
+namespace fireblood_gecko_opentype_shaper
+
+// OpenType GSUB (Single Type 1, Ligature Type 4, Extension Type 7),
+// GPOS (Single Type 1, Pair Pos Type 2 Format 1/2, Extension Type 9),
+// and end-to-end shape_text_run().
+
+priv fn decode_utf8_with_clusters(text: str) -> Vec<(u32, u32)> {
+    let b = std.bytes.of_str(text)
+    let n = b.len()
+    let out: Vec<(u32, u32)> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let start = i.to_u32()
+        let b0 = b[i]
+        if b0 < 0x80u8 {
+            out.push((b0.to_u32(), start))
+            i += 1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1u64 < n {
+            let cp = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b[i + 1u64] & 0x3Fu8).to_u32()
+            out.push((cp, start))
+            i += 2u64
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2u64 < n {
+            let cp = ((b0 & 0x0Fu8).to_u32() << 12u32)
+                | ((b[i + 1u64] & 0x3Fu8).to_u32() << 6u32)
+                | (b[i + 2u64] & 0x3Fu8).to_u32()
+            out.push((cp, start))
+            i += 3u64
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3u64 < n {
+            let cp = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((b[i + 1u64] & 0x3Fu8).to_u32() << 12u32)
+                | ((b[i + 2u64] & 0x3Fu8).to_u32() << 6u32)
+                | (b[i + 3u64] & 0x3Fu8).to_u32()
+            out.push((cp, start))
+            i += 4u64
+        } else {
+            out.push((0xFFFDu32, start))
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn sort_dedup_u16(mut v: Vec<u16>) {
+    let n = v.len()
+    for i in 1u64..n {
+        let key = v[i]
+        let j = i
+        while j > 0u64 && v[j - 1u64] > key {
+            v[j] = v[j - 1u64]
+            j -= 1u64
+        }
+        v[j] = key
+    }
+    if n <= 1u64 { return }
+    let w: u64 = 1u64
+    for r in 1u64..n {
+        if v[r] != v[w - 1u64] {
+            v[w] = v[r]
+            w += 1u64
+        }
+    }
+    while v.len() > w {
+        try {
+            let _ = v.pop()?
+        } catch {
+            std.NotFound { .. } => { break }
+        }
+    }
+}
+
+/// Resolves enabled lookup indices from a GSUB/GPOS table's FeatureList (preferring `latn`/`DFLT`).
+priv fn collect_lookup_indices(sfnt: [u8], tbl: TableSpan, features: [FeatureSpec]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    if tbl.len < 10u64 || !in_bounds(sfnt, tbl.offset, 10u64) { return out }
+    let sl_rel = rd_u16(sfnt, tbl.offset + 4u64).to_u64()
+    let fl_rel = rd_u16(sfnt, tbl.offset + 6u64).to_u64()
+    if fl_rel >= tbl.len { return out }
+    let fl_off = tbl.offset + fl_rel
+    if !in_bounds(sfnt, fl_off, 2u64) { return out }
+    let feat_count = rd_u16(sfnt, fl_off).to_u64()
+    if !in_bounds(sfnt, fl_off + 2u64, feat_count * 6u64) { return out }
+
+    // Try finding `latn` or `DFLT` default LangSys feature index list first.
+    let lang_feat_idxs: Vec<u16> = []
+    let has_lang_filter = false
+    if sl_rel < tbl.len && in_bounds(sfnt, tbl.offset + sl_rel, 2u64) {
+        let sl_off = tbl.offset + sl_rel
+        let scount = rd_u16(sfnt, sl_off).to_u64()
+        if in_bounds(sfnt, sl_off + 2u64, scount * 6u64) {
+            let chosen_script: u64 = 0u64
+            let dflt_script: u64 = 0u64
+            for i in 0u64..scount {
+                let rec = sl_off + 2u64 + i * 6u64
+                let tag = rd_u32(sfnt, rec)
+                let rel = rd_u16(sfnt, rec + 4u64).to_u64()
+                if rel < tbl.len - sl_rel {
+                    if tag == TAG_LATN { chosen_script = sl_off + rel }
+                    else if tag == TAG_DFLT { dflt_script = sl_off + rel }
+                }
+            }
+            if chosen_script == 0u64 { chosen_script = dflt_script }
+            if chosen_script != 0u64 && in_bounds(sfnt, chosen_script, 2u64) {
+                let def_ls = rd_u16(sfnt, chosen_script).to_u64()
+                if def_ls != 0u64 && in_bounds(sfnt, chosen_script + def_ls, 6u64) {
+                    let ls_off = chosen_script + def_ls
+                    let fcnt = rd_u16(sfnt, ls_off + 4u64).to_u64()
+                    if in_bounds(sfnt, ls_off + 6u64, fcnt * 2u64) {
+                        has_lang_filter = true
+                        for k in 0u64..fcnt {
+                            lang_feat_idxs.push(rd_u16(sfnt, ls_off + 6u64 + k * 2u64))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0u64..feat_count {
+        if has_lang_filter {
+            let allowed = for k in 0u64..lang_feat_idxs.len() {
+                if lang_feat_idxs[k].to_u64() == i { break true }
+            } else {
+                false
+            }
+            if !allowed { continue }
+        }
+        let rec = fl_off + 2u64 + i * 6u64
+        let ftag = rd_u32(sfnt, rec)
+        if !features_enabled(features, ftag) { continue }
+        let foff_rel = rd_u16(sfnt, rec + 4u64).to_u64()
+        let foff = fl_off + foff_rel
+        if !in_bounds(sfnt, foff, 4u64) { continue }
+        let lcnt = rd_u16(sfnt, foff + 2u64).to_u64()
+        if !in_bounds(sfnt, foff + 4u64, lcnt * 2u64) { continue }
+        for k in 0u64..lcnt {
+            out.push(rd_u16(sfnt, foff + 4u64 + k * 2u64))
+        }
+    }
+    sort_dedup_u16(mut out)
+    out
+}
+
+priv fn apply_gsub_single(sfnt: [u8], st: u64, mut glyphs: Vec<ShapedGlyph>) {
+    if !in_bounds(sfnt, st, 6u64) { return }
+    let fmt = rd_u16(sfnt, st)
+    let cov_rel = rd_u16(sfnt, st + 2u64).to_u64()
+    let cov_off = st + cov_rel
+    if fmt == 1u16 {
+        let delta = rd_i16(sfnt, st + 4u64)
+        for i in 0u64..glyphs.len() {
+            if coverage_index(sfnt, cov_off, glyphs[i].glyph_id).is_some() {
+                glyphs[i].glyph_id = ((glyphs[i].glyph_id.to_i32() + delta) & 0xFFFFi32).to_u16()
+            }
+        }
+    } else if fmt == 2u16 {
+        let cnt = rd_u16(sfnt, st + 4u64).to_u64()
+        if !in_bounds(sfnt, st + 6u64, cnt * 2u64) { return }
+        for i in 0u64..glyphs.len() {
+            let .Some(cidx) = coverage_index(sfnt, cov_off, glyphs[i].glyph_id) else { continue }
+            if cidx < cnt {
+                glyphs[i].glyph_id = rd_u16(sfnt, st + 6u64 + cidx * 2u64)
+            }
+        }
+    }
+}
+
+priv fn apply_gsub_ligature(sfnt: [u8], st: u64, mut glyphs: Vec<ShapedGlyph>) {
+    if !in_bounds(sfnt, st, 6u64) { return }
+    let fmt = rd_u16(sfnt, st)
+    if fmt != 1u16 { return }
+    let cov_off = st + rd_u16(sfnt, st + 2u64).to_u64()
+    let set_cnt = rd_u16(sfnt, st + 4u64).to_u64()
+    if !in_bounds(sfnt, st + 6u64, set_cnt * 2u64) { return }
+
+    let i: u64 = 0u64
+    while i < glyphs.len() {
+        let .Some(cidx) = coverage_index(sfnt, cov_off, glyphs[i].glyph_id) else {
+            i += 1u64
+            continue
+        }
+        if cidx >= set_cnt {
+            i += 1u64
+            continue
+        }
+        let lset_off = st + rd_u16(sfnt, st + 6u64 + cidx * 2u64).to_u64()
+        if !in_bounds(sfnt, lset_off, 2u64) {
+            i += 1u64
+            continue
+        }
+        let lig_cnt = rd_u16(sfnt, lset_off).to_u64()
+        if !in_bounds(sfnt, lset_off + 2u64, lig_cnt * 2u64) {
+            i += 1u64
+            continue
+        }
+        for l in 0u64..lig_cnt {
+            let lig_off = lset_off + rd_u16(sfnt, lset_off + 2u64 + l * 2u64).to_u64()
+            if !in_bounds(sfnt, lig_off, 4u64) { continue }
+            let lig_gid = rd_u16(sfnt, lig_off)
+            let comp_cnt = rd_u16(sfnt, lig_off + 2u64).to_u64()
+            if comp_cnt < 2u64 || i + comp_cnt > glyphs.len() { continue }
+            let rem = comp_cnt - 1u64
+            if !in_bounds(sfnt, lig_off + 4u64, rem * 2u64) { continue }
+            let ok = for c in 0u64..rem {
+                let want = rd_u16(sfnt, lig_off + 4u64 + c * 2u64)
+                if glyphs[i + 1u64 + c].glyph_id != want {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok {
+                glyphs[i].glyph_id = lig_gid
+                // Remove matched tail components while preserving first glyph's cluster.
+                let new_len = glyphs.len() - rem
+                for m in (i + 1u64)..new_len {
+                    glyphs[m] = glyphs[m + rem]
+                }
+                while glyphs.len() > new_len {
+                    try {
+                        let _ = glyphs.pop()?
+                    } catch {
+                        std.NotFound { .. } => { break }
+                    }
+                }
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn apply_gsub_lookups(sfnt: [u8], gsub: TableSpan, features: [FeatureSpec], mut glyphs: Vec<ShapedGlyph>) {
+    if gsub.len < 10u64 { return }
+    let ll_rel = rd_u16(sfnt, gsub.offset + 8u64).to_u64()
+    let ll_off = gsub.offset + ll_rel
+    if !in_bounds(sfnt, ll_off, 2u64) { return }
+    let lcount = rd_u16(sfnt, ll_off).to_u64()
+    if !in_bounds(sfnt, ll_off + 2u64, lcount * 2u64) { return }
+    let active = collect_lookup_indices(sfnt, gsub, features)
+    for a in 0u64..active.len() {
+        let li = active[a].to_u64()
+        if li >= lcount || li >= MAX_LOOKUPS { continue }
+        let loff = ll_off + rd_u16(sfnt, ll_off + 2u64 + li * 2u64).to_u64()
+        if !in_bounds(sfnt, loff, 6u64) { continue }
+        let ltype = rd_u16(sfnt, loff)
+        let scnt = rd_u16(sfnt, loff + 4u64).to_u64()
+        if scnt > MAX_SUBTABLES || !in_bounds(sfnt, loff + 6u64, scnt * 2u64) { continue }
+        for s in 0u64..scnt {
+            let st_off = loff + rd_u16(sfnt, loff + 6u64 + s * 2u64).to_u64()
+            let eff_type = ltype
+            let eff_off = st_off
+            if eff_type == 7u16 {
+                if !in_bounds(sfnt, eff_off, 8u64) { continue }
+                eff_type = rd_u16(sfnt, eff_off + 2u64)
+                eff_off = eff_off + rd_u32(sfnt, eff_off + 4u64).to_u64()
+            }
+            if eff_type == 1u16 {
+                apply_gsub_single(sfnt, eff_off, mut glyphs)
+            } else if eff_type == 4u16 {
+                apply_gsub_ligature(sfnt, eff_off, mut glyphs)
+            }
+        }
+    }
+}
+
+priv fn value_format_size(fmt: u16) -> u64 {
+    let sz: u64 = 0u64
+    let bits = fmt
+    for _b in 0u64..8u64 {
+        if (bits & 1u16) != 0u16 { sz += 2u64 }
+        bits = bits >> 1u16
+    }
+    sz
+}
+
+priv fn apply_value_record(sfnt: [u8], pos: u64, fmt: u16, g: ShapedGlyph) -> ShapedGlyph {
+    let x_off = g.x_offset
+    let y_off = g.y_offset
+    let x_adv = g.x_advance
+    if fmt == 0u16 {
+        return ShapedGlyph {
+            glyph_id: g.glyph_id
+            x_advance: x_adv
+            x_offset: x_off
+            y_offset: y_off
+            cluster: g.cluster
+        }
+    }
+    let cur = pos
+    if (fmt & 0x0001u16) != 0u16 && in_bounds(sfnt, cur, 2u64) {
+        x_off += rd_i16(sfnt, cur)
+        cur += 2u64
+    }
+    if (fmt & 0x0002u16) != 0u16 && in_bounds(sfnt, cur, 2u64) {
+        y_off += rd_i16(sfnt, cur)
+        cur += 2u64
+    }
+    if (fmt & 0x0004u16) != 0u16 && in_bounds(sfnt, cur, 2u64) {
+        x_adv += rd_i16(sfnt, cur)
+        cur += 2u64
+    }
+    ShapedGlyph {
+        glyph_id: g.glyph_id
+        x_advance: x_adv
+        x_offset: x_off
+        y_offset: y_off
+        cluster: g.cluster
+    }
+}
+
+priv fn apply_gpos_single(sfnt: [u8], st: u64, mut glyphs: Vec<ShapedGlyph>) -> bool {
+    if !in_bounds(sfnt, st, 6u64) { return false }
+    let fmt = rd_u16(sfnt, st)
+    let cov_off = st + rd_u16(sfnt, st + 2u64).to_u64()
+    let vfmt = rd_u16(sfnt, st + 4u64)
+    let vsz = value_format_size(vfmt)
+    let applied = false
+    if fmt == 1u16 {
+        if !in_bounds(sfnt, st + 6u64, vsz) { return false }
+        for i in 0u64..glyphs.len() {
+            if coverage_index(sfnt, cov_off, glyphs[i].glyph_id).is_some() {
+                glyphs[i] = apply_value_record(sfnt, st + 6u64, vfmt, glyphs[i])
+                applied = true
+            }
+        }
+    } else if fmt == 2u16 {
+        if !in_bounds(sfnt, st, 8u64) { return false }
+        let vcnt = rd_u16(sfnt, st + 6u64).to_u64()
+        if !in_bounds(sfnt, st + 8u64, vcnt * vsz) { return false }
+        for i in 0u64..glyphs.len() {
+            let .Some(cidx) = coverage_index(sfnt, cov_off, glyphs[i].glyph_id) else { continue }
+            if cidx < vcnt {
+                glyphs[i] = apply_value_record(sfnt, st + 8u64 + cidx * vsz, vfmt, glyphs[i])
+                applied = true
+            }
+        }
+    }
+    applied
+}
+
+priv fn apply_gpos_pair(sfnt: [u8], st: u64, mut glyphs: Vec<ShapedGlyph>) -> bool {
+    if glyphs.len() < 2u64 || !in_bounds(sfnt, st, 10u64) { return false }
+    let fmt = rd_u16(sfnt, st)
+    let cov_off = st + rd_u16(sfnt, st + 2u64).to_u64()
+    let vf1 = rd_u16(sfnt, st + 4u64)
+    let vf2 = rd_u16(sfnt, st + 6u64)
+    let s1 = value_format_size(vf1)
+    let s2 = value_format_size(vf2)
+    let applied = false
+
+    if fmt == 1u16 {
+        let pscnt = rd_u16(sfnt, st + 8u64).to_u64()
+        if !in_bounds(sfnt, st + 10u64, pscnt * 2u64) { return false }
+        let entry_sz = 2u64 + s1 + s2
+        for i in 0u64..(glyphs.len() - 1u64) {
+            let .Some(cidx) = coverage_index(sfnt, cov_off, glyphs[i].glyph_id) else { continue }
+            if cidx >= pscnt { continue }
+            let ps_off = st + rd_u16(sfnt, st + 10u64 + cidx * 2u64).to_u64()
+            if !in_bounds(sfnt, ps_off, 2u64) { continue }
+            let pv_cnt = rd_u16(sfnt, ps_off).to_u64()
+            if !in_bounds(sfnt, ps_off + 2u64, pv_cnt * entry_sz) { continue }
+            let second_gid = glyphs[i + 1u64].glyph_id
+            let lo: u64 = 0u64
+            let hi = pv_cnt
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2u64
+                let ppos = ps_off + 2u64 + mid * entry_sz
+                let g2 = rd_u16(sfnt, ppos)
+                if g2 < second_gid { lo = mid + 1u64 }
+                else if g2 > second_gid { hi = mid }
+                else {
+                    glyphs[i] = apply_value_record(sfnt, ppos + 2u64, vf1, glyphs[i])
+                    glyphs[i + 1u64] = apply_value_record(sfnt, ppos + 2u64 + s1, vf2, glyphs[i + 1u64])
+                    applied = true
+                    break
+                }
+            }
+        }
+    } else if fmt == 2u16 {
+        if !in_bounds(sfnt, st, 16u64) { return false }
+        let cd1_off = st + rd_u16(sfnt, st + 8u64).to_u64()
+        let cd2_off = st + rd_u16(sfnt, st + 10u64).to_u64()
+        let c1_cnt = rd_u16(sfnt, st + 12u64).to_u64()
+        let c2_cnt = rd_u16(sfnt, st + 14u64).to_u64()
+        let rec_sz = s1 + s2
+        if c2_cnt > 4096u64 || c1_cnt > 4096u64 || !in_bounds(sfnt, st + 16u64, c1_cnt * c2_cnt * rec_sz) {
+            return false
+        }
+        for i in 0u64..(glyphs.len() - 1u64) {
+            if coverage_index(sfnt, cov_off, glyphs[i].glyph_id).is_none() { continue }
+            let cl1 = class_def_lookup(sfnt, cd1_off, glyphs[i].glyph_id).to_u64()
+            let cl2 = class_def_lookup(sfnt, cd2_off, glyphs[i + 1u64].glyph_id).to_u64()
+            if cl1 < c1_cnt && cl2 < c2_cnt {
+                let rpos = st + 16u64 + (cl1 * c2_cnt + cl2) * rec_sz
+                glyphs[i] = apply_value_record(sfnt, rpos, vf1, glyphs[i])
+                glyphs[i + 1u64] = apply_value_record(sfnt, rpos + s1, vf2, glyphs[i + 1u64])
+                applied = true
+            }
+        }
+    }
+    applied
+}
+
+priv fn apply_gpos_lookups(sfnt: [u8], gpos: TableSpan, features: [FeatureSpec], mut glyphs: Vec<ShapedGlyph>) -> bool {
+    if gpos.len < 10u64 { return false }
+    let ll_rel = rd_u16(sfnt, gpos.offset + 8u64).to_u64()
+    let ll_off = gpos.offset + ll_rel
+    if !in_bounds(sfnt, ll_off, 2u64) { return false }
+    let lcount = rd_u16(sfnt, ll_off).to_u64()
+    if !in_bounds(sfnt, ll_off + 2u64, lcount * 2u64) { return false }
+    let active = collect_lookup_indices(sfnt, gpos, features)
+    let any_applied = false
+    for a in 0u64..active.len() {
+        let li = active[a].to_u64()
+        if li >= lcount || li >= MAX_LOOKUPS { continue }
+        let loff = ll_off + rd_u16(sfnt, ll_off + 2u64 + li * 2u64).to_u64()
+        if !in_bounds(sfnt, loff, 6u64) { continue }
+        let ltype = rd_u16(sfnt, loff)
+        let scnt = rd_u16(sfnt, loff + 4u64).to_u64()
+        if scnt > MAX_SUBTABLES || !in_bounds(sfnt, loff + 6u64, scnt * 2u64) { continue }
+        for s in 0u64..scnt {
+            let st_off = loff + rd_u16(sfnt, loff + 6u64 + s * 2u64).to_u64()
+            let eff_type = ltype
+            let eff_off = st_off
+            if eff_type == 9u16 {
+                if !in_bounds(sfnt, eff_off, 8u64) { continue }
+                eff_type = rd_u16(sfnt, eff_off + 2u64)
+                eff_off = eff_off + rd_u32(sfnt, eff_off + 4u64).to_u64()
+            }
+            if eff_type == 1u16 {
+                if apply_gpos_single(sfnt, eff_off, mut glyphs) { any_applied = true }
+            } else if eff_type == 2u16 {
+                if apply_gpos_pair(sfnt, eff_off, mut glyphs) { any_applied = true }
+            }
+        }
+    }
+    any_applied
+}
+
+/// Shapes a UTF-8 text run using OpenType `cmap`, `GSUB` (Single/Ligature), `hmtx`,
+/// `GPOS` (Single/Pair Format 1 & 2 ClassDef), and legacy `kern` Format 0 fallback.
+pub fn shape_text_run(
+    sfnt: [u8],
+    text: str,
+    features: [FeatureSpec],
+) -> Result<Vec<ShapedGlyph>, ShapeError> {
+    let dir = match parse_table_dir(sfnt) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    let cps = decode_utf8_with_clusters(text)
+    if cps.len() > MAX_GLYPHS {
+        return .Err(.LimitExceeded)
+    }
+    let glyphs: Vec<ShapedGlyph> = Vec.with_capacity(cps.len())
+    for i in 0u64..cps.len() {
+        let (cp, cluster) = cps[i]
+        let gid = cmap_lookup(sfnt, dir, cp)
+        glyphs.push(ShapedGlyph {
+            glyph_id: gid
+            x_advance: 0i32
+            x_offset: 0i32
+            y_offset: 0i32
+            cluster
+        })
+    }
+
+    if dir.gsub.len > 0u64 {
+        apply_gsub_lookups(sfnt, dir.gsub, features, mut glyphs)
+    }
+    for i in 0u64..glyphs.len() {
+        glyphs[i].x_advance = hmtx_advance(sfnt, dir, glyphs[i].glyph_id)
+    }
+
+    let gpos_applied = false
+    if dir.gpos.len > 0u64 {
+        gpos_applied = apply_gpos_lookups(sfnt, dir.gpos, features, mut glyphs)
+    }
+    if !gpos_applied && dir.kern.len > 0u64 && features_enabled(features, TAG_KERN_FEAT) && glyphs.len() >= 2u64 {
+        for i in 0u64..(glyphs.len() - 1u64) {
+            glyphs[i].x_advance += kern_lookup_pair(sfnt, dir, glyphs[i].glyph_id, glyphs[i + 1u64].glyph_id)
+        }
+    }
+
+    .Ok(glyphs)
+}
