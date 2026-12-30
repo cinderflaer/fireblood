@@ -1,0 +1,622 @@
+namespace fireblood_gecko_diff_myers
+
+// Exact Eugene Myers O(ND) shortest-edit-script diff, unified patch formatter/parser/applier,
+// and 3-way merge engine. Zero unsafe; FNV-1a 64-bit pre-hashing with exact string equality
+// verification and strict max_edit_distance budget cap.
+
+pub const DEFAULT_MAX_EDIT_DISTANCE: u64 = 4096u64
+
+@derive(Copy, Eq)
+pub enum DiffError {
+    MaxEditDistance
+    InvalidPatch
+    HunkMismatch
+}
+
+pub enum DiffOp {
+    Equal { text: str }
+    Insert { text: str }
+    Delete { text: str }
+}
+
+pub struct DiffLabels {
+    pub old_name: str
+    pub new_name: str
+}
+
+pub struct UnifiedHunk {
+    pub old_start: u64
+    pub old_count: u64
+    pub new_start: u64
+    pub new_count: u64
+    pub lines: Vec<DiffOp>
+}
+
+pub struct UnifiedPatch {
+    pub old_name: str
+    pub new_name: str
+    pub hunks: Vec<UnifiedHunk>
+}
+
+pub struct MergeResult {
+    pub lines: Vec<str>
+    pub has_conflicts: bool
+    pub conflict_count: u64
+}
+
+@overflow(wrap)
+priv fn fnv1a_64(s: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0u64..s.len() {
+        h = h ^ s.byte(i).to_u64()
+        h = h * 0x100000001b3u64
+    }
+    h
+}
+
+pub fn split_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.is_empty() { return out }
+    let n = s.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == 10u8 {
+            let end = if i > start && s.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+            out.push(s[start..end].clone())
+            i += 1u64
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if start < n {
+        let end = if n > start && s.byte(n - 1u64) == 13u8 { n - 1u64 } else { n }
+        out.push(s[start..end].clone())
+    }
+    out
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 128u8
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+pub fn split_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let start = i
+        let b = s.byte(i)
+        if is_word_byte(b) {
+            while i < n && is_word_byte(s.byte(i)) { i += 1u64 }
+        } else if is_ws_byte(b) {
+            while i < n && is_ws_byte(s.byte(i)) { i += 1u64 }
+        } else {
+            i += 1u64
+        }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+priv fn items_eq(a: [str], ha: [u64], ai: u64, b: [str], hb: [u64], bi: u64) -> bool {
+    ha[ai] == hb[bi] && a[ai] == b[bi]
+}
+
+// Core exact Myers O(ND) shortest-edit-script on two string slices.
+pub fn diff_slices(a: [str], b: [str], max_edit_distance: u64) -> Vec<DiffOp> fails { DiffError } {
+    let na = a.len()
+    let nb = b.len()
+    let ha = Vec.with_capacity<u64>(na)
+    let hb = Vec.with_capacity<u64>(nb)
+    for i in 0u64..na { ha.push(fnv1a_64(a[i])) }
+    for j in 0u64..nb { hb.push(fnv1a_64(b[j])) }
+
+    // 1. Common prefix trim
+    let prefix: u64 = 0u64
+    while prefix < na && prefix < nb && items_eq(a, ha.view_of(), prefix, b, hb.view_of(), prefix) {
+        prefix += 1u64
+    }
+    // 2. Common suffix trim
+    let suffix: u64 = 0u64
+    while suffix < (na - prefix) && suffix < (nb - prefix) &&
+          items_eq(a, ha.view_of(), na - 1u64 - suffix, b, hb.view_of(), nb - 1u64 - suffix) {
+        suffix += 1u64
+    }
+
+    let n = na - prefix - suffix
+    let m = nb - prefix - suffix
+
+    let result: Vec<DiffOp> = []
+    for i in 0u64..prefix {
+        result.push(.Equal { text: a[i].clone() })
+    }
+
+    if n == 0u64 {
+        if m > max_edit_distance { fail .MaxEditDistance }
+        for j in 0u64..m { result.push(.Insert { text: b[prefix + j].clone() }) }
+    } else if m == 0u64 {
+        if n > max_edit_distance { fail .MaxEditDistance }
+        for i in 0u64..n { result.push(.Delete { text: a[prefix + i].clone() }) }
+    } else {
+        let max_d = n + m
+        if max_d > max_edit_distance { max_d = max_edit_distance }
+        let ni = n.to_i64()
+        let mi = m.to_i64()
+        let v_size = max_d * 2u64 + 1u64
+        let off = max_d.to_i64()
+        let v: Vec<i64> = Vec.filled<i64>(v_size, 0i64)
+        // Compact trace: trace[d] holds v[off - d ..= off + d] (length 2*d + 1) BEFORE step d updates.
+        let trace: Vec<Vec<i64>> = []
+        let found_d: Option<u64> = .None
+
+        for d in 0u64..=max_d {
+            let di = d.to_i64()
+            let snap: Vec<i64> = Vec.with_capacity<i64>(d * 2u64 + 1u64)
+            let s_lo = (off - di).to_u64()
+            let s_hi = (off + di + 1i64).to_u64()
+            for idx in s_lo..s_hi { snap.push(v[idx]) }
+            trace.push(snap)
+
+            let k = -di
+            while k <= di {
+                let x: i64 = if k == -di || (k != di && v[(off + k - 1i64).to_u64()] < v[(off + k + 1i64).to_u64()]) {
+                    v[(off + k + 1i64).to_u64()]
+                } else {
+                    v[(off + k - 1i64).to_u64()] + 1i64
+                }
+                let y = x - k
+                while x < ni && y < mi && items_eq(a, ha.view_of(), prefix + x.to_u64(), b, hb.view_of(), prefix + y.to_u64()) {
+                    x += 1i64
+                    y += 1i64
+                }
+                v[(off + k).to_u64()] = x
+                if x >= ni && y >= mi {
+                    found_d = .Some(d)
+                    break
+                }
+                k += 2i64
+            }
+            if found_d.is_some() { break }
+        }
+
+        let .Some(final_d) = found_d else { fail .MaxEditDistance }
+
+        // Backtrack shortest edit script in reverse order.
+        let rev_ops: Vec<DiffOp> = []
+        let x = ni
+        let y = mi
+        let d = final_d
+        while d > 0u64 {
+            let di = d.to_i64()
+            let k = x - y
+            let snap = trace[d].view_of()
+            // snap[0] corresponds to diag (-di).
+            let prev_k: i64 = if k == -di || (k != di && snap[(k - 1i64 + di).to_u64()] < snap[(k + 1i64 + di).to_u64()]) {
+                k + 1i64
+            } else {
+                k - 1i64
+            }
+            let prev_x = snap[(prev_k + di).to_u64()]
+            let prev_y = prev_x - prev_k
+            while x > prev_x && y > prev_y {
+                x -= 1i64
+                y -= 1i64
+                rev_ops.push(.Equal { text: a[prefix + x.to_u64()].clone() })
+            }
+            if x == prev_x {
+                y -= 1i64
+                rev_ops.push(.Insert { text: b[prefix + y.to_u64()].clone() })
+            } else {
+                x -= 1i64
+                rev_ops.push(.Delete { text: a[prefix + x.to_u64()].clone() })
+            }
+            d -= 1u64
+        }
+        while x > 0i64 && y > 0i64 {
+            x -= 1i64
+            y -= 1i64
+            rev_ops.push(.Equal { text: a[prefix + x.to_u64()].clone() })
+        }
+        let r = rev_ops.len()
+        while r > 0u64 {
+            r -= 1u64
+            match rev_ops[r] {
+                .Equal { text } => result.push(.Equal { text: text.clone() }),
+                .Insert { text } => result.push(.Insert { text: text.clone() }),
+                .Delete { text } => result.push(.Delete { text: text.clone() }),
+            }
+        }
+    }
+
+    for i in 0u64..suffix {
+        result.push(.Equal { text: a[na - suffix + i].clone() })
+    }
+    result
+}
+
+pub fn diff_lines(a: str, b: str, max_edit_distance: u64) -> Vec<DiffOp> fails { DiffError } {
+    let al = split_lines(a)
+    let bl = split_lines(b)
+    diff_slices(al.view_of(), bl.view_of(), max_edit_distance)?
+}
+
+pub fn diff_tokens(a: str, b: str, max_edit_distance: u64) -> Vec<DiffOp> fails { DiffError } {
+    let at = split_tokens(a)
+    let bt = split_tokens(b)
+    diff_slices(at.view_of(), bt.view_of(), max_edit_distance)?
+}
+
+pub fn apply_diff_ops(ops: [DiffOp]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..ops.len() {
+        match ops[i] {
+            .Equal { text } => out.push(text.clone()),
+            .Insert { text } => out.push(text.clone()),
+            .Delete { .. } => (),
+        }
+    }
+    out
+}
+
+pub fn edit_distance_of(ops: [DiffOp]) -> u64 {
+    let d: u64 = 0u64
+    for i in 0u64..ops.len() {
+        match ops[i] {
+            .Equal { .. } => (),
+            .Insert { .. } => { d += 1u64 },
+            .Delete { .. } => { d += 1u64 },
+        }
+    }
+    d
+}
+
+pub fn build_unified_patch(
+    labels: DiffLabels,
+    a: str,
+    b: str,
+    context: u64,
+    max_edit_distance: u64
+) -> UnifiedPatch fails { DiffError } {
+    let ops = diff_lines(a, b, max_edit_distance)?
+    let hunks: Vec<UnifiedHunk> = []
+    let n = ops.len()
+    let old_pos: Vec<u64> = Vec.with_capacity<u64>(n)
+    let new_pos: Vec<u64> = Vec.with_capacity<u64>(n)
+    let oi: u64 = 0u64
+    let ni: u64 = 0u64
+    for i in 0u64..n {
+        old_pos.push(oi)
+        new_pos.push(ni)
+        match ops[i] {
+            .Equal { .. } => { oi += 1u64; ni += 1u64 },
+            .Delete { .. } => { oi += 1u64 },
+            .Insert { .. } => { ni += 1u64 },
+        }
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        if ops[i] is .Equal { .. } {
+            i += 1u64
+            continue
+        }
+        let h_start = if i > context { i - context } else { 0u64 }
+        let last_chg = i
+        let scan = i + 1u64
+        while scan < n {
+            if !(ops[scan] is .Equal { .. }) {
+                last_chg = scan
+            } else if scan - last_chg > context * 2u64 {
+                break
+            }
+            scan += 1u64
+        }
+        let h_end = last_chg + context + 1u64
+        if h_end > n { h_end = n }
+
+        let old_count: u64 = 0u64
+        let new_count: u64 = 0u64
+        let hlines: Vec<DiffOp> = []
+        for k in h_start..h_end {
+            match ops[k] {
+                .Equal { text } => {
+                    old_count += 1u64
+                    new_count += 1u64
+                    hlines.push(.Equal { text: text.clone() })
+                },
+                .Delete { text } => {
+                    old_count += 1u64
+                    hlines.push(.Delete { text: text.clone() })
+                },
+                .Insert { text } => {
+                    new_count += 1u64
+                    hlines.push(.Insert { text: text.clone() })
+                },
+            }
+        }
+        let os = if old_count == 0u64 { old_pos[h_start] } else { old_pos[h_start] + 1u64 }
+        let ns = if new_count == 0u64 { new_pos[h_start] } else { new_pos[h_start] + 1u64 }
+        hunks.push(UnifiedHunk { old_start: os, old_count: old_count, new_start: ns, new_count: new_count, lines: hlines })
+        i = h_end
+    }
+    UnifiedPatch { old_name: labels.old_name.clone(), new_name: labels.new_name.clone(), hunks: hunks }
+}
+
+pub fn format_unified_diff(
+    labels: DiffLabels,
+    a: str,
+    b: str,
+    context: u64,
+    max_edit_distance: u64
+) -> str fails { DiffError } {
+    let patch = build_unified_patch(labels, a, b, context, max_edit_distance)?
+    if patch.hunks.is_empty() { return "" }
+    let out = "--- "
+    out.push(patch.old_name)
+    out.push("\n+++ ")
+    out.push(patch.new_name)
+    out.push("\n")
+    for hi in 0u64..patch.hunks.len() {
+        let h = patch.hunks[hi].lines.view_of()
+        out.push("@@ -")
+        std.text.push_u64(mut out, patch.hunks[hi].old_start)
+        out.push(",")
+        std.text.push_u64(mut out, patch.hunks[hi].old_count)
+        out.push(" +")
+        std.text.push_u64(mut out, patch.hunks[hi].new_start)
+        out.push(",")
+        std.text.push_u64(mut out, patch.hunks[hi].new_count)
+        out.push(" @@\n")
+        for k in 0u64..h.len() {
+            match h[k] {
+                .Equal { text } => { out.push(" "); out.push(text); out.push("\n") },
+                .Delete { text } => { out.push("-"); out.push(text); out.push("\n") },
+                .Insert { text } => { out.push("+"); out.push(text); out.push("\n") },
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_hunk_range(s: str) -> (u64, u64) fails { DiffError } {
+    let body = if s.len() > 0u64 && (s.byte(0u64) == 45u8 || s.byte(0u64) == 43u8) { s[1u64..s.len()] } else { s }
+    let comma: Option<u64> = .None
+    for i in 0u64..body.len() {
+        if body.byte(i) == 44u8 { comma = .Some(i); break }
+    }
+    match comma {
+        .Some(cp) => {
+            let st = std.num.parse_u64(body[0u64..cp]) catch { _ => { fail .InvalidPatch } }
+            let cnt = std.num.parse_u64(body[cp + 1u64..body.len()]) catch { _ => { fail .InvalidPatch } }
+            (st, cnt)
+        },
+        .None => {
+            let st = std.num.parse_u64(body) catch { _ => { fail .InvalidPatch } }
+            (st, 1u64)
+        },
+    }
+}
+
+pub fn parse_unified_patch(text: str) -> UnifiedPatch fails { DiffError } {
+    let lines = split_lines(text)
+    let old_name = ""
+    let new_name = ""
+    let hunks: Vec<UnifiedHunk> = []
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln = lines[i]
+        if ln.starts_with("--- ") {
+            old_name = ln[4u64..ln.len()].clone()
+            i += 1u64
+            continue
+        }
+        if ln.starts_with("+++ ") {
+            new_name = ln[4u64..ln.len()].clone()
+            i += 1u64
+            continue
+        }
+        if ln.starts_with("@@ ") {
+            let end_hdr = ln.find_from(" @@", 3u64) catch { NotFound => { fail .InvalidPatch } }
+            let parts = ln[3u64..end_hdr].clone().split(" ")
+            if parts.len() != 2u64 { fail .InvalidPatch }
+            let (os, oc) = parse_hunk_range(parts[0u64])?
+            let (ns, nc) = parse_hunk_range(parts[1u64])?
+            let hlines: Vec<DiffOp> = []
+            let seen_old: u64 = 0u64
+            let seen_new: u64 = 0u64
+            i += 1u64
+            while i < lines.len() && (seen_old < oc || seen_new < nc) {
+                let hl = lines[i]
+                if hl.is_empty() {
+                    hlines.push(.Equal { text: "" })
+                    seen_old += 1u64
+                    seen_new += 1u64
+                } else {
+                    let b0 = hl.byte(0u64)
+                    if b0 == 32u8 {
+                        hlines.push(.Equal { text: hl[1u64..hl.len()].clone() })
+                        seen_old += 1u64
+                        seen_new += 1u64
+                    } else if b0 == 45u8 {
+                        hlines.push(.Delete { text: hl[1u64..hl.len()].clone() })
+                        seen_old += 1u64
+                    } else if b0 == 43u8 {
+                        hlines.push(.Insert { text: hl[1u64..hl.len()].clone() })
+                        seen_new += 1u64
+                    } else {
+                        fail .InvalidPatch
+                    }
+                }
+                i += 1u64
+            }
+            if seen_old != oc || seen_new != nc {
+                fail .InvalidPatch
+            }
+            hunks.push(UnifiedHunk { old_start: os, old_count: oc, new_start: ns, new_count: nc, lines: hlines })
+            continue
+        }
+        i += 1u64
+    }
+    UnifiedPatch { old_name: old_name, new_name: new_name, hunks: hunks }
+}
+
+pub fn apply_unified_patch(base: str, patch: UnifiedPatch) -> Vec<str> fails { DiffError } {
+    let base_lines = split_lines(base)
+    let out: Vec<str> = []
+    let cursor: u64 = 0u64
+    for hi in 0u64..patch.hunks.len() {
+        let h_start = patch.hunks[hi].old_start
+        let target = if patch.hunks[hi].old_count == 0u64 { h_start } else { if h_start == 0u64 { fail .InvalidPatch } else { h_start - 1u64 } }
+        if target < cursor || target > base_lines.len() {
+            fail .HunkMismatch
+        }
+        while cursor < target {
+            out.push(base_lines[cursor].clone())
+            cursor += 1u64
+        }
+        let hlines = patch.hunks[hi].lines.view_of()
+        for k in 0u64..hlines.len() {
+            match hlines[k] {
+                .Equal { text } => {
+                    if cursor >= base_lines.len() || base_lines[cursor] != text {
+                        fail .HunkMismatch
+                    }
+                    out.push(text.clone())
+                    cursor += 1u64
+                },
+                .Delete { text } => {
+                    if cursor >= base_lines.len() || base_lines[cursor] != text {
+                        fail .HunkMismatch
+                    }
+                    cursor += 1u64
+                },
+                .Insert { text } => {
+                    out.push(text.clone())
+                },
+            }
+        }
+    }
+    while cursor < base_lines.len() {
+        out.push(base_lines[cursor].clone())
+        cursor += 1u64
+    }
+    out
+}
+
+priv struct BaseEdit {
+    del_count: u64
+    inserts: Vec<str>
+}
+
+priv fn ops_to_base_edits(base_len: u64, ops: [DiffOp]) -> Vec<BaseEdit> {
+    let edits: Vec<BaseEdit> = []
+    for _i in 0u64..=base_len {
+        edits.push(BaseEdit { del_count: 0u64, inserts: [] })
+    }
+    let bpos: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ops.len() {
+        match ops[i] {
+            .Equal { .. } => {
+                bpos += 1u64
+                i += 1u64
+            },
+            .Delete { .. } => {
+                let dcnt: u64 = 0u64
+                let ins: Vec<str> = []
+                while i < ops.len() {
+                    if ops[i] is .Delete { .. } {
+                        dcnt += 1u64
+                        i += 1u64
+                    } else if ops[i] is .Insert { text } {
+                        ins.push(text.clone())
+                        i += 1u64
+                    } else {
+                        break
+                    }
+                }
+                edits[bpos] = BaseEdit { del_count: dcnt, inserts: ins }
+                bpos += dcnt
+            },
+            .Insert { text } => {
+                edits[bpos].inserts.push(text.clone())
+                i += 1u64
+            },
+        }
+    }
+    edits
+}
+
+priv fn str_vecs_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn merge3_lines(base: str, ours: str, theirs: str, max_edit_distance: u64) -> MergeResult fails { DiffError } {
+    let bl = split_lines(base)
+    let ol = split_lines(ours)
+    let tl = split_lines(theirs)
+    let ops_o = diff_slices(bl.view_of(), ol.view_of(), max_edit_distance)?
+    let ops_t = diff_slices(bl.view_of(), tl.view_of(), max_edit_distance)?
+    let eo = ops_to_base_edits(bl.len(), ops_o.view_of())
+    let et = ops_to_base_edits(bl.len(), ops_t.view_of())
+
+    let out: Vec<str> = []
+    let conflicts: u64 = 0u64
+    let i: u64 = 0u64
+    let nb = bl.len()
+    while i <= nb {
+        let od = eo[i].del_count
+        let td = et[i].del_count
+        let oi = eo[i].inserts.view_of()
+        let ti = et[i].inserts.view_of()
+        let o_changed = od > 0u64 || !oi.is_empty()
+        let t_changed = td > 0u64 || !ti.is_empty()
+
+        if !o_changed && !t_changed {
+            if i < nb { out.push(bl[i].clone()) }
+            i += 1u64
+        } else if o_changed && !t_changed {
+            for k in 0u64..oi.len() { out.push(oi[k].clone()) }
+            i += if od > 0u64 { od } else { 1u64 }
+            if od == 0u64 && i - 1u64 < nb { out.push(bl[i - 1u64].clone()) }
+        } else if !o_changed && t_changed {
+            for k in 0u64..ti.len() { out.push(ti[k].clone()) }
+            i += if td > 0u64 { td } else { 1u64 }
+            if td == 0u64 && i - 1u64 < nb { out.push(bl[i - 1u64].clone()) }
+        } else if od == td && str_vecs_eq(oi, ti) {
+            // Identical concurrent edit -> clean merge!
+            for k in 0u64..oi.len() { out.push(oi[k].clone()) }
+            i += if od > 0u64 { od } else { 1u64 }
+            if od == 0u64 && i - 1u64 < nb { out.push(bl[i - 1u64].clone()) }
+        } else {
+            // Conflicting overlapping edits.
+            conflicts += 1u64
+            let span = if od >= td { od } else { td }
+            let o_block: Vec<str> = []
+            for k in 0u64..oi.len() { o_block.push(oi[k].clone()) }
+            for k in od..span { if i + k < nb { o_block.push(bl[i + k].clone()) } }
+            let t_block: Vec<str> = []
+            for k in 0u64..ti.len() { t_block.push(ti[k].clone()) }
+            for k in td..span { if i + k < nb { t_block.push(bl[i + k].clone()) } }
+
+            out.push("<<<<<<< ours")
+            for k in 0u64..o_block.len() { out.push(o_block[k].clone()) }
+            out.push("=======")
+            for k in 0u64..t_block.len() { out.push(t_block[k].clone()) }
+            out.push(">>>>>>> theirs")
+            i += if span > 0u64 { span } else { 1u64 }
+            if span == 0u64 && i - 1u64 < nb { out.push(bl[i - 1u64].clone()) }
+        }
+    }
+    MergeResult { lines: out, has_conflicts: conflicts > 0u64, conflict_count: conflicts }
+}
