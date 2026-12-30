@@ -1,0 +1,375 @@
+namespace fireblood_gecko_wasm_interp
+
+// WebAssembly 1.0 MVP binary section decoder and O(1) structured control-flow jump table builder.
+
+priv struct Reader {
+    pub data: Vec<u8>
+    pub pos: u64
+}
+
+priv fn reader_new(bytes: [u8]) -> Reader {
+    let v = Vec.with_capacity<u8>(bytes.len())
+    for i in 0u64..bytes.len() { v.push(bytes[i]) }
+    Reader { data: v, pos: 0u64 }
+}
+
+priv fn r_u8(mut r: Reader) -> u8 fails { TrapError } {
+    if r.pos >= r.data.len() { fail .InvalidModule }
+    let b = r.data[r.pos]
+    r.pos += 1u64
+    b
+}
+
+priv fn r_u32_leb(mut r: Reader) -> u32 fails { TrapError } {
+    let res: u64 = 0u64
+    let shift: u64 = 0u64
+    loop {
+        let b = r_u8(mut r)?
+        res = res | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            if res > 0xffffffffu64 { fail .InvalidModule }
+            return res.to_u32()
+        }
+        shift += 7u64
+        if shift >= 35u64 { fail .InvalidModule }
+    }
+}
+
+priv fn r_i32_leb(mut r: Reader) -> i32 fails { TrapError } {
+    let res: i64 = 0i64
+    let shift: i64 = 0i64
+    let b: u8 = 0u8
+    loop {
+        b = r_u8(mut r)?
+        res = res | ((b & 0x7fu8).to_i64() << shift)
+        shift += 7i64
+        if (b & 0x80u8) == 0u8 { break }
+        if shift >= 35i64 { fail .InvalidModule }
+    }
+    if shift < 32i64 && (b & 0x40u8) != 0u8 {
+        res = res | ((-1i64) << shift)
+    }
+    res.to_i32()
+}
+
+priv fn r_i64_leb(mut r: Reader) -> i64 fails { TrapError } {
+    let res: u64 = 0u64
+    let shift: u64 = 0u64
+    let b: u8 = 0u8
+    loop {
+        b = r_u8(mut r)?
+        res = res | ((b & 0x7fu8).to_u64() << shift)
+        shift += 7u64
+        if (b & 0x80u8) == 0u8 { break }
+        if shift >= 70u64 { fail .InvalidModule }
+    }
+    if shift < 64u64 && (b & 0x40u8) != 0u8 {
+        res = res | (0xffffffffffffffffu64 << shift)
+    }
+    res.to_i64()
+}
+
+priv fn r_f32(mut r: Reader) -> f32 fails { TrapError } {
+    if r.pos + 4u64 > r.data.len() { fail .InvalidModule }
+    let bits: u32 =
+        r.data[r.pos].to_u32() |
+        (r.data[r.pos + 1u64].to_u32() << 8u32) |
+        (r.data[r.pos + 2u64].to_u32() << 16u32) |
+        (r.data[r.pos + 3u64].to_u32() << 24u32)
+    r.pos += 4u64
+    std.f32.from_bits(bits)
+}
+
+priv fn r_f64(mut r: Reader) -> f64 fails { TrapError } {
+    if r.pos + 8u64 > r.data.len() { fail .InvalidModule }
+    let bits: u64 = 0u64
+    for i in 0u64..8u64 {
+        bits = bits | (r.data[r.pos + i].to_u64() << (i * 8u64))
+    }
+    r.pos += 8u64
+    std.f64.from_bits(bits)
+}
+
+priv fn r_name(mut r: Reader) -> str fails { TrapError } {
+    let n = r_u32_leb(mut r)?.to_u64()
+    if r.pos + n > r.data.len() { fail .InvalidModule }
+    let s = std.text.from_utf8_slice(r.data[r.pos..(r.pos + n)]) catch { std.Malformed { .. } => { fail .InvalidModule } }
+    r.pos += n
+    s
+}
+
+priv fn r_val_type(mut r: Reader) -> WasmValType fails { TrapError } {
+    let b = r_u8(mut r)?
+    if b == 0x7fu8 { .I32 }
+    else if b == 0x7eu8 { .I64 }
+    else if b == 0x7du8 { .F32 }
+    else if b == 0x7cu8 { .F64 }
+    else { fail .UnsupportedFeature }
+}
+
+priv fn r_limits(mut r: Reader) -> (u32, Option<u32>) fails { TrapError } {
+    let flag = r_u8(mut r)?
+    let min_v = r_u32_leb(mut r)?
+    let max_v: Option<u32> = if (flag & 1u8) != 0u8 { .Some(r_u32_leb(mut r)?) } else { .None }
+    (min_v, max_v)
+}
+
+priv fn r_const_expr(mut r: Reader) -> Val fails { TrapError } {
+    let op = r_u8(mut r)?
+    let v: Val = if op == 0x41u8 { .I32 { v: r_i32_leb(mut r)? } }
+    else if op == 0x42u8 { .I64 { v: r_i64_leb(mut r)? } }
+    else if op == 0x43u8 { .F32 { v: r_f32(mut r)? } }
+    else if op == 0x44u8 { .F64 { v: r_f64(mut r)? } }
+    else { fail .UnsupportedFeature }
+    let end_op = r_u8(mut r)?
+    if end_op != 0x0bu8 { fail .InvalidModule }
+    v
+}
+
+// Skips immediate operands of a WASM 1.0 opcode at cursor `pos` in `code`.
+priv fn skip_immediates(code: [u8], op: u8, pos: u64) -> u64 fails { TrapError } {
+    let cur = pos
+    if op == 0x02u8 || op == 0x03u8 || op == 0x04u8 {
+        // blocktype (0x40 or valtype or s33)
+        if cur >= code.len() { fail .InvalidModule }
+        cur += 1u64
+    } else if op == 0x0cu8 || op == 0x0du8 || op == 0x10u8 || (op >= 0x20u8 && op <= 0x24u8) || op == 0x3fu8 || op == 0x40u8 {
+        while cur < code.len() && (code[cur] & 0x80u8) != 0u8 { cur += 1u64 }
+        if cur >= code.len() { fail .InvalidModule }
+        cur += 1u64
+    } else if op == 0x0eu8 {
+        // br_table: count + (count + 1) u32 leb labels
+        let count: u64 = 0u64
+        let shift: u64 = 0u64
+        loop {
+            if cur >= code.len() { fail .InvalidModule }
+            let b = code[cur]; cur += 1u64
+            count = count | ((b & 0x7fu8).to_u64() << shift)
+            if (b & 0x80u8) == 0u8 { break }
+            shift += 7u64
+        }
+        for _i in 0u64..(count + 1u64) {
+            while cur < code.len() && (code[cur] & 0x80u8) != 0u8 { cur += 1u64 }
+            if cur >= code.len() { fail .InvalidModule }
+            cur += 1u64
+        }
+    } else if op == 0x11u8 {
+        // call_indirect: type_idx, table_idx (two u32 leb)
+        for _i in 0u64..2u64 {
+            while cur < code.len() && (code[cur] & 0x80u8) != 0u8 { cur += 1u64 }
+            if cur >= code.len() { fail .InvalidModule }
+            cur += 1u64
+        }
+    } else if op >= 0x28u8 && op <= 0x3eu8 {
+        // memarg: align, offset
+        for _i in 0u64..2u64 {
+            while cur < code.len() && (code[cur] & 0x80u8) != 0u8 { cur += 1u64 }
+            if cur >= code.len() { fail .InvalidModule }
+            cur += 1u64
+        }
+    } else if op == 0x41u8 || op == 0x42u8 {
+        while cur < code.len() && (code[cur] & 0x80u8) != 0u8 { cur += 1u64 }
+        if cur >= code.len() { fail .InvalidModule }
+        cur += 1u64
+    } else if op == 0x43u8 {
+        cur += 4u64
+    } else if op == 0x44u8 {
+        cur += 8u64
+    }
+    if cur > code.len() { fail .InvalidModule }
+    cur
+}
+
+@derive(Copy)
+priv struct ScanEntry {
+    pub pc: u64
+    pub kind: u8 // 2=block, 3=loop, 4=if, 5=else
+    pub else_pc: u64
+}
+
+priv fn build_jump_tables(code: [u8]) -> (Vec<u64>, Vec<u64>) fails { TrapError } {
+    let n = code.len()
+    let end_targets = Vec.filled<u64>(n, 0u64)
+    let else_targets = Vec.filled<u64>(n, 0u64)
+    let stack: Vec<ScanEntry> = []
+    let pc: u64 = 0u64
+    while pc < n {
+        let op = code[pc]
+        let next = skip_immediates(code, op, pc + 1u64)?
+        if op == 0x02u8 || op == 0x03u8 || op == 0x04u8 {
+            stack.push(ScanEntry { pc: pc, kind: op, else_pc: 0u64 })
+        } else if op == 0x05u8 {
+            if stack.is_empty() { fail .InvalidModule }
+            let top = stack.len() - 1u64
+            if stack[top].kind != 0x04u8 { fail .InvalidModule }
+            else_targets[stack[top].pc] = next
+            stack[top].else_pc = pc
+        } else if op == 0x0bu8 {
+            if !stack.is_empty() {
+                let entry = stack.pop() catch { NotFound => { fail .InvalidModule } }
+                end_targets[entry.pc] = next
+                if entry.kind == 0x04u8 && entry.else_pc > 0u64 {
+                    end_targets[entry.else_pc] = next
+                } else if entry.kind == 0x04u8 {
+                    else_targets[entry.pc] = next
+                }
+            }
+        }
+        pc = next
+    }
+    (end_targets, else_targets)
+}
+
+pub fn decode_wasm_module(wasm_bytes: [u8]) -> WasmModule fails { TrapError } {
+    if wasm_bytes.len() < 8u64 { fail .InvalidModule }
+    if wasm_bytes[0u64] != 0x00u8 || wasm_bytes[1u64] != 0x61u8 || wasm_bytes[2u64] != 0x73u8 || wasm_bytes[3u64] != 0x6du8 {
+        fail .InvalidModule
+    }
+    if wasm_bytes[4u64] != 1u8 || wasm_bytes[5u64] != 0u8 || wasm_bytes[6u64] != 0u8 || wasm_bytes[7u64] != 0u8 {
+        fail .InvalidModule
+    }
+    let r = reader_new(wasm_bytes)
+    r.pos = 8u64
+
+    let types: Vec<FuncType> = []
+    let func_type_indices: Vec<u32> = []
+    let table_init_size: u32 = 0u32
+    let table_max_size: Option<u32> = .None
+    let has_memory = false
+    let mem_init_pages: u32 = 0u32
+    let mem_max_pages: Option<u32> = .None
+    let globals: Vec<GlobalDef> = []
+    let exports: Vec<ExportDef> = []
+    let start_func: Option<u32> = .None
+    let elements: Vec<ElemSeg> = []
+    let codes: Vec<CodeBody> = []
+    let data_segs: Vec<DataSeg> = []
+
+    while r.pos < r.data.len() {
+        let sec_id = r_u8(mut r)?
+        let sec_len = r_u32_leb(mut r)?.to_u64()
+        let sec_end = r.pos + sec_len
+        if sec_end > r.data.len() { fail .InvalidModule }
+
+        if sec_id == 0u8 {
+            r.pos = sec_end
+        } else if sec_id == 1u8 {
+            let count = r_u32_leb(mut r)?
+            for _i in 0u32..count {
+                let form = r_u8(mut r)?
+                if form != 0x60u8 { fail .UnsupportedFeature }
+                let np = r_u32_leb(mut r)?
+                let params: Vec<WasmValType> = []
+                for _j in 0u32..np { params.push(r_val_type(mut r)?) }
+                let nr = r_u32_leb(mut r)?
+                let results: Vec<WasmValType> = []
+                for _j in 0u32..nr { results.push(r_val_type(mut r)?) }
+                types.push(FuncType { params: params, results: results })
+            }
+        } else if sec_id == 2u8 {
+            let count = r_u32_leb(mut r)?
+            if count > 0u32 { fail .UnsupportedFeature }
+        } else if sec_id == 3u8 {
+            let count = r_u32_leb(mut r)?
+            for _i in 0u32..count { func_type_indices.push(r_u32_leb(mut r)?) }
+        } else if sec_id == 4u8 {
+            let count = r_u32_leb(mut r)?
+            if count > 0u32 {
+                let _elem_type = r_u8(mut r)?
+                let (min_t, max_t) = r_limits(mut r)?
+                table_init_size = min_t
+                table_max_size = max_t
+            }
+            r.pos = sec_end
+        } else if sec_id == 5u8 {
+            let count = r_u32_leb(mut r)?
+            if count > 0u32 {
+                has_memory = true
+                let (min_m, max_m) = r_limits(mut r)?
+                mem_init_pages = min_m
+                mem_max_pages = max_m
+            }
+            r.pos = sec_end
+        } else if sec_id == 6u8 {
+            let count = r_u32_leb(mut r)?
+            for _i in 0u32..count {
+                let vt = r_val_type(mut r)?
+                let mut_flag = r_u8(mut r)? == 1u8
+                let init_v = r_const_expr(mut r)?
+                globals.push(GlobalDef { val_type: vt, mutable: mut_flag, init_val: init_v })
+            }
+        } else if sec_id == 7u8 {
+            let count = r_u32_leb(mut r)?
+            for _i in 0u32..count {
+                let name = r_name(mut r)?
+                let kind = r_u8(mut r)?
+                let idx = r_u32_leb(mut r)?
+                exports.push(ExportDef { name: name, kind: kind, index: idx })
+            }
+        } else if sec_id == 8u8 {
+            start_func = .Some(r_u32_leb(mut r)?)
+        } else if sec_id == 9u8 {
+            let count = r_u32_leb(mut r)?
+            for _i in 0u32..count {
+                let _tidx = r_u32_leb(mut r)?
+                let off_v = r_const_expr(mut r)?
+                let off = val_as_i32(off_v)?.to_u64()
+                let nf = r_u32_leb(mut r)?
+                let fidx: Vec<u32> = []
+                for _j in 0u32..nf { fidx.push(r_u32_leb(mut r)?) }
+                elements.push(ElemSeg { offset: off, func_indices: fidx })
+            }
+        } else if sec_id == 10u8 {
+            let count = r_u32_leb(mut r)?
+            for _i in 0u32..count {
+                let bsz = r_u32_leb(mut r)?.to_u64()
+                let bend = r.pos + bsz
+                if bend > sec_end { fail .InvalidModule }
+                let nd = r_u32_leb(mut r)?
+                let local_types: Vec<WasmValType> = []
+                for _j in 0u32..nd {
+                    let lc = r_u32_leb(mut r)?
+                    let lvt = r_val_type(mut r)?
+                    for _k in 0u32..lc { local_types.push(lvt) }
+                }
+                let code: Vec<u8> = []
+                for k in r.pos..bend { code.push(r.data[k]) }
+                let (end_t, else_t) = build_jump_tables(code.view_of())?
+                codes.push(CodeBody { local_types: local_types, code: code, end_targets: end_t, else_targets: else_t })
+                r.pos = bend
+            }
+        } else if sec_id == 11u8 {
+            let count = r_u32_leb(mut r)?
+            for _i in 0u32..count {
+                let _midx = r_u32_leb(mut r)?
+                let off_v = r_const_expr(mut r)?
+                let off = val_as_i32(off_v)?.to_u64()
+                let dlen = r_u32_leb(mut r)?.to_u64()
+                if r.pos + dlen > sec_end { fail .InvalidModule }
+                let bytes: Vec<u8> = []
+                for k in r.pos..(r.pos + dlen) { bytes.push(r.data[k]) }
+                r.pos += dlen
+                data_segs.push(DataSeg { offset: off, bytes: bytes })
+            }
+        } else {
+            r.pos = sec_end
+        }
+        r.pos = sec_end
+    }
+
+    WasmModule {
+        types: types,
+        func_type_indices: func_type_indices,
+        table_init_size: table_init_size,
+        table_max_size: table_max_size,
+        has_memory: has_memory,
+        mem_init_pages: mem_init_pages,
+        mem_max_pages: mem_max_pages,
+        globals: globals,
+        exports: exports,
+        start_func: start_func,
+        elements: elements,
+        codes: codes,
+        data_segs: data_segs,
+    }
+}

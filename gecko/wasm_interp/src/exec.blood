@@ -1,0 +1,805 @@
+namespace fireblood_gecko_wasm_interp
+
+// WebAssembly 1.0 MVP execution engine with fuel metering, call-stack depth cap,
+// bounds-checked linear memory, full i32/i64/f32/f64 ALU, and indirect table calls.
+
+@derive(Copy)
+priv struct CodeReader {
+    pub pos: u64
+}
+
+priv fn c_u8(code: [u8], mut cr: CodeReader) -> u8 fails { TrapError } {
+    if cr.pos >= code.len() { fail .InvalidModule }
+    let b = code[cr.pos]
+    cr.pos += 1u64
+    b
+}
+
+priv fn c_u32(code: [u8], mut cr: CodeReader) -> u32 fails { TrapError } {
+    let res: u64 = 0u64
+    let shift: u64 = 0u64
+    loop {
+        let b = c_u8(code, mut cr)?
+        res = res | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 { return res.to_u32() }
+        shift += 7u64
+        if shift >= 35u64 { fail .InvalidModule }
+    }
+}
+
+priv fn c_i32(code: [u8], mut cr: CodeReader) -> i32 fails { TrapError } {
+    let res: i64 = 0i64
+    let shift: i64 = 0i64
+    let b: u8 = 0u8
+    loop {
+        b = c_u8(code, mut cr)?
+        res = res | ((b & 0x7fu8).to_i64() << shift)
+        shift += 7i64
+        if (b & 0x80u8) == 0u8 { break }
+        if shift >= 35i64 { fail .InvalidModule }
+    }
+    if shift < 32i64 && (b & 0x40u8) != 0u8 {
+        res = res | ((-1i64) << shift)
+    }
+    res.to_i32()
+}
+
+priv fn c_i64(code: [u8], mut cr: CodeReader) -> i64 fails { TrapError } {
+    let res: u64 = 0u64
+    let shift: u64 = 0u64
+    let b: u8 = 0u8
+    loop {
+        b = c_u8(code, mut cr)?
+        res = res | ((b & 0x7fu8).to_u64() << shift)
+        shift += 7u64
+        if (b & 0x80u8) == 0u8 { break }
+        if shift >= 70u64 { fail .InvalidModule }
+    }
+    if shift < 64u64 && (b & 0x40u8) != 0u8 {
+        res = res | (0xffffffffffffffffu64 << shift)
+    }
+    res.to_i64()
+}
+
+priv fn c_f32(code: [u8], mut cr: CodeReader) -> f32 fails { TrapError } {
+    if cr.pos + 4u64 > code.len() { fail .InvalidModule }
+    let bits = code[cr.pos].to_u32() |
+        (code[cr.pos + 1u64].to_u32() << 8u32) |
+        (code[cr.pos + 2u64].to_u32() << 16u32) |
+        (code[cr.pos + 3u64].to_u32() << 24u32)
+    cr.pos += 4u64
+    std.f32.from_bits(bits)
+}
+
+priv fn c_f64(code: [u8], mut cr: CodeReader) -> f64 fails { TrapError } {
+    if cr.pos + 8u64 > code.len() { fail .InvalidModule }
+    let bits: u64 = 0u64
+    for i in 0u64..8u64 {
+        bits = bits | (code[cr.pos + i].to_u64() << (i * 8u64))
+    }
+    cr.pos += 8u64
+    std.f64.from_bits(bits)
+}
+
+priv fn default_val(vt: WasmValType) -> Val {
+    match vt {
+        .I32 => .I32 { v: 0i32 },
+        .I64 => .I64 { v: 0i64 },
+        .F32 => .F32 { v: 0.0f32 },
+        .F64 => .F64 { v: 0.0f64 },
+    }
+}
+
+priv fn block_arity(bt: u8) -> u64 {
+    if bt == 0x40u8 { 0u64 } else { 1u64 }
+}
+
+@derive(Copy, Eq)
+priv enum CtrlKind {
+    Func
+    Block
+    Loop
+    If
+}
+
+@derive(Copy)
+priv struct CtrlFrame {
+    pub kind: CtrlKind
+    pub start_pc: u64
+    pub end_pc: u64
+    pub stack_height: u64
+    pub arity: u64
+}
+
+priv fn pop_val(mut stack: Vec<Val>) -> Val fails { TrapError } {
+    stack.pop() catch { NotFound => { fail .StackUnderflow } }
+}
+
+priv fn mem_addr(base: i32, offset: u32, width: u64, mem_len: u64) -> u64 fails { TrapError } {
+    let addr = base.to_u32().to_u64() + offset.to_u64()
+    if addr > mem_len || width > mem_len - addr {
+        fail .OutOfBoundsMemory
+    }
+    addr
+}
+
+priv fn read_u16_le(mem: [u8], addr: u64) -> u16 {
+    mem[addr].to_u16() | (mem[addr + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(mem: [u8], addr: u64) -> u32 {
+    mem[addr].to_u32() |
+    (mem[addr + 1u64].to_u32() << 8u32) |
+    (mem[addr + 2u64].to_u32() << 16u32) |
+    (mem[addr + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le(mem: [u8], addr: u64) -> u64 {
+    let v: u64 = 0u64
+    for i in 0u64..8u64 {
+        v = v | (mem[addr + i].to_u64() << (i * 8u64))
+    }
+    v
+}
+
+priv fn write_u16_le(mut mem: Vec<u8>, addr: u64, v: u16) {
+    mem[addr] = (v & 0xffu16).to_u8()
+    mem[addr + 1u64] = ((v >> 8u16) & 0xffu16).to_u8()
+}
+
+priv fn write_u32_le(mut mem: Vec<u8>, addr: u64, v: u32) {
+    mem[addr] = (v & 0xffu32).to_u8()
+    mem[addr + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    mem[addr + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    mem[addr + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn write_u64_le(mut mem: Vec<u8>, addr: u64, v: u64) {
+    for i in 0u64..8u64 {
+        mem[addr + i] = ((v >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+}
+
+priv fn clz32(x: u32) -> u32 {
+    if x == 0u32 { return 32u32 }
+    let n: u32 = 0u32
+    let v = x
+    while (v & 0x80000000u32) == 0u32 {
+        n += 1u32
+        v = v << 1u32
+    }
+    n
+}
+
+priv fn ctz32(x: u32) -> u32 {
+    if x == 0u32 { return 32u32 }
+    let n: u32 = 0u32
+    let v = x
+    while (v & 1u32) == 0u32 {
+        n += 1u32
+        v = v >> 1u32
+    }
+    n
+}
+
+priv fn popcnt32(x: u32) -> u32 {
+    let n: u32 = 0u32
+    let v = x
+    while v != 0u32 {
+        v = v & (v - 1u32)
+        n += 1u32
+    }
+    n
+}
+
+priv fn clz64(x: u64) -> u64 {
+    if x == 0u64 { return 64u64 }
+    let n: u64 = 0u64
+    let v = x
+    while (v & 0x8000000000000000u64) == 0u64 {
+        n += 1u64
+        v = v << 1u64
+    }
+    n
+}
+
+priv fn ctz64(x: u64) -> u64 {
+    if x == 0u64 { return 64u64 }
+    let n: u64 = 0u64
+    let v = x
+    while (v & 1u64) == 0u64 {
+        n += 1u64
+        v = v >> 1u64
+    }
+    n
+}
+
+priv fn popcnt64(x: u64) -> u64 {
+    let n: u64 = 0u64
+    let v = x
+    while v != 0u64 {
+        v = v & (v - 1u64)
+        n += 1u64
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn i32_add(a: i32, b: i32) -> i32 { a + b }
+@overflow(wrap)
+priv fn i32_sub(a: i32, b: i32) -> i32 { a - b }
+@overflow(wrap)
+priv fn i32_mul(a: i32, b: i32) -> i32 { a * b }
+@overflow(wrap)
+priv fn i64_add(a: i64, b: i64) -> i64 { a + b }
+@overflow(wrap)
+priv fn i64_sub(a: i64, b: i64) -> i64 { a - b }
+@overflow(wrap)
+priv fn i64_mul(a: i64, b: i64) -> i64 { a * b }
+
+priv fn do_branch(
+    depth: u32,
+    mut ctrl: Vec<CtrlFrame>,
+    mut stack: Vec<Val>,
+    mut cr: CodeReader
+) -> bool fails { TrapError } {
+    let d = depth.to_u64()
+    if d >= ctrl.len() { fail .InvalidModule }
+    let tidx = ctrl.len() - 1u64 - d
+    let target = ctrl[tidx]
+    let take_arity = if target.kind == .Loop { 0u64 } else { target.arity }
+    let kept: Vec<Val> = []
+    for _i in 0u64..take_arity {
+        kept.push(pop_val(mut stack)?)
+    }
+    while stack.len() > target.stack_height {
+        let _ = stack.pop() catch { NotFound => { fail .StackUnderflow } }
+    }
+    let k = kept.len()
+    while k > 0u64 {
+        k -= 1u64
+        stack.push(kept[k])
+    }
+    if target.kind == .Loop {
+        while ctrl.len() > tidx + 1u64 { let _ = ctrl.pop() catch { NotFound => { fail .InvalidModule } } }
+        cr.pos = target.start_pc
+        false
+    } else {
+        while ctrl.len() > tidx { let _ = ctrl.pop() catch { NotFound => { fail .InvalidModule } } }
+        if tidx == 0u64 {
+            true
+        } else {
+            cr.pos = target.end_pc
+            false
+        }
+    }
+}
+
+priv fn exec_func(
+    mut inst: WasmInstance,
+    func_idx: u32,
+    args: [Val],
+    mut steps: u64,
+    max_steps: u64,
+    call_depth: u64
+) -> Vec<Val> fails { TrapError } {
+    if call_depth >= MAX_CALL_DEPTH {
+        fail .CallStackExhausted
+    }
+    let fi = func_idx.to_u64()
+    if fi >= inst.module.func_type_indices.len() || fi >= inst.module.codes.len() {
+        fail .InvalidModule
+    }
+    let tid = inst.module.func_type_indices[fi].to_u64()
+    let ftype_params_len = inst.module.types[tid].params.len()
+    let ftype_results_len = inst.module.types[tid].results.len()
+    if args.len() != ftype_params_len {
+        fail .TypeMismatch
+    }
+    let locals = Vec.with_capacity<Val>(ftype_params_len + inst.module.codes[fi].local_types.len())
+    for i in 0u64..args.len() { locals.push(args[i]) }
+    for i in 0u64..inst.module.codes[fi].local_types.len() {
+        locals.push(default_val(inst.module.codes[fi].local_types[i]))
+    }
+
+    let code_len = inst.module.codes[fi].code.len()
+    let cr = CodeReader { pos: 0u64 }
+    let stack: Vec<Val> = []
+    let ctrl: Vec<CtrlFrame> = [
+        CtrlFrame {
+            kind: .Func,
+            start_pc: 0u64,
+            end_pc: code_len,
+            stack_height: 0u64,
+            arity: ftype_results_len,
+        }
+    ]
+
+    while cr.pos < code_len {
+        steps += 1u64
+        if steps > max_steps {
+            fail .OutOfFuel
+        }
+        let op_pc = cr.pos
+        let op = c_u8(inst.module.codes[fi].code.view_of(), mut cr)?
+
+        if op == 0x00u8 { // unreachable
+            fail .Unreachable
+        } else if op == 0x01u8 { // nop
+        } else if op == 0x02u8 { // block
+            let bt = c_u8(inst.module.codes[fi].code.view_of(), mut cr)?
+            let end_pc = inst.module.codes[fi].end_targets[op_pc]
+            ctrl.push(CtrlFrame { kind: .Block, start_pc: cr.pos, end_pc: end_pc, stack_height: stack.len(), arity: block_arity(bt) })
+        } else if op == 0x03u8 { // loop
+            let bt = c_u8(inst.module.codes[fi].code.view_of(), mut cr)?
+            let end_pc = inst.module.codes[fi].end_targets[op_pc]
+            ctrl.push(CtrlFrame { kind: .Loop, start_pc: cr.pos, end_pc: end_pc, stack_height: stack.len(), arity: block_arity(bt) })
+        } else if op == 0x04u8 { // if
+            let bt = c_u8(inst.module.codes[fi].code.view_of(), mut cr)?
+            let cond = val_as_i32(pop_val(mut stack)?)?
+            let end_pc = inst.module.codes[fi].end_targets[op_pc]
+            let else_pc = inst.module.codes[fi].else_targets[op_pc]
+            if cond != 0i32 {
+                ctrl.push(CtrlFrame { kind: .If, start_pc: cr.pos, end_pc: end_pc, stack_height: stack.len(), arity: block_arity(bt) })
+            } else if else_pc < end_pc {
+                ctrl.push(CtrlFrame { kind: .If, start_pc: else_pc, end_pc: end_pc, stack_height: stack.len(), arity: block_arity(bt) })
+                cr.pos = else_pc
+            } else {
+                cr.pos = end_pc
+            }
+        } else if op == 0x05u8 { // else (jumped past when taken)
+            let frame = ctrl.pop() catch { NotFound => { fail .InvalidModule } }
+            cr.pos = frame.end_pc
+        } else if op == 0x0bu8 { // end
+            if ctrl.len() <= 1u64 {
+                break
+            }
+            let _f = ctrl.pop() catch { NotFound => { fail .InvalidModule } }
+        } else if op == 0x0cu8 { // br
+            let depth = c_u32(inst.module.codes[fi].code.view_of(), mut cr)?
+            if do_branch(depth, mut ctrl, mut stack, mut cr)? { break }
+        } else if op == 0x0du8 { // br_if
+            let depth = c_u32(inst.module.codes[fi].code.view_of(), mut cr)?
+            let cond = val_as_i32(pop_val(mut stack)?)?
+            if cond != 0i32 {
+                if do_branch(depth, mut ctrl, mut stack, mut cr)? { break }
+            }
+        } else if op == 0x0eu8 { // br_table
+            let cnt = c_u32(inst.module.codes[fi].code.view_of(), mut cr)?
+            let targets: Vec<u32> = []
+            for _i in 0u32..cnt { targets.push(c_u32(inst.module.codes[fi].code.view_of(), mut cr)?) }
+            let def = c_u32(inst.module.codes[fi].code.view_of(), mut cr)?
+            let idx = val_as_i32(pop_val(mut stack)?)?.to_u32()
+            let chosen = if idx < cnt { targets[idx.to_u64()] } else { def }
+            if do_branch(chosen, mut ctrl, mut stack, mut cr)? { break }
+        } else if op == 0x0fu8 { // return
+            break
+        } else if op == 0x10u8 { // call
+            let callee = c_u32(inst.module.codes[fi].code.view_of(), mut cr)?
+            let ctid = inst.module.func_type_indices[callee.to_u64()].to_u64()
+            let nparams = inst.module.types[ctid].params.len()
+            let rev: Vec<Val> = []
+            for _i in 0u64..nparams { rev.push(pop_val(mut stack)?) }
+            let cargs: Vec<Val> = []
+            let k = rev.len()
+            while k > 0u64 { k -= 1u64; cargs.push(rev[k]) }
+            let res = exec_func(mut inst, callee, cargs.view_of(), mut steps, max_steps, call_depth + 1u64)?
+            for i in 0u64..res.len() { stack.push(res[i]) }
+        } else if op == 0x11u8 { // call_indirect
+            let expected_tid = c_u32(inst.module.codes[fi].code.view_of(), mut cr)?.to_u64()
+            let _table_idx = c_u32(inst.module.codes[fi].code.view_of(), mut cr)?
+            let elem_idx = val_as_i32(pop_val(mut stack)?)?.to_u32().to_u64()
+            if elem_idx >= inst.table.len() { fail .UndefinedElement }
+            let .Some(callee) = inst.table[elem_idx] else { fail .UndefinedElement }
+            let actual_tid = inst.module.func_type_indices[callee.to_u64()].to_u64()
+            if actual_tid != expected_tid { fail .IndirectCallTypeMismatch }
+            let nparams = inst.module.types[actual_tid].params.len()
+            let rev: Vec<Val> = []
+            for _i in 0u64..nparams { rev.push(pop_val(mut stack)?) }
+            let cargs: Vec<Val> = []
+            let k = rev.len()
+            while k > 0u64 { k -= 1u64; cargs.push(rev[k]) }
+            let res = exec_func(mut inst, callee, cargs.view_of(), mut steps, max_steps, call_depth + 1u64)?
+            for i in 0u64..res.len() { stack.push(res[i]) }
+        } else if op == 0x1au8 { // drop
+            let _ = pop_val(mut stack)?
+        } else if op == 0x1bu8 { // select
+            let c = val_as_i32(pop_val(mut stack)?)?
+            let v2 = pop_val(mut stack)?
+            let v1 = pop_val(mut stack)?
+            stack.push(if c != 0i32 { v1 } else { v2 })
+        } else if op == 0x20u8 { // local.get
+            let idx = c_u32(inst.module.codes[fi].code.view_of(), mut cr)?.to_u64()
+            stack.push(locals[idx])
+        } else if op == 0x21u8 { // local.set
+            let idx = c_u32(inst.module.codes[fi].code.view_of(), mut cr)?.to_u64()
+            locals[idx] = pop_val(mut stack)?
+        } else if op == 0x22u8 { // local.tee
+            let idx = c_u32(inst.module.codes[fi].code.view_of(), mut cr)?.to_u64()
+            let v = pop_val(mut stack)?
+            locals[idx] = v
+            stack.push(v)
+        } else if op == 0x23u8 { // global.get
+            let idx = c_u32(inst.module.codes[fi].code.view_of(), mut cr)?.to_u64()
+            stack.push(inst.globals[idx])
+        } else if op == 0x24u8 { // global.set
+            let idx = c_u32(inst.module.codes[fi].code.view_of(), mut cr)?.to_u64()
+            inst.globals[idx] = pop_val(mut stack)?
+        } else if op >= 0x28u8 && op <= 0x35u8 { // loads
+            let _align = c_u32(inst.module.codes[fi].code.view_of(), mut cr)?
+            let offset = c_u32(inst.module.codes[fi].code.view_of(), mut cr)?
+            let base = val_as_i32(pop_val(mut stack)?)?
+            let ml = inst.memory.len()
+            if op == 0x28u8 {
+                let a = mem_addr(base, offset, 4u64, ml)?
+                stack.push(.I32 { v: read_u32_le(inst.memory.view_of(), a).to_i32() })
+            } else if op == 0x29u8 {
+                let a = mem_addr(base, offset, 8u64, ml)?
+                stack.push(.I64 { v: read_u64_le(inst.memory.view_of(), a).to_i64() })
+            } else if op == 0x2au8 {
+                let a = mem_addr(base, offset, 4u64, ml)?
+                stack.push(.F32 { v: std.f32.from_bits(read_u32_le(inst.memory.view_of(), a)) })
+            } else if op == 0x2bu8 {
+                let a = mem_addr(base, offset, 8u64, ml)?
+                stack.push(.F64 { v: std.f64.from_bits(read_u64_le(inst.memory.view_of(), a)) })
+            } else if op == 0x2cu8 {
+                let a = mem_addr(base, offset, 1u64, ml)?
+                let b = inst.memory[a]
+                let v: i32 = if b >= 128u8 { b.to_i32() - 256i32 } else { b.to_i32() }
+                stack.push(.I32 { v: v })
+            } else if op == 0x2du8 {
+                let a = mem_addr(base, offset, 1u64, ml)?
+                stack.push(.I32 { v: inst.memory[a].to_i32() })
+            } else if op == 0x2eu8 {
+                let a = mem_addr(base, offset, 2u64, ml)?
+                let w = read_u16_le(inst.memory.view_of(), a)
+                let v: i32 = if w >= 32768u16 { w.to_i32() - 65536i32 } else { w.to_i32() }
+                stack.push(.I32 { v: v })
+            } else if op == 0x2fu8 {
+                let a = mem_addr(base, offset, 2u64, ml)?
+                stack.push(.I32 { v: read_u16_le(inst.memory.view_of(), a).to_i32() })
+            } else if op == 0x30u8 {
+                let a = mem_addr(base, offset, 1u64, ml)?
+                let b = inst.memory[a]
+                let v: i64 = if b >= 128u8 { b.to_i64() - 256i64 } else { b.to_i64() }
+                stack.push(.I64 { v: v })
+            } else if op == 0x31u8 {
+                let a = mem_addr(base, offset, 1u64, ml)?
+                stack.push(.I64 { v: inst.memory[a].to_i64() })
+            } else if op == 0x32u8 {
+                let a = mem_addr(base, offset, 2u64, ml)?
+                let w = read_u16_le(inst.memory.view_of(), a)
+                let v: i64 = if w >= 32768u16 { w.to_i64() - 65536i64 } else { w.to_i64() }
+                stack.push(.I64 { v: v })
+            } else if op == 0x33u8 {
+                let a = mem_addr(base, offset, 2u64, ml)?
+                stack.push(.I64 { v: read_u16_le(inst.memory.view_of(), a).to_i64() })
+            } else if op == 0x34u8 {
+                let a = mem_addr(base, offset, 4u64, ml)?
+                let dw = read_u32_le(inst.memory.view_of(), a)
+                stack.push(.I64 { v: dw.to_i32().to_i64() })
+            } else { // 0x35 i64.load32_u
+                let a = mem_addr(base, offset, 4u64, ml)?
+                stack.push(.I64 { v: read_u32_le(inst.memory.view_of(), a).to_u64().to_i64() })
+            }
+        } else if op >= 0x36u8 && op <= 0x3eu8 { // stores
+            let _align = c_u32(inst.module.codes[fi].code.view_of(), mut cr)?
+            let offset = c_u32(inst.module.codes[fi].code.view_of(), mut cr)?
+            let val = pop_val(mut stack)?
+            let base = val_as_i32(pop_val(mut stack)?)?
+            let ml = inst.memory.len()
+            if op == 0x36u8 {
+                let a = mem_addr(base, offset, 4u64, ml)?
+                write_u32_le(mut inst.memory, a, val_as_i32(val)?.to_u32())
+            } else if op == 0x37u8 {
+                let a = mem_addr(base, offset, 8u64, ml)?
+                write_u64_le(mut inst.memory, a, val_as_i64(val)?.to_u64())
+            } else if op == 0x38u8 {
+                let a = mem_addr(base, offset, 4u64, ml)?
+                write_u32_le(mut inst.memory, a, val_as_f32(val)?.to_bits())
+            } else if op == 0x39u8 {
+                let a = mem_addr(base, offset, 8u64, ml)?
+                write_u64_le(mut inst.memory, a, val_as_f64(val)?.to_bits())
+            } else if op == 0x3au8 {
+                let a = mem_addr(base, offset, 1u64, ml)?
+                inst.memory[a] = (val_as_i32(val)?.to_u32() & 0xffu32).to_u8()
+            } else if op == 0x3bu8 {
+                let a = mem_addr(base, offset, 2u64, ml)?
+                write_u16_le(mut inst.memory, a, (val_as_i32(val)?.to_u32() & 0xffffu32).to_u16())
+            } else if op == 0x3cu8 {
+                let a = mem_addr(base, offset, 1u64, ml)?
+                inst.memory[a] = (val_as_i64(val)?.to_u64() & 0xffu64).to_u8()
+            } else if op == 0x3du8 {
+                let a = mem_addr(base, offset, 2u64, ml)?
+                write_u16_le(mut inst.memory, a, (val_as_i64(val)?.to_u64() & 0xffffu64).to_u16())
+            } else { // 0x3e i64.store32
+                let a = mem_addr(base, offset, 4u64, ml)?
+                write_u32_le(mut inst.memory, a, (val_as_i64(val)?.to_u64() & 0xffffffffu64).to_u32())
+            }
+        } else if op == 0x3fu8 { // memory.size
+            let _idx = c_u8(inst.module.codes[fi].code.view_of(), mut cr)?
+            stack.push(.I32 { v: (inst.memory.len() / WASM_PAGE_SIZE).to_i32() })
+        } else if op == 0x40u8 { // memory.grow
+            let _idx = c_u8(inst.module.codes[fi].code.view_of(), mut cr)?
+            let delta = val_as_i32(pop_val(mut stack)?)?.to_u32()
+            let cur_pages = (inst.memory.len() / WASM_PAGE_SIZE).to_u32()
+            if delta > inst.mem_max_pages || cur_pages > inst.mem_max_pages - delta {
+                stack.push(.I32 { v: -1i32 })
+            } else {
+                let add_bytes = delta.to_u64() * WASM_PAGE_SIZE
+                for _i in 0u64..add_bytes { inst.memory.push(0u8) }
+                stack.push(.I32 { v: cur_pages.to_i32() })
+            }
+        } else if op == 0x41u8 { stack.push(.I32 { v: c_i32(inst.module.codes[fi].code.view_of(), mut cr)? })
+        } else if op == 0x42u8 { stack.push(.I64 { v: c_i64(inst.module.codes[fi].code.view_of(), mut cr)? })
+        } else if op == 0x43u8 { stack.push(.F32 { v: c_f32(inst.module.codes[fi].code.view_of(), mut cr)? })
+        } else if op == 0x44u8 { stack.push(.F64 { v: c_f64(inst.module.codes[fi].code.view_of(), mut cr)? })
+        } else if op == 0x45u8 { // i32.eqz
+            let a = val_as_i32(pop_val(mut stack)?)?
+            stack.push(.I32 { v: if a == 0i32 { 1i32 } else { 0i32 } })
+        } else if op >= 0x46u8 && op <= 0x4fu8 { // i32 cmp
+            let b = val_as_i32(pop_val(mut stack)?)?
+            let a = val_as_i32(pop_val(mut stack)?)?
+            let res: bool = if op == 0x46u8 { a == b }
+                else if op == 0x47u8 { a != b }
+                else if op == 0x48u8 { a < b }
+                else if op == 0x49u8 { a.to_u32() < b.to_u32() }
+                else if op == 0x4au8 { a > b }
+                else if op == 0x4bu8 { a.to_u32() > b.to_u32() }
+                else if op == 0x4cu8 { a <= b }
+                else if op == 0x4du8 { a.to_u32() <= b.to_u32() }
+                else if op == 0x4eu8 { a >= b }
+                else { a.to_u32() >= b.to_u32() }
+            stack.push(.I32 { v: if res { 1i32 } else { 0i32 } })
+        } else if op == 0x50u8 { // i64.eqz
+            let a = val_as_i64(pop_val(mut stack)?)?
+            stack.push(.I32 { v: if a == 0i64 { 1i32 } else { 0i32 } })
+        } else if op >= 0x51u8 && op <= 0x5au8 { // i64 cmp
+            let b = val_as_i64(pop_val(mut stack)?)?
+            let a = val_as_i64(pop_val(mut stack)?)?
+            let res: bool = if op == 0x51u8 { a == b }
+                else if op == 0x52u8 { a != b }
+                else if op == 0x53u8 { a < b }
+                else if op == 0x54u8 { a.to_u64() < b.to_u64() }
+                else if op == 0x55u8 { a > b }
+                else if op == 0x56u8 { a.to_u64() > b.to_u64() }
+                else if op == 0x57u8 { a <= b }
+                else if op == 0x58u8 { a.to_u64() <= b.to_u64() }
+                else if op == 0x59u8 { a >= b }
+                else { a.to_u64() >= b.to_u64() }
+            stack.push(.I32 { v: if res { 1i32 } else { 0i32 } })
+        } else if op >= 0x5bu8 && op <= 0x60u8 { // f32 cmp
+            let b = val_as_f32(pop_val(mut stack)?)?
+            let a = val_as_f32(pop_val(mut stack)?)?
+            let res: bool = if op == 0x5bu8 { a == b }
+                else if op == 0x5cu8 { a != b }
+                else if op == 0x5du8 { a < b }
+                else if op == 0x5eu8 { a > b }
+                else if op == 0x5fu8 { a <= b }
+                else { a >= b }
+            stack.push(.I32 { v: if res { 1i32 } else { 0i32 } })
+        } else if op >= 0x61u8 && op <= 0x66u8 { // f64 cmp
+            let b = val_as_f64(pop_val(mut stack)?)?
+            let a = val_as_f64(pop_val(mut stack)?)?
+            let res: bool = if op == 0x61u8 { a == b }
+                else if op == 0x62u8 { a != b }
+                else if op == 0x63u8 { a < b }
+                else if op == 0x64u8 { a > b }
+                else if op == 0x65u8 { a <= b }
+                else { a >= b }
+            stack.push(.I32 { v: if res { 1i32 } else { 0i32 } })
+        } else if op == 0x67u8 { stack.push(.I32 { v: clz32(val_as_i32(pop_val(mut stack)?)?.to_u32()).to_i32() })
+        } else if op == 0x68u8 { stack.push(.I32 { v: ctz32(val_as_i32(pop_val(mut stack)?)?.to_u32()).to_i32() })
+        } else if op == 0x69u8 { stack.push(.I32 { v: popcnt32(val_as_i32(pop_val(mut stack)?)?.to_u32()).to_i32() })
+        } else if op >= 0x6au8 && op <= 0x78u8 { // i32 binop
+            let b = val_as_i32(pop_val(mut stack)?)?
+            let a = val_as_i32(pop_val(mut stack)?)?
+            let r: i32 = if op == 0x6au8 { i32_add(a, b) }
+                else if op == 0x6bu8 { i32_sub(a, b) }
+                else if op == 0x6cu8 { i32_mul(a, b) }
+                else if op == 0x6du8 {
+                    if b == 0i32 { fail .DivByZero }
+                    if a == (-2147483647i32 - 1i32) && b == -1i32 { fail .IntOverflow }
+                    a / b
+                } else if op == 0x6eu8 {
+                    if b == 0i32 { fail .DivByZero }
+                    (a.to_u32() / b.to_u32()).to_i32()
+                } else if op == 0x6fu8 {
+                    if b == 0i32 { fail .DivByZero }
+                    if a == (-2147483647i32 - 1i32) && b == -1i32 { 0i32 } else { a % b }
+                } else if op == 0x70u8 {
+                    if b == 0i32 { fail .DivByZero }
+                    (a.to_u32() % b.to_u32()).to_i32()
+                } else if op == 0x71u8 { a & b }
+                else if op == 0x72u8 { a | b }
+                else if op == 0x73u8 { a ^ b }
+                else if op == 0x74u8 { (a.to_u32() << (b.to_u32() & 31u32)).to_i32() }
+                else if op == 0x75u8 { a >> (b & 31i32) }
+                else if op == 0x76u8 { (a.to_u32() >> (b.to_u32() & 31u32)).to_i32() }
+                else if op == 0x77u8 {
+                    let s = b.to_u32() & 31u32
+                    let ua = a.to_u32()
+                    (if s == 0u32 { ua } else { (ua << s) | (ua >> (32u32 - s)) }).to_i32()
+                } else {
+                    let s = b.to_u32() & 31u32
+                    let ua = a.to_u32()
+                    (if s == 0u32 { ua } else { (ua >> s) | (ua << (32u32 - s)) }).to_i32()
+                }
+            stack.push(.I32 { v: r })
+        } else if op == 0x79u8 { stack.push(.I64 { v: clz64(val_as_i64(pop_val(mut stack)?)?.to_u64()).to_i64() })
+        } else if op == 0x7au8 { stack.push(.I64 { v: ctz64(val_as_i64(pop_val(mut stack)?)?.to_u64()).to_i64() })
+        } else if op == 0x7bu8 { stack.push(.I64 { v: popcnt64(val_as_i64(pop_val(mut stack)?)?.to_u64()).to_i64() })
+        } else if op >= 0x7cu8 && op <= 0x8au8 { // i64 binop
+            let b = val_as_i64(pop_val(mut stack)?)?
+            let a = val_as_i64(pop_val(mut stack)?)?
+            let r: i64 = if op == 0x7cu8 { i64_add(a, b) }
+                else if op == 0x7du8 { i64_sub(a, b) }
+                else if op == 0x7eu8 { i64_mul(a, b) }
+                else if op == 0x7fu8 {
+                    if b == 0i64 { fail .DivByZero }
+                    if a == std.i64.MIN && b == -1i64 { fail .IntOverflow }
+                    a / b
+                } else if op == 0x80u8 {
+                    if b == 0i64 { fail .DivByZero }
+                    (a.to_u64() / b.to_u64()).to_i64()
+                } else if op == 0x81u8 {
+                    if b == 0i64 { fail .DivByZero }
+                    if a == std.i64.MIN && b == -1i64 { 0i64 } else { a % b }
+                } else if op == 0x82u8 {
+                    if b == 0i64 { fail .DivByZero }
+                    (a.to_u64() % b.to_u64()).to_i64()
+                } else if op == 0x83u8 { a & b }
+                else if op == 0x84u8 { a | b }
+                else if op == 0x85u8 { a ^ b }
+                else if op == 0x86u8 { (a.to_u64() << (b.to_u64() & 63u64)).to_i64() }
+                else if op == 0x87u8 { a >> (b & 63i64) }
+                else if op == 0x88u8 { (a.to_u64() >> (b.to_u64() & 63u64)).to_i64() }
+                else if op == 0x89u8 {
+                    let s = b.to_u64() & 63u64
+                    let ua = a.to_u64()
+                    (if s == 0u64 { ua } else { (ua << s) | (ua >> (64u64 - s)) }).to_i64()
+                } else {
+                    let s = b.to_u64() & 63u64
+                    let ua = a.to_u64()
+                    (if s == 0u64 { ua } else { (ua >> s) | (ua << (64u64 - s)) }).to_i64()
+                }
+            stack.push(.I64 { v: r })
+        } else if op >= 0x8bu8 && op <= 0x91u8 { // f32 unop
+            let a = val_as_f32(pop_val(mut stack)?)?
+            let r: f32 = if op == 0x8bu8 { std.f32.abs(a) }
+                else if op == 0x8cu8 { -a }
+                else if op == 0x8du8 { std.f32.ceil(a) }
+                else if op == 0x8eu8 { std.f32.floor(a) }
+                else if op == 0x8fu8 { std.f32.trunc(a) }
+                else if op == 0x90u8 { std.f32.round_ties_even(a) }
+                else { std.f32.sqrt(a) }
+            stack.push(.F32 { v: r })
+        } else if op >= 0x92u8 && op <= 0x98u8 { // f32 binop
+            let b = val_as_f32(pop_val(mut stack)?)?
+            let a = val_as_f32(pop_val(mut stack)?)?
+            let r: f32 = if op == 0x92u8 { a + b }
+                else if op == 0x93u8 { a - b }
+                else if op == 0x94u8 { a * b }
+                else if op == 0x95u8 { a / b }
+                else if op == 0x96u8 { std.f32.min(a, b) }
+                else if op == 0x97u8 { std.f32.max(a, b) }
+                else { std.f32.copysign(a, b) }
+            stack.push(.F32 { v: r })
+        } else if op >= 0x99u8 && op <= 0x9fu8 { // f64 unop
+            let a = val_as_f64(pop_val(mut stack)?)?
+            let r: f64 = if op == 0x99u8 { std.f64.abs(a) }
+                else if op == 0x9au8 { -a }
+                else if op == 0x9bu8 { std.f64.ceil(a) }
+                else if op == 0x9cu8 { std.f64.floor(a) }
+                else if op == 0x9du8 { std.f64.trunc(a) }
+                else if op == 0x9eu8 { std.f64.round_ties_even(a) }
+                else { std.f64.sqrt(a) }
+            stack.push(.F64 { v: r })
+        } else if op >= 0xa0u8 && op <= 0xa6u8 { // f64 binop
+            let b = val_as_f64(pop_val(mut stack)?)?
+            let a = val_as_f64(pop_val(mut stack)?)?
+            let r: f64 = if op == 0xa0u8 { a + b }
+                else if op == 0xa1u8 { a - b }
+                else if op == 0xa2u8 { a * b }
+                else if op == 0xa3u8 { a / b }
+                else if op == 0xa4u8 { std.f64.min(a, b) }
+                else if op == 0xa5u8 { std.f64.max(a, b) }
+                else { std.f64.copysign(a, b) }
+            stack.push(.F64 { v: r })
+        } else if op == 0xa7u8 { stack.push(.I32 { v: (val_as_i64(pop_val(mut stack)?)?.to_u64() & 0xffffffffu64).to_u32().to_i32() })
+        } else if op == 0xacu8 { stack.push(.I64 { v: val_as_i32(pop_val(mut stack)?)?.to_i64() })
+        } else if op == 0xadu8 { stack.push(.I64 { v: val_as_i32(pop_val(mut stack)?)?.to_u32().to_u64().to_i64() })
+        } else if op == 0xb2u8 { stack.push(.F32 { v: val_as_i32(pop_val(mut stack)?)?.to_f32() })
+        } else if op == 0xb3u8 { stack.push(.F32 { v: val_as_i32(pop_val(mut stack)?)?.to_u32().to_f32() })
+        } else if op == 0xb6u8 { stack.push(.F32 { v: val_as_f64(pop_val(mut stack)?)?.to_f32() })
+        } else if op == 0xb7u8 { stack.push(.F64 { v: val_as_i32(pop_val(mut stack)?)?.to_f64() })
+        } else if op == 0xb8u8 { stack.push(.F64 { v: val_as_i32(pop_val(mut stack)?)?.to_u32().to_f64() })
+        } else if op == 0xb9u8 { stack.push(.F64 { v: val_as_i64(pop_val(mut stack)?)?.to_f64() })
+        } else if op == 0xbau8 { stack.push(.F64 { v: val_as_i64(pop_val(mut stack)?)?.to_u64().to_f64() })
+        } else if op == 0xbbu8 { stack.push(.F64 { v: val_as_f32(pop_val(mut stack)?)?.to_f64() })
+        } else if op == 0xbcu8 { stack.push(.I32 { v: val_as_f32(pop_val(mut stack)?)?.to_bits().to_i32() })
+        } else if op == 0xbdu8 { stack.push(.I64 { v: val_as_f64(pop_val(mut stack)?)?.to_bits().to_i64() })
+        } else if op == 0xbeu8 { stack.push(.F32 { v: std.f32.from_bits(val_as_i32(pop_val(mut stack)?)?.to_u32()) })
+        } else if op == 0xbfu8 { stack.push(.F64 { v: std.f64.from_bits(val_as_i64(pop_val(mut stack)?)?.to_u64()) })
+        } else {
+            fail .UnsupportedFeature
+        }
+    }
+
+    let out: Vec<Val> = []
+    if stack.len() < ftype_results_len { fail .StackUnderflow }
+    let start_idx = stack.len() - ftype_results_len
+    for i in start_idx..stack.len() {
+        out.push(stack[i])
+    }
+    out
+}
+
+// Validates via gecko/wasmparser, decodes, initializes memory/table/globals/data/elements, and runs start fn.
+pub fn instantiate(wasm_bytes: [u8]) -> WasmInstance fails { TrapError } {
+    let _rep = fireblood_gecko_wasmparser.validate(wasm_bytes) catch { _ => { fail .InvalidModule } }
+    let m = decode_wasm_module(wasm_bytes)?
+
+    let mem_max = match m.mem_max_pages {
+        .Some(mp) => if mp < MAX_MEMORY_PAGES { mp } else { MAX_MEMORY_PAGES },
+        .None => MAX_MEMORY_PAGES,
+    }
+    if m.mem_init_pages > mem_max { fail .OutOfBoundsMemory }
+    let memory = Vec.filled<u8>(m.mem_init_pages.to_u64() * WASM_PAGE_SIZE, 0u8)
+
+    for i in 0u64..m.data_segs.len() {
+        let off = m.data_segs[i].offset
+        let d = m.data_segs[i].bytes.view_of()
+        if off > memory.len() || d.len() > memory.len() - off {
+            fail .OutOfBoundsMemory
+        }
+        for k in 0u64..d.len() {
+            memory[off + k] = d[k]
+        }
+    }
+
+    let table: Vec<Option<u32>> = Vec.filled<Option<u32>>(m.table_init_size.to_u64(), .None)
+    for i in 0u64..m.elements.len() {
+        let off = m.elements[i].offset
+        let fs = m.elements[i].func_indices.view_of()
+        if off > table.len() || fs.len() > table.len() - off {
+            fail .UndefinedElement
+        }
+        for k in 0u64..fs.len() {
+            table[off + k] = .Some(fs[k])
+        }
+    }
+
+    let globals: Vec<Val> = []
+    for i in 0u64..m.globals.len() {
+        globals.push(m.globals[i].init_val)
+    }
+
+    let start_fn = m.start_func
+    let inst = WasmInstance {
+        module: m,
+        memory: memory,
+        mem_max_pages: mem_max,
+        table: table,
+        globals: globals,
+    }
+    if start_fn is .Some(sf) {
+        let empty: Vec<Val> = []
+        let steps: u64 = 0u64
+        let _ = exec_func(mut inst, sf, empty.view_of(), mut steps, 1000000u64, 0u64)?
+    }
+    inst
+}
+
+pub fn invoke(mut inst: WasmInstance, export_name: str, args: [Val], max_steps: u64) -> Vec<Val> fails { TrapError } {
+    let found: Option<u32> = .None
+    for i in 0u64..inst.module.exports.len() {
+        if inst.module.exports[i].kind == 0u8 && inst.module.exports[i].name == export_name {
+            found = .Some(inst.module.exports[i].index)
+            break
+        }
+    }
+    let .Some(func_idx) = found else { fail .ExportNotFound }
+    let steps: u64 = 0u64
+    exec_func(mut inst, func_idx, args, mut steps, max_steps, 0u64)?
+}
