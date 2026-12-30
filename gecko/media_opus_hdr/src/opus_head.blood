@@ -1,0 +1,170 @@
+namespace fireblood_gecko_media_opus_hdr
+
+const MAX_OPUS_COMMENTS: u64 = 4096
+const MAX_OPUS_TAG_LEN: u64 = 65536
+
+priv fn starts_with_magic(data: [u8], magic: str) -> bool {
+    if data.len() < magic.len() { return false }
+    for i in 0..magic.len() {
+        if data[i] != magic.byte(i) { return false }
+    }
+    true
+}
+
+priv fn is_valid_ambisonics_channels(ch: u8) -> bool {
+    let n = ch.to_u64()
+    if n < 1 || n > 227 { return false }
+    let r: u64 = 1
+    while (r + 1) * (r + 1) <= n { r += 1 }
+    (r * r == n) || (r * r + 2 == n)
+}
+
+/// RFC 7845 §5.1 `OpusHead` parser matching Gecko `OpusParser::DecodeHeader` rules.
+pub fn parse_opus_head(data: [u8]) -> OpusHead fails { OpusErr } {
+    if data.len() < 19 { fail .Truncated }
+    if !starts_with_magic(data, "OpusHead") { fail .BadMagic }
+    let version = data[8]
+    if version == 0 || (version & 0xF0) != 0 { fail .UnsupportedVersion }
+    let channels = data[9]
+    if channels == 0 { fail .InvalidChannels }
+    let pre_skip = load_u16_le(data, 10)
+    let input_sample_rate = load_u32_le(data, 12)
+    let output_gain = load_i16_le(data, 16)
+    let mapping_family = data[18]
+
+    let stream_count: u8 = 0
+    let coupled_count: u8 = 0
+    let mapping: Vec<u8> = []
+
+    if mapping_family == 0 {
+        if channels > 2 { fail .InvalidChannels }
+        stream_count = 1
+        coupled_count = channels - 1
+    } else if mapping_family == 1 || mapping_family == 2 || mapping_family == 255 {
+        if mapping_family == 1 && channels > 8 { fail .InvalidChannels }
+        if mapping_family == 2 && !is_valid_ambisonics_channels(channels) { fail .InvalidChannels }
+        let need = 21 + channels.to_u64()
+        if data.len() < need { fail .Truncated }
+        stream_count = data[19]
+        coupled_count = data[20]
+        if stream_count == 0 || coupled_count > stream_count { fail .InvalidMapping }
+        let max_idx = stream_count.to_u64() + coupled_count.to_u64()
+        for i in 0..channels.to_u64() {
+            let m = data[21 + i]
+            if m != 255 && m.to_u64() >= max_idx { fail .InvalidMapping }
+            mapping.push(m)
+        }
+    } else {
+        fail .InvalidMapping
+    }
+
+    OpusHead {
+        version: version,
+        channels: channels,
+        pre_skip: pre_skip,
+        input_sample_rate: input_sample_rate,
+        output_gain: output_gain,
+        mapping_family: mapping_family,
+        stream_count: stream_count,
+        coupled_count: coupled_count,
+        mapping: mapping,
+    }
+}
+
+/// Encodes an `OpusHead` back into RFC 7845 wire bytes.
+pub fn encode_opus_head(h: OpusHead) -> Vec<u8> fails { OpusErr } {
+    if h.version == 0 || (h.version & 0xF0) != 0 { fail .UnsupportedVersion }
+    if h.channels == 0 { fail .InvalidChannels }
+    if h.mapping_family == 0 {
+        if h.channels > 2 { fail .InvalidChannels }
+    } else if h.mapping_family == 1 || h.mapping_family == 2 || h.mapping_family == 255 {
+        if h.mapping_family == 1 && h.channels > 8 { fail .InvalidChannels }
+        if h.mapping_family == 2 && !is_valid_ambisonics_channels(h.channels) { fail .InvalidChannels }
+        if h.stream_count == 0 || h.coupled_count > h.stream_count || h.mapping.len() != h.channels.to_u64() {
+            fail .InvalidMapping
+        }
+    } else {
+        fail .InvalidMapping
+    }
+    let out: Vec<u8> = Vec.with_capacity(21 + h.mapping.len())
+    let magic = "OpusHead"
+    for i in 0..8 { out.push(magic.byte(i)) }
+    out.push(h.version)
+    out.push(h.channels)
+    push_u16_le(mut out, h.pre_skip)
+    push_u32_le(mut out, h.input_sample_rate)
+    push_u16_le(mut out, h.output_gain.to_u16())
+    out.push(h.mapping_family)
+    if h.mapping_family != 0 {
+        out.push(h.stream_count)
+        out.push(h.coupled_count)
+        for i in 0..h.mapping.len() { out.push(h.mapping[i]) }
+    }
+    out
+}
+
+/// Converts the signed Q7.8 `output_gain` field to decibels.
+pub fn opus_head_gain_db(h: OpusHead) -> f64 {
+    h.output_gain.to_f64() / 256.0
+}
+
+priv fn split_tag_kv(move raw: str) -> OpusTag {
+    let eq_pos: Option<u64> = .None
+    for i in 0..raw.len() {
+        if raw.byte(i) == '=' {
+            eq_pos = .Some(i)
+            break
+        }
+    }
+    if eq_pos is .Some(pos) {
+        OpusTag {
+            key: raw[0..pos].clone(),
+            value: raw[(pos + 1)..raw.len()].clone(),
+            raw: raw,
+        }
+    } else {
+        OpusTag { key: "", value: raw.clone(), raw: raw }
+    }
+}
+
+/// RFC 7845 §5.2 `OpusTags` parser with vendor string, comments, and bomb caps.
+pub fn parse_opus_tags(data: [u8]) -> OpusTags fails { OpusErr } {
+    if data.len() < 16 { fail .Truncated }
+    if !starts_with_magic(data, "OpusTags") { fail .BadMagic }
+    let pos: u64 = 8
+    let vlen = load_u32_le(data, pos).to_u64()
+    pos += 4
+    if vlen > MAX_OPUS_TAG_LEN { fail .LimitExceeded }
+    if pos + vlen + 4 > data.len() { fail .Truncated }
+    let vendor = std.text.from_utf8_slice(data[pos..(pos + vlen)]) catch { _ => fail .InvalidTags }
+    pos += vlen
+
+    let ncomments = load_u32_le(data, pos).to_u64()
+    pos += 4
+    let rem = data.len() - pos
+    if ncomments > MAX_OPUS_COMMENTS { fail .LimitExceeded }
+    if ncomments > (rem >> 2) { fail .Truncated }
+
+    let comments: Vec<OpusTag> = []
+    for _ in 0..ncomments {
+        if pos + 4 > data.len() { fail .Truncated }
+        let clen = load_u32_le(data, pos).to_u64()
+        pos += 4
+        if clen > MAX_OPUS_TAG_LEN { fail .LimitExceeded }
+        if pos + clen > data.len() { fail .Truncated }
+        let raw = std.text.from_utf8_slice(data[pos..(pos + clen)]) catch { _ => fail .InvalidTags }
+        pos += clen
+        comments.push(split_tag_kv(move raw))
+    }
+    OpusTags { vendor: vendor, comments: comments }
+}
+
+/// Case-insensitive Vorbis comment lookup (`TITLE`, `ARTIST`, `R128_TRACK_GAIN`, ...).
+pub fn opus_tags_get(tags: OpusTags, key: str) -> Option<str> {
+    for i in 0..tags.comments.len() {
+        if ascii_eq_ignore_case(tags.comments[i].key, key) {
+            return .Some(tags.comments[i].value.clone())
+        }
+    }
+    .None
+}
