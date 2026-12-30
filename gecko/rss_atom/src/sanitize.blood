@@ -1,0 +1,183 @@
+namespace fireblood_gecko_rss_atom
+
+// Security-hardened URL scheme filter, HTML tag/entity preview sanitizer,
+// and RFC 3339 / RFC 2822 timestamp normalizer (composing fireblood_gecko_time).
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn starts_with_ci(s: str, prefix_lower: str) -> bool {
+    if s.len() < prefix_lower.len() { return false }
+    for i in 0..prefix_lower.len() {
+        if ascii_lower_byte(s.byte(i)) != prefix_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Permits strictly `http://` and `https://` URLs with no ASCII control characters.
+/// Rejects `javascript:`, `data:`, `vbscript:`, `file:`, and malformed schemes.
+pub fn sanitize_feed_url(raw: str) -> Option<str> {
+    let s = raw.trim()
+    if s.len() == 0u64 { return .None }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 { return .None }
+    }
+    if starts_with_ci(s, "https://") || starts_with_ci(s, "http://") {
+        .Some(s.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        if cp >= 0xD800u32 && cp <= 0xDFFFu32 { return }
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn decode_entity_at(s: str, amp_pos: u64) -> Option<(str, u64)> {
+    let end = s.find_from(";", amp_pos + 1u64) catch { NotFound { .. } => return .None }
+    if end - amp_pos > 12u64 { return .None }
+    let body = s[(amp_pos + 1u64)..end].clone()
+    if body == "amp" { return .Some(("&", end + 1u64)) }
+    if body == "lt" { return .Some(("<", end + 1u64)) }
+    if body == "gt" { return .Some((">", end + 1u64)) }
+    if body == "quot" { return .Some(("\"", end + 1u64)) }
+    if body == "apos" { return .Some(("'", end + 1u64)) }
+    if body == "nbsp" { return .Some((" ", end + 1u64)) }
+    if body.starts_with("#x") || body.starts_with("#X") {
+        let cp: u32 = 0u32
+        for i in 2u64..body.len() {
+            let b = body.byte(i)
+            let d: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() }
+                else if b >= 'a' && b <= 'f' { (b - 'a' + 10u8).to_u32() }
+                else if b >= 'A' && b <= 'F' { (b - 'A' + 10u8).to_u32() }
+                else { return .None }
+            cp = (cp << 4) | d
+        }
+        let buf = std.bytes.Bytes.new()
+        push_utf8_cp(mut buf, cp)
+        let txt = try { buf.to_str()? } catch { std.Malformed { .. } => return .None }
+        return .Some((txt, end + 1u64))
+    }
+    if body.starts_with("#") && body.len() > 1u64 {
+        let cp: u32 = 0u32
+        for i in 1u64..body.len() {
+            let b = body.byte(i)
+            if b < '0' || b > '9' { return .None }
+            cp = cp * 10u32 + (b - '0').to_u32()
+        }
+        let buf = std.bytes.Bytes.new()
+        push_utf8_cp(mut buf, cp)
+        let txt = try { buf.to_str()? } catch { std.Malformed { .. } => return .None }
+        return .Some((txt, end + 1u64))
+    }
+    .None
+}
+
+priv fn tag_matches_ci(s: str, lt_pos: u64, name: str) -> bool {
+    let p = lt_pos + 1u64
+    if p + name.len() > s.len() { return false }
+    for i in 0..name.len() {
+        if ascii_lower_byte(s.byte(p + i)) != name.byte(i) { return false }
+    }
+    let after = p + name.len()
+    if after >= s.len() { return true }
+    let b = s.byte(after)
+    b == '>' || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '/'
+}
+
+/// Strips `<script>`/`<style>` blocks, HTML tags, decodes common entities,
+/// collapses ASCII whitespace, and caps output length safely.
+pub fn strip_html_snippet(raw: str, max_bytes: u64) -> str {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(if n < max_bytes { n } else { max_bytes })
+    let i: u64 = 0u64
+    let in_ws = true // trims leading whitespace
+
+    while i < n && out.len() < max_bytes {
+        let b = raw.byte(i)
+        if b == '<' {
+            if tag_matches_ci(raw, i, "script") {
+                let close_opt: Option<u64> = try { .Some(raw.find_from("</script", i + 7u64)?) } catch { NotFound { .. } => .None }
+                if close_opt is .Some(cp) {
+                    let gt = raw.find_from(">", cp) catch { NotFound { .. } => n }
+                    i = if gt < n { gt + 1u64 } else { n }
+                } else {
+                    break
+                }
+                continue
+            }
+            if tag_matches_ci(raw, i, "style") {
+                let close_opt: Option<u64> = try { .Some(raw.find_from("</style", i + 6u64)?) } catch { NotFound { .. } => .None }
+                if close_opt is .Some(cp) {
+                    let gt = raw.find_from(">", cp) catch { NotFound { .. } => n }
+                    i = if gt < n { gt + 1u64 } else { n }
+                } else {
+                    break
+                }
+                continue
+            }
+            let gt = raw.find_from(">", i + 1u64) catch { NotFound { .. } => n }
+            i = if gt < n { gt + 1u64 } else { n }
+            if !in_ws && out.len() < max_bytes {
+                out.push_byte(' ')
+                in_ws = true
+            }
+            continue
+        }
+        if b == '&' {
+            if decode_entity_at(raw, i) is .Some((decoded, next_i)) {
+                out.push_str(decoded)
+                i = next_i
+                in_ws = false
+                continue
+            }
+        }
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            if !in_ws {
+                out.push_byte(' ')
+                in_ws = true
+            }
+            i += 1u64
+        } else {
+            out.push_byte(b)
+            in_ws = false
+            i += 1u64
+        }
+    }
+
+    let s = out.to_str() catch { std.Malformed { .. } => "\u{FFFD}" }
+    s.trim()
+}
+
+/// Parses RFC 3339 / ISO-8601 or RFC 2822 timestamps into Unix epoch seconds via `gecko/time`.
+pub fn parse_feed_timestamp(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.len() == 0u64 { return .None }
+    match fireblood_gecko_time.parse_rfc3339(s) {
+        .Ok(dt) => return .Some(dt.unix_timestamp())
+        .Err(_) => {}
+    }
+    match fireblood_gecko_time.parse_rfc2822(s) {
+        .Ok(dt) => .Some(dt.unix_timestamp())
+        .Err(_) => .None
+    }
+}
