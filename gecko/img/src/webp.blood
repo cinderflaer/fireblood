@@ -819,7 +819,143 @@ pub fn parse_webp_vp8x(payload: [u8]) -> Result<WebpVp8xHeader, str> {
     })
 }
 
-/// Decodes a lossless WebP (`RIFF....WEBPVP8L` or RFC 9649 §2.7 `VP8X` + `ICCP`/`EXIF`/`XMP `/`ALPH` + `VP8L`) into RGBA8.
+priv fn decode_vp8l_raw(bytes: [u8], vp8l_start: u64, vp8l_end: u64) -> Result<DecodedImage, str> {
+    if (vp8l_end - vp8l_start < 5 || bytes[vp8l_start] != 0x2Fu8) {
+        return .Err("invalid VP8L signature")
+    }
+    let br = WebpBits { pos: vp8l_start + 1, end: vp8l_end, buf: 0, nbits: 0, err: false }
+    let w = wp_read_bits(mut br, bytes, 14) + 1
+    let h = wp_read_bits(mut br, bytes, 14) + 1
+    let _alpha_used = wp_read_bits(mut br, bytes, 1)
+    let version = wp_read_bits(mut br, bytes, 3)
+    if (br.err || version != 0) {
+        return .Err("invalid VP8L header or version")
+    }
+    if (w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM || w.to_u64() * h.to_u64() > MAX_IMAGE_PIXELS) {
+        return .Err("WebP dimensions exceed limits")
+    }
+    let argb = match wp_read_image_data(mut br, bytes, w, h, true) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let px_count = w.to_u64() * h.to_u64()
+    if (argb.len() != px_count) {
+        return .Err("VP8L pixel count mismatch")
+    }
+    let rgba = std.bytes.Bytes.with_capacity(px_count * 4)
+    for i in 0..px_count {
+        let p = argb[i]
+        let r = (p >> 16) & 0xFFu32
+        let g = (p >> 8) & 0xFFu32
+        let b = p & 0xFFu32
+        let a = p & 0xFF00_0000u32
+        rgba.push_u32_le(r | (g << 8) | (b << 16) | a)
+    }
+    .Ok(DecodedImage {
+        width: w,
+        height: h,
+        rgba: std.bytes.Bytes.into_vec(move rgba),
+    })
+}
+
+priv fn decode_anmf_first_frame(
+    bytes: [u8],
+    anmf_start: u64,
+    anmf_end: u64,
+    canvas_w: u32,
+    canvas_h: u32,
+) -> Result<DecodedImage, str> {
+    if (anmf_end - anmf_start < 16) {
+        return .Err("truncated ANMF chunk")
+    }
+    let fx = wp_read_u24_le(bytes, anmf_start) * 2
+    let fy = wp_read_u24_le(bytes, anmf_start + 3) * 2
+    let sub_pos = anmf_start + 16
+    let has_alph = false
+    let alph_s: u64 = 0
+    let alph_e: u64 = 0
+    let has_vp8l = false
+    let vp8l_s: u64 = 0
+    let vp8l_e: u64 = 0
+    let has_vp8 = false
+    let vp8_s: u64 = 0
+    let vp8_e: u64 = 0
+
+    while (sub_pos + 8 <= anmf_end) {
+        let sz = wp_read_u32_le(bytes, sub_pos + 4).to_u64()
+        let ds = sub_pos + 8
+        if (sz > anmf_end - ds) {
+            return .Err("truncated ANMF sub-chunk")
+        }
+        let de = ds + sz
+        if (wp_fourcc_eq(bytes, sub_pos, 'A', 'L', 'P', 'H')) {
+            alph_s = ds
+            alph_e = de
+            has_alph = true
+        } else if (wp_fourcc_eq(bytes, sub_pos, 'V', 'P', '8', 'L')) {
+            vp8l_s = ds
+            vp8l_e = de
+            has_vp8l = true
+            break
+        } else if (wp_fourcc_eq(bytes, sub_pos, 'V', 'P', '8', ' ')) {
+            vp8_s = ds
+            vp8_e = de
+            has_vp8 = true
+            break
+        }
+        sub_pos = de + (sz & 1)
+    }
+
+    let frame = if (has_vp8l) {
+        match decode_vp8l_raw(bytes, vp8l_s, vp8l_e) {
+            .Ok(im) => im
+            .Err(e) => return .Err(e)
+        }
+    } else if (has_vp8) {
+        let im = match decode_vp8_keyframe(bytes, vp8_s, vp8_e) {
+            .Ok(x) => x
+            .Err(e) => return .Err(e)
+        }
+        if (has_alph) {
+            let alpha = match decode_webp_alph(bytes, alph_s, alph_e, im.width, im.height) {
+                .Ok(a) => a
+                .Err(e) => return .Err(e)
+            }
+            let pc = im.width.to_u64() * im.height.to_u64()
+            for i in 0..pc {
+                im.rgba[i * 4u64 + 3u64] = alpha[i]
+            }
+        }
+        im
+    } else {
+        return .Err("ANMF missing VP8/VP8L frame data")
+    }
+
+    let cw = canvas_w.to_u64()
+    let ch = canvas_h.to_u64()
+    let canvas: Vec<u8> = Vec.filled(cw * ch * 4u64, 0u8)
+    let fw = frame.width.to_u64()
+    let fh = frame.height.to_u64()
+    let fx64 = fx.to_u64()
+    let fy64 = fy.to_u64()
+    for y in 0..fh {
+        let dy = fy64 + y
+        if (dy >= ch) { break }
+        for x in 0..fw {
+            let dx = fx64 + x
+            if (dx >= cw) { break }
+            let so = (y * fw + x) * 4u64
+            let doff = (dy * cw + dx) * 4u64
+            canvas[doff] = frame.rgba[so]
+            canvas[doff + 1u64] = frame.rgba[so + 1u64]
+            canvas[doff + 2u64] = frame.rgba[so + 2u64]
+            canvas[doff + 3u64] = frame.rgba[so + 3u64]
+        }
+    }
+    .Ok(DecodedImage { width: canvas_w, height: canvas_h, rgba: move canvas })
+}
+
+/// Decodes a lossless/lossy/animated WebP (`VP8L`, `VP8 `, or `VP8X` + `ALPH`/`ANIM`/`ANMF` first frame) into RGBA8.
 pub fn decode_webp_result(bytes: [u8]) -> Result<DecodedImage, str> {
     if (bytes.len() < 20 || !wp_fourcc_eq(bytes, 0, 'R', 'I', 'F', 'F') || !wp_fourcc_eq(bytes, 8, 'W', 'E', 'B', 'P')) {
         return .Err("invalid WebP RIFF header")
@@ -869,6 +1005,11 @@ pub fn decode_webp_result(bytes: [u8]) -> Result<DecodedImage, str> {
             vp8l_end = data_end
             found_vp8l = true
             break
+        } else if (wp_fourcc_eq(bytes, pos, 'A', 'N', 'M', 'F')) {
+            if (vp8x is .Some(hdr)) {
+                return decode_anmf_first_frame(bytes, data_start, data_end, hdr.canvas_w, hdr.canvas_h)
+            }
+            return .Err("ANMF chunk without VP8X header")
         } else if (wp_fourcc_eq(bytes, pos, 'V', 'P', '8', ' ')) {
             vp8_start = data_start
             vp8_end = data_end
@@ -911,54 +1052,20 @@ pub fn decode_webp_result(bytes: [u8]) -> Result<DecodedImage, str> {
         }
         return .Err("no VP8L or VP8 image chunk found")
     }
-    if (vp8l_end - vp8l_start < 5 || bytes[vp8l_start] != 0x2Fu8) {
-        return .Err("invalid VP8L signature")
-    }
-
-    let br = WebpBits { pos: vp8l_start + 1, end: vp8l_end, buf: 0, nbits: 0, err: false }
-    let w = wp_read_bits(mut br, bytes, 14) + 1
-    let h = wp_read_bits(mut br, bytes, 14) + 1
-    let _alpha_used = wp_read_bits(mut br, bytes, 1)
-    let version = wp_read_bits(mut br, bytes, 3)
-    if (br.err || version != 0) {
-        return .Err("invalid VP8L header or version")
-    }
-    if (w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM || w.to_u64() * h.to_u64() > MAX_IMAGE_PIXELS) {
-        return .Err("WebP dimensions exceed limits")
+    let img = match decode_vp8l_raw(bytes, vp8l_start, vp8l_end) {
+        .Ok(im) => im
+        .Err(e) => return .Err(e)
     }
     if (vp8x is .Some(hdr)) {
-        if (hdr.canvas_w != w || hdr.canvas_h != h) {
+        if (hdr.canvas_w != img.width || hdr.canvas_h != img.height) {
             return .Err("VP8X canvas dimensions do not match VP8L bitstream")
         }
     }
-
-    let argb = match wp_read_image_data(mut br, bytes, w, h, true) {
-        .Ok(p) => p
-        .Err(e) => return .Err(e)
-    }
-    let px_count = w.to_u64() * h.to_u64()
-    if (argb.len() != px_count) {
-        return .Err("VP8L pixel count mismatch")
-    }
-
-    let rgba = std.bytes.Bytes.with_capacity(px_count * 4)
-    for i in 0..px_count {
-        let p = argb[i]
-        let r = (p >> 16) & 0xFFu32
-        let g = (p >> 8) & 0xFFu32
-        let b = p & 0xFFu32
-        let a = p & 0xFF00_0000u32
-        rgba.push_u32_le(r | (g << 8) | (b << 16) | a)
-    }
-    .Ok(DecodedImage {
-        width: w,
-        height: h,
-        rgba: std.bytes.Bytes.into_vec(move rgba),
-    })
+    .Ok(move img)
 }
 
 /// Decodes a lossless WebP byte slice into an RGBA8 `DecodedImage`.
-pub fn decode_webp(bytes: [u8]) -> Option<DecodedImage> {
+pub fn decode_webp_fallback(bytes: [u8]) -> Option<DecodedImage> {
     match decode_webp_result(bytes) {
         .Ok(img) => .Some(img)
         .Err(_) => .None
