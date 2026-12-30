@@ -1,0 +1,975 @@
+// Pure-Blood port of Mozilla's `enumset` (`engine/third_party/rust/enumset/`):
+// compact bitset-backed typed enum flag sets (`EnumSet64`, `EnumSet128`,
+// `EnumSet256`, and sparse-mask `FlagSet`), SWAR popcount/ctz/msb, full set
+// algebra, ordered bit iteration, and serde-style hex/array/name encode/decode.
+// Zero unsafe.
+
+@derive(Copy, Eq)
+pub enum EnumSetError {
+    OutOfRange,
+    UnknownVariant,
+    InvalidHex,
+    InvalidArrayLen,
+    InvalidBits,
+}
+
+// ---- Branchless @overflow(wrap) 64-bit helpers ----
+
+@overflow(wrap)
+fn es_popcount64(x0: u64) -> u64 {
+    let x = x0 - ((x0 >> 1u64) & 0x5555555555555555u64);
+    let y = (x & 0x3333333333333333u64) + ((x >> 2u64) & 0x3333333333333333u64);
+    let z = (y + (y >> 4u64)) & 0x0f0f0f0f0f0f0f0fu64;
+    (z * 0x0101010101010101u64) >> 56u64
+}
+
+@overflow(wrap)
+fn es_ctz64(x: u64) -> u64 {
+    if x == 0u64 {
+        64u64
+    } else {
+        let low = x & (0u64 - x);
+        es_popcount64(low - 1u64)
+    }
+}
+
+@overflow(wrap)
+fn es_msb64(x0: u64) -> u64 {
+    if x0 == 0u64 {
+        64u64
+    } else {
+        let x = x0 | (x0 >> 1u64);
+        let x1 = x | (x >> 2u64);
+        let x2 = x1 | (x1 >> 4u64);
+        let x3 = x2 | (x2 >> 8u64);
+        let x4 = x3 | (x3 >> 16u64);
+        let x5 = x4 | (x4 >> 32u64);
+        es_popcount64(x5) - 1u64
+    }
+}
+
+fn es_mask64(count: u64) -> u64 {
+    if count == 0u64 {
+        0u64
+    } else if count >= 64u64 {
+        0xffffffffffffffffu64
+    } else {
+        (1u64 << count) - 1u64
+    }
+}
+
+fn es_hex_nibble(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u64())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u64())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u64())
+    } else {
+        .None
+    }
+}
+
+fn es_push_hex_u64(bits: u64) -> str {
+    let digits = "0123456789abcdef";
+    let buf = std.bytes.Bytes.with_capacity(16u64);
+    let shift: u64 = 60u64;
+    let step: u64 = 0u64;
+    while step < 16u64 {
+        let nib = (bits >> shift) & 0xfu64;
+        buf.push_byte(digits.byte(nib));
+        if shift >= 4u64 {
+            shift = shift - 4u64;
+        }
+        step = step + 1u64;
+    }
+    buf.to_str() ?? "0000000000000000"
+}
+
+fn es_parse_hex_u64(s: str) -> Result<u64, EnumSetError> {
+    let start: u64 = if s.len() >= 2u64 && s.byte(0u64) == 48u8 && (s.byte(1u64) == 120u8 || s.byte(1u64) == 88u8) {
+        2u64
+    } else {
+        0u64
+    };
+    let n = s.len() - start;
+    if n == 0u64 || n > 16u64 {
+        return .Err(.InvalidHex);
+    }
+    let acc: u64 = 0u64;
+    let i: u64 = start;
+    while i < s.len() {
+        let .Some(nib) = es_hex_nibble(s.byte(i)) else {
+            return .Err(.InvalidHex);
+        };
+        acc = (acc << 4u64) | nib;
+        i = i + 1u64;
+    }
+    .Ok(acc)
+}
+
+fn es_find_name(names: [str], target: str) -> Option<u64> {
+    let i: u64 = 0u64;
+    while i < names.len() {
+        if names[i] == target {
+            return .Some(i);
+        }
+        i = i + 1u64;
+    }
+    .None
+}
+
+fn es_next_in_word(word: u64, base: u64, after: u64) -> Option<u64> {
+    if word == 0u64 {
+        return .None;
+    }
+    let end = base + 64u64;
+    if after >= end {
+        return .None;
+    }
+    let masked = if after < base {
+        word
+    } else {
+        let off = (after - base) + 1u64;
+        if off >= 64u64 {
+            0u64
+        } else {
+            word & (0xffffffffffffffffu64 << off)
+        }
+    };
+    if masked == 0u64 {
+        .None
+    } else {
+        .Some(base + es_ctz64(masked))
+    }
+}
+
+fn es_push_word_bits(mut out: Vec<u64>, word0: u64, base: u64) {
+    let w = word0;
+    while w != 0u64 {
+        let tz = es_ctz64(w);
+        out.push(base + tz);
+        w = w & (w - 1u64);
+    }
+}
+
+// ============================================================
+// EnumSet64 (variants 0..64)
+// ============================================================
+
+@derive(Copy, Eq)
+pub struct EnumSet64 {
+    pub bits: u64,
+}
+
+pub fn es64_empty() -> EnumSet64 {
+    EnumSet64 { bits: 0u64 }
+}
+
+pub fn es64_all(variant_count: u64) -> EnumSet64 {
+    EnumSet64 { bits: es_mask64(variant_count) }
+}
+
+pub fn es64_only(bit: u64) -> EnumSet64 {
+    if bit >= 64u64 {
+        es64_empty()
+    } else {
+        EnumSet64 { bits: 1u64 << bit }
+    }
+}
+
+pub fn es64_from_bits(bits: u64) -> EnumSet64 {
+    EnumSet64 { bits }
+}
+
+pub fn es64_as_bits(s: EnumSet64) -> u64 {
+    s.bits
+}
+
+pub fn es64_insert(s: EnumSet64, bit: u64) -> EnumSet64 {
+    if bit >= 64u64 {
+        s
+    } else {
+        EnumSet64 { bits: s.bits | (1u64 << bit) }
+    }
+}
+
+pub fn es64_insert_mut(mut s: EnumSet64, bit: u64) -> bool {
+    if bit >= 64u64 {
+        return false;
+    }
+    let m = 1u64 << bit;
+    let added = (s.bits & m) == 0u64;
+    s.bits = s.bits | m;
+    added
+}
+
+pub fn es64_remove(s: EnumSet64, bit: u64) -> EnumSet64 {
+    if bit >= 64u64 {
+        s
+    } else {
+        EnumSet64 { bits: s.bits & ((1u64 << bit) ^ 0xffffffffffffffffu64) }
+    }
+}
+
+pub fn es64_remove_mut(mut s: EnumSet64, bit: u64) -> bool {
+    if bit >= 64u64 {
+        return false;
+    }
+    let m = 1u64 << bit;
+    let existed = (s.bits & m) != 0u64;
+    s.bits = s.bits & (m ^ 0xffffffffffffffffu64);
+    existed
+}
+
+pub fn es64_toggle(s: EnumSet64, bit: u64) -> EnumSet64 {
+    if bit >= 64u64 {
+        s
+    } else {
+        EnumSet64 { bits: s.bits ^ (1u64 << bit) }
+    }
+}
+
+pub fn es64_clear(mut s: EnumSet64) {
+    s.bits = 0u64;
+}
+
+pub fn es64_contains(s: EnumSet64, bit: u64) -> bool {
+    if bit >= 64u64 {
+        false
+    } else {
+        (s.bits & (1u64 << bit)) != 0u64
+    }
+}
+
+pub fn es64_len(s: EnumSet64) -> u64 {
+    es_popcount64(s.bits)
+}
+
+pub fn es64_is_empty(s: EnumSet64) -> bool {
+    s.bits == 0u64
+}
+
+pub fn es64_union(a: EnumSet64, b: EnumSet64) -> EnumSet64 {
+    EnumSet64 { bits: a.bits | b.bits }
+}
+
+pub fn es64_intersection(a: EnumSet64, b: EnumSet64) -> EnumSet64 {
+    EnumSet64 { bits: a.bits & b.bits }
+}
+
+pub fn es64_difference(a: EnumSet64, b: EnumSet64) -> EnumSet64 {
+    EnumSet64 { bits: a.bits & (b.bits ^ 0xffffffffffffffffu64) }
+}
+
+pub fn es64_symmetric_difference(a: EnumSet64, b: EnumSet64) -> EnumSet64 {
+    EnumSet64 { bits: a.bits ^ b.bits }
+}
+
+pub fn es64_complement(s: EnumSet64, variant_count: u64) -> EnumSet64 {
+    EnumSet64 { bits: (s.bits ^ 0xffffffffffffffffu64) & es_mask64(variant_count) }
+}
+
+pub fn es64_is_subset(a: EnumSet64, b: EnumSet64) -> bool {
+    (a.bits & b.bits) == a.bits
+}
+
+pub fn es64_is_superset(a: EnumSet64, b: EnumSet64) -> bool {
+    (a.bits & b.bits) == b.bits
+}
+
+pub fn es64_is_disjoint(a: EnumSet64, b: EnumSet64) -> bool {
+    (a.bits & b.bits) == 0u64
+}
+
+pub fn es64_first_bit(s: EnumSet64) -> Option<u64> {
+    if s.bits == 0u64 {
+        .None
+    } else {
+        .Some(es_ctz64(s.bits))
+    }
+}
+
+pub fn es64_last_bit(s: EnumSet64) -> Option<u64> {
+    if s.bits == 0u64 {
+        .None
+    } else {
+        .Some(es_msb64(s.bits))
+    }
+}
+
+pub fn es64_next_bit_after(s: EnumSet64, bit: u64) -> Option<u64> {
+    es_next_in_word(s.bits, 0u64, bit)
+}
+
+pub fn es64_to_vec_bits(s: EnumSet64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(es64_len(s));
+    es_push_word_bits(mut out, s.bits, 0u64);
+    out
+}
+
+pub fn es64_encode_hex(s: EnumSet64) -> str {
+    es_push_hex_u64(s.bits)
+}
+
+pub fn es64_decode_hex(hex: str) -> Result<EnumSet64, EnumSetError> {
+    match es_parse_hex_u64(hex) {
+        .Ok(bits) => .Ok(EnumSet64 { bits }),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn es64_decode_hex_checked(hex: str, valid_mask: u64) -> Result<EnumSet64, EnumSetError> {
+    match es_parse_hex_u64(hex) {
+        .Ok(bits) => {
+            if (bits & (valid_mask ^ 0xffffffffffffffffu64)) != 0u64 {
+                .Err(.InvalidBits)
+            } else {
+                .Ok(EnumSet64 { bits })
+            }
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn es64_encode_names(s: EnumSet64, names: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(es64_len(s));
+    let w = s.bits;
+    while w != 0u64 {
+        let tz = es_ctz64(w);
+        if tz < names.len() {
+            out.push(names[tz].clone());
+        }
+        w = w & (w - 1u64);
+    }
+    out
+}
+
+pub fn es64_decode_names(tokens: [str], names: [str]) -> Result<EnumSet64, EnumSetError> {
+    let acc = es64_empty();
+    let i: u64 = 0u64;
+    while i < tokens.len() {
+        let .Some(idx) = es_find_name(names, tokens[i]) else {
+            return .Err(.UnknownVariant);
+        };
+        if idx >= 64u64 {
+            return .Err(.OutOfRange);
+        }
+        acc = es64_insert(acc, idx);
+        i = i + 1u64;
+    }
+    .Ok(acc)
+}
+
+// ============================================================
+// EnumSet128 (variants 0..128)
+// ============================================================
+
+@derive(Copy, Eq)
+pub struct EnumSet128 {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+pub fn es128_empty() -> EnumSet128 {
+    EnumSet128 { lo: 0u64, hi: 0u64 }
+}
+
+pub fn es128_all(variant_count: u64) -> EnumSet128 {
+    if variant_count <= 64u64 {
+        EnumSet128 { lo: es_mask64(variant_count), hi: 0u64 }
+    } else {
+        EnumSet128 { lo: 0xffffffffffffffffu64, hi: es_mask64(variant_count - 64u64) }
+    }
+}
+
+pub fn es128_only(bit: u64) -> EnumSet128 {
+    if bit < 64u64 {
+        EnumSet128 { lo: 1u64 << bit, hi: 0u64 }
+    } else if bit < 128u64 {
+        EnumSet128 { lo: 0u64, hi: 1u64 << (bit - 64u64) }
+    } else {
+        es128_empty()
+    }
+}
+
+pub fn es128_from_bits(lo: u64, hi: u64) -> EnumSet128 {
+    EnumSet128 { lo, hi }
+}
+
+pub fn es128_as_bits(s: EnumSet128) -> (u64, u64) {
+    (s.lo, s.hi)
+}
+
+pub fn es128_insert(s: EnumSet128, bit: u64) -> EnumSet128 {
+    if bit < 64u64 {
+        EnumSet128 { lo: s.lo | (1u64 << bit), hi: s.hi }
+    } else if bit < 128u64 {
+        EnumSet128 { lo: s.lo, hi: s.hi | (1u64 << (bit - 64u64)) }
+    } else {
+        s
+    }
+}
+
+pub fn es128_insert_mut(mut s: EnumSet128, bit: u64) -> bool {
+    if bit < 64u64 {
+        let m = 1u64 << bit;
+        let added = (s.lo & m) == 0u64;
+        s.lo = s.lo | m;
+        added
+    } else if bit < 128u64 {
+        let m = 1u64 << (bit - 64u64);
+        let added = (s.hi & m) == 0u64;
+        s.hi = s.hi | m;
+        added
+    } else {
+        false
+    }
+}
+
+pub fn es128_remove(s: EnumSet128, bit: u64) -> EnumSet128 {
+    if bit < 64u64 {
+        EnumSet128 { lo: s.lo & ((1u64 << bit) ^ 0xffffffffffffffffu64), hi: s.hi }
+    } else if bit < 128u64 {
+        EnumSet128 { lo: s.lo, hi: s.hi & ((1u64 << (bit - 64u64)) ^ 0xffffffffffffffffu64) }
+    } else {
+        s
+    }
+}
+
+pub fn es128_remove_mut(mut s: EnumSet128, bit: u64) -> bool {
+    if bit < 64u64 {
+        let m = 1u64 << bit;
+        let existed = (s.lo & m) != 0u64;
+        s.lo = s.lo & (m ^ 0xffffffffffffffffu64);
+        existed
+    } else if bit < 128u64 {
+        let m = 1u64 << (bit - 64u64);
+        let existed = (s.hi & m) != 0u64;
+        s.hi = s.hi & (m ^ 0xffffffffffffffffu64);
+        existed
+    } else {
+        false
+    }
+}
+
+pub fn es128_toggle(s: EnumSet128, bit: u64) -> EnumSet128 {
+    if bit < 64u64 {
+        EnumSet128 { lo: s.lo ^ (1u64 << bit), hi: s.hi }
+    } else if bit < 128u64 {
+        EnumSet128 { lo: s.lo, hi: s.hi ^ (1u64 << (bit - 64u64)) }
+    } else {
+        s
+    }
+}
+
+pub fn es128_contains(s: EnumSet128, bit: u64) -> bool {
+    if bit < 64u64 {
+        (s.lo & (1u64 << bit)) != 0u64
+    } else if bit < 128u64 {
+        (s.hi & (1u64 << (bit - 64u64))) != 0u64
+    } else {
+        false
+    }
+}
+
+pub fn es128_len(s: EnumSet128) -> u64 {
+    es_popcount64(s.lo) + es_popcount64(s.hi)
+}
+
+pub fn es128_is_empty(s: EnumSet128) -> bool {
+    (s.lo | s.hi) == 0u64
+}
+
+pub fn es128_union(a: EnumSet128, b: EnumSet128) -> EnumSet128 {
+    EnumSet128 { lo: a.lo | b.lo, hi: a.hi | b.hi }
+}
+
+pub fn es128_intersection(a: EnumSet128, b: EnumSet128) -> EnumSet128 {
+    EnumSet128 { lo: a.lo & b.lo, hi: a.hi & b.hi }
+}
+
+pub fn es128_difference(a: EnumSet128, b: EnumSet128) -> EnumSet128 {
+    EnumSet128 { lo: a.lo & (b.lo ^ 0xffffffffffffffffu64), hi: a.hi & (b.hi ^ 0xffffffffffffffffu64) }
+}
+
+pub fn es128_symmetric_difference(a: EnumSet128, b: EnumSet128) -> EnumSet128 {
+    EnumSet128 { lo: a.lo ^ b.lo, hi: a.hi ^ b.hi }
+}
+
+pub fn es128_complement(s: EnumSet128, variant_count: u64) -> EnumSet128 {
+    let m = es128_all(variant_count);
+    EnumSet128 { lo: (s.lo ^ 0xffffffffffffffffu64) & m.lo, hi: (s.hi ^ 0xffffffffffffffffu64) & m.hi }
+}
+
+pub fn es128_is_subset(a: EnumSet128, b: EnumSet128) -> bool {
+    (a.lo & b.lo) == a.lo && (a.hi & b.hi) == a.hi
+}
+
+pub fn es128_is_superset(a: EnumSet128, b: EnumSet128) -> bool {
+    es128_is_subset(b, a)
+}
+
+pub fn es128_is_disjoint(a: EnumSet128, b: EnumSet128) -> bool {
+    ((a.lo & b.lo) | (a.hi & b.hi)) == 0u64
+}
+
+pub fn es128_first_bit(s: EnumSet128) -> Option<u64> {
+    if s.lo != 0u64 {
+        .Some(es_ctz64(s.lo))
+    } else if s.hi != 0u64 {
+        .Some(64u64 + es_ctz64(s.hi))
+    } else {
+        .None
+    }
+}
+
+pub fn es128_last_bit(s: EnumSet128) -> Option<u64> {
+    if s.hi != 0u64 {
+        .Some(64u64 + es_msb64(s.hi))
+    } else if s.lo != 0u64 {
+        .Some(es_msb64(s.lo))
+    } else {
+        .None
+    }
+}
+
+pub fn es128_next_bit_after(s: EnumSet128, bit: u64) -> Option<u64> {
+    match es_next_in_word(s.lo, 0u64, bit) {
+        .Some(b) => .Some(b),
+        .None => es_next_in_word(s.hi, 64u64, bit),
+    }
+}
+
+pub fn es128_to_vec_bits(s: EnumSet128) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(es128_len(s));
+    es_push_word_bits(mut out, s.lo, 0u64);
+    es_push_word_bits(mut out, s.hi, 64u64);
+    out
+}
+
+pub fn es128_encode_u64_array(s: EnumSet128) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(2u64);
+    out.push(s.lo);
+    out.push(s.hi);
+    out
+}
+
+pub fn es128_decode_u64_array(words: [u64]) -> Result<EnumSet128, EnumSetError> {
+    if words.len() != 2u64 {
+        .Err(.InvalidArrayLen)
+    } else {
+        .Ok(EnumSet128 { lo: words[0u64], hi: words[1u64] })
+    }
+}
+
+pub fn es128_encode_names(s: EnumSet128, names: [str]) -> Vec<str> {
+    let bits = es128_to_vec_bits(s);
+    let out: Vec<str> = Vec.with_capacity(bits.len());
+    let i: u64 = 0u64;
+    while i < bits.len() {
+        let idx = bits[i];
+        if idx < names.len() {
+            out.push(names[idx].clone());
+        }
+        i = i + 1u64;
+    }
+    out
+}
+
+pub fn es128_decode_names(tokens: [str], names: [str]) -> Result<EnumSet128, EnumSetError> {
+    let acc = es128_empty();
+    let i: u64 = 0u64;
+    while i < tokens.len() {
+        let .Some(idx) = es_find_name(names, tokens[i]) else {
+            return .Err(.UnknownVariant);
+        };
+        if idx >= 128u64 {
+            return .Err(.OutOfRange);
+        }
+        acc = es128_insert(acc, idx);
+        i = i + 1u64;
+    }
+    .Ok(acc)
+}
+
+// ============================================================
+// EnumSet256 (variants 0..256)
+// ============================================================
+
+@derive(Copy, Eq)
+pub struct EnumSet256 {
+    pub w0: u64,
+    pub w1: u64,
+    pub w2: u64,
+    pub w3: u64,
+}
+
+pub fn es256_empty() -> EnumSet256 {
+    EnumSet256 { w0: 0u64, w1: 0u64, w2: 0u64, w3: 0u64 }
+}
+
+pub fn es256_all(variant_count: u64) -> EnumSet256 {
+    let all_w: u64 = 0xffffffffffffffffu64;
+    if variant_count <= 64u64 {
+        EnumSet256 { w0: es_mask64(variant_count), w1: 0u64, w2: 0u64, w3: 0u64 }
+    } else if variant_count <= 128u64 {
+        EnumSet256 { w0: all_w, w1: es_mask64(variant_count - 64u64), w2: 0u64, w3: 0u64 }
+    } else if variant_count <= 192u64 {
+        EnumSet256 { w0: all_w, w1: all_w, w2: es_mask64(variant_count - 128u64), w3: 0u64 }
+    } else {
+        EnumSet256 { w0: all_w, w1: all_w, w2: all_w, w3: es_mask64(variant_count - 192u64) }
+    }
+}
+
+pub fn es256_only(bit: u64) -> EnumSet256 {
+    if bit < 64u64 {
+        EnumSet256 { w0: 1u64 << bit, w1: 0u64, w2: 0u64, w3: 0u64 }
+    } else if bit < 128u64 {
+        EnumSet256 { w0: 0u64, w1: 1u64 << (bit - 64u64), w2: 0u64, w3: 0u64 }
+    } else if bit < 192u64 {
+        EnumSet256 { w0: 0u64, w1: 0u64, w2: 1u64 << (bit - 128u64), w3: 0u64 }
+    } else if bit < 256u64 {
+        EnumSet256 { w0: 0u64, w1: 0u64, w2: 0u64, w3: 1u64 << (bit - 192u64) }
+    } else {
+        es256_empty()
+    }
+}
+
+pub fn es256_from_words(w0: u64, w1: u64, w2: u64, w3: u64) -> EnumSet256 {
+    EnumSet256 { w0, w1, w2, w3 }
+}
+
+pub fn es256_as_words(s: EnumSet256) -> (u64, u64, u64, u64) {
+    (s.w0, s.w1, s.w2, s.w3)
+}
+
+pub fn es256_insert(s: EnumSet256, bit: u64) -> EnumSet256 {
+    if bit < 64u64 {
+        EnumSet256 { w0: s.w0 | (1u64 << bit), w1: s.w1, w2: s.w2, w3: s.w3 }
+    } else if bit < 128u64 {
+        EnumSet256 { w0: s.w0, w1: s.w1 | (1u64 << (bit - 64u64)), w2: s.w2, w3: s.w3 }
+    } else if bit < 192u64 {
+        EnumSet256 { w0: s.w0, w1: s.w1, w2: s.w2 | (1u64 << (bit - 128u64)), w3: s.w3 }
+    } else if bit < 256u64 {
+        EnumSet256 { w0: s.w0, w1: s.w1, w2: s.w2, w3: s.w3 | (1u64 << (bit - 192u64)) }
+    } else {
+        s
+    }
+}
+
+pub fn es256_insert_mut(mut s: EnumSet256, bit: u64) -> bool {
+    if bit < 64u64 {
+        let m = 1u64 << bit;
+        let added = (s.w0 & m) == 0u64;
+        s.w0 = s.w0 | m;
+        added
+    } else if bit < 128u64 {
+        let m = 1u64 << (bit - 64u64);
+        let added = (s.w1 & m) == 0u64;
+        s.w1 = s.w1 | m;
+        added
+    } else if bit < 192u64 {
+        let m = 1u64 << (bit - 128u64);
+        let added = (s.w2 & m) == 0u64;
+        s.w2 = s.w2 | m;
+        added
+    } else if bit < 256u64 {
+        let m = 1u64 << (bit - 192u64);
+        let added = (s.w3 & m) == 0u64;
+        s.w3 = s.w3 | m;
+        added
+    } else {
+        false
+    }
+}
+
+pub fn es256_remove(s: EnumSet256, bit: u64) -> EnumSet256 {
+    if bit < 64u64 {
+        EnumSet256 { w0: s.w0 & ((1u64 << bit) ^ 0xffffffffffffffffu64), w1: s.w1, w2: s.w2, w3: s.w3 }
+    } else if bit < 128u64 {
+        EnumSet256 { w0: s.w0, w1: s.w1 & ((1u64 << (bit - 64u64)) ^ 0xffffffffffffffffu64), w2: s.w2, w3: s.w3 }
+    } else if bit < 192u64 {
+        EnumSet256 { w0: s.w0, w1: s.w1, w2: s.w2 & ((1u64 << (bit - 128u64)) ^ 0xffffffffffffffffu64), w3: s.w3 }
+    } else if bit < 256u64 {
+        EnumSet256 { w0: s.w0, w1: s.w1, w2: s.w2, w3: s.w3 & ((1u64 << (bit - 192u64)) ^ 0xffffffffffffffffu64) }
+    } else {
+        s
+    }
+}
+
+pub fn es256_remove_mut(mut s: EnumSet256, bit: u64) -> bool {
+    if bit < 64u64 {
+        let m = 1u64 << bit;
+        let existed = (s.w0 & m) != 0u64;
+        s.w0 = s.w0 & (m ^ 0xffffffffffffffffu64);
+        existed
+    } else if bit < 128u64 {
+        let m = 1u64 << (bit - 64u64);
+        let existed = (s.w1 & m) != 0u64;
+        s.w1 = s.w1 & (m ^ 0xffffffffffffffffu64);
+        existed
+    } else if bit < 192u64 {
+        let m = 1u64 << (bit - 128u64);
+        let existed = (s.w2 & m) != 0u64;
+        s.w2 = s.w2 & (m ^ 0xffffffffffffffffu64);
+        existed
+    } else if bit < 256u64 {
+        let m = 1u64 << (bit - 192u64);
+        let existed = (s.w3 & m) != 0u64;
+        s.w3 = s.w3 & (m ^ 0xffffffffffffffffu64);
+        existed
+    } else {
+        false
+    }
+}
+
+pub fn es256_toggle(s: EnumSet256, bit: u64) -> EnumSet256 {
+    if bit < 64u64 {
+        EnumSet256 { w0: s.w0 ^ (1u64 << bit), w1: s.w1, w2: s.w2, w3: s.w3 }
+    } else if bit < 128u64 {
+        EnumSet256 { w0: s.w0, w1: s.w1 ^ (1u64 << (bit - 64u64)), w2: s.w2, w3: s.w3 }
+    } else if bit < 192u64 {
+        EnumSet256 { w0: s.w0, w1: s.w1, w2: s.w2 ^ (1u64 << (bit - 128u64)), w3: s.w3 }
+    } else if bit < 256u64 {
+        EnumSet256 { w0: s.w0, w1: s.w1, w2: s.w2, w3: s.w3 ^ (1u64 << (bit - 192u64)) }
+    } else {
+        s
+    }
+}
+
+pub fn es256_contains(s: EnumSet256, bit: u64) -> bool {
+    if bit < 64u64 {
+        (s.w0 & (1u64 << bit)) != 0u64
+    } else if bit < 128u64 {
+        (s.w1 & (1u64 << (bit - 64u64))) != 0u64
+    } else if bit < 192u64 {
+        (s.w2 & (1u64 << (bit - 128u64))) != 0u64
+    } else if bit < 256u64 {
+        (s.w3 & (1u64 << (bit - 192u64))) != 0u64
+    } else {
+        false
+    }
+}
+
+pub fn es256_len(s: EnumSet256) -> u64 {
+    es_popcount64(s.w0) + es_popcount64(s.w1) + es_popcount64(s.w2) + es_popcount64(s.w3)
+}
+
+pub fn es256_is_empty(s: EnumSet256) -> bool {
+    (s.w0 | s.w1 | s.w2 | s.w3) == 0u64
+}
+
+pub fn es256_union(a: EnumSet256, b: EnumSet256) -> EnumSet256 {
+    EnumSet256 { w0: a.w0 | b.w0, w1: a.w1 | b.w1, w2: a.w2 | b.w2, w3: a.w3 | b.w3 }
+}
+
+pub fn es256_intersection(a: EnumSet256, b: EnumSet256) -> EnumSet256 {
+    EnumSet256 { w0: a.w0 & b.w0, w1: a.w1 & b.w1, w2: a.w2 & b.w2, w3: a.w3 & b.w3 }
+}
+
+pub fn es256_difference(a: EnumSet256, b: EnumSet256) -> EnumSet256 {
+    EnumSet256 {
+        w0: a.w0 & (b.w0 ^ 0xffffffffffffffffu64),
+        w1: a.w1 & (b.w1 ^ 0xffffffffffffffffu64),
+        w2: a.w2 & (b.w2 ^ 0xffffffffffffffffu64),
+        w3: a.w3 & (b.w3 ^ 0xffffffffffffffffu64),
+    }
+}
+
+pub fn es256_symmetric_difference(a: EnumSet256, b: EnumSet256) -> EnumSet256 {
+    EnumSet256 { w0: a.w0 ^ b.w0, w1: a.w1 ^ b.w1, w2: a.w2 ^ b.w2, w3: a.w3 ^ b.w3 }
+}
+
+pub fn es256_complement(s: EnumSet256, variant_count: u64) -> EnumSet256 {
+    let m = es256_all(variant_count);
+    EnumSet256 {
+        w0: (s.w0 ^ 0xffffffffffffffffu64) & m.w0,
+        w1: (s.w1 ^ 0xffffffffffffffffu64) & m.w1,
+        w2: (s.w2 ^ 0xffffffffffffffffu64) & m.w2,
+        w3: (s.w3 ^ 0xffffffffffffffffu64) & m.w3,
+    }
+}
+
+pub fn es256_is_subset(a: EnumSet256, b: EnumSet256) -> bool {
+    (a.w0 & b.w0) == a.w0 && (a.w1 & b.w1) == a.w1 && (a.w2 & b.w2) == a.w2 && (a.w3 & b.w3) == a.w3
+}
+
+pub fn es256_is_superset(a: EnumSet256, b: EnumSet256) -> bool {
+    es256_is_subset(b, a)
+}
+
+pub fn es256_is_disjoint(a: EnumSet256, b: EnumSet256) -> bool {
+    ((a.w0 & b.w0) | (a.w1 & b.w1) | (a.w2 & b.w2) | (a.w3 & b.w3)) == 0u64
+}
+
+pub fn es256_first_bit(s: EnumSet256) -> Option<u64> {
+    if s.w0 != 0u64 {
+        .Some(es_ctz64(s.w0))
+    } else if s.w1 != 0u64 {
+        .Some(64u64 + es_ctz64(s.w1))
+    } else if s.w2 != 0u64 {
+        .Some(128u64 + es_ctz64(s.w2))
+    } else if s.w3 != 0u64 {
+        .Some(192u64 + es_ctz64(s.w3))
+    } else {
+        .None
+    }
+}
+
+pub fn es256_last_bit(s: EnumSet256) -> Option<u64> {
+    if s.w3 != 0u64 {
+        .Some(192u64 + es_msb64(s.w3))
+    } else if s.w2 != 0u64 {
+        .Some(128u64 + es_msb64(s.w2))
+    } else if s.w1 != 0u64 {
+        .Some(64u64 + es_msb64(s.w1))
+    } else if s.w0 != 0u64 {
+        .Some(es_msb64(s.w0))
+    } else {
+        .None
+    }
+}
+
+pub fn es256_next_bit_after(s: EnumSet256, bit: u64) -> Option<u64> {
+    match es_next_in_word(s.w0, 0u64, bit) {
+        .Some(b) => .Some(b),
+        .None => match es_next_in_word(s.w1, 64u64, bit) {
+            .Some(b) => .Some(b),
+            .None => match es_next_in_word(s.w2, 128u64, bit) {
+                .Some(b) => .Some(b),
+                .None => es_next_in_word(s.w3, 192u64, bit),
+            },
+        },
+    }
+}
+
+pub fn es256_to_vec_bits(s: EnumSet256) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(es256_len(s));
+    es_push_word_bits(mut out, s.w0, 0u64);
+    es_push_word_bits(mut out, s.w1, 64u64);
+    es_push_word_bits(mut out, s.w2, 128u64);
+    es_push_word_bits(mut out, s.w3, 192u64);
+    out
+}
+
+pub fn es256_encode_u64_array(s: EnumSet256) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(4u64);
+    out.push(s.w0);
+    out.push(s.w1);
+    out.push(s.w2);
+    out.push(s.w3);
+    out
+}
+
+pub fn es256_decode_u64_array(words: [u64]) -> Result<EnumSet256, EnumSetError> {
+    if words.len() != 4u64 {
+        .Err(.InvalidArrayLen)
+    } else {
+        .Ok(EnumSet256 { w0: words[0u64], w1: words[1u64], w2: words[2u64], w3: words[3u64] })
+    }
+}
+
+pub fn es256_encode_names(s: EnumSet256, names: [str]) -> Vec<str> {
+    let bits = es256_to_vec_bits(s);
+    let out: Vec<str> = Vec.with_capacity(bits.len());
+    let i: u64 = 0u64;
+    while i < bits.len() {
+        let idx = bits[i];
+        if idx < names.len() {
+            out.push(names[idx].clone());
+        }
+        i = i + 1u64;
+    }
+    out
+}
+
+pub fn es256_decode_names(tokens: [str], names: [str]) -> Result<EnumSet256, EnumSetError> {
+    let acc = es256_empty();
+    let i: u64 = 0u64;
+    while i < tokens.len() {
+        let .Some(idx) = es_find_name(names, tokens[i]) else {
+            return .Err(.UnknownVariant);
+        };
+        if idx >= 256u64 {
+            return .Err(.OutOfRange);
+        }
+        acc = es256_insert(acc, idx);
+        i = i + 1u64;
+    }
+    .Ok(acc)
+}
+
+// ============================================================
+// FlagSet (sparse-discriminator masked 64-bit flag set)
+// ============================================================
+
+@derive(Copy, Eq)
+pub struct FlagSet {
+    pub bits: u64,
+    pub mask: u64,
+}
+
+pub fn flagset_new(mask: u64) -> FlagSet {
+    FlagSet { bits: 0u64, mask }
+}
+
+pub fn flagset_all(mask: u64) -> FlagSet {
+    FlagSet { bits: mask, mask }
+}
+
+pub fn flagset_from_bits_truncate(mask: u64, raw: u64) -> FlagSet {
+    FlagSet { bits: raw & mask, mask }
+}
+
+pub fn flagset_from_bits_strict(mask: u64, raw: u64) -> Result<FlagSet, EnumSetError> {
+    if (raw & (mask ^ 0xffffffffffffffffu64)) != 0u64 {
+        .Err(.InvalidBits)
+    } else {
+        .Ok(FlagSet { bits: raw, mask })
+    }
+}
+
+pub fn flagset_insert(s: FlagSet, bit: u64) -> FlagSet {
+    if bit >= 64u64 {
+        s
+    } else {
+        FlagSet { bits: (s.bits | (1u64 << bit)) & s.mask, mask: s.mask }
+    }
+}
+
+pub fn flagset_remove(s: FlagSet, bit: u64) -> FlagSet {
+    if bit >= 64u64 {
+        s
+    } else {
+        FlagSet { bits: s.bits & ((1u64 << bit) ^ 0xffffffffffffffffu64), mask: s.mask }
+    }
+}
+
+pub fn flagset_toggle(s: FlagSet, bit: u64) -> FlagSet {
+    if bit >= 64u64 {
+        s
+    } else {
+        FlagSet { bits: (s.bits ^ (1u64 << bit)) & s.mask, mask: s.mask }
+    }
+}
+
+pub fn flagset_contains(s: FlagSet, bit: u64) -> bool {
+    if bit >= 64u64 {
+        false
+    } else {
+        (s.bits & (1u64 << bit)) != 0u64
+    }
+}
+
+pub fn flagset_complement(s: FlagSet) -> FlagSet {
+    FlagSet { bits: (s.bits ^ 0xffffffffffffffffu64) & s.mask, mask: s.mask }
+}
+
+pub fn flagset_len(s: FlagSet) -> u64 {
+    es_popcount64(s.bits)
+}
+
+pub fn flagset_is_empty(s: FlagSet) -> bool {
+    s.bits == 0u64
+}
