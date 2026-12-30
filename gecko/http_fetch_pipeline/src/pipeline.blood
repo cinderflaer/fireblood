@@ -1,0 +1,366 @@
+namespace fireblood_gecko_http_fetch_pipeline
+
+// End-to-end Pure-Blood WHATWG Fetch Pipeline:
+// prepare_request -> wire HTTP/1.1 bytes (or instant RFC 9111 CacheHit)
+// process_response -> CORP + Set-Cookie + 304 merge + cache store + nosniff MIME sniff.
+
+priv fn bytes_to_str_safe(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        out.push_byte(b[i])
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            let clean = std.bytes.Bytes.with_capacity(b.len())
+            for i in 0u64..b.len() {
+                let ch = b[i]
+                if ch < 0x80u8 {
+                    clean.push_byte(ch)
+                } else {
+                    clean.push_str("\u{FFFD}")
+                }
+            }
+            clean.to_str() catch { std.Malformed { .. } => "\u{FFFD}" }
+        }
+    }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let n = s.len()
+    let has_upper = for i in 0u64..n {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_upper {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn build_request_target(u: fireblood_gecko_url_whatwg.Url) -> str {
+    let path = if u.pathname.is_empty() { "/" } else { u.pathname.clone() }
+    if u.has_query {
+        "${path}?${u.query}"
+    } else {
+        path.clone()
+    }
+}
+
+priv fn build_host_header(u: fireblood_gecko_url_whatwg.Url) -> str {
+    let host = fireblood_gecko_url_whatwg.url_host_str(u)
+    if u.has_port {
+        "${host}:${u.port}"
+    } else {
+        host
+    }
+}
+
+priv fn cache_key_for(method: str, canonical_url: str) -> str {
+    "${method} ${canonical_url}"
+}
+
+priv fn build_cookie_ctx(
+    psl: fireblood_gecko_public_suffix.PublicSuffixList,
+    u: fireblood_gecko_url_whatwg.Url,
+    doc_url: str,
+    is_top_level_nav: bool,
+    now_unix: i64,
+) -> fireblood_gecko_cookie_jar.RequestContext {
+    let host = fireblood_gecko_url_whatwg.url_hostname(u)
+    let is_same_site = if doc_url.is_empty() {
+        true
+    } else {
+        match fireblood_gecko_url_whatwg.parse_url(doc_url) {
+            .Ok(du) => {
+                let dhost = fireblood_gecko_url_whatwg.url_hostname(du)
+                fireblood_gecko_public_suffix.same_site(psl, host, dhost, true)
+            }
+            .Err(_) => false
+        }
+    }
+    let path = if u.pathname.is_empty() { "/" } else { u.pathname.clone() }
+    fireblood_gecko_cookie_jar.RequestContext {
+        host: move host,
+        path: move path,
+        is_secure: u.scheme == "https",
+        is_http_api: true,
+        is_same_site: is_same_site,
+        is_top_level_nav: is_top_level_nav,
+        partition_key: "",
+        now_secs: now_unix,
+    }
+}
+
+priv fn detect_nosniff(headers: [fireblood_gecko_http_cache.HttpHeader]) -> bool {
+    if fireblood_gecko_http_cache.header_first(headers, "x-content-type-options") is .Some(v) {
+        return ascii_lower_str(v.trim()) == "nosniff"
+    }
+    false
+}
+
+priv fn hyper_headers_to_cache(hdrs: [fireblood_gecko_hyper.Header]) -> Vec<fireblood_gecko_http_cache.HttpHeader> {
+    let out: Vec<fireblood_gecko_http_cache.HttpHeader> = Vec.with_capacity<fireblood_gecko_http_cache.HttpHeader>(hdrs.len())
+    for i in 0u64..hdrs.len() {
+        out.push(fireblood_gecko_http_cache.HttpHeader {
+            name: hdrs[i].name.clone(),
+            value: bytes_to_str_safe(hdrs[i].value.view_of()),
+        })
+    }
+    out
+}
+
+priv fn cache_has_header(headers: [fireblood_gecko_http_cache.HttpHeader], target: str) -> bool {
+    fireblood_gecko_http_cache.header_first(headers, target).is_some()
+}
+
+// Prepare an outgoing HTTP/1.1 fetch request (or satisfy it immediately from RFC 9111 cache).
+pub fn prepare_request(
+    mut engine: FetchEngine,
+    req: FetchRequest,
+    doc_url: str,
+    referrer_policy: fireblood_gecko_fetch_security.ReferrerPolicy,
+    now_unix: i64,
+) -> Result<PrepareOutcome, FetchError> {
+    let u = match fireblood_gecko_url_whatwg.parse_url(req.url) {
+        .Ok(parsed) => parsed
+        .Err(_) => return .Err(.InvalidUrl)
+    }
+    let canonical = fireblood_gecko_url_whatwg.url_href(u)
+
+    // 1. Validate caller-provided request headers against Fetch HeadersGuard.
+    for i in 0u64..req.headers.len() {
+        if fireblood_gecko_fetch_security.validate_header_mutation(req.guard, req.headers[i].name, req.headers[i].value) is .Err(_) {
+            return .Err(.ForbiddenHeader)
+        }
+    }
+
+    // 2. Parse request Cache-Control and check RFC 9111 cache store.
+    let req_cc = match fireblood_gecko_http_cache.header_first(req.headers.view_of(), "cache-control") {
+        .Some(v) => fireblood_gecko_http_cache.parse_cache_control(v)
+        .None => fireblood_gecko_http_cache.cache_control_empty()
+    }
+    let key = cache_key_for(req.method, canonical)
+    let (lookup_status, entry_idx_opt) = engine.cache.lookup(key, req.headers.view_of(), req_cc, now_unix, false)
+    let cond_headers: Vec<fireblood_gecko_http_cache.HttpHeader> = []
+    if lookup_status == .HitFresh || lookup_status == .HitStaleUsable || lookup_status == .HitStaleWhileRevalidate {
+        if entry_idx_opt is .Some(idx) {
+            if engine.cache.entry_cloned(idx) is .Some(e) {
+                let nosniff = detect_nosniff(e.headers.view_of())
+                let supplied_ct = fireblood_gecko_http_cache.header_first(e.headers.view_of(), "content-type") ?? ""
+                let ct = fireblood_gecko_mime_sniff.sniff_in_context(e.body.view_of(), supplied_ct, nosniff, req.sniff_ctx)
+                return .Ok(.CacheHit(FetchResponse {
+                    status: e.status,
+                    headers: e.headers,
+                    body: e.body,
+                    content_type: ct,
+                    nosniff: nosniff,
+                    from_cache: true,
+                    revalidated: false,
+                    stored_in_cache: true,
+                }))
+            }
+        }
+    } else if lookup_status == .GatewayTimeout504 {
+        return .Err(.OnlyIfCachedMiss)
+    } else if lookup_status == .HitRevalidate {
+        if entry_idx_opt is .Some(idx) {
+            if engine.cache.entry_cloned(idx) is .Some(e) {
+                let lm_hdr = fireblood_gecko_http_cache.header_first(e.headers.view_of(), "last-modified")
+                cond_headers = fireblood_gecko_http_cache.build_conditional_headers(e, lm_hdr)
+            }
+        }
+    }
+
+    // 3. Compute same-site context (PSL) & Referer header (Referrer-Policy).
+    let cookie_ctx = build_cookie_ctx(engine.psl, u, doc_url, req.is_top_level_nav, now_unix)
+    let referer = if doc_url.is_empty() {
+        ""
+    } else {
+        fireblood_gecko_fetch_security.compute_referrer(referrer_policy, canonical, doc_url)
+    }
+
+    // 4. Assemble outgoing HTTP/1.1 wire headers.
+    let wire_hdrs: Vec<fireblood_gecko_hyper.Header> = []
+    wire_hdrs.push(fireblood_gecko_hyper.header_new("Host", build_host_header(u)))
+    for i in 0u64..req.headers.len() {
+        wire_hdrs.push(fireblood_gecko_hyper.header_new(req.headers[i].name, req.headers[i].value))
+    }
+    if !cache_has_header(req.headers.view_of(), "accept-encoding") {
+        wire_hdrs.push(fireblood_gecko_hyper.header_new("Accept-Encoding", "zstd, br, gzip"))
+    }
+    if !referer.is_empty() {
+        wire_hdrs.push(fireblood_gecko_hyper.header_new("Referer", referer))
+    }
+    let cookie_hdr = fireblood_gecko_cookie_jar.jar_cookie_header(mut engine.jar, cookie_ctx)
+    if !cookie_hdr.is_empty() {
+        wire_hdrs.push(fireblood_gecko_hyper.header_new("Cookie", cookie_hdr))
+    }
+    for i in 0u64..cond_headers.len() {
+        wire_hdrs.push(fireblood_gecko_hyper.header_new(cond_headers[i].name, cond_headers[i].value))
+    }
+    if !cache_has_header(req.headers.view_of(), "connection") {
+        wire_hdrs.push(fireblood_gecko_hyper.header_new("Connection", "close"))
+    }
+
+    let head = fireblood_gecko_hyper.RequestHead {
+        method: req.method.clone(),
+        target: build_request_target(u),
+        version: .Http11,
+        headers: move wire_hdrs,
+    }
+    let wire_bytes: Vec<u8> = []
+    fireblood_gecko_hyper.h1_encode_request(head, mut wire_bytes)
+
+    .Ok(.SendWire {
+        canonical_url: canonical,
+        wire_bytes: move wire_bytes,
+        referer: referer,
+        is_same_site: cookie_ctx.is_same_site,
+        conditional: !cond_headers.is_empty(),
+    })
+}
+
+// Process a raw HTTP/1.1 wire response: CORP check, Set-Cookie ingest, 304 merge, cache store, MIME sniff.
+pub fn process_response(
+    mut engine: FetchEngine,
+    req: FetchRequest,
+    doc_url: str,
+    raw_http_bytes: [u8],
+    now_unix: i64,
+) -> Result<FetchResponse, FetchError> {
+    let u = match fireblood_gecko_url_whatwg.parse_url(req.url) {
+        .Ok(parsed) => parsed
+        .Err(_) => return .Err(.InvalidUrl)
+    }
+    let canonical = fireblood_gecko_url_whatwg.url_href(u)
+
+    let parsed = match fireblood_gecko_hyper.h1_read_full_response(raw_http_bytes, req.method, true) {
+        .Ok(r) => r
+        .Err(_) => return .Err(.InvalidHttpResponse)
+    }
+    let resp_hdrs = hyper_headers_to_cache(parsed.response.headers.view_of())
+
+    // 1. Cross-Origin-Resource-Policy enforcement.
+    if !doc_url.is_empty() {
+        if fireblood_gecko_http_cache.header_first(resp_hdrs.view_of(), "cross-origin-resource-policy") is .Some(corp_raw) {
+            let corp = fireblood_gecko_fetch_security.parse_corp(corp_raw)
+            if !fireblood_gecko_fetch_security.corp_allows_embed(corp, doc_url, canonical) {
+                return .Err(.BlockedByCorp)
+            }
+        }
+    }
+
+    // 2. Ingest all Set-Cookie response headers into CookieJar.
+    let cookie_ctx = build_cookie_ctx(engine.psl, u, doc_url, req.is_top_level_nav, now_unix)
+    for i in 0u64..resp_hdrs.len() {
+        if fireblood_gecko_http_cache.str_eq_ci(resp_hdrs[i].name, "set-cookie") {
+            let _ = fireblood_gecko_cookie_jar.jar_set_cookie(mut engine.jar, resp_hdrs[i].value, cookie_ctx)
+        }
+    }
+
+    let req_cc = match fireblood_gecko_http_cache.header_first(req.headers.view_of(), "cache-control") {
+        .Some(v) => fireblood_gecko_http_cache.parse_cache_control(v)
+        .None => fireblood_gecko_http_cache.cache_control_empty()
+    }
+    let key = cache_key_for(req.method, canonical)
+
+    // 3. Handle 304 Not Modified revalidation merge.
+    if parsed.response.status == 304u16 {
+        let .Some(prev) = engine.cache.find_by_key(key) else {
+            return .Err(.RevalidationMiss)
+        }
+        let merged_hdrs = fireblood_gecko_http_cache.merge_304_headers(prev.headers.view_of(), resp_hdrs.view_of())
+        let new_cc = match fireblood_gecko_http_cache.header_first(merged_hdrs.view_of(), "cache-control") {
+            .Some(v) => fireblood_gecko_http_cache.parse_cache_control(v)
+            .None => prev.cc
+        }
+        let new_etag = fireblood_gecko_http_cache.header_first(merged_hdrs.view_of(), "etag")
+        let new_vary = fireblood_gecko_http_cache.header_first(merged_hdrs.view_of(), "vary")
+        let merged_body = prev.body.clone()
+        let updated = fireblood_gecko_http_cache.CachedResponse {
+            key: key,
+            method: req.method.clone(),
+            status: prev.status,
+            headers: merged_hdrs.clone(),
+            body: merged_body.clone(),
+            req_headers: req.headers.clone(),
+            cc: new_cc,
+            etag: new_etag,
+            vary: new_vary,
+            last_modified_secs: prev.last_modified_secs,
+            date_secs: now_unix,
+            expires_secs: prev.expires_secs,
+            age_hdr: 0i64,
+            req_time: now_unix,
+            resp_time: now_unix,
+            last_used_seq: 0u64,
+        }
+        let stored = engine.cache.store(move updated, req_cc)
+        let nosniff = detect_nosniff(merged_hdrs.view_of())
+        let supplied_ct = fireblood_gecko_http_cache.header_first(merged_hdrs.view_of(), "content-type") ?? ""
+        let ct = fireblood_gecko_mime_sniff.sniff_in_context(merged_body.view_of(), supplied_ct, nosniff, req.sniff_ctx)
+        return .Ok(FetchResponse {
+            status: prev.status,
+            headers: merged_hdrs,
+            body: merged_body,
+            content_type: ct,
+            nosniff: nosniff,
+            from_cache: true,
+            revalidated: true,
+            stored_in_cache: stored,
+        })
+    }
+
+    // 4. Store cacheable response in RFC 9111 store.
+    let resp_cc = match fireblood_gecko_http_cache.header_first(resp_hdrs.view_of(), "cache-control") {
+        .Some(v) => fireblood_gecko_http_cache.parse_cache_control(v)
+        .None => fireblood_gecko_http_cache.cache_control_empty()
+    }
+    let etag = fireblood_gecko_http_cache.header_first(resp_hdrs.view_of(), "etag")
+    let vary = fireblood_gecko_http_cache.header_first(resp_hdrs.view_of(), "vary")
+    let body_copy = parsed.body.clone()
+    let entry = fireblood_gecko_http_cache.CachedResponse {
+        key: key,
+        method: req.method.clone(),
+        status: parsed.response.status,
+        headers: resp_hdrs.clone(),
+        body: parsed.body,
+        req_headers: req.headers.clone(),
+        cc: resp_cc,
+        etag: etag,
+        vary: vary,
+        last_modified_secs: .None,
+        date_secs: now_unix,
+        expires_secs: .None,
+        age_hdr: 0i64,
+        req_time: now_unix,
+        resp_time: now_unix,
+        last_used_seq: 0u64,
+    }
+    let stored = engine.cache.store(move entry, req_cc)
+
+    // 5. Run X-Content-Type-Options: nosniff-aware WHATWG MIME sniffing.
+    let nosniff = detect_nosniff(resp_hdrs.view_of())
+    let supplied_ct = fireblood_gecko_http_cache.header_first(resp_hdrs.view_of(), "content-type") ?? ""
+    let ct = fireblood_gecko_mime_sniff.sniff_in_context(body_copy.view_of(), supplied_ct, nosniff, req.sniff_ctx)
+
+    .Ok(FetchResponse {
+        status: parsed.response.status,
+        headers: resp_hdrs,
+        body: body_copy,
+        content_type: ct,
+        nosniff: nosniff,
+        from_cache: false,
+        revalidated: false,
+        stored_in_cache: stored,
+    })
+}

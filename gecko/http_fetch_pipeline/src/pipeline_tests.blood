@@ -1,0 +1,96 @@
+namespace fireblood_gecko_http_fetch_pipeline
+
+priv fn vec_to_str(v: [u8]) -> str {
+    std.text.from_utf8_slice(v) catch { std.Malformed { .. } => "\u{FFFD}" }
+}
+
+test "end-to-end cold GET, fresh RFC 9111 cache hit, stale If-None-Match + Cookie, and 304 merge" {
+    let engine = fetch_engine_new(64u64, 1_048_576u64)
+    let doc = "https://app.example.com/home#secret"
+    let url = "https://app.example.com/api/data"
+    let req = make_get_request(url)
+
+    // 1. Cold GET prepares wire HTTP/1.1 bytes w/ Referer (fragment stripped) & Accept-Encoding.
+    let p1 = prepare_request(mut engine, req, doc, .StrictOriginWhenCrossOrigin, 1000i64)
+    let .Ok(.SendWire { wire_bytes, referer, is_same_site, conditional, .. }) = p1 else {
+        assert(false); return
+    }
+    assert(is_same_site && !conditional)
+    assert(referer == "https://app.example.com/home")
+    let w1_str = vec_to_str(wire_bytes.view_of())
+    assert(w1_str.contains("GET /api/data HTTP/1.1\r\n"))
+    assert(w1_str.contains("Accept-Encoding: zstd, br, gzip\r\n"))
+    assert(!w1_str.contains("#secret"))
+
+    // Process 200 OK with Set-Cookie + Cache-Control: max-age=300 + ETag.
+    let raw_200 = std.bytes.of_str(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: max-age=300\r\nETag: \"v1\"\r\nSet-Cookie: sid=abc123; Path=/; Secure; HttpOnly; SameSite=Lax\r\nContent-Length: 9\r\n\r\n{\"ok\":1}\n"
+    )
+    let .Ok(r1) = process_response(mut engine, req, doc, raw_200.view_of(), 1000i64) else {
+        assert(false); return
+    }
+    assert(r1.status == 200u16 && !r1.from_cache && r1.stored_in_cache)
+    assert(r1.content_type == "application/json")
+    assert(vec_to_str(r1.body.view_of()) == "{\"ok\":1}\n")
+
+    // 2. Second GET at t=1100 is served directly from RFC 9111 cache (0 wire roundtrips!).
+    let p2 = prepare_request(mut engine, req, doc, .StrictOriginWhenCrossOrigin, 1100i64)
+    let .Ok(.CacheHit(r2)) = p2 else {
+        assert(false); return
+    }
+    assert(r2.from_cache && r2.status == 200u16 && vec_to_str(r2.body.view_of()) == "{\"ok\":1}\n")
+
+    // 3. Stale GET at t=1600 emits If-None-Match: "v1" AND Cookie: sid=abc123!
+    let p3 = prepare_request(mut engine, req, doc, .StrictOriginWhenCrossOrigin, 1600i64)
+    let .Ok(.SendWire { wire_bytes: wb3, conditional: cond3, .. }) = p3 else {
+        assert(false); return
+    }
+    assert(cond3)
+    let w3_str = vec_to_str(wb3.view_of())
+    assert(w3_str.contains("If-None-Match: \"v1\"\r\n"))
+    assert(w3_str.contains("Cookie: sid=abc123\r\n"))
+
+    // 4. 304 Not Modified merges X-Refreshed header and preserves cached body.
+    let raw_304 = std.bytes.of_str(
+        "HTTP/1.1 304 Not Modified\r\nCache-Control: max-age=600\r\nX-Refreshed: yes\r\n\r\n"
+    )
+    let .Ok(r3) = process_response(mut engine, req, doc, raw_304.view_of(), 1600i64) else {
+        assert(false); return
+    }
+    assert(r3.status == 200u16 && r3.from_cache && r3.revalidated)
+    assert(vec_to_str(r3.body.view_of()) == "{\"ok\":1}\n")
+    assert(fireblood_gecko_http_cache.header_first(r3.headers.view_of(), "x-refreshed") == .Some("yes"))
+}
+
+test "CORP same-origin blocking, nosniff XSS guard, and HeadersGuard enforcement" {
+    let engine = fetch_engine_new(16u64, 65536u64)
+
+    // 1. Cross-site CORP: same-origin is rejected cleanly.
+    let cross_req = make_get_request("https://victim.example.com/private.json")
+    let raw_corp = std.bytes.of_str(
+        "HTTP/1.1 200 OK\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Length: 2\r\n\r\nhi"
+    )
+    let corp_res = process_response(mut engine, cross_req, "https://evil.example.org/page", raw_corp.view_of(), 1000i64)
+    assert(corp_res is .Err(.BlockedByCorp))
+
+    // 2. X-Content-Type-Options: nosniff blocks upgrading HTML polyglot from text/plain.
+    let xss_req = make_get_request("https://cdn.example.com/user.txt")
+    let raw_xss = std.bytes.of_str(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 25\r\n\r\n<script>alert(1)</script>"
+    )
+    let .Ok(xr) = process_response(mut engine, xss_req, "https://app.example.com/", raw_xss.view_of(), 1000i64) else {
+        assert(false); return
+    }
+    assert(xr.nosniff && xr.content_type == "text/plain")
+
+    // 3. HeadersGuard.Request rejects forbidden Sec-* header.
+    let bad_req = FetchRequest {
+        method: "GET",
+        url: "https://app.example.com/x",
+        headers: [fireblood_gecko_http_cache.HttpHeader { name: "Sec-Fetch-Site", value: "same-origin" }],
+        guard: .Request,
+        sniff_ctx: .Unknown,
+        is_top_level_nav: false,
+    }
+    assert(prepare_request(mut engine, bad_req, "https://app.example.com/", .NoReferrer, 1000i64) is .Err(.ForbiddenHeader))
+}
