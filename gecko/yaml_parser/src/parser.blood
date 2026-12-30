@@ -1,0 +1,695 @@
+namespace fireblood_gecko_yaml_parser
+
+// Strict YAML 1.2 Core Schema parser: block maps/seqs, flow maps/seqs, quotes,
+// literal/folded block scalars with chomping, anchors/aliases w/ billion-laughs cap,
+// multi-document streams (--- / ...), and comments.
+
+priv struct Line {
+    indent: u64,
+    text: str, // trimmed leading spaces, preserves trailing spaces for block scalars
+}
+
+priv struct Anchor {
+    name: str,
+    node_id: u64,
+}
+
+priv struct ParserState {
+    lines: Vec<Line>,
+    pos: u64,
+    doc: YamlDoc,
+    anchors: Vec<Anchor>,
+    alias_expansions: u64,
+}
+
+priv fn push_utf8_char(mut out: str, cp: u32) fails { YamlError } {
+    if cp >= 0xD800u32 && cp <= 0xDFFFu32 { fail YamlError.InvalidEscape }
+    if cp > 0x10FFFFu32 { fail YamlError.InvalidEscape }
+    let b = std.bytes.Bytes.new()
+    if cp < 0x80u32 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+    let s = b.to_str() catch { std.Malformed { .. } => fail YamlError.InvalidEscape }
+    out.push(s)
+}
+
+priv fn parse_hex_exact(s: str, start: u64, count: u64) -> u32 fails { YamlError } {
+    if start + count > s.len() { fail YamlError.InvalidEscape }
+    let acc: u32 = 0u32
+    for i in 0u64..count {
+        let b = s.byte(start + i)
+        let d: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() }
+            else if b >= 'a' && b <= 'f' { (b - 'a' + 10u8).to_u32() }
+            else if b >= 'A' && b <= 'F' { (b - 'A' + 10u8).to_u32() }
+            else { fail YamlError.InvalidEscape }
+        acc = (acc << 4u32) | d
+    }
+    acc
+}
+
+priv fn parse_double_quoted(s: str, start: u64) -> (str, u64) fails { YamlError } {
+    let i = start + 1u64
+    let n = s.len()
+    let out = ""
+    let run_start = i
+    while i < n {
+        let b = s.byte(i)
+        if b == '"' {
+            if i > run_start { out.push(s[run_start..i]) }
+            return (out, i + 1u64)
+        }
+        if b == '\\' {
+            if i > run_start { out.push(s[run_start..i]) }
+            if i + 1u64 >= n { fail YamlError.UnterminatedQuote }
+            let esc = s.byte(i + 1u64)
+            if esc == '"' { out.push("\""); i += 2u64 }
+            else if esc == '\\' { out.push("\\"); i += 2u64 }
+            else if esc == '/' { out.push("/"); i += 2u64 }
+            else if esc == 'n' { out.push("\n"); i += 2u64 }
+            else if esc == 'r' { out.push("\r"); i += 2u64 }
+            else if esc == 't' { out.push("\t"); i += 2u64 }
+            else if esc == '0' { push_utf8_char(mut out, 0u32)?; i += 2u64 }
+            else if esc == 'x' {
+                let cp = parse_hex_exact(s, i + 2u64, 2u64)?
+                push_utf8_char(mut out, cp)?
+                i += 4u64
+            } else if esc == 'u' {
+                let cp = parse_hex_exact(s, i + 2u64, 4u64)?
+                push_utf8_char(mut out, cp)?
+                i += 6u64
+            } else {
+                fail YamlError.InvalidEscape
+            }
+            run_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    fail YamlError.UnterminatedQuote
+}
+
+priv fn parse_single_quoted(s: str, start: u64) -> (str, u64) fails { YamlError } {
+    let i = start + 1u64
+    let n = s.len()
+    let out = ""
+    let run_start = i
+    while i < n {
+        if s.byte(i) == '\'' {
+            if i + 1u64 < n && s.byte(i + 1u64) == '\'' {
+                if i > run_start { out.push(s[run_start..i]) }
+                out.push("'")
+                i += 2u64
+                run_start = i
+            } else {
+                if i > run_start { out.push(s[run_start..i]) }
+                return (out, i + 1u64)
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    fail YamlError.UnterminatedQuote
+}
+
+priv fn strip_inline_comment(s: str) -> str {
+    let n = s.len()
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if in_dq {
+            if b == '\\' { i += 2u64; continue }
+            if b == '"' { in_dq = false }
+        } else if in_sq {
+            if b == '\'' {
+                if i + 1u64 < n && s.byte(i + 1u64) == '\'' { i += 2u64; continue }
+                in_sq = false
+            }
+        } else {
+            if b == '"' { in_dq = true }
+            else if b == '\'' { in_sq = true }
+            else if b == '#' && (i == 0u64 || s.byte(i - 1u64) == ' ' || s.byte(i - 1u64) == '\t') {
+                return s[0u64..i].trim()
+            }
+        }
+        i += 1u64
+    }
+    s.trim()
+}
+
+priv fn is_anchor_char(b: u8) -> bool {
+    b != ' ' && b != '\t' && b != ',' && b != '[' && b != ']' && b != '{' && b != '}' && b != ':'
+}
+
+priv fn extract_anchor(s: str) -> (Option<str>, str) {
+    let t = s.trim()
+    if t.starts_with("&") && t.len() > 1u64 {
+        let i: u64 = 1u64
+        while i < t.len() && is_anchor_char(t.byte(i)) {
+            i += 1u64
+        }
+        if i > 1u64 {
+            let name = t[1u64..i].clone()
+            let rest = t[i..t.len()].trim()
+            return (.Some(name), rest)
+        }
+    }
+    (.None, t.clone())
+}
+
+priv fn register_anchor(mut st: ParserState, name: Option<str>, id: u64) {
+    if name is .Some(an) {
+        for i in 0u64..st.anchors.len() {
+            if st.anchors[i].name == an {
+                st.anchors[i].node_id = id
+                return
+            }
+        }
+        st.anchors.push(Anchor { name: an.clone(), node_id: id })
+    }
+}
+
+priv fn clone_subtree(mut st: ParserState, src_id: u64, depth: u64) -> u64 fails { YamlError } {
+    if depth > MAX_DEPTH { fail YamlError.DepthExceeded }
+    if src_id >= st.doc.nodes.len() { fail YamlError.UnknownAlias }
+    match st.doc.nodes[src_id] {
+        .Null => YamlDoc.alloc(mut st.doc, .Null)?
+        .Bool { v } => YamlDoc.alloc(mut st.doc, .Bool { v })?
+        .Int { v } => YamlDoc.alloc(mut st.doc, .Int { v })?
+        .Float { raw, v } => YamlDoc.alloc(mut st.doc, .Float { raw: raw.clone(), v })?
+        .Str { v } => YamlDoc.alloc(mut st.doc, .Str { v: v.clone() })?
+        .Seq { items } => {
+            let copy_ids: Vec<u64> = []
+            for i in 0u64..items.len() {
+                copy_ids.push(items[i])
+            }
+            let out_items: Vec<u64> = Vec.with_capacity(copy_ids.len())
+            for i in 0u64..copy_ids.len() {
+                out_items.push(clone_subtree(mut st, copy_ids[i], depth + 1u64)?)
+            }
+            YamlDoc.alloc(mut st.doc, .Seq { items: out_items })?
+        }
+        .Map { entries } => {
+            let copy_e: Vec<(str, u64)> = []
+            for i in 0u64..entries.len() {
+                let (k, v) = entries[i]
+                copy_e.push((k.clone(), v))
+            }
+            let out_e: Vec<(str, u64)> = Vec.with_capacity(copy_e.len())
+            for i in 0u64..copy_e.len() {
+                let (k, v) = copy_e[i]
+                let cv = clone_subtree(mut st, v, depth + 1u64)?
+                out_e.push((k.clone(), cv))
+            }
+            YamlDoc.alloc(mut st.doc, .Map { entries: out_e })?
+        }
+    }
+}
+
+priv fn resolve_alias(mut st: ParserState, raw_name: str, depth: u64) -> u64 fails { YamlError } {
+    st.alias_expansions += 1u64
+    if st.alias_expansions > MAX_ALIAS_EXPANSIONS {
+        fail YamlError.AliasBomb
+    }
+    let name = raw_name.trim()
+    let found: Option<u64> = .None
+    for i in 0u64..st.anchors.len() {
+        if st.anchors[i].name == name {
+            found = .Some(st.anchors[i].node_id)
+            break
+        }
+    }
+    let .Some(target_id) = found else { fail YamlError.UnknownAlias }
+    clone_subtree(mut st, target_id, depth)?
+}
+
+priv fn find_map_colon(s: str) -> Option<u64> {
+    let n = s.len()
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if in_dq {
+            if b == '\\' { i += 2u64; continue }
+            if b == '"' { in_dq = false }
+        } else if in_sq {
+            if b == '\'' {
+                if i + 1u64 < n && s.byte(i + 1u64) == '\'' { i += 2u64; continue }
+                in_sq = false
+            }
+        } else {
+            if b == '"' { in_dq = true }
+            else if b == '\'' { in_sq = true }
+            else if b == '[' || b == '{' { return .None }
+            else if b == ':' && (i + 1u64 == n || s.byte(i + 1u64) == ' ' || s.byte(i + 1u64) == '\t') {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn unquote_key(raw: str) -> str fails { YamlError } {
+    let k = raw.trim()
+    if k.starts_with("\"") {
+        let (s, _) = parse_double_quoted(k, 0u64)?
+        return s
+    }
+    if k.starts_with("'") {
+        let (s, _) = parse_single_quoted(k, 0u64)?
+        return s
+    }
+    k.clone()
+}
+
+priv fn skip_flow_ws(s: str, pos: u64) -> u64 {
+    let i = pos
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn parse_flow_value(mut st: ParserState, s: str, start: u64, depth: u64) -> (u64, u64) fails { YamlError } {
+    if depth > MAX_DEPTH { fail YamlError.DepthExceeded }
+    let i = skip_flow_ws(s, start)
+    if i >= s.len() {
+        let id = YamlDoc.alloc(mut st.doc, .Null)?
+        return (id, i)
+    }
+    // Anchor inside flow
+    let anchor: Option<str> = .None
+    if s.byte(i) == '&' {
+        let aend = i + 1u64
+        while aend < s.len() && is_anchor_char(s.byte(aend)) { aend += 1u64 }
+        anchor = .Some(s[(i + 1u64)..aend].clone())
+        i = skip_flow_ws(s, aend)
+    }
+    let ch = if i < s.len() { s.byte(i) } else { 0u8 }
+    let id: u64 = 0u64
+    let end_pos = i
+    if ch == '*' {
+        let aend = i + 1u64
+        while aend < s.len() && is_anchor_char(s.byte(aend)) { aend += 1u64 }
+        id = resolve_alias(mut st, s[(i + 1u64)..aend], depth + 1u64)?
+        end_pos = aend
+    } else if ch == '[' {
+        i += 1u64
+        let items: Vec<u64> = []
+        loop {
+            i = skip_flow_ws(s, i)
+            if i >= s.len() { fail YamlError.UnexpectedToken }
+            if s.byte(i) == ']' { end_pos = i + 1u64; break }
+            let (vid, nxt) = parse_flow_value(mut st, s, i, depth + 1u64)?
+            items.push(vid)
+            i = skip_flow_ws(s, nxt)
+            if i < s.len() && s.byte(i) == ',' {
+                i += 1u64
+            } else if i < s.len() && s.byte(i) == ']' {
+                end_pos = i + 1u64
+                break
+            } else {
+                fail YamlError.UnexpectedToken
+            }
+        }
+        id = YamlDoc.alloc(mut st.doc, .Seq { items })?
+    } else if ch == '{' {
+        i += 1u64
+        let entries: Vec<(str, u64)> = []
+        loop {
+            i = skip_flow_ws(s, i)
+            if i >= s.len() { fail YamlError.UnexpectedToken }
+            if s.byte(i) == '}' { end_pos = i + 1u64; break }
+            let key = ""
+            if s.byte(i) == '"' {
+                let (ks, nxt) = parse_double_quoted(s, i)?
+                key = ks
+                i = skip_flow_ws(s, nxt)
+            } else if s.byte(i) == '\'' {
+                let (ks, nxt) = parse_single_quoted(s, i)?
+                key = ks
+                i = skip_flow_ws(s, nxt)
+            } else {
+                let ks = i
+                while i < s.len() && s.byte(i) != ':' && s.byte(i) != ',' && s.byte(i) != '}' {
+                    i += 1u64
+                }
+                key = s[ks..i].trim()
+                i = skip_flow_ws(s, i)
+            }
+            if i >= s.len() || s.byte(i) != ':' { fail YamlError.UnexpectedToken }
+            i += 1u64
+            let (vid, nxt) = parse_flow_value(mut st, s, i, depth + 1u64)?
+            entries.push((key, vid))
+            i = skip_flow_ws(s, nxt)
+            if i < s.len() && s.byte(i) == ',' {
+                i += 1u64
+            } else if i < s.len() && s.byte(i) == '}' {
+                end_pos = i + 1u64
+                break
+            } else {
+                fail YamlError.UnexpectedToken
+            }
+        }
+        id = YamlDoc.alloc(mut st.doc, .Map { entries })?
+    } else if ch == '"' {
+        let (sv, nxt) = parse_double_quoted(s, i)?
+        id = YamlDoc.alloc(mut st.doc, .Str { v: sv })?
+        end_pos = nxt
+    } else if ch == '\'' {
+        let (sv, nxt) = parse_single_quoted(s, i)?
+        id = YamlDoc.alloc(mut st.doc, .Str { v: sv })?
+        end_pos = nxt
+    } else {
+        let vs = i
+        while i < s.len() && s.byte(i) != ',' && s.byte(i) != ']' && s.byte(i) != '}' {
+            i += 1u64
+        }
+        id = YamlDoc.alloc(mut st.doc, resolve_core_scalar(s[vs..i]))?
+        end_pos = i
+    }
+    register_anchor(mut st, anchor, id)
+    (id, end_pos)
+}
+
+priv fn parse_block_scalar(mut st: ParserState, spec: str, parent_indent: u64) -> str {
+    let folded = spec.starts_with(">")
+    let chomp: u8 = 0u8 // 0=clip, 1=strip(-), 2=keep(+)
+    for i in 1u64..spec.len() {
+        let b = spec.byte(i)
+        if b == '-' { chomp = 1u8 }
+        else if b == '+' { chomp = 2u8 }
+    }
+    let collected: Vec<str> = []
+    let content_indent: i64 = -1i64
+    let trailing_blanks: u64 = 0u64
+
+    while st.pos < st.lines.len() {
+        let ln = st.lines[st.pos]
+        if ln.text.trim().is_empty() {
+            if content_indent >= 0i64 {
+                collected.push("")
+                trailing_blanks += 1u64
+            }
+            st.pos += 1u64
+            continue
+        }
+        if ln.indent <= parent_indent { break }
+        if content_indent < 0i64 {
+            content_indent = ln.indent.to_i64()
+        }
+        let extra = if ln.indent.to_i64() > content_indent {
+            ln.indent - content_indent.to_u64()
+        } else {
+            0u64
+        }
+        let line_s = ""
+        for _ in 0u64..extra { line_s.push(" ") }
+        line_s.push(ln.text)
+        collected.push(line_s)
+        trailing_blanks = 0u64
+        st.pos += 1u64
+    }
+
+    let eff_len = if chomp == 1u8 || chomp == 0u8 {
+        collected.len() - trailing_blanks
+    } else {
+        collected.len()
+    }
+    let out = ""
+    for i in 0u64..eff_len {
+        if i > 0u64 {
+            if folded {
+                if collected[i].is_empty() || collected[i - 1u64].is_empty() {
+                    out.push("\n")
+                } else {
+                    out.push(" ")
+                }
+            } else {
+                out.push("\n")
+            }
+        }
+        out.push(collected[i])
+    }
+    if chomp == 0u8 && eff_len > 0u64 {
+        out.push("\n")
+    } else if chomp == 2u8 && eff_len > 0u64 {
+        out.push("\n")
+    }
+    out
+}
+
+priv fn skip_blank_lines(mut st: ParserState) {
+    while st.pos < st.lines.len() {
+        let t = strip_inline_comment(st.lines[st.pos].text)
+        if t.is_empty() {
+            st.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn parse_inline_value(mut st: ParserState, raw_val: str, parent_indent: u64, depth: u64) -> u64 fails { YamlError } {
+    if depth > MAX_DEPTH { fail YamlError.DepthExceeded }
+    let (anchor, rest) = extract_anchor(strip_inline_comment(raw_val))
+    let id: u64 = 0u64
+    if rest.is_empty() {
+        skip_blank_lines(mut st)
+        if st.pos < st.lines.len() && st.lines[st.pos].indent > parent_indent {
+            id = parse_block(mut st, st.lines[st.pos].indent, depth + 1u64)?
+        } else {
+            id = YamlDoc.alloc(mut st.doc, .Null)?
+        }
+    } else if rest.starts_with("|") || rest.starts_with(">") {
+        let s = parse_block_scalar(mut st, rest, parent_indent)
+        id = YamlDoc.alloc(mut st.doc, .Str { v: s })?
+    } else if rest.starts_with("*") {
+        id = resolve_alias(mut st, rest[1u64..rest.len()], depth + 1u64)?
+    } else if rest.starts_with("[") || rest.starts_with("{") {
+        let (fid, _) = parse_flow_value(mut st, rest, 0u64, depth + 1u64)?
+        id = fid
+    } else if rest.starts_with("\"") {
+        let (s, _) = parse_double_quoted(rest, 0u64)?
+        id = YamlDoc.alloc(mut st.doc, .Str { v: s })?
+    } else if rest.starts_with("'") {
+        let (s, _) = parse_single_quoted(rest, 0u64)?
+        id = YamlDoc.alloc(mut st.doc, .Str { v: s })?
+    } else {
+        id = YamlDoc.alloc(mut st.doc, resolve_core_scalar(rest))?
+    }
+    register_anchor(mut st, anchor, id)
+    id
+}
+
+priv fn is_seq_item(t: str) -> bool {
+    t == "-" || t.starts_with("- ")
+}
+
+priv fn parse_block_seq(mut st: ParserState, seq_indent: u64, depth: u64) -> u64 fails { YamlError } {
+    if depth > MAX_DEPTH { fail YamlError.DepthExceeded }
+    let items: Vec<u64> = []
+    while st.pos < st.lines.len() {
+        skip_blank_lines(mut st)
+        if st.pos >= st.lines.len() { break }
+        let ln = st.lines[st.pos]
+        if ln.indent < seq_indent { break }
+        if ln.indent > seq_indent { fail YamlError.InvalidIndent }
+        let t = strip_inline_comment(ln.text)
+        if !is_seq_item(t) { break }
+        st.pos += 1u64
+        let after = if t.len() > 2u64 { t[2u64..t.len()].trim() } else { "" }
+        if after.is_empty() {
+            skip_blank_lines(mut st)
+            if st.pos < st.lines.len() && st.lines[st.pos].indent > seq_indent {
+                items.push(parse_block(mut st, st.lines[st.pos].indent, depth + 1u64)?)
+            } else {
+                items.push(YamlDoc.alloc(mut st.doc, .Null)?)
+            }
+        } else if find_map_colon(after) is .Some(cpos) {
+            // Compact inline map entry `- key: val` (possibly followed by more keys at seq_indent + 2).
+            let entries: Vec<(str, u64)> = []
+            let k = unquote_key(after[0u64..cpos])?
+            let v_raw = after[(cpos + 1u64)..after.len()].trim()
+            let inner_indent = seq_indent + 2u64
+            let vid = parse_inline_value(mut st, v_raw, inner_indent, depth + 1u64)?
+            entries.push((k, vid))
+            while st.pos < st.lines.len() {
+                skip_blank_lines(mut st)
+                if st.pos >= st.lines.len() { break }
+                let mln = st.lines[st.pos]
+                if mln.indent < inner_indent { break }
+                if mln.indent > inner_indent { fail YamlError.InvalidIndent }
+                let mt = strip_inline_comment(mln.text)
+                if find_map_colon(mt) is .Some(mc) {
+                    st.pos += 1u64
+                    let mk = unquote_key(mt[0u64..mc])?
+                    let mv_raw = mt[(mc + 1u64)..mt.len()].trim()
+                    let mvid = parse_inline_value(mut st, mv_raw, inner_indent, depth + 1u64)?
+                    entries.push((mk, mvid))
+                } else {
+                    break
+                }
+            }
+            items.push(YamlDoc.alloc(mut st.doc, .Map { entries })?)
+        } else {
+            items.push(parse_inline_value(mut st, after, seq_indent, depth + 1u64)?)
+        }
+    }
+    YamlDoc.alloc(mut st.doc, .Seq { items })?
+}
+
+priv fn parse_block_map(mut st: ParserState, map_indent: u64, depth: u64) -> u64 fails { YamlError } {
+    if depth > MAX_DEPTH { fail YamlError.DepthExceeded }
+    let entries: Vec<(str, u64)> = []
+    while st.pos < st.lines.len() {
+        skip_blank_lines(mut st)
+        if st.pos >= st.lines.len() { break }
+        let ln = st.lines[st.pos]
+        if ln.indent < map_indent { break }
+        if ln.indent > map_indent { fail YamlError.InvalidIndent }
+        let t = strip_inline_comment(ln.text)
+        let .Some(cpos) = find_map_colon(t) else { fail YamlError.UnexpectedToken }
+        st.pos += 1u64
+        let key = unquote_key(t[0u64..cpos])?
+        let val_raw = t[(cpos + 1u64)..t.len()].trim()
+        let vid = parse_inline_value(mut st, val_raw, map_indent, depth + 1u64)?
+        entries.push((key, vid))
+    }
+    YamlDoc.alloc(mut st.doc, .Map { entries })?
+}
+
+priv fn parse_block(mut st: ParserState, indent: u64, depth: u64) -> u64 fails { YamlError } {
+    if depth > MAX_DEPTH { fail YamlError.DepthExceeded }
+    skip_blank_lines(mut st)
+    if st.pos >= st.lines.len() {
+        return YamlDoc.alloc(mut st.doc, .Null)?
+    }
+    let t = strip_inline_comment(st.lines[st.pos].text)
+    if is_seq_item(t) {
+        return parse_block_seq(mut st, indent, depth)?
+    }
+    if find_map_colon(t).is_some() {
+        return parse_block_map(mut st, indent, depth)?
+    }
+    st.pos += 1u64
+    parse_inline_value(mut st, t, indent, depth)?
+}
+
+priv fn tokenize_lines(src: str) -> Vec<Line> fails { YamlError } {
+    let raw_lines = src.lines()
+    let out: Vec<Line> = Vec.with_capacity(raw_lines.len())
+    for i in 0u64..raw_lines.len() {
+        let rl = raw_lines[i]
+        let indent: u64 = 0u64
+        while indent < rl.len() {
+            let b = rl.byte(indent)
+            if b == ' ' {
+                indent += 1u64
+            } else if b == '\t' {
+                fail YamlError.TabIndent
+            } else {
+                break
+            }
+        }
+        let body = if indent < rl.len() { rl[indent..rl.len()].clone() } else { "" }
+        out.push(Line { indent, text: body })
+    }
+    out
+}
+
+priv fn parse_doc_lines(move lines: Vec<Line>) -> YamlDoc fails { YamlError } {
+    let st = ParserState {
+        lines,
+        pos: 0u64,
+        doc: yaml_doc_new(),
+        anchors: [],
+        alias_expansions: 0u64,
+    }
+    skip_blank_lines(mut st)
+    if st.pos >= st.lines.len() {
+        let r = YamlDoc.alloc(mut st.doc, .Null)?
+        st.doc.root = r
+        return st.doc
+    }
+    let r = parse_block(mut st, st.lines[st.pos].indent, 0u64)?
+    st.doc.root = r
+    st.doc
+}
+
+/// Parses a single YAML 1.2 document into an arena-backed `YamlDoc`.
+pub fn parse_yaml(src: str) -> YamlDoc fails { YamlError } {
+    if src.trim().is_empty() { fail YamlError.EmptyInput }
+    let docs = parse_yaml_stream(src)?
+    if docs.len() == 0u64 { fail YamlError.EmptyInput }
+    let out = YamlDoc { nodes: [], root: docs[0].root }
+    // Return first document directly via move-free extraction
+    let all = tokenize_lines(src)?
+    let slice: Vec<Line> = []
+    let started = false
+    for i in 0u64..all.len() {
+        let ln = all[i]
+        let tr = ln.text.trim()
+        if ln.indent == 0u64 && tr == "---" {
+            if started { break }
+            started = true
+            continue
+        }
+        if ln.indent == 0u64 && tr == "..." {
+            if started { break }
+            continue
+        }
+        started = true
+        slice.push(Line { indent: ln.indent, text: ln.text.clone() })
+    }
+    let _ = out
+    parse_doc_lines(move slice)?
+}
+
+/// Parses a multi-document YAML stream separated by `---` / `...`.
+pub fn parse_yaml_stream(src: str) -> Vec<YamlDoc> fails { YamlError } {
+    if src.trim().is_empty() { fail YamlError.EmptyInput }
+    let all = tokenize_lines(src)?
+    let docs: Vec<YamlDoc> = []
+    let cur: Vec<Line> = []
+    let has_content = false
+
+    for i in 0u64..all.len() {
+        let ln = all[i]
+        let tr = strip_inline_comment(ln.text)
+        if ln.indent == 0u64 && (tr == "---" || tr == "...") {
+            if has_content {
+                docs.push(parse_doc_lines(move cur)?)
+                cur = []
+                has_content = false
+            }
+            continue
+        }
+        if !tr.is_empty() { has_content = true }
+        cur.push(Line { indent: ln.indent, text: ln.text.clone() })
+    }
+    if has_content {
+        docs.push(parse_doc_lines(move cur)?)
+    }
+    docs
+}
