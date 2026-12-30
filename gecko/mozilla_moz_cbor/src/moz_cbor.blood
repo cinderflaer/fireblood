@@ -1,0 +1,456 @@
+namespace fireblood_gecko_mozilla_moz_cbor
+
+// Pure-Blood port of Mozilla's `moz_cbor` (`engine/third_party/rust/moz_cbor/`):
+// RFC 8949 shortest-form + CTAP2 canonical deterministic CBOR encoder and strict
+// decoder powering WebAuthn/COSE in Firefox. Zero unsafe.
+
+pub const MAX_CBOR_DEPTH: u32 = 32u32
+
+/// Error returned by strict `cbor_decode`.
+@derive(Copy, Eq)
+pub enum CborErr {
+    Truncated,
+    NonMinimalEncoding,
+    IndefiniteLength,
+    InvalidUtf8,
+    TrailingBytes,
+    MaxDepthExceeded,
+    DuplicateMapKey,
+    InvalidSimple,
+    NegativeOverflow,
+}
+
+/// Key/value entry inside a CBOR map (major type 5).
+pub struct CborEntry {
+    pub key: CborVal,
+    pub val: CborVal,
+}
+
+/// RFC 8949 CBOR data model value.
+pub enum CborVal {
+    Unsigned(u64),
+    NegInt(i64),
+    Bytes(Vec<u8>),
+    Text(str),
+    Array(Vec<CborVal>),
+    Map(Vec<CborEntry>),
+    Tag(u64, std.Box<CborVal>),
+    Bool(bool),
+    Null,
+    Float64(f64),
+}
+
+@derive(Copy)
+priv struct HeadDec {
+    val: u64,
+    next_pos: u64,
+}
+
+priv struct ValDec {
+    val: CborVal,
+    next_pos: u64,
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// CTAP2 canonical key order: shorter encoded byte length first, then lexicographic.
+priv fn ctap2_key_less(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return a.len() < b.len()
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Structural equality for `CborVal` (bitwise for `Float64`).
+pub fn cbor_eq(a: CborVal, b: CborVal) -> bool {
+    match (a, b) {
+        (.Unsigned(x), .Unsigned(y)) => x == y,
+        (.NegInt(x), .NegInt(y)) => x == y,
+        (.Bytes(x), .Bytes(y)) => bytes_eq(x.view_of(), y.view_of()),
+        (.Text(x), .Text(y)) => x == y,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Null, .Null) => true,
+        (.Float64(x), .Float64(y)) => std.f64.to_bits(x) == std.f64.to_bits(y),
+        (.Tag(t1, v1), .Tag(t2, v2)) => t1 == t2 && cbor_eq(v1.get(), v2.get()),
+        (.Array(xa), .Array(xb)) => {
+            if xa.len() != xb.len() { return false }
+            let i: u64 = 0u64
+            while i < xa.len() {
+                if !cbor_eq(xa[i], xb[i]) { return false }
+                i += 1u64
+            }
+            true
+        },
+        (.Map(ma), .Map(mb)) => {
+            if ma.len() != mb.len() { return false }
+            let i: u64 = 0u64
+            while i < ma.len() {
+                if !cbor_eq(ma[i].key, mb[i].key) || !cbor_eq(ma[i].val, mb[i].val) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn push_head(mut out: Vec<u8>, major: u8, val: u64) {
+    let m = major << 5u8
+    if val <= 23u64 {
+        out.push(m | val.to_u8())
+    } else if val <= 0xFFu64 {
+        out.push(m | 24u8)
+        out.push(val.to_u8())
+    } else if val <= 0xFFFFu64 {
+        out.push(m | 25u8)
+        out.push(((val >> 8u32) & 0xFFu64).to_u8())
+        out.push((val & 0xFFu64).to_u8())
+    } else if val <= 0xFFFFFFFFu64 {
+        out.push(m | 26u8)
+        out.push(((val >> 24u32) & 0xFFu64).to_u8())
+        out.push(((val >> 16u32) & 0xFFu64).to_u8())
+        out.push(((val >> 8u32) & 0xFFu64).to_u8())
+        out.push((val & 0xFFu64).to_u8())
+    } else {
+        out.push(m | 27u8)
+        out.push(((val >> 56u32) & 0xFFu64).to_u8())
+        out.push(((val >> 48u32) & 0xFFu64).to_u8())
+        out.push(((val >> 40u32) & 0xFFu64).to_u8())
+        out.push(((val >> 32u32) & 0xFFu64).to_u8())
+        out.push(((val >> 24u32) & 0xFFu64).to_u8())
+        out.push(((val >> 16u32) & 0xFFu64).to_u8())
+        out.push(((val >> 8u32) & 0xFFu64).to_u8())
+        out.push((val & 0xFFu64).to_u8())
+    }
+}
+
+priv fn push_bytes_all(mut out: Vec<u8>, data: [u8]) {
+    let i: u64 = 0u64
+    while i < data.len() {
+        out.push(data[i])
+        i += 1u64
+    }
+}
+
+priv fn encode_into(mut out: Vec<u8>, val: CborVal) {
+    match val {
+        .Unsigned(u) => {
+            push_head(mut out, 0u8, u)
+        },
+        .NegInt(n) => {
+            // Wire value is (-1 - n), safely widened so i64::MIN never overflows.
+            let mag = (0i64 - (n + 1i64)).to_u64()
+            push_head(mut out, 1u8, mag)
+        },
+        .Bytes(b) => {
+            push_head(mut out, 2u8, b.len())
+            push_bytes_all(mut out, b.view_of())
+        },
+        .Text(s) => {
+            push_head(mut out, 3u8, s.len())
+            let i: u64 = 0u64
+            while i < s.len() {
+                out.push(s.byte(i))
+                i += 1u64
+            }
+        },
+        .Array(items) => {
+            push_head(mut out, 4u8, items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                encode_into(mut out, items[i])
+                i += 1u64
+            }
+        },
+        .Map(entries) => {
+            // CTAP2 canonical map sorting: encode all keys and sort (len, lex).
+            let n = entries.len()
+            let enc_keys: Vec<Vec<u8>> = Vec.with_capacity(n)
+            let order: Vec<u64> = Vec.with_capacity(n)
+            let i: u64 = 0u64
+            while i < n {
+                enc_keys.push(cbor_encode(entries[i].key))
+                order.push(i)
+                i += 1u64
+            }
+            // Insertion sort over `order`
+            let a: u64 = 1u64
+            while a < n {
+                let cur_idx = order[a]
+                let j = a
+                while j > 0u64 && ctap2_key_less(enc_keys[cur_idx].view_of(), enc_keys[order[j - 1u64]].view_of()) {
+                    order[j] = order[j - 1u64]
+                    j -= 1u64
+                }
+                order[j] = cur_idx
+                a += 1u64
+            }
+            push_head(mut out, 5u8, n)
+            let k: u64 = 0u64
+            while k < n {
+                let idx = order[k]
+                push_bytes_all(mut out, enc_keys[idx].view_of())
+                encode_into(mut out, entries[idx].val)
+                k += 1u64
+            }
+        },
+        .Tag(tag_num, inner) => {
+            push_head(mut out, 6u8, tag_num)
+            encode_into(mut out, inner.get())
+        },
+        .Bool(b) => {
+            out.push(if b { 0xF5u8 } else { 0xF4u8 })
+        },
+        .Null => {
+            out.push(0xF6u8)
+        },
+        .Float64(f) => {
+            let bits = std.f64.to_bits(f)
+            out.push(0xFBu8)
+            out.push(((bits >> 56u32) & 0xFFu64).to_u8())
+            out.push(((bits >> 48u32) & 0xFFu64).to_u8())
+            out.push(((bits >> 40u32) & 0xFFu64).to_u8())
+            out.push(((bits >> 32u32) & 0xFFu64).to_u8())
+            out.push(((bits >> 24u32) & 0xFFu64).to_u8())
+            out.push(((bits >> 16u32) & 0xFFu64).to_u8())
+            out.push(((bits >> 8u32) & 0xFFu64).to_u8())
+            out.push((bits & 0xFFu64).to_u8())
+        },
+    }
+}
+
+/// Encodes `val` in RFC 8949 shortest-form + CTAP2 canonical deterministic CBOR.
+pub fn cbor_encode(val: CborVal) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    encode_into(mut out, val)
+    out
+}
+
+priv fn read_arg(buf: [u8], pos: u64, ai: u8) -> Result<HeadDec, CborErr> {
+    if ai <= 23u8 {
+        return .Ok(HeadDec { val: ai.to_u64(), next_pos: pos })
+    }
+    if ai == 24u8 {
+        if pos + 1u64 > buf.len() { return .Err(.Truncated) }
+        let v = buf[pos].to_u64()
+        if v < 24u64 { return .Err(.NonMinimalEncoding) }
+        return .Ok(HeadDec { val: v, next_pos: pos + 1u64 })
+    }
+    if ai == 25u8 {
+        if pos + 2u64 > buf.len() { return .Err(.Truncated) }
+        let v = (buf[pos].to_u64() << 8u32) | buf[pos + 1u64].to_u64()
+        if v < 256u64 { return .Err(.NonMinimalEncoding) }
+        return .Ok(HeadDec { val: v, next_pos: pos + 2u64 })
+    }
+    if ai == 26u8 {
+        if pos + 4u64 > buf.len() { return .Err(.Truncated) }
+        let v = (buf[pos].to_u64() << 24u32)
+            | (buf[pos + 1u64].to_u64() << 16u32)
+            | (buf[pos + 2u64].to_u64() << 8u32)
+            | buf[pos + 3u64].to_u64()
+        if v < 65536u64 { return .Err(.NonMinimalEncoding) }
+        return .Ok(HeadDec { val: v, next_pos: pos + 4u64 })
+    }
+    if ai == 27u8 {
+        if pos + 8u64 > buf.len() { return .Err(.Truncated) }
+        let v = (buf[pos].to_u64() << 56u32)
+            | (buf[pos + 1u64].to_u64() << 48u32)
+            | (buf[pos + 2u64].to_u64() << 40u32)
+            | (buf[pos + 3u64].to_u64() << 32u32)
+            | (buf[pos + 4u64].to_u64() << 24u32)
+            | (buf[pos + 5u64].to_u64() << 16u32)
+            | (buf[pos + 6u64].to_u64() << 8u32)
+            | buf[pos + 7u64].to_u64()
+        if v < 4294967296u64 { return .Err(.NonMinimalEncoding) }
+        return .Ok(HeadDec { val: v, next_pos: pos + 8u64 })
+    }
+    if ai == 31u8 {
+        return .Err(.IndefiniteLength)
+    }
+    .Err(.InvalidSimple)
+}
+
+priv fn decode_at(buf: [u8], pos: u64, depth: u32) -> Result<ValDec, CborErr> {
+    if depth > MAX_CBOR_DEPTH {
+        return .Err(.MaxDepthExceeded)
+    }
+    if pos >= buf.len() {
+        return .Err(.Truncated)
+    }
+    let ib = buf[pos]
+    let major = ib >> 5u8
+    let ai = ib & 0x1Fu8
+    let after_ib = pos + 1u64
+
+    if major == 0u8 {
+        let hd = read_arg(buf, after_ib, ai)?
+        return .Ok(ValDec { val: .Unsigned(hd.val), next_pos: hd.next_pos })
+    }
+    if major == 1u8 {
+        let hd = read_arg(buf, after_ib, ai)?
+        if hd.val > 0x7FFFFFFFFFFFFFFFu64 {
+            return .Err(.NegativeOverflow)
+        }
+        let n = -1i64 - hd.val.to_i64()
+        return .Ok(ValDec { val: .NegInt(n), next_pos: hd.next_pos })
+    }
+    if major == 2u8 {
+        let hd = read_arg(buf, after_ib, ai)?
+        if hd.val > buf.len() - hd.next_pos {
+            return .Err(.Truncated)
+        }
+        let out: Vec<u8> = Vec.with_capacity(hd.val)
+        let i: u64 = 0u64
+        while i < hd.val {
+            out.push(buf[hd.next_pos + i])
+            i += 1u64
+        }
+        return .Ok(ValDec { val: .Bytes(out), next_pos: hd.next_pos + hd.val })
+    }
+    if major == 3u8 {
+        let hd = read_arg(buf, after_ib, ai)?
+        if hd.val > buf.len() - hd.next_pos {
+            return .Err(.Truncated)
+        }
+        let slice = buf[hd.next_pos..hd.next_pos + hd.val]
+        let ok = try {
+            std.bytes.validate_utf8(slice)?
+            true
+        } catch {
+            std.Malformed { .. } => false,
+        }
+        if !ok {
+            return .Err(.InvalidUtf8)
+        }
+        let bb = std.bytes.Bytes.new()
+        bb.push_bytes(slice)
+        let s = bb.to_str() catch { std.Malformed { .. } => { return .Err(.InvalidUtf8) } }
+        return .Ok(ValDec { val: .Text(s), next_pos: hd.next_pos + hd.val })
+    }
+    if major == 4u8 {
+        let hd = read_arg(buf, after_ib, ai)?
+        let rem = buf.len() - hd.next_pos
+        if hd.val > rem {
+            return .Err(.Truncated)
+        }
+        let items: Vec<CborVal> = Vec.with_capacity(hd.val)
+        let cur = hd.next_pos
+        let i: u64 = 0u64
+        while i < hd.val {
+            let vd = decode_at(buf, cur, depth + 1u32)?
+            items.push(vd.val)
+            cur = vd.next_pos
+            i += 1u64
+        }
+        return .Ok(ValDec { val: .Array(items), next_pos: cur })
+    }
+    if major == 5u8 {
+        let hd = read_arg(buf, after_ib, ai)?
+        let rem = buf.len() - hd.next_pos
+        if hd.val > rem / 2u64 {
+            return .Err(.Truncated)
+        }
+        let entries: Vec<CborEntry> = Vec.with_capacity(hd.val)
+        let seen_keys: Vec<Vec<u8>> = Vec.with_capacity(hd.val)
+        let cur = hd.next_pos
+        let i: u64 = 0u64
+        while i < hd.val {
+            let kd = decode_at(buf, cur, depth + 1u32)?
+            let key_raw = buf[cur..kd.next_pos]
+            let s_idx: u64 = 0u64
+            while s_idx < seen_keys.len() {
+                if bytes_eq(seen_keys[s_idx].view_of(), key_raw) {
+                    return .Err(.DuplicateMapKey)
+                }
+                s_idx += 1u64
+            }
+            let copied: Vec<u8> = Vec.with_capacity(key_raw.len())
+            push_bytes_all(mut copied, key_raw)
+            seen_keys.push(copied)
+            let vd = decode_at(buf, kd.next_pos, depth + 1u32)?
+            entries.push(CborEntry { key: kd.val, val: vd.val })
+            cur = vd.next_pos
+            i += 1u64
+        }
+        return .Ok(ValDec { val: .Map(entries), next_pos: cur })
+    }
+    if major == 6u8 {
+        let hd = read_arg(buf, after_ib, ai)?
+        let vd = decode_at(buf, hd.next_pos, depth + 1u32)?
+        return .Ok(ValDec { val: .Tag(hd.val, std.Box.new(vd.val)), next_pos: vd.next_pos })
+    }
+    // major == 7
+    if ai == 20u8 {
+        return .Ok(ValDec { val: .Bool(false), next_pos: after_ib })
+    }
+    if ai == 21u8 {
+        return .Ok(ValDec { val: .Bool(true), next_pos: after_ib })
+    }
+    if ai == 22u8 {
+        return .Ok(ValDec { val: .Null, next_pos: after_ib })
+    }
+    if ai == 27u8 {
+        if after_ib + 8u64 > buf.len() {
+            return .Err(.Truncated)
+        }
+        let bits = (buf[after_ib].to_u64() << 56u32)
+            | (buf[after_ib + 1u64].to_u64() << 48u32)
+            | (buf[after_ib + 2u64].to_u64() << 40u32)
+            | (buf[after_ib + 3u64].to_u64() << 32u32)
+            | (buf[after_ib + 4u64].to_u64() << 24u32)
+            | (buf[after_ib + 5u64].to_u64() << 16u32)
+            | (buf[after_ib + 6u64].to_u64() << 8u32)
+            | buf[after_ib + 7u64].to_u64()
+        return .Ok(ValDec { val: .Float64(std.f64.from_bits(bits)), next_pos: after_ib + 8u64 })
+    }
+    if ai == 31u8 {
+        return .Err(.IndefiniteLength)
+    }
+    .Err(.InvalidSimple)
+}
+
+/// Strictly decodes a canonical RFC 8949 CBOR payload.
+pub fn cbor_decode(bytes: [u8]) -> Result<CborVal, CborErr> {
+    let vd = decode_at(bytes, 0u64, 0u32)?
+    if vd.next_pos != bytes.len() {
+        return .Err(.TrailingBytes)
+    }
+    .Ok(vd.val)
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+pub fn bytes_to_hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        out.push_byte(hex_nibble((b >> 4u8) & 0x0Fu8))
+        out.push_byte(hex_nibble(b & 0x0Fu8))
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => "?" }
+}
