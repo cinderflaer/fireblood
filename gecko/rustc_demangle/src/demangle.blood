@@ -1,0 +1,879 @@
+namespace fireblood_gecko_rustc_demangle
+
+// Pure-Blood port of `rustc-demangle` (legacy Itanium-style `_ZN...E` + RFC 2603 v0 `_R...`).
+// Zero unsafe, deps: []. Includes RFC 3492 Punycode decoding, backreferences, and bomb caps.
+
+pub const MAX_DEPTH: u64 = 300u64
+pub const MAX_OUTPUT_BYTES: u64 = 65536u64
+pub const MAX_PUNYCODE_LEN: u64 = 128u64
+
+@derive(Copy, Eq)
+pub enum DemangleKind {
+    None
+    Legacy
+    V0
+}
+
+@derive(Copy, Eq)
+pub enum DemangleError {
+    Invalid
+    RecursionLimit
+    OutputTooLarge
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 65u8 && b <= 90u8
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_digit(b) || is_ascii_lower(b) || is_ascii_upper(b)
+}
+
+priv fn hex_val(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u32() }
+    else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u32() }
+    else { (b - 55u8).to_u32() }
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) fails { DemangleError } {
+    if out.len() + 4u64 > MAX_OUTPUT_BYTES { fail .OutputTooLarge }
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        if cp >= 0xD800u32 && cp <= 0xDFFFu32 { fail .Invalid }
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        fail .Invalid
+    }
+}
+
+priv fn out_push_byte(mut out: std.bytes.Bytes, b: u8) fails { DemangleError } {
+    if out.len() + 1u64 > MAX_OUTPUT_BYTES { fail .OutputTooLarge }
+    out.push_byte(b)
+}
+
+priv fn out_push_str(mut out: std.bytes.Bytes, s: str) fails { DemangleError } {
+    if out.len() + s.len() > MAX_OUTPUT_BYTES { fail .OutputTooLarge }
+    out.push_str(s)
+}
+
+priv fn out_push_slice(mut out: std.bytes.Bytes, s: [u8]) fails { DemangleError } {
+    if out.len() + s.len() > MAX_OUTPUT_BYTES { fail .OutputTooLarge }
+    out.push_bytes(s)
+}
+
+priv fn is_rust_hash_segment(seg: [u8]) -> bool {
+    if seg.len() != 17u64 || seg[0u64] != 104u8 { return false } // 'h'
+    for i in 1u64..17u64 {
+        if !is_ascii_hex(seg[i]) { return false }
+    }
+    true
+}
+
+priv fn strip_llvm_suffix(raw: [u8]) -> (u64, u64) {
+    // Returns (core_end, suffix_start) for trailing `.llvm.<hex>` or `.exit.i.i` labels.
+    // Find first '.' after initial prefix.
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n && raw[i] != 46u8 {
+        i += 1u64
+    }
+    if i == n { return (n, n) }
+    // Check suffix is valid symbol suffix (ASCII alnum, '.', '_', '$', '@').
+    for j in i..n {
+        let c = raw[j]
+        if !(is_ascii_alnum(c) || c == 46u8 || c == 95u8 || c == 36u8 || c == 64u8) {
+            return (n, n)
+        }
+    }
+    (i, i)
+}
+
+priv fn slice_eq_str(s: [u8], pat: str) -> bool {
+    if s.len() != pat.len() { return false }
+    for i in 0u64..s.len() {
+        if s[i] != pat.byte(i) { return false }
+    }
+    true
+}
+
+priv fn is_symbol_like(raw: [u8]) -> bool {
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c < 0x20u8 || c > 0x7Eu8 { return false }
+    }
+    true
+}
+
+priv fn is_llvm_dot_suffix(suffix: [u8]) -> bool {
+    if suffix.len() < 7u64 { return false }
+    if !(suffix[0u64] == 46u8 && suffix[1u64] == 108u8 && suffix[2u64] == 108u8
+        && suffix[3u64] == 118u8 && suffix[4u64] == 109u8 && suffix[5u64] == 46u8) {
+        return false
+    }
+    for i in 6u64..suffix.len() {
+        let c = suffix[i]
+        if !(is_ascii_hex(c) || c == 64u8) { return false }
+    }
+    true
+}
+
+priv fn decode_legacy_segment(mut out: std.bytes.Bytes, seg: [u8]) fails { DemangleError } {
+    let i: u64 = 0u64
+    let n = seg.len()
+    // Leading '_' before '$' is dropped per rustc-demangle legacy convention.
+    if n >= 2u64 && seg[0u64] == 95u8 && seg[1u64] == 36u8 {
+        i = 1u64
+    }
+    while i < n {
+        let c = seg[i]
+        if c == 46u8 && i + 1u64 < n && seg[i + 1u64] == 46u8 {
+            out_push_str(mut out, "::")?
+            i += 2u64
+        } else if c == 36u8 {
+            // Find closing '$'
+            let j = i + 1u64
+            while j < n && seg[j] != 36u8 {
+                j += 1u64
+            }
+            if j == n { fail .Invalid }
+            let esc = seg[(i + 1u64)..j]
+            if slice_eq_str(esc, "LT") { out_push_byte(mut out, 60u8)? }
+            else if slice_eq_str(esc, "GT") { out_push_byte(mut out, 62u8)? }
+            else if slice_eq_str(esc, "C") { out_push_byte(mut out, 44u8)? }
+            else if slice_eq_str(esc, "SP") { out_push_byte(mut out, 32u8)? }
+            else if slice_eq_str(esc, "RF") { out_push_byte(mut out, 38u8)? }
+            else if slice_eq_str(esc, "BP") { out_push_byte(mut out, 42u8)? }
+            else if slice_eq_str(esc, "LP") { out_push_byte(mut out, 40u8)? }
+            else if slice_eq_str(esc, "RP") { out_push_byte(mut out, 41u8)? }
+            else if esc.len() >= 2u64 && esc[0u64] == 117u8 {
+                // $u<hex>$
+                if esc.len() > 7u64 { fail .Invalid }
+                let cp: u32 = 0u32
+                for k in 1u64..esc.len() {
+                    if !is_ascii_hex(esc[k]) { fail .Invalid }
+                    cp = (cp << 4u32) | hex_val(esc[k])
+                }
+                push_utf8_cp(mut out, cp)?
+            } else {
+                // Unknown escape: emit literally like rustc-demangle
+                out_push_slice(mut out, seg[i..(j + 1u64)])?
+            }
+            i = j + 1u64
+        } else {
+            out_push_byte(mut out, c)?
+            i += 1u64
+        }
+    }
+}
+
+pub fn demangle_legacy(s: str, show_hash: bool) -> Option<str> {
+    let raw_vec = std.bytes.of_str(s)
+    let raw = raw_vec.view_of()
+    let n = raw.len()
+    if !is_symbol_like(raw) { return .None }
+    let start: u64 = 0u64
+    if n >= 4u64 && raw[0u64] == 95u8 && raw[1u64] == 95u8 && raw[2u64] == 90u8 && raw[3u64] == 78u8 {
+        start = 4u64
+    } else if n >= 3u64 && raw[0u64] == 95u8 && raw[1u64] == 90u8 && raw[2u64] == 78u8 {
+        start = 3u64
+    } else if n >= 2u64 && raw[0u64] == 90u8 && raw[1u64] == 78u8 {
+        start = 2u64
+    } else {
+        return .None
+    }
+
+    let inner_end: u64 = 0u64
+    let suf_start: u64 = n
+    let pos = start
+    let seg_starts: Vec<u64> = []
+    let seg_lens: Vec<u64> = []
+    while pos < n {
+        if raw[pos] == 69u8 { // 'E'
+            inner_end = pos
+            suf_start = pos + 1u64
+            break
+        }
+        if !is_ascii_digit(raw[pos]) { return .None }
+        let len: u64 = 0u64
+        while pos < n && is_ascii_digit(raw[pos]) {
+            let d = (raw[pos] - 48u8).to_u64()
+            if len > (std.u64.MAX - d) / 10u64 { return .None }
+            len = len * 10u64 + d
+            pos += 1u64
+        }
+        if len > n - pos { return .None }
+        seg_starts.push(pos)
+        seg_lens.push(len)
+        pos += len
+    }
+    if inner_end == 0u64 || seg_starts.is_empty() { return .None }
+    if suf_start < n {
+        if raw[suf_start] != 46u8 { return .None }
+        for j in suf_start..n {
+            let c = raw[j]
+            if !(is_ascii_alnum(c) || c == 46u8 || c == 95u8 || c == 36u8 || c == 64u8) {
+                return .None
+            }
+        }
+    }
+    let last_idx = seg_starts.len() - 1u64
+    let last_seg = raw[seg_starts[last_idx]..(seg_starts[last_idx] + seg_lens[last_idx])]
+    let has_hash = is_rust_hash_segment(last_seg)
+    let count = if has_hash && !show_hash { seg_starts.len() - 1u64 } else { seg_starts.len() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let ok = try {
+        for i in 0u64..count {
+            if i > 0u64 { out_push_str(mut out, "::")? }
+            let seg = raw[seg_starts[i]..(seg_starts[i] + seg_lens[i])]
+            decode_legacy_segment(mut out, seg)?
+        }
+        if suf_start < n {
+            let suf = raw[suf_start..n]
+            if !is_llvm_dot_suffix(suf) {
+                out_push_slice(mut out, suf)?
+            }
+        }
+        true
+    } catch {
+        DemangleError.Invalid | DemangleError.RecursionLimit | DemangleError.OutputTooLarge => false
+    }
+    if !ok { return .None }
+    let res = out.to_str() catch { std.Malformed { .. } => { return .None } }
+    .Some(res)
+}
+
+// ---------- RFC 2603 Rust v0 demangler ----------
+
+@derive(Copy)
+priv struct V0Parser {
+    data: [u8]
+    pos: u64
+    depth: u64
+    show_hash: bool
+    bound_lifetimes: u64
+}
+
+priv fn V0Parser.peek(p: V0Parser) -> Option<u8> {
+    if p.pos < p.data.len() { .Some(p.data[p.pos]) } else { .None }
+}
+
+priv fn V0Parser.next(mut p: V0Parser) -> u8 fails { DemangleError } {
+    if p.pos >= p.data.len() { fail .Invalid }
+    let b = p.data[p.pos]
+    p.pos += 1u64
+    b
+}
+
+priv fn V0Parser.eat(mut p: V0Parser, ch: u8) -> bool {
+    if p.pos < p.data.len() && p.data[p.pos] == ch {
+        p.pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn V0Parser.push_depth(mut p: V0Parser) fails { DemangleError } {
+    p.depth += 1u64
+    if p.depth > MAX_DEPTH { fail .RecursionLimit }
+}
+
+priv fn V0Parser.pop_depth(mut p: V0Parser) {
+    if p.depth > 0u64 { p.depth -= 1u64 }
+}
+
+priv fn V0Parser.parse_decimal(mut p: V0Parser) -> u64 fails { DemangleError } {
+    if p.pos >= p.data.len() || !is_ascii_digit(p.data[p.pos]) { fail .Invalid }
+    let first = p.data[p.pos]
+    p.pos += 1u64
+    if first == 48u8 { return 0u64 }
+    let val = (first - 48u8).to_u64()
+    while p.pos < p.data.len() && is_ascii_digit(p.data[p.pos]) {
+        let d = (p.data[p.pos] - 48u8).to_u64()
+        if val > (std.u64.MAX - d) / 10u64 { fail .Invalid }
+        val = val * 10u64 + d
+        p.pos += 1u64
+    }
+    val
+}
+
+priv fn V0Parser.parse_base62(mut p: V0Parser) -> u64 fails { DemangleError } {
+    if p.eat(95u8) { return 0u64 } // '_'
+    let x: u64 = 0u64
+    while p.pos < p.data.len() {
+        let b = p.next()?
+        if b == 95u8 {
+            if x == std.u64.MAX { fail .Invalid }
+            return x + 1u64
+        }
+        let d: u64 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u64() }
+        else if b >= 97u8 && b <= 122u8 { (b - 87u8).to_u64() }
+        else if b >= 65u8 && b <= 90u8 { (b - 29u8).to_u64() }
+        else { fail .Invalid }
+        if x > (std.u64.MAX - d) / 62u64 { fail .Invalid }
+        x = x * 62u64 + d
+    }
+    fail .Invalid
+}
+
+priv fn V0Parser.parse_opt_disambig(mut p: V0Parser) -> u64 fails { DemangleError } {
+    if p.eat(115u8) { // 's'
+        p.parse_base62()?
+    } else {
+        0u64
+    }
+}
+
+priv fn V0Parser.parse_backref(mut p: V0Parser) -> u64 fails { DemangleError } {
+    let start = p.pos - 1u64
+    let i = p.parse_base62()?
+    if i >= start { fail .Invalid }
+    i
+}
+
+priv fn push_hex_u64(mut out: std.bytes.Bytes, v: u64) fails { DemangleError } {
+    if v == 0u64 {
+        out_push_byte(mut out, 48u8)?
+        return
+    }
+    let digits: Vec<u8> = []
+    let x = v
+    while x > 0u64 {
+        let n = (x & 0xFu64).to_u8()
+        digits.push(if n < 10u8 { 48u8 + n } else { 87u8 + n })
+        x = x >> 4u64
+    }
+    let k = digits.len()
+    while k > 0u64 {
+        k -= 1u64
+        out_push_byte(mut out, digits[k])?
+    }
+}
+
+priv fn push_dec_u64(mut out: std.bytes.Bytes, v: u64) fails { DemangleError } {
+    if v == 0u64 {
+        out_push_byte(mut out, 48u8)?
+        return
+    }
+    let digits: Vec<u8> = []
+    let x = v
+    while x > 0u64 {
+        digits.push(48u8 + (x % 10u64).to_u8())
+        x /= 10u64
+    }
+    let k = digits.len()
+    while k > 0u64 {
+        k -= 1u64
+        out_push_byte(mut out, digits[k])?
+    }
+}
+
+priv fn punycode_adapt(delta: u64, num_points: u64, first: bool) -> u64 {
+    let d = if first { delta / 700u64 } else { delta / 2u64 }
+    d += d / num_points
+    let k: u64 = 0u64
+    while d > 455u64 {
+        d /= 35u64
+        k += 36u64
+    }
+    k + (36u64 * d) / (d + 38u64)
+}
+
+priv fn decode_punycode(ascii: [u8], encoded: [u8], mut out: std.bytes.Bytes) fails { DemangleError } {
+    let chars: Vec<u32> = Vec.with_capacity<u32>(ascii.len() + encoded.len())
+    for i in 0u64..ascii.len() {
+        chars.push(ascii[i].to_u32())
+    }
+    let n: u64 = 128u64
+    let i: u64 = 0u64
+    let bias: u64 = 72u64
+    let idx: u64 = 0u64
+    while idx < encoded.len() {
+        let oldi = i
+        let w: u64 = 1u64
+        let k: u64 = 36u64
+        loop {
+            if idx >= encoded.len() { fail .Invalid }
+            let b = encoded[idx]
+            idx += 1u64
+            let digit: u64 = if b >= 97u8 && b <= 122u8 { (b - 97u8).to_u64() }
+            else if b >= 48u8 && b <= 57u8 { 26u64 + (b - 48u8).to_u64() }
+            else { fail .Invalid }
+            if digit > (std.u64.MAX - i) / w { fail .Invalid }
+            i += digit * w
+            let t: u64 = if k <= bias { 1u64 }
+            else if k >= bias + 26u64 { 26u64 }
+            else { k - bias }
+            if digit < t { break }
+            let step = 36u64 - t
+            if w > std.u64.MAX / step { fail .Invalid }
+            w *= step
+            k += 36u64
+        }
+        let len1 = chars.len() + 1u64
+        bias = punycode_adapt(i - oldi, len1, oldi == 0u64)
+        let inc = i / len1
+        if inc > std.u64.MAX - n { fail .Invalid }
+        n += inc
+        i = i % len1
+        if n > 0x10FFFFu64 { fail .Invalid }
+        let cp = n.to_u32()
+        // Insert cp at index `i`
+        chars.push(0u32)
+        let m = chars.len() - 1u64
+        while m > i {
+            chars[m] = chars[m - 1u64]
+            m -= 1u64
+        }
+        chars[i] = cp
+        i += 1u64
+    }
+    for j in 0u64..chars.len() {
+        push_utf8_cp(mut out, chars[j])?
+    }
+}
+
+priv fn V0Parser.parse_ident(mut p: V0Parser, mut out: std.bytes.Bytes) fails { DemangleError } {
+    let is_punycode = p.eat(117u8) // 'u'
+    let byte_len = p.parse_decimal()?
+    if p.pos < p.data.len() && p.data[p.pos] == 95u8 {
+        p.pos += 1u64
+    }
+    if byte_len > p.data.len() - p.pos { fail .Invalid }
+    let raw = p.data[p.pos..(p.pos + byte_len)]
+    p.pos += byte_len
+    if !is_punycode {
+        out_push_slice(mut out, raw)?
+        return
+    }
+    if byte_len > MAX_PUNYCODE_LEN { fail .Invalid }
+    // Split on last '_'
+    let sep: Option<u64> = .None
+    for i in 0u64..byte_len {
+        if raw[i] == 95u8 { sep = .Some(i) }
+    }
+    match sep {
+        .Some(s) => decode_punycode(raw[0u64..s], raw[(s + 1u64)..byte_len], mut out)?
+        .None => decode_punycode(raw[0u64..0u64], raw, mut out)?
+    }
+}
+
+priv fn basic_type_name(tag: u8) -> Option<str> {
+    match tag {
+        97u8 => .Some("i8")       // 'a'
+        98u8 => .Some("bool")     // 'b'
+        99u8 => .Some("char")     // 'c'
+        100u8 => .Some("f64")     // 'd'
+        101u8 => .Some("str")     // 'e'
+        102u8 => .Some("f32")     // 'f'
+        104u8 => .Some("u8")      // 'h'
+        105u8 => .Some("isize")   // 'i'
+        106u8 => .Some("usize")   // 'j'
+        108u8 => .Some("i32")     // 'l'
+        109u8 => .Some("u32")     // 'm'
+        110u8 => .Some("i128")    // 'n'
+        111u8 => .Some("u128")    // 'o'
+        112u8 => .Some("_")       // 'p'
+        115u8 => .Some("i16")     // 's'
+        116u8 => .Some("u16")     // 't'
+        117u8 => .Some("()")      // 'u'
+        118u8 => .Some("...")     // 'v'
+        120u8 => .Some("i64")     // 'x'
+        121u8 => .Some("u64")     // 'y'
+        122u8 => .Some("!")       // 'z'
+        _ => .None
+    }
+}
+
+priv fn V0Parser.print_lifetime(mut p: V0Parser, mut out: std.bytes.Bytes, lt: u64) fails { DemangleError } {
+    if lt == 0u64 {
+        out_push_str(mut out, "'_")?
+        return
+    }
+    let idx = lt - 1u64
+    if idx >= p.bound_lifetimes { fail .Invalid }
+    out_push_byte(mut out, 39u8)?
+    if idx < 26u64 {
+        out_push_byte(mut out, 97u8 + idx.to_u8())?
+    } else {
+        out_push_byte(mut out, 97u8)?
+        push_dec_u64(mut out, idx)?
+    }
+}
+
+priv fn V0Parser.parse_hex_nibbles(mut p: V0Parser) -> [u8] fails { DemangleError } {
+    let start = p.pos
+    while p.pos < p.data.len() {
+        let b = p.data[p.pos]
+        if is_ascii_digit(b) || (b >= 97u8 && b <= 102u8) {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+    if !p.eat(95u8) { fail .Invalid } // '_'
+    p.data[start..(p.pos - 1u64)]
+}
+
+priv fn V0Parser.parse_binder(mut p: V0Parser) -> u64 fails { DemangleError } {
+    if p.eat(71u8) { // 'G'
+        let n = p.parse_base62()?
+        if n > 64u64 { fail .Invalid }
+        n
+    } else {
+        0u64
+    }
+}
+
+priv fn V0Parser.parse_const(mut p: V0Parser, mut out: std.bytes.Bytes) fails { DemangleError } {
+    p.push_depth()?
+    let tag = p.next()?
+    if tag == 66u8 { // 'B' backref
+        let target = p.parse_backref()?
+        let saved = p.pos
+        p.pos = target
+        p.parse_const(mut out)?
+        p.pos = saved
+    } else if tag == 112u8 { // 'p' placeholder
+        out_push_byte(mut out, 95u8)?
+    } else if tag == 98u8 { // 'b' bool
+        let nibs = p.parse_hex_nibbles()?
+        if nibs.len() == 1u64 && nibs[0u64] == 48u8 { out_push_str(mut out, "false")? }
+        else if nibs.len() == 1u64 && nibs[0u64] == 49u8 { out_push_str(mut out, "true")? }
+        else { fail .Invalid }
+    } else if tag == 99u8 { // 'c' char
+        let nibs = p.parse_hex_nibbles()?
+        let v: u32 = 0u32
+        if nibs.len() > 8u64 { fail .Invalid }
+        for i in 0u64..nibs.len() {
+            v = (v << 4u32) | hex_val(nibs[i])
+        }
+        out_push_byte(mut out, 39u8)?
+        if v == 10u32 { out_push_str(mut out, "\\n")? }
+        else if v == 13u32 { out_push_str(mut out, "\\r")? }
+        else if v == 9u32 { out_push_str(mut out, "\\t")? }
+        else { push_utf8_cp(mut out, v)? }
+        out_push_byte(mut out, 39u8)?
+    } else if tag == 104u8 || tag == 116u8 || tag == 109u8 || tag == 121u8 || tag == 106u8
+        || tag == 97u8 || tag == 115u8 || tag == 108u8 || tag == 120u8 || tag == 105u8
+        || tag == 110u8 || tag == 111u8 {
+        if p.eat(110u8) { out_push_byte(mut out, 45u8)? }
+        let nibs = p.parse_hex_nibbles()?
+        if nibs.len() <= 16u64 {
+            let v: u64 = 0u64
+            for i in 0u64..nibs.len() {
+                v = (v << 4u64) | hex_val(nibs[i]).to_u64()
+            }
+            push_dec_u64(mut out, v)?
+        } else {
+            out_push_str(mut out, "0x")?
+            out_push_slice(mut out, nibs)?
+        }
+    } else if tag == 82u8 { // 'R' ref const
+        p.parse_const(mut out)?
+    } else {
+        fail .Invalid
+    }
+    p.pop_depth()
+}
+
+priv fn V0Parser.parse_type(mut p: V0Parser, mut out: std.bytes.Bytes) fails { DemangleError } {
+    p.push_depth()?
+    let tag = p.next()?
+    if basic_type_name(tag) is .Some(name) {
+        out_push_str(mut out, name)?
+    } else if tag == 66u8 { // 'B' backref
+        let target = p.parse_backref()?
+        let saved = p.pos
+        p.pos = target
+        p.parse_type(mut out)?
+        p.pos = saved
+    } else if tag == 65u8 { // 'A' array
+        out_push_byte(mut out, 91u8)?
+        p.parse_type(mut out)?
+        out_push_str(mut out, "; ")?
+        p.parse_const(mut out)?
+        out_push_byte(mut out, 93u8)?
+    } else if tag == 83u8 { // 'S' slice
+        out_push_byte(mut out, 91u8)?
+        p.parse_type(mut out)?
+        out_push_byte(mut out, 93u8)?
+    } else if tag == 84u8 { // 'T' tuple
+        out_push_byte(mut out, 40u8)?
+        let cnt: u64 = 0u64
+        while !p.eat(69u8) { // 'E'
+            if cnt > 0u64 { out_push_str(mut out, ", ")? }
+            p.parse_type(mut out)?
+            cnt += 1u64
+        }
+        if cnt == 1u64 { out_push_byte(mut out, 44u8)? }
+        out_push_byte(mut out, 41u8)?
+    } else if tag == 82u8 || tag == 81u8 { // 'R' &T, 'Q' &mut T
+        out_push_byte(mut out, 38u8)?
+        if p.eat(76u8) {
+            let lt = p.parse_base62()?
+            if lt > 0u64 {
+                p.print_lifetime(mut out, lt)?
+                out_push_byte(mut out, 32u8)?
+            }
+        }
+        if tag == 81u8 { out_push_str(mut out, "mut ")? }
+        p.parse_type(mut out)?
+    } else if tag == 80u8 || tag == 79u8 { // 'P' *const T, 'O' *mut T
+        out_push_str(mut out, if tag == 80u8 { "*const " } else { "*mut " })?
+        p.parse_type(mut out)?
+    } else if tag == 70u8 { // 'F' fn sig
+        let prev_lt = p.bound_lifetimes
+        let binder = p.parse_binder()?
+        p.bound_lifetimes += binder
+        if binder > 0u64 { out_push_str(mut out, "for<...> ")? }
+        if p.eat(85u8) { out_push_str(mut out, "unsafe ")? }
+        if p.eat(75u8) {
+            out_push_str(mut out, "extern \"")?
+            if p.eat(67u8) { out_push_byte(mut out, 67u8)? }
+            else { p.parse_ident(mut out)? }
+            out_push_str(mut out, "\" ")?
+        }
+        out_push_str(mut out, "fn(")?
+        let cnt: u64 = 0u64
+        while !p.eat(69u8) {
+            if cnt > 0u64 { out_push_str(mut out, ", ")? }
+            p.parse_type(mut out)?
+            cnt += 1u64
+        }
+        out_push_byte(mut out, 41u8)?
+        if p.peek() is .Some(next_b) && next_b != 117u8 {
+            out_push_str(mut out, " -> ")?
+            p.parse_type(mut out)?
+        } else {
+            let _ = p.next()?
+        }
+        p.bound_lifetimes = prev_lt
+    } else if tag == 68u8 { // 'D' dyn trait
+        out_push_str(mut out, "dyn ")?
+        let prev_lt = p.bound_lifetimes
+        let binder = p.parse_binder()?
+        p.bound_lifetimes += binder
+        let cnt: u64 = 0u64
+        while !p.eat(69u8) {
+            if cnt > 0u64 { out_push_str(mut out, " + ")? }
+            let tbuf = std.bytes.Bytes.new()
+            p.parse_path(mut tbuf, false)?
+            let has_assoc = p.peek() is .Some(pb) && pb == 112u8
+            if has_assoc {
+                let tv = tbuf.view_of()
+                let had_gt = tv.len() > 0u64 && tv[tv.len() - 1u64] == 62u8
+                if had_gt {
+                    out_push_slice(mut out, tv[0u64..(tv.len() - 1u64)])?
+                } else {
+                    out_push_slice(mut out, tv)?
+                    out_push_byte(mut out, 60u8)?
+                }
+                let first_a = !had_gt
+                while p.eat(112u8) { // 'p' assoc type binding
+                    if !first_a { out_push_str(mut out, ", ")? }
+                    first_a = false
+                    p.parse_ident(mut out)?
+                    out_push_str(mut out, " = ")?
+                    p.parse_type(mut out)?
+                }
+                out_push_byte(mut out, 62u8)?
+            } else {
+                out_push_slice(mut out, tbuf.view_of())?
+            }
+            cnt += 1u64
+        }
+        if p.eat(76u8) {
+            let lt = p.parse_base62()?
+            if lt > 0u64 {
+                out_push_str(mut out, " + ")?
+                p.print_lifetime(mut out, lt)?
+            }
+        }
+        p.bound_lifetimes = prev_lt
+    } else {
+        p.pos -= 1u64
+        p.parse_path(mut out, false)?
+    }
+    p.pop_depth()
+}
+
+priv fn V0Parser.parse_path(mut p: V0Parser, mut out: std.bytes.Bytes, in_value: bool) fails { DemangleError } {
+    p.push_depth()?
+    let tag = p.next()?
+    if tag == 67u8 { // 'C' crate root
+        let dis = p.parse_opt_disambig()?
+        p.parse_ident(mut out)?
+        if p.show_hash && dis > 0u64 {
+            out_push_byte(mut out, 91u8)?
+            push_hex_u64(mut out, dis)?
+            out_push_byte(mut out, 93u8)?
+        }
+    } else if tag == 77u8 { // 'M' inherent impl
+        let _dis = p.parse_opt_disambig()?
+        // Skip impl path in display output (matches rustc-demangle `<T>`)
+        let dummy = std.bytes.Bytes.new()
+        let saved_show = p.show_hash
+        p.show_hash = false
+        p.parse_path(mut dummy, false)?
+        p.show_hash = saved_show
+        out_push_byte(mut out, 60u8)?
+        p.parse_type(mut out)?
+        out_push_byte(mut out, 62u8)?
+    } else if tag == 88u8 { // 'X' trait impl
+        let _dis = p.parse_opt_disambig()?
+        let dummy = std.bytes.Bytes.new()
+        let saved_show = p.show_hash
+        p.show_hash = false
+        p.parse_path(mut dummy, false)?
+        p.show_hash = saved_show
+        out_push_byte(mut out, 60u8)?
+        p.parse_type(mut out)?
+        out_push_str(mut out, " as ")?
+        p.parse_path(mut out, false)?
+        out_push_byte(mut out, 62u8)?
+    } else if tag == 89u8 { // 'Y' trait definition
+        out_push_byte(mut out, 60u8)?
+        p.parse_type(mut out)?
+        out_push_str(mut out, " as ")?
+        p.parse_path(mut out, false)?
+        out_push_byte(mut out, 62u8)?
+    } else if tag == 78u8 { // 'N' nested
+        let ns = p.next()?
+        if !is_ascii_lower(ns) && !is_ascii_upper(ns) { fail .Invalid }
+        p.parse_path(mut out, in_value)?
+        let dis = p.parse_opt_disambig()?
+        let name_buf = std.bytes.Bytes.new()
+        p.parse_ident(mut name_buf)?
+        if ns == 67u8 { // 'C' closure
+            out_push_str(mut out, "::{closure#")?
+            push_dec_u64(mut out, dis)?
+            out_push_byte(mut out, 125u8)?
+        } else if ns == 83u8 { // 'S' shim
+            out_push_str(mut out, "::{shim:")?
+            out_push_slice(mut out, name_buf.view_of())?
+            out_push_byte(mut out, 125u8)?
+        } else if !name_buf.is_empty() {
+            out_push_str(mut out, "::")?
+            out_push_slice(mut out, name_buf.view_of())?
+        }
+    } else if tag == 73u8 { // 'I' generic args
+        p.parse_path(mut out, in_value)?
+        if in_value { out_push_str(mut out, "::")? }
+        out_push_byte(mut out, 60u8)?
+        let cnt: u64 = 0u64
+        while !p.eat(69u8) {
+            if cnt > 0u64 { out_push_str(mut out, ", ")? }
+            if p.eat(76u8) {
+                let lt = p.parse_base62()?
+                p.print_lifetime(mut out, lt)?
+            } else if p.eat(75u8) {
+                p.parse_const(mut out)?
+            } else {
+                p.parse_type(mut out)?
+            }
+            cnt += 1u64
+        }
+        out_push_byte(mut out, 62u8)?
+    } else if tag == 66u8 { // 'B' backref
+        let target = p.parse_backref()?
+        let saved = p.pos
+        p.pos = target
+        p.parse_path(mut out, in_value)?
+        p.pos = saved
+    } else {
+        fail .Invalid
+    }
+    p.pop_depth()
+}
+
+pub fn demangle_v0(s: str, show_hash: bool) -> Option<str> {
+    let raw_vec = std.bytes.of_str(s)
+    let raw = raw_vec.view_of()
+    let n = raw.len()
+    if !is_symbol_like(raw) { return .None }
+    let start: u64 = 0u64
+    if n >= 3u64 && raw[0u64] == 95u8 && raw[1u64] == 95u8 && raw[2u64] == 82u8 {
+        start = 3u64
+    } else if n >= 2u64 && raw[0u64] == 95u8 && raw[1u64] == 82u8 {
+        start = 2u64
+    } else if n >= 1u64 && raw[0u64] == 82u8 {
+        start = 1u64
+    } else {
+        return .None
+    }
+    let (core_end, suf_start) = strip_llvm_suffix(raw)
+    let p = V0Parser {
+        data: raw[start..core_end],
+        pos: 0u64,
+        depth: 0u64,
+        show_hash: show_hash,
+        bound_lifetimes: 0u64,
+    }
+    let out = std.bytes.Bytes.with_capacity(n * 2u64)
+    let ok = try {
+        p.parse_path(mut out, true)?
+        // Optional instantiating crate
+        if p.pos < p.data.len() {
+            let dummy = std.bytes.Bytes.new()
+            p.parse_path(mut dummy, false)?
+        }
+        if p.pos != p.data.len() { fail DemangleError.Invalid }
+        if suf_start < n {
+            let suf = raw[suf_start..n]
+            if !is_llvm_dot_suffix(suf) {
+                out_push_slice(mut out, suf)?
+            }
+        }
+        true
+    } catch {
+        DemangleError.Invalid | DemangleError.RecursionLimit | DemangleError.OutputTooLarge => false
+    }
+    if !ok { return .None }
+    let res = out.to_str() catch { std.Malformed { .. } => { return .None } }
+    .Some(res)
+}
+
+pub fn classify_mangling(s: str) -> DemangleKind {
+    if demangle_v0(s, false) is .Some(_) { return .V0 }
+    if demangle_legacy(s, false) is .Some(_) { return .Legacy }
+    .None
+}
+
+pub fn try_demangle(s: str) -> Option<str> {
+    if demangle_v0(s, false) is .Some(v) { return .Some(v) }
+    demangle_legacy(s, false)
+}
+
+pub fn demangle_with_hash(s: str, show_hash: bool) -> str {
+    if demangle_v0(s, show_hash) is .Some(v) { return v }
+    if demangle_legacy(s, show_hash) is .Some(l) { return l }
+    s.clone()
+}
+
+pub fn demangle(s: str) -> str {
+    demangle_with_hash(s, false)
+}
