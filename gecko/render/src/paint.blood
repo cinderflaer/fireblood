@@ -2730,6 +2730,71 @@ priv fn parse_css_filter_ops(raw: str) -> Vec<CssFilterOp> {
     out
 }
 
+priv fn box_creates_stacking_ctx(st: ComputedStyle) -> bool {
+    st.z_index != 0
+        || st.opacity < 0.999
+        || st.position == PositionMode.Fixed
+        || st.position == PositionMode.Sticky
+        || st.translate_half_x
+        || st.translate_half_y
+        || st.translate_x_px != 0
+        || st.translate_y_px != 0
+        || st.translate_x_pct != 0
+        || st.translate_y_pct != 0
+        || st.transform_rotate_deg != 0.0
+        || st.transform_skew_x_deg != 0.0
+}
+
+priv fn subtree_has_pos_z(tree: LayoutTree, box_id: u32, depth: i64) -> bool {
+    if (depth > 12) { return false }
+    let bi = box_id.to_u64()
+    if (bi >= tree.boxes.len()) { return false }
+    let n = tree.boxes[bi].children.len()
+    for i in 0..n {
+        let cid = tree.boxes[bi].children[i]
+        let cbi = cid.to_u64()
+        if (cbi >= tree.boxes.len()) { continue }
+        let cst = tree.boxes[cbi].style
+        if (cst.z_index > 0) {
+            return true
+        }
+        if (!box_creates_stacking_ctx(cst) && !cst.overflow_clip_x && !cst.overflow_clip_y && !cst.overflow_hidden) {
+            if (subtree_has_pos_z(tree, cid, depth + 1)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn collect_pos_z_descendants(
+    tree: LayoutTree,
+    box_id: u32,
+    clip: ClipRect,
+    depth: i64,
+    mut out_ids: Vec<u32>,
+    mut out_z: Vec<i64>,
+    mut out_clips: Vec<ClipRect>,
+) {
+    if (depth > 12) { return }
+    let bi = box_id.to_u64()
+    if (bi >= tree.boxes.len()) { return }
+    let n = tree.boxes[bi].children.len()
+    for i in 0..n {
+        let cid = tree.boxes[bi].children[i]
+        let cbi = cid.to_u64()
+        if (cbi >= tree.boxes.len()) { continue }
+        let cst = tree.boxes[cbi].style
+        if (cst.z_index > 0) {
+            out_ids.push(cid)
+            out_z.push(cst.z_index)
+            out_clips.push(clip.clone())
+        } else if (!box_creates_stacking_ctx(cst) && !cst.overflow_clip_x && !cst.overflow_clip_y && !cst.overflow_hidden) {
+            collect_pos_z_descendants(tree, cid, clip, depth + 1, mut out_ids, mut out_z, mut out_clips)
+        }
+    }
+}
+
 priv fn paint_box_inner(
     mut c: Canvas,
     doc: fireblood_gecko_html5.HtmlDocument,
@@ -3334,8 +3399,10 @@ priv fn paint_box_inner(
         }
     }
 
-    // CSS Positioned Layout L3 §3.5: sort sibling children by ascending `z-index` when any sibling
-    // establishes a positive stacking order (e.g. `position: sticky; z-index: 50` above `-mt-28` main).
+    // CSS 2.1 Appendix E / Positioned Layout L3 §3.5: sort sibling children by ascending `z-index`
+    // when any sibling establishes a stacking order, and hoist positive-`z` descendants out of
+    // non-stacking-context `z-index: 0` siblings so e.g. `header{z:1}` never overpaints a nested
+    // `.hero-card{z:2; top:-7em}` inside a `section{position:relative}` wrapper.
     let n_ch = tree.boxes[bi].children.len()
     let has_pos_z = for i in 0..n_ch {
         if (tree.boxes[tree.boxes[bi].children[i].to_u64()].style.z_index != 0) {
@@ -3349,18 +3416,91 @@ priv fn paint_box_inner(
         for i in 0..n_ch {
             ord.push(tree.boxes[bi].children[i])
         }
-        for i in 1..n_ch {
-            let key_id = ord[i]
-            let key_z = tree.boxes[key_id.to_u64()].style.z_index
-            let j = i
-            while (j > 0 && tree.boxes[ord[j - 1].to_u64()].style.z_index > key_z) {
-                ord[j] = ord[j - 1]
-                j -= 1
+        let hoisted: Vec<u32> = []
+        let hoisted_z: Vec<i64> = []
+        let hoisted_clips: Vec<ClipRect> = []
+        let has_hoist = for i in 0..n_ch {
+            let cid = ord[i]
+            let cst_h = tree.boxes[cid.to_u64()].style
+            if (cst_h.z_index == 0 && !box_creates_stacking_ctx(cst_h) && !cst_h.overflow_clip_x && !cst_h.overflow_clip_y && !cst_h.overflow_hidden && subtree_has_pos_z(tree, cid, 0)) {
+                break true
             }
-            ord[j] = key_id
+        } else {
+            false
         }
-        for i in 0..n_ch {
-            paint_box(mut c, doc, ext, mut fonts, tree, ord[i], child_clip, suppressed, underlays)
+        if (has_hoist) {
+            // Paint negative-z siblings first.
+            for i in 0..n_ch {
+                let cid = ord[i]
+                if (tree.boxes[cid.to_u64()].style.z_index < 0) {
+                    paint_box(mut c, doc, ext, mut fonts, tree, cid, child_clip, suppressed, underlays)
+                }
+            }
+            // Paint z==0 siblings (deferring positive-z descendants inside non-stacking-context boxes)
+            // and collect direct positive-z siblings into the same stacking-context list.
+            for i in 0..n_ch {
+                let cid = ord[i]
+                let cz = tree.boxes[cid.to_u64()].style.z_index
+                if (cz == 0) {
+                    let cst_h = tree.boxes[cid.to_u64()].style
+                    if (!box_creates_stacking_ctx(cst_h) && !cst_h.overflow_clip_x && !cst_h.overflow_clip_y && !cst_h.overflow_hidden && subtree_has_pos_z(tree, cid, 0)) {
+                        collect_pos_z_descendants(tree, cid, child_clip, 0, mut hoisted, mut hoisted_z, mut hoisted_clips)
+                        let cur_sup: Vec<bool> = if (suppressed.len() >= doc.nodes.len()) {
+                            suppressed.to_vec()
+                        } else {
+                            let s: Vec<bool> = Vec.filled(doc.nodes.len(), false)
+                            for si in 0..suppressed.len() { s[si] = suppressed[si] }
+                            s
+                        }
+                        for hi in 0..hoisted.len() {
+                            let hnid = tree.boxes[hoisted[hi].to_u64()].node_id.to_u64()
+                            if (hnid < cur_sup.len()) {
+                                cur_sup[hnid] = true
+                            }
+                        }
+                        paint_box(mut c, doc, ext, mut fonts, tree, cid, child_clip, cur_sup.view_of(), underlays)
+                    } else {
+                        paint_box(mut c, doc, ext, mut fonts, tree, cid, child_clip, suppressed, underlays)
+                    }
+                } else if (cz > 0) {
+                    hoisted.push(cid)
+                    hoisted_z.push(cz)
+                    hoisted_clips.push(child_clip.clone())
+                }
+            }
+            // Stable insertion sort of all collected positive-z boxes by ascending z-index.
+            for i in 1..hoisted.len() {
+                let k_id = hoisted[i]
+                let k_z = hoisted_z[i]
+                let k_cl = hoisted_clips[i]
+                let j = i
+                while (j > 0 && hoisted_z[j - 1] > k_z) {
+                    hoisted[j] = hoisted[j - 1]
+                    hoisted_z[j] = hoisted_z[j - 1]
+                    hoisted_clips[j] = hoisted_clips[j - 1]
+                    j -= 1
+                }
+                hoisted[j] = k_id
+                hoisted_z[j] = k_z
+                hoisted_clips[j] = k_cl
+            }
+            for i in 0..hoisted.len() {
+                paint_box(mut c, doc, ext, mut fonts, tree, hoisted[i], hoisted_clips[i], suppressed, underlays)
+            }
+        } else {
+            for i in 1..n_ch {
+                let key_id = ord[i]
+                let key_z = tree.boxes[key_id.to_u64()].style.z_index
+                let j = i
+                while (j > 0 && tree.boxes[ord[j - 1].to_u64()].style.z_index > key_z) {
+                    ord[j] = ord[j - 1]
+                    j -= 1
+                }
+                ord[j] = key_id
+            }
+            for i in 0..n_ch {
+                paint_box(mut c, doc, ext, mut fonts, tree, ord[i], child_clip, suppressed, underlays)
+            }
         }
     } else {
         for i in 0..n_ch {
