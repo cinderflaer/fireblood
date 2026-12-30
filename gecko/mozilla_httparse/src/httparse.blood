@@ -1,0 +1,413 @@
+namespace fireblood_gecko_mozilla_httparse
+
+// Pure-Blood port of `httparse` (`engine/third_party/rust/httparse/`):
+// zero-copy incremental HTTP/1.x request, response, header, and strict
+// RFC 9112 anti-smuggling chunk-size parsers. Zero unsafe, zero dependencies.
+
+/// Incremental parse outcome returning consumed byte count on completion.
+@derive(Copy, Eq)
+pub enum ParseStatus<T> {
+    Complete(u64, T),
+    Partial,
+}
+
+/// Errors produced by strict RFC 9110 / RFC 9112 HTTP/1.x parsing.
+@derive(Copy, Eq)
+pub enum HttpParseErr {
+    HeaderName,
+    HeaderValue,
+    NewLine,
+    Status,
+    Token,
+    TooManyHeaders,
+    Version,
+    InvalidChunkSize,
+}
+
+/// Zero-copy byte span pair for a single HTTP header line.
+@derive(Copy, Eq)
+pub struct HeaderSpan {
+    pub name_start: u64,
+    pub name_end: u64,
+    pub val_start: u64,
+    pub val_end: u64,
+}
+
+/// Zero-copy parsed HTTP/1.x request head (`version`: `0` = 1.0, `1` = 1.1).
+@derive(Eq)
+pub struct ParsedRequest {
+    pub method_start: u64,
+    pub method_end: u64,
+    pub path_start: u64,
+    pub path_end: u64,
+    pub version: u8,
+    pub headers: Vec<HeaderSpan>,
+}
+
+/// Zero-copy parsed HTTP/1.x response head (`version`: `0` = 1.0, `1` = 1.1).
+@derive(Eq)
+pub struct ParsedResponse {
+    pub version: u8,
+    pub code: u16,
+    pub reason_start: u64,
+    pub reason_end: u64,
+    pub headers: Vec<HeaderSpan>,
+}
+
+/// RFC 9110 `tchar` check matching `httparse::TOKEN_MAP`.
+pub fn is_token_byte(b: u8) -> bool {
+    if b >= 65 && b <= 90 { return true } // A-Z
+    if b >= 97 && b <= 122 { return true } // a-z
+    if b >= 48 && b <= 57 { return true } // 0-9
+    b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 || b == 42
+        || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 || b == 96
+        || b == 124 || b == 126
+}
+
+/// Request-target URI byte check matching `httparse::URI_MAP`.
+pub fn is_uri_byte(b: u8) -> bool {
+    (b >= 0x21u8 && b <= 0x7eu8) || b >= 0x80u8
+}
+
+/// Header value byte check matching `httparse::HEADER_VALUE_MAP` (rejects NUL/CR/LF/DEL/CTLs).
+pub fn is_header_value_byte(b: u8) -> bool {
+    b == 0x09u8 || (b >= 0x20u8 && b <= 0x7eu8) || b >= 0x80u8
+}
+
+priv fn hex_val(b: u8) -> Option<u64> {
+    if b >= 48 && b <= 57 {
+        return .Some((b - 48).to_u64())
+    }
+    if b >= 97 && b <= 102 {
+        return .Some((b - 97 + 10).to_u64())
+    }
+    if b >= 65 && b <= 70 {
+        return .Some((b - 65 + 10).to_u64())
+    }
+    .None
+}
+
+priv fn parse_http_version(buf: [u8], pos: u64) -> Result<ParseStatus<u8>, HttpParseErr> {
+    let n = buf.len()
+    if pos + 8 > n {
+        // Check prefix bytes early so garbage fails immediately
+        let avail = n - pos
+        let prefix = "HTTP/1."
+        let limit = if avail < 7 { avail } else { 7 }
+        let i: u64 = 0
+        while i < limit {
+            if buf[pos + i] != prefix.byte(i) {
+                return .Err(.Version)
+            }
+            i += 1
+        }
+        return .Ok(.Partial)
+    }
+    if buf[pos] != 72u8 || buf[pos + 1] != 84u8 || buf[pos + 2] != 84u8
+        || buf[pos + 3] != 80u8 || buf[pos + 4] != 47u8
+        || buf[pos + 5] != 49u8 || buf[pos + 6] != 46u8
+    {
+        return .Err(.Version)
+    }
+    let minor = buf[pos + 7]
+    if minor == 48u8 {
+        return .Ok(.Complete(pos + 8, 0u8))
+    }
+    if minor == 49u8 {
+        return .Ok(.Complete(pos + 8, 1u8))
+    }
+    .Err(.Version)
+}
+
+priv fn expect_crlf(buf: [u8], pos: u64) -> Result<ParseStatus<u64>, HttpParseErr> {
+    let n = buf.len()
+    if pos >= n {
+        return .Ok(.Partial)
+    }
+    let b0 = buf[pos]
+    if b0 != 13u8 {
+        return .Err(.NewLine)
+    }
+    if pos + 1 >= n {
+        return .Ok(.Partial)
+    }
+    if buf[pos + 1] != 10u8 {
+        return .Err(.NewLine)
+    }
+    .Ok(.Complete(pos + 2, pos + 2))
+}
+
+/// Parses standalone or trailer HTTP headers up to the terminating `"\r\n"`.
+/// Rejects NUL, bare CR/LF, invalid header names, space before `:`, and obs-fold.
+pub fn parse_headers_from(buf: [u8], start: u64, max_headers: u64) -> Result<ParseStatus<Vec<HeaderSpan>>, HttpParseErr> {
+    let n = buf.len()
+    let pos = start
+    let headers: Vec<HeaderSpan> = Vec.new()
+
+    loop {
+        if pos >= n {
+            return .Ok(.Partial)
+        }
+        // Empty line ends header block
+        if buf[pos] == 13u8 {
+            if pos + 1 >= n {
+                return .Ok(.Partial)
+            }
+            if buf[pos + 1] != 10u8 {
+                return .Err(.NewLine)
+            }
+            return .Ok(.Complete(pos + 2, headers))
+        }
+        if buf[pos] == 10u8 {
+            return .Err(.NewLine)
+        }
+        // Header limit check before parsing next line
+        if headers.len() >= max_headers {
+            return .Err(.TooManyHeaders)
+        }
+
+        // Header name: 1*tchar followed immediately by ':' (rejects obs-fold & SP before ':')
+        let name_start = pos
+        while pos < n && is_token_byte(buf[pos]) {
+            pos += 1
+        }
+        if pos >= n {
+            return .Ok(.Partial)
+        }
+        if pos == name_start || buf[pos] != 58u8 { // ':'
+            return .Err(.HeaderName)
+        }
+        let name_end = pos
+        pos += 1 // skip ':'
+
+        // Skip optional leading OWS (SP or HTAB)
+        while pos < n && (buf[pos] == 32u8 || buf[pos] == 9u8) {
+            pos += 1
+        }
+        let val_start = pos
+        while pos < n && is_header_value_byte(buf[pos]) {
+            pos += 1
+        }
+        if pos >= n {
+            return .Ok(.Partial)
+        }
+        if buf[pos] != 13u8 {
+            return .Err(.HeaderValue)
+        }
+        let raw_val_end = pos
+        if pos + 1 >= n {
+            return .Ok(.Partial)
+        }
+        if buf[pos + 1] != 10u8 {
+            return .Err(.NewLine)
+        }
+        // Trim trailing OWS from value
+        let val_end = raw_val_end
+        while val_end > val_start && (buf[val_end - 1] == 32u8 || buf[val_end - 1] == 9u8) {
+            val_end -= 1
+        }
+        headers.push(HeaderSpan {
+            name_start: name_start,
+            name_end: name_end,
+            val_start: val_start,
+            val_end: val_end,
+        })
+        pos += 2
+    }
+}
+
+/// Parses standalone HTTP headers starting at offset 0.
+pub fn parse_headers(buf: [u8], max_headers: u64) -> Result<ParseStatus<Vec<HeaderSpan>>, HttpParseErr> {
+    parse_headers_from(buf, 0, max_headers)
+}
+
+/// Parses an HTTP/1.x request head (`METHOD SP TARGET SP HTTP/1.x CRLF headers CRLF`).
+pub fn parse_request(buf: [u8], max_headers: u64) -> Result<ParseStatus<ParsedRequest>, HttpParseErr> {
+    let n = buf.len()
+    let pos: u64 = 0
+
+    // Method: 1*tchar
+    while pos < n && is_token_byte(buf[pos]) {
+        pos += 1
+    }
+    if pos >= n {
+        return .Ok(.Partial)
+    }
+    if pos == 0 || buf[pos] != 32u8 {
+        return .Err(.Token)
+    }
+    let method_end = pos
+    pos += 1
+
+    // Request target: 1*uri_byte
+    let path_start = pos
+    while pos < n && is_uri_byte(buf[pos]) {
+        pos += 1
+    }
+    if pos >= n {
+        return .Ok(.Partial)
+    }
+    if pos == path_start || buf[pos] != 32u8 {
+        return .Err(.Token)
+    }
+    let path_end = pos
+    pos += 1
+
+    // Version
+    let version: u8 = match parse_http_version(buf, pos)? {
+        .Partial => return .Ok(.Partial),
+        .Complete(next_pos, v) => {
+            pos = next_pos
+            v
+        },
+    }
+
+    // Request line CRLF
+    match expect_crlf(buf, pos)? {
+        .Partial => return .Ok(.Partial),
+        .Complete(next_pos, _) => { pos = next_pos },
+    }
+
+    // Headers
+    match parse_headers_from(buf, pos, max_headers)? {
+        .Partial => .Ok(.Partial),
+        .Complete(end_pos, hdrs) => .Ok(.Complete(end_pos, ParsedRequest {
+            method_start: 0,
+            method_end: method_end,
+            path_start: path_start,
+            path_end: path_end,
+            version: version,
+            headers: hdrs,
+        })),
+    }
+}
+
+/// Parses an HTTP/1.x response head (`HTTP/1.x SP DDD [SP reason] CRLF headers CRLF`).
+pub fn parse_response(buf: [u8], max_headers: u64) -> Result<ParseStatus<ParsedResponse>, HttpParseErr> {
+    let n = buf.len()
+    let pos: u64 = 0
+
+    let version: u8 = match parse_http_version(buf, pos)? {
+        .Partial => return .Ok(.Partial),
+        .Complete(next_pos, v) => {
+            pos = next_pos
+            v
+        },
+    }
+
+    if pos >= n {
+        return .Ok(.Partial)
+    }
+    if buf[pos] != 32u8 {
+        return .Err(.Status)
+    }
+    pos += 1
+
+    // 3 ASCII status digits
+    if pos + 3 > n {
+        let i: u64 = 0
+        while pos + i < n {
+            let b = buf[pos + i]
+            if b < 48 || b > 57 {
+                return .Err(.Status)
+            }
+            i += 1
+        }
+        return .Ok(.Partial)
+    }
+    let d0 = buf[pos]
+    let d1 = buf[pos + 1]
+    let d2 = buf[pos + 2]
+    if d0 < 48 || d0 > 57 || d1 < 48 || d1 > 57 || d2 < 48 || d2 > 57 {
+        return .Err(.Status)
+    }
+    let code = ((d0 - 48).to_u16() * 100u16) + ((d1 - 48).to_u16() * 10u16) + (d2 - 48).to_u16()
+    pos += 3
+
+    if pos >= n {
+        return .Ok(.Partial)
+    }
+    let reason_start = pos
+    let reason_end = pos
+    if buf[pos] == 32u8 {
+        pos += 1
+        reason_start = pos
+        while pos < n && is_header_value_byte(buf[pos]) {
+            pos += 1
+        }
+        if pos >= n {
+            return .Ok(.Partial)
+        }
+        reason_end = pos
+    } else if buf[pos] != 13u8 {
+        return .Err(.Status)
+    }
+
+    match expect_crlf(buf, pos)? {
+        .Partial => return .Ok(.Partial),
+        .Complete(next_pos, _) => { pos = next_pos },
+    }
+
+    match parse_headers_from(buf, pos, max_headers)? {
+        .Partial => .Ok(.Partial),
+        .Complete(end_pos, hdrs) => .Ok(.Complete(end_pos, ParsedResponse {
+            version: version,
+            code: code,
+            reason_start: reason_start,
+            reason_end: reason_end,
+            headers: hdrs,
+        })),
+    }
+}
+
+/// Parses an RFC 9112 chunk-size line (`1*HEXDIG [;ext] CRLF`) with checked `u64` overflow.
+pub fn parse_chunk_size(buf: [u8]) -> Result<ParseStatus<u64>, HttpParseErr> {
+    let n = buf.len()
+    if n == 0 {
+        return .Ok(.Partial)
+    }
+    let pos: u64 = 0
+    let size: u64 = 0
+    let digits: u64 = 0
+
+    while pos < n {
+        if hex_val(buf[pos]) is .Some(d) {
+            if size > (std.u64.MAX - d) / 16u64 {
+                return .Err(.InvalidChunkSize)
+            }
+            size = (size * 16u64) + d
+            digits += 1
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if digits == 0 {
+        return .Err(.InvalidChunkSize)
+    }
+    if pos >= n {
+        return .Ok(.Partial)
+    }
+
+    // Optional ';ext=val' chunk extension
+    if buf[pos] == 59u8 { // ';'
+        pos += 1
+        while pos < n && is_header_value_byte(buf[pos]) {
+            pos += 1
+        }
+        if pos >= n {
+            return .Ok(.Partial)
+        }
+    }
+
+    if buf[pos] != 13u8 {
+        return .Err(.InvalidChunkSize)
+    }
+    if pos + 1 >= n {
+        return .Ok(.Partial)
+    }
+    if buf[pos + 1] != 10u8 {
+        return .Err(.InvalidChunkSize)
+    }
+    .Ok(.Complete(pos + 2, size))
+}
