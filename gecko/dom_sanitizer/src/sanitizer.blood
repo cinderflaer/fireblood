@@ -1,0 +1,509 @@
+namespace fireblood_gecko_dom_sanitizer
+
+// Streaming HTML5 tag/attribute tokenizer and stack-balanced W3C Sanitizer API engine.
+
+priv fn check_out_budget(out: str, max_bytes: u64) fails { SanitizerError } {
+    if out.len() > max_bytes {
+        fail SanitizerError.OutputTooLarge
+    }
+}
+
+priv fn find_bytes_from(s: str, start: u64, needle: str) -> i64 {
+    if needle.len() == 0 || start + needle.len() > s.len() {
+        return -1
+    }
+    let limit = s.len() - needle.len()
+    let i = start
+    while i <= limit {
+        let ok = for j in 0..needle.len() {
+            if s.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+/// Find matching closing tag `</tag>` case-insensitively for HTML5 rawtext elements (`<script>`, `<style>`, etc.).
+priv fn find_rawtext_close(s: str, start: u64, tag: str) -> u64 {
+    let n = s.len()
+    let tlen = tag.len()
+    let i = start
+    while i + 2 + tlen <= n {
+        if s.byte(i) == 0x3Cu8 && s.byte(i + 1) == 0x2Fu8 {
+            let match_ok = for j in 0..tlen {
+                if !eq_ascii_icase_byte(s.byte(i + 2 + j), tag.byte(j)) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if match_ok {
+                let after = i + 2 + tlen
+                if after < n {
+                    let ab = s.byte(after)
+                    if ab == 0x3Eu8 || ab == 0x2Fu8 || is_ascii_ws(ab) {
+                        // Advance past closing `>`
+                        let end_p = after
+                        while end_p < n && s.byte(end_p) != 0x3Eu8 {
+                            end_p += 1
+                        }
+                        if end_p < n { return end_p + 1 }
+                        return n
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+priv struct ParsedAttr {
+    name: str,
+    value: str,
+}
+
+/// Parse attributes starting at `pos` up to `>` (returning attrs and index past `>`).
+/// Handles double-quoted, single-quoted, unquoted, boolean, and slash-separated (`<svg/onload=1>`) attrs.
+priv fn parse_tag_attrs(s: str, start: u64) -> (Vec<ParsedAttr>, u64) {
+    let attrs: Vec<ParsedAttr> = []
+    let seen: Vec<str> = []
+    let pos = start
+    let n = s.len()
+    while pos < n {
+        while pos < n && (is_ascii_ws(s.byte(pos)) || s.byte(pos) == 0x2Fu8) {
+            pos += 1
+        }
+        if pos >= n { break }
+        if s.byte(pos) == 0x3Eu8 {
+            pos += 1
+            break
+        }
+        // Parse attribute name
+        let name_start = pos
+        while pos < n {
+            let b = s.byte(pos)
+            if is_ascii_ws(b) || b == 0x3Du8 || b == 0x3Eu8 || b == 0x2Fu8 {
+                break
+            }
+            pos += 1
+        }
+        let raw_name = s[name_start..pos]
+        let name = ascii_lower(raw_name)
+        while pos < n && is_ascii_ws(s.byte(pos)) {
+            pos += 1
+        }
+        let val = ""
+        if pos < n && s.byte(pos) == 0x3Du8 {
+            pos += 1
+            while pos < n && is_ascii_ws(s.byte(pos)) {
+                pos += 1
+            }
+            if pos < n {
+                let q = s.byte(pos)
+                if q == 0x22u8 || q == 0x27u8 {
+                    pos += 1
+                    let vstart = pos
+                    while pos < n && s.byte(pos) != q {
+                        pos += 1
+                    }
+                    val = s[vstart..pos].clone()
+                    if pos < n && s.byte(pos) == q {
+                        pos += 1
+                    }
+                } else {
+                    let vstart = pos
+                    while pos < n {
+                        let b = s.byte(pos)
+                        if is_ascii_ws(b) || b == 0x3Eu8 {
+                            break
+                        }
+                        pos += 1
+                    }
+                    val = s[vstart..pos].clone()
+                }
+            }
+        }
+        if name.len() > 0 && attrs.len() < SANITIZER_MAX_ATTRS_PER_TAG {
+            // HTML5 duplicate attribute rule: first occurrence wins.
+            let dup = for k in 0..seen.len() {
+                if seen[k] == name {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                seen.push(name.clone())
+                attrs.push(ParsedAttr { name: name, value: val })
+            }
+        }
+    }
+    (attrs, pos)
+}
+
+priv fn is_valid_safe_tag_name(tag: str) -> bool {
+    if tag.len() == 0 || !is_ascii_alpha(tag.byte(0)) {
+        return false
+    }
+    for i in 1..tag.len() {
+        let b = tag.byte(i)
+        if !is_ascii_alnum(b) && b != 0x2Du8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_safe_attr_name(name: str) -> bool {
+    if name.len() == 0 || !is_ascii_alpha(name.byte(0)) {
+        return false
+    }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !is_ascii_alnum(b) && b != 0x2Du8 && b != 0x5Fu8 && b != 0x3Au8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn close_matching_open(mut out: str, mut open_stack: Vec<str>, tag: str, max_out: u64) fails { SanitizerError } {
+    let found: i64 = -1
+    let idx = open_stack.len()
+    while idx > 0 {
+        idx -= 1
+        if open_stack[idx] == tag {
+            found = idx.to_i64()
+            break
+        }
+    }
+    if found < 0 {
+        return
+    }
+    let f = found.to_u64()
+    while open_stack.len() > f {
+        let top = open_stack.pop() catch { NotFound { .. } => break }
+        if top.len() > 0 {
+            out.push("</")
+            out.push(top)
+            out.push(">")
+            check_out_budget(out, max_out)?
+        }
+    }
+}
+
+priv fn pop_matching_drop(mut drop_stack: Vec<str>, tag: str) -> bool {
+    let found: i64 = -1
+    let idx = drop_stack.len()
+    while idx > 0 {
+        idx -= 1
+        if drop_stack[idx] == tag {
+            found = idx.to_i64()
+            break
+        }
+    }
+    if found < 0 {
+        return false
+    }
+    let f = found.to_u64()
+    while drop_stack.len() > f {
+        let _ = drop_stack.pop() catch { NotFound { .. } => break }
+    }
+    true
+}
+
+/// Sanitize untrusted HTML with an explicit `SanitizerConfig`.
+pub fn sanitize_html_with_config(input: str, cfg: SanitizerConfig) -> SanitizeResult fails { SanitizerError } {
+    if input.len() > cfg.max_input_bytes {
+        fail SanitizerError.InputTooLarge
+    }
+    let out = ""
+    let stats = empty_sanitize_stats()
+    let open_stack: Vec<str> = []
+    let drop_stack: Vec<str> = []
+    let tokens: u64 = 0
+    let n = input.len()
+    let pos: u64 = 0
+
+    while pos < n {
+        tokens += 1
+        if tokens > SANITIZER_MAX_TOKENS {
+            fail SanitizerError.TooManyTokens
+        }
+        let lt_pos: i64 = -1
+        let scan = pos
+        while scan < n {
+            if input.byte(scan) == 0x3Cu8 {
+                lt_pos = scan.to_i64()
+                break
+            }
+            scan += 1
+        }
+        if lt_pos < 0 {
+            if drop_stack.len() == 0 {
+                push_escaped_text(mut out, input[pos..n])
+                check_out_budget(out, cfg.max_output_bytes)?
+            }
+            break
+        }
+        let lp = lt_pos.to_u64()
+        if lp > pos {
+            if drop_stack.len() == 0 {
+                push_escaped_text(mut out, input[pos..lp])
+                check_out_budget(out, cfg.max_output_bytes)?
+            }
+            pos = lp
+        }
+
+        // At `<`
+        if pos + 1 >= n {
+            if drop_stack.len() == 0 {
+                out.push("&lt;")
+                check_out_budget(out, cfg.max_output_bytes)?
+            }
+            break
+        }
+        let next_b = input.byte(pos + 1)
+
+        // Comment or declaration (`<!...`)
+        if next_b == 0x21u8 {
+            if pos + 4 <= n && input.byte(pos + 2) == 0x2Du8 && input.byte(pos + 3) == 0x2Du8 {
+                // HTML comment `<!-- ... -->` (also handles bogus `<!-->` / `<!--->`)
+                if pos + 4 < n && input.byte(pos + 4) == 0x3Eu8 {
+                    stats.comments_dropped += 1
+                    pos += 5
+                    continue
+                }
+                if pos + 5 < n && input.byte(pos + 4) == 0x2Du8 && input.byte(pos + 5) == 0x3Eu8 {
+                    stats.comments_dropped += 1
+                    pos += 6
+                    continue
+                }
+                let close_c = find_bytes_from(input, pos + 4, "-->")
+                let close_bang = find_bytes_from(input, pos + 4, "--!>")
+                let end_c: u64 = n
+                let body_end: u64 = n
+                if close_c >= 0 && (close_bang < 0 || close_c <= close_bang) {
+                    body_end = close_c.to_u64()
+                    end_c = body_end + 3
+                } else if close_bang >= 0 {
+                    body_end = close_bang.to_u64()
+                    end_c = body_end + 4
+                }
+                if cfg.allow_comments && drop_stack.len() == 0 {
+                    push_safe_comment(mut out, input[pos + 4..body_end])
+                    check_out_budget(out, cfg.max_output_bytes)?
+                } else {
+                    stats.comments_dropped += 1
+                }
+                pos = end_c
+                continue
+            }
+            // CDATA or DOCTYPE or bogus declaration -> strip up to `>` (or `]]>`)
+            if pos + 9 <= n && input[pos..pos + 9] == "<![CDATA[" {
+                let close_cd = find_bytes_from(input, pos + 9, "]]>")
+                if close_cd >= 0 {
+                    if drop_stack.len() == 0 {
+                        push_escaped_text(mut out, input[pos + 9..close_cd.to_u64()])
+                        check_out_budget(out, cfg.max_output_bytes)?
+                    }
+                    pos = close_cd.to_u64() + 3
+                } else {
+                    if drop_stack.len() == 0 {
+                        push_escaped_text(mut out, input[pos + 9..n])
+                        check_out_budget(out, cfg.max_output_bytes)?
+                    }
+                    pos = n
+                }
+                continue
+            }
+            let gt = pos + 2
+            while gt < n && input.byte(gt) != 0x3Eu8 { gt += 1 }
+            stats.pis_dropped += 1
+            pos = if gt < n { gt + 1 } else { n }
+            continue
+        }
+
+        // Processing instruction (`<?...?>` or `<?...>`)
+        if next_b == 0x3Fu8 {
+            let gt = pos + 2
+            while gt < n && input.byte(gt) != 0x3Eu8 { gt += 1 }
+            stats.pis_dropped += 1
+            pos = if gt < n { gt + 1 } else { n }
+            continue
+        }
+
+        // Closing tag (`</tag...>`)
+        if next_b == 0x2Fu8 {
+            let name_start = pos + 2
+            if name_start >= n || !is_ascii_alpha(input.byte(name_start)) {
+                // Bogus closing tag -> skip to `>`
+                let gt = name_start
+                while gt < n && input.byte(gt) != 0x3Eu8 { gt += 1 }
+                stats.pis_dropped += 1
+                pos = if gt < n { gt + 1 } else { n }
+                continue
+            }
+            let name_end = name_start
+            while name_end < n {
+                let b = input.byte(name_end)
+                if is_ascii_ws(b) || b == 0x3Eu8 || b == 0x2Fu8 {
+                    break
+                }
+                name_end += 1
+            }
+            let tag = ascii_lower(input[name_start..name_end])
+            let gt = name_end
+            while gt < n && input.byte(gt) != 0x3Eu8 { gt += 1 }
+            pos = if gt < n { gt + 1 } else { n }
+            if drop_stack.len() > 0 {
+                let _ = pop_matching_drop(mut drop_stack, tag)
+            } else if is_element_allowed(tag, cfg) && !is_void_element(tag) {
+                close_matching_open(mut out, mut open_stack, tag, cfg.max_output_bytes)?
+            }
+            continue
+        }
+
+        // Opening tag (`<tag ...>`)
+        if !is_ascii_alpha(next_b) {
+            if drop_stack.len() == 0 {
+                out.push("&lt;")
+                check_out_budget(out, cfg.max_output_bytes)?
+            }
+            pos += 1
+            continue
+        }
+
+        let name_start = pos + 1
+        let name_end = name_start
+        let hit_nested_lt = false
+        while name_end < n {
+            let b = input.byte(name_end)
+            if b == 0x3Cu8 {
+                hit_nested_lt = true
+                break
+            }
+            if is_ascii_ws(b) || b == 0x3Eu8 || b == 0x2Fu8 {
+                break
+            }
+            name_end += 1
+        }
+        if hit_nested_lt {
+            // Defend against nested `<scr<script>ipt>`: discard malformed prefix and re-sync at inner `<`.
+            stats.elements_unwrapped += 1
+            pos = name_end
+            continue
+        }
+        let tag = ascii_lower(input[name_start..name_end])
+        let (attrs, next_pos) = parse_tag_attrs(input, name_end)
+        pos = next_pos
+
+        // Handle drop-with-contents elements (`<script>`, `<style>`, `<svg>`, `<math>`, `<iframe>`, etc.)
+        if should_remove_subtree(tag, cfg) {
+            stats.elements_dropped_subtree += 1
+            if is_rawtext_element(tag) {
+                pos = find_rawtext_close(input, pos, tag)
+            } else if !is_void_element(tag) {
+                if drop_stack.len() + open_stack.len() >= cfg.max_depth {
+                    fail SanitizerError.NestingTooDeep
+                }
+                drop_stack.push(tag)
+            }
+            continue
+        }
+
+        if drop_stack.len() > 0 {
+            stats.elements_dropped_subtree += 1
+            continue
+        }
+
+        if !is_valid_safe_tag_name(tag) || !is_element_allowed(tag, cfg) {
+            // Unwrap unknown/disallowed non-subtree elements: keep inner text/children safely.
+            stats.elements_unwrapped += 1
+            continue
+        }
+
+        // Emit allowed tag canonically with sanitized attributes.
+        if !is_void_element(tag) && open_stack.len() + drop_stack.len() >= cfg.max_depth {
+            fail SanitizerError.NestingTooDeep
+        }
+        stats.elements_kept += 1
+        out.push("<")
+        out.push(tag)
+        for ai in 0..attrs.len() {
+            let aname = attrs[ai].name.clone()
+            let aval = attrs[ai].value.clone()
+            if !is_valid_safe_attr_name(aname) || !is_attr_allowed(tag, aname, cfg) {
+                stats.attributes_dropped += 1
+                continue
+            }
+            if aname == "srcset" {
+                match sanitize_srcset(aval) {
+                    .Some(clean_ss) => {
+                        out.push(" srcset=\"")
+                        push_escaped_attr(mut out, clean_ss)
+                        out.push("\"")
+                        stats.attributes_kept += 1
+                    }
+                    .None => {
+                        stats.urls_blocked += 1
+                        stats.attributes_dropped += 1
+                    }
+                }
+                continue
+            }
+            if is_url_attr(aname) {
+                match sanitize_url(aval) {
+                    .Some(clean_url) => {
+                        out.push(" ")
+                        out.push(aname)
+                        out.push("=\"")
+                        push_escaped_attr(mut out, clean_url)
+                        out.push("\"")
+                        stats.attributes_kept += 1
+                    }
+                    .None => {
+                        stats.urls_blocked += 1
+                        stats.attributes_dropped += 1
+                    }
+                }
+                continue
+            }
+            out.push(" ")
+            out.push(aname)
+            out.push("=\"")
+            push_escaped_attr(mut out, aval)
+            out.push("\"")
+            stats.attributes_kept += 1
+        }
+        out.push(">")
+        check_out_budget(out, cfg.max_output_bytes)?
+        if !is_void_element(tag) {
+            open_stack.push(tag)
+        }
+    }
+
+    // Balance any remaining open tags cleanly at EOF.
+    while open_stack.len() > 0 {
+        let top = open_stack.pop() catch { NotFound { .. } => break }
+        if top.len() > 0 {
+            out.push("</")
+            out.push(top)
+            out.push(">")
+            check_out_budget(out, cfg.max_output_bytes)?
+        }
+    }
+
+    SanitizeResult { html: out, stats: stats }
+}
+
+/// Sanitize untrusted HTML with the W3C default safe configuration.
+pub fn sanitize_html(input: str) -> str fails { SanitizerError } {
+    sanitize_html_with_config(input, default_sanitizer_config())?.html
+}
