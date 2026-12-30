@@ -1,0 +1,377 @@
+namespace fireblood_gecko_js
+
+// Clean-room HTML5 Event Loop timer queue (setTimeout / setInterval / clear*)
+// and ECMA-262 Promise / queueMicrotask microtask queue, strictly fuel-budgeted.
+
+priv const MAX_TIMERS: u64 = 256u64
+priv const MAX_TIMER_TICKS: u64 = 64u64
+priv const MAX_MICROTASKS: u64 = 256u64
+
+pub const MT_CALLBACK: u8 = 0u8
+pub const MT_PROMISE_REACTION: u8 = 1u8
+pub const MT_PROMISE_FINALLY: u8 = 2u8
+
+pub struct TimerEntry {
+    pub id: u32
+    pub callback_cid: u32
+    pub args: Vec<JsVal>
+    pub fire_at_ms: u64
+    pub interval_ms: u64
+    pub is_interval: bool
+    pub cancelled: bool
+}
+
+pub struct MicrotaskEntry {
+    pub kind: u8
+    pub callback_cid: u32
+    pub has_callback: bool
+    pub ok: bool
+    pub val: JsVal
+    pub target_promise: u32
+}
+
+@derive(Copy)
+pub struct PromiseReaction {
+    pub src_promise: u32
+    pub target_promise: u32
+    pub on_fulfilled: Option<u32>
+    pub on_rejected: Option<u32>
+    pub on_finally: Option<u32>
+    pub is_finally: bool
+}
+
+pub fn timer_schedule(
+    mut vm: JsVm,
+    callback_cid: u32,
+    raw_delay_ms: f64,
+    is_interval: bool,
+    args: [JsVal],
+) -> u32 {
+    if vm.timers.len() >= MAX_TIMERS {
+        let kept: Vec<TimerEntry> = []
+        for i in 0..vm.timers.len() {
+            if !vm.timers[i].cancelled {
+                kept.push(TimerEntry {
+                    id: vm.timers[i].id,
+                    callback_cid: vm.timers[i].callback_cid,
+                    args: vm.timers[i].args.clone(),
+                    fire_at_ms: vm.timers[i].fire_at_ms,
+                    interval_ms: vm.timers[i].interval_ms,
+                    is_interval: vm.timers[i].is_interval,
+                    cancelled: false,
+                })
+            }
+        }
+        vm.timers = move kept
+        if vm.timers.len() >= MAX_TIMERS {
+            return 0u32
+        }
+    }
+    let delay: u64 = if raw_delay_ms != raw_delay_ms || raw_delay_ms <= 0.0 {
+        0u64
+    } else if raw_delay_ms > 86_400_000.0 {
+        86_400_000u64
+    } else {
+        raw_delay_ms.to_u64()
+    }
+    let id = vm.next_timer_id
+    vm.next_timer_id += 1u32
+    let saved_args: Vec<JsVal> = []
+    for i in 0..args.len() {
+        saved_args.push(args[i].clone())
+    }
+    vm.timers.push(TimerEntry {
+        id: id,
+        callback_cid: callback_cid,
+        args: move saved_args,
+        fire_at_ms: vm.clock_ms + delay,
+        interval_ms: if is_interval {
+            if delay == 0u64 { 1u64 } else { delay }
+        } else {
+            0u64
+        },
+        is_interval: is_interval,
+        cancelled: false,
+    })
+    id
+}
+
+pub fn timer_cancel(mut vm: JsVm, id: u32) {
+    if id == 0u32 {
+        return
+    }
+    for i in 0..vm.timers.len() {
+        if vm.timers[i].id == id {
+            vm.timers[i].cancelled = true
+            return
+        }
+    }
+}
+
+pub fn microtask_enqueue_cb(mut vm: JsVm, callback_cid: u32) {
+    if vm.microtasks.len() >= MAX_MICROTASKS {
+        return
+    }
+    vm.microtasks.push(MicrotaskEntry {
+        kind: MT_CALLBACK,
+        callback_cid: callback_cid,
+        has_callback: true,
+        ok: true,
+        val: .Undefined,
+        target_promise: 0u32,
+    })
+}
+
+pub fn promise_make_pending(mut vm: JsVm) -> u32 {
+    let oid = alloc_obj(mut vm)
+    obj_set(mut vm, oid, "__promise_state", .Num(0.0))
+    oid
+}
+
+priv fn promise_enqueue_reaction(mut vm: JsVm, r: PromiseReaction, ok: bool, val: JsVal) {
+    if vm.microtasks.len() >= MAX_MICROTASKS {
+        return
+    }
+    if r.is_finally {
+        let (has_cb, cid) = match r.on_finally {
+            .Some(c) => (true, c),
+            .None => (false, 0u32),
+        }
+        vm.microtasks.push(MicrotaskEntry {
+            kind: MT_PROMISE_FINALLY,
+            callback_cid: cid,
+            has_callback: has_cb,
+            ok: ok,
+            val: val.clone(),
+            target_promise: r.target_promise,
+        })
+    } else {
+        let chosen = if ok { r.on_fulfilled } else { r.on_rejected }
+        let (has_cb, cid) = match chosen {
+            .Some(c) => (true, c),
+            .None => (false, 0u32),
+        }
+        vm.microtasks.push(MicrotaskEntry {
+            kind: MT_PROMISE_REACTION,
+            callback_cid: cid,
+            has_callback: has_cb,
+            ok: ok,
+            val: val.clone(),
+            target_promise: r.target_promise,
+        })
+    }
+}
+
+pub fn promise_state(vm: JsVm, pid: u32) -> i64 {
+    match obj_get_own(vm, pid, "__promise_state") {
+        .Some(.Num(n)) => n.to_i64(),
+        _ => match obj_get_own(vm, pid, "__promise_ok") {
+            .Some(.Bool(true)) => 1,
+            .Some(.Bool(false)) => 2,
+            _ => -1,
+        },
+    }
+}
+
+pub fn promise_settle(mut vm: JsVm, pid: u32, ok: bool, move val: JsVal) {
+    let st = promise_state(vm, pid)
+    if st != 0 {
+        return
+    }
+    // Unwrap nested settled Promise when fulfilling.
+    let final_ok = ok
+    let final_val = val
+    if ok && final_val is .Obj(roid) {
+        let rst = promise_state(vm, roid)
+        if rst == 1 || rst == 2 {
+            final_ok = rst == 1
+            final_val = obj_get_own(vm, roid, "__promise_val") ?? .Undefined
+        }
+    }
+    obj_set(mut vm, pid, "__promise_state", .Num(if final_ok { 1.0 } else { 2.0 }))
+    obj_set(mut vm, pid, "__promise_ok", .Bool(final_ok))
+    obj_set(mut vm, pid, "__promise_val", final_val.clone())
+
+    let kept: Vec<PromiseReaction> = []
+    let fired: Vec<PromiseReaction> = []
+    for i in 0..vm.promise_reactions.len() {
+        let r = vm.promise_reactions[i]
+        if r.src_promise == pid {
+            fired.push(r)
+        } else {
+            kept.push(r)
+        }
+    }
+    vm.promise_reactions = move kept
+    for i in 0..fired.len() {
+        promise_enqueue_reaction(mut vm, fired[i], final_ok, final_val)
+    }
+}
+
+pub fn promise_attach_then(
+    mut vm: JsVm,
+    src_pid: u32,
+    on_fulfilled: Option<u32>,
+    on_rejected: Option<u32>,
+) -> u32 {
+    let target = promise_make_pending(mut vm)
+    let reaction = PromiseReaction {
+        src_promise: src_pid,
+        target_promise: target,
+        on_fulfilled: on_fulfilled,
+        on_rejected: on_rejected,
+        on_finally: .None,
+        is_finally: false,
+    }
+    let st = promise_state(vm, src_pid)
+    if st == 1 || st == 2 {
+        let pv = obj_get_own(vm, src_pid, "__promise_val") ?? .Undefined
+        promise_enqueue_reaction(mut vm, reaction, st == 1, pv)
+    } else if st == 0 {
+        vm.promise_reactions.push(reaction)
+    }
+    target
+}
+
+pub fn promise_attach_finally(
+    mut vm: JsVm,
+    src_pid: u32,
+    on_finally: Option<u32>,
+) -> u32 {
+    let target = promise_make_pending(mut vm)
+    let reaction = PromiseReaction {
+        src_promise: src_pid,
+        target_promise: target,
+        on_fulfilled: .None,
+        on_rejected: .None,
+        on_finally: on_finally,
+        is_finally: true,
+    }
+    let st = promise_state(vm, src_pid)
+    if st == 1 || st == 2 {
+        let pv = obj_get_own(vm, src_pid, "__promise_val") ?? .Undefined
+        promise_enqueue_reaction(mut vm, reaction, st == 1, pv)
+    } else if st == 0 {
+        vm.promise_reactions.push(reaction)
+    }
+    target
+}
+
+pub fn JsVm.drain_microtasks(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument) -> u32 {
+    let executed: u32 = 0u32
+    let head: u64 = 0u64
+    while head < vm.microtasks.len() && executed.to_u64() < MAX_MICROTASKS {
+        if vm.fuel_hit {
+            break
+        }
+        let task = MicrotaskEntry {
+            kind: vm.microtasks[head].kind,
+            callback_cid: vm.microtasks[head].callback_cid,
+            has_callback: vm.microtasks[head].has_callback,
+            ok: vm.microtasks[head].ok,
+            val: vm.microtasks[head].val.clone(),
+            target_promise: vm.microtasks[head].target_promise,
+        }
+        head += 1u64
+        executed += 1u32
+        if task.kind == MT_CALLBACK {
+            if task.has_callback {
+                let _ = vm_call_closure_sync(mut vm, mut doc, task.callback_cid, [])
+            }
+        } else if task.kind == MT_PROMISE_REACTION {
+            if task.has_callback {
+                vm.uncaught_err = .None
+                let rv = vm_call_closure_sync(mut vm, mut doc, task.callback_cid, [task.val])
+                if vm.uncaught_err is .Some(err_msg) {
+                    let msg_copy = err_msg.clone()
+                    vm.uncaught_err = .None
+                    promise_settle(mut vm, task.target_promise, false, .Str(move msg_copy))
+                } else {
+                    promise_settle(mut vm, task.target_promise, true, move rv)
+                }
+            } else {
+                promise_settle(mut vm, task.target_promise, task.ok, task.val)
+            }
+        } else if task.kind == MT_PROMISE_FINALLY {
+            if task.has_callback {
+                vm.uncaught_err = .None
+                let _ = vm_call_closure_sync(mut vm, mut doc, task.callback_cid, [])
+                if vm.uncaught_err is .Some(err_msg) {
+                    let msg_copy = err_msg.clone()
+                    vm.uncaught_err = .None
+                    promise_settle(mut vm, task.target_promise, false, .Str(move msg_copy))
+                } else {
+                    promise_settle(mut vm, task.target_promise, task.ok, task.val)
+                }
+            } else {
+                promise_settle(mut vm, task.target_promise, task.ok, task.val)
+            }
+        }
+    }
+    if head >= vm.microtasks.len() {
+        vm.microtasks.clear()
+    } else if head > 0u64 {
+        let rest: Vec<MicrotaskEntry> = []
+        for i in head..vm.microtasks.len() {
+            rest.push(MicrotaskEntry {
+                kind: vm.microtasks[i].kind,
+                callback_cid: vm.microtasks[i].callback_cid,
+                has_callback: vm.microtasks[i].has_callback,
+                ok: vm.microtasks[i].ok,
+                val: vm.microtasks[i].val.clone(),
+                target_promise: vm.microtasks[i].target_promise,
+            })
+        }
+        vm.microtasks = move rest
+    }
+    executed
+}
+
+pub fn JsVm.advance_timers(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, delta_ms: u64) -> u32 {
+    let target_ms = vm.clock_ms + delta_ms
+    let fired: u32 = 0u32
+    while fired.to_u64() < MAX_TIMER_TICKS && !vm.fuel_hit {
+        let best_idx: i64 = -1
+        let best_t: u64 = target_ms + 1u64
+        let best_id: u32 = 0xFFFF_FFFFu32
+        for i in 0..vm.timers.len() {
+            let te = vm.timers[i]
+            if !te.cancelled && te.fire_at_ms <= target_ms {
+                if te.fire_at_ms < best_t || (te.fire_at_ms == best_t && te.id < best_id) {
+                    best_idx = i.to_i64()
+                    best_t = te.fire_at_ms
+                    best_id = te.id
+                }
+            }
+        }
+        if best_idx < 0 {
+            break
+        }
+        let bi = best_idx.to_u64()
+        vm.clock_ms = best_t
+        let cb = vm.timers[bi].callback_cid
+        let args = vm.timers[bi].args.clone()
+        if vm.timers[bi].is_interval {
+            let iv = if vm.timers[bi].interval_ms == 0u64 { 1u64 } else { vm.timers[bi].interval_ms }
+            vm.timers[bi].fire_at_ms = best_t + iv
+        } else {
+            vm.timers[bi].cancelled = true
+        }
+        vm.fuel_remaining = vm.cfg.max_ops_per_script
+        let _ = vm_call_closure_sync(mut vm, mut doc, cb, args.view_of())
+        let _ = vm.drain_microtasks(mut doc)
+        fired += 1u32
+    }
+    vm.clock_ms = target_ms
+    fired
+}
+
+pub fn JsVm.pending_timer_count(vm: JsVm) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..vm.timers.len() {
+        if !vm.timers[i].cancelled {
+            count += 1u64
+        }
+    }
+    count
+}

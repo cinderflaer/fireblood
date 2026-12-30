@@ -1,0 +1,607 @@
+namespace fireblood_gecko_js
+
+// Clean-room WHATWG DOM Events implementation: Event, CustomEvent, MouseEvent,
+// KeyboardEvent, EventTarget capture -> target -> bubble dispatch, once, removal,
+// IDL on* handler properties, and sandboxed inline HTML on* attribute handlers.
+
+pub const EV_TARGET_WINDOW: u8 = 0u8
+pub const EV_TARGET_DOCUMENT: u8 = 1u8
+pub const EV_TARGET_NODE: u8 = 2u8
+
+pub const EV_KIND_EVENT: u8 = 0u8
+pub const EV_KIND_CUSTOM: u8 = 1u8
+pub const EV_KIND_MOUSE: u8 = 2u8
+pub const EV_KIND_KEYBOARD: u8 = 3u8
+
+pub const EV_PHASE_NONE: f64 = 0.0
+pub const EV_PHASE_CAPTURING: f64 = 1.0
+pub const EV_PHASE_AT_TARGET: f64 = 2.0
+pub const EV_PHASE_BUBBLING: f64 = 3.0
+
+priv const MAX_EVENT_LISTENERS: u64 = 1024u64
+priv const MAX_EVENT_PATH_DEPTH: u64 = 256u64
+
+@derive(Copy)
+pub struct EventTargetRef {
+    pub kind: u8
+    pub node_id: u32
+}
+
+@derive(Copy)
+pub struct EventFlags {
+    pub bubbles: bool
+    pub cancelable: bool
+}
+
+@derive(Copy)
+pub struct ListenerFlags {
+    pub capture: bool
+    pub once: bool
+}
+
+pub struct EventListenerEntry {
+    pub target_kind: u8
+    pub target_node: u32
+    pub event_type: str
+    pub callback_cid: u32
+    pub capture: bool
+    pub once: bool
+    pub removed: bool
+}
+
+priv fn ev_handler_key(target_kind: u8, target_node: u32, ev_type: str) -> str {
+    "$target_kind:$target_node:$ev_type"
+}
+
+priv fn ev_target_to_js(target_kind: u8, target_node: u32) -> JsVal {
+    if target_kind == EV_TARGET_WINDOW {
+        .Window
+    } else if target_kind == EV_TARGET_DOCUMENT {
+        .Document
+    } else {
+        .DomNode(target_node)
+    }
+}
+
+priv fn ev_normalize_handler_prop(prop: str) -> Option<str> {
+    if !prop.starts_with("on") || prop.len() <= 2u64 {
+        return .None
+    }
+    let ev = dom_ascii_lower(prop[2u64..prop.len()].clone())
+    match ev {
+        "click" | "dblclick" | "mousedown" | "mouseup" | "mousemove"
+        | "mouseenter" | "mouseleave" | "mouseover" | "mouseout" | "contextmenu"
+        | "keydown" | "keyup" | "keypress"
+        | "input" | "change" | "submit" | "reset" | "focus" | "blur"
+        | "load" | "error" | "scroll" | "resize" | "wheel" => .Some(move ev),
+        _ => .None,
+    }
+}
+
+pub fn event_parse_listener_opts(vm: JsVm, opt: JsVal) -> (bool, bool) {
+    match opt {
+        .Bool(b) => (b, false),
+        .Obj(oid) => {
+            let cap = match obj_get_own(vm, oid, "capture") {
+                .Some(v) => js_val_is_truthy(v),
+                .None => false,
+            }
+            let once = match obj_get_own(vm, oid, "once") {
+                .Some(v) => js_val_is_truthy(v),
+                .None => false,
+            }
+            (cap, once)
+        }
+        _ => (false, false),
+    }
+}
+
+pub fn event_parse_capture_opt(vm: JsVm, opt: JsVal) -> bool {
+    let (cap, _) = event_parse_listener_opts(vm, opt)
+    cap
+}
+
+pub fn event_add_listener(
+    mut vm: JsVm,
+    target_kind: u8,
+    target_node: u32,
+    raw_type: str,
+    callback_cid: u32,
+    flags: ListenerFlags,
+) {
+    let capture = flags.capture
+    let once = flags.once
+    let ev_type = dom_ascii_lower(raw_type.trim())
+    if ev_type.is_empty() {
+        return
+    }
+    // WHATWG §2.7: ignore duplicate (target, type, callback, capture) registrations.
+    for i in 0..vm.listeners.len() {
+        let e = vm.listeners[i]
+        if !e.removed
+            && e.target_kind == target_kind
+            && e.target_node == target_node
+            && e.event_type == ev_type
+            && e.callback_cid == callback_cid
+            && e.capture == capture {
+            return
+        }
+    }
+    if vm.listeners.len() >= MAX_EVENT_LISTENERS {
+        // Compact removed slots before enforcing cap.
+        let kept: Vec<EventListenerEntry> = []
+        for i in 0..vm.listeners.len() {
+            if !vm.listeners[i].removed {
+                kept.push(EventListenerEntry {
+                    target_kind: vm.listeners[i].target_kind,
+                    target_node: vm.listeners[i].target_node,
+                    event_type: vm.listeners[i].event_type.clone(),
+                    callback_cid: vm.listeners[i].callback_cid,
+                    capture: vm.listeners[i].capture,
+                    once: vm.listeners[i].once,
+                    removed: false,
+                })
+            }
+        }
+        vm.listeners = move kept
+        if vm.listeners.len() >= MAX_EVENT_LISTENERS {
+            return
+        }
+    }
+    // Keep legacy lifecycle vectors unused when listeners go through EventTarget.
+    vm.listeners.push(EventListenerEntry {
+        target_kind: target_kind,
+        target_node: target_node,
+        event_type: move ev_type,
+        callback_cid: callback_cid,
+        capture: capture,
+        once: once,
+        removed: false,
+    })
+}
+
+pub fn event_remove_listener(
+    mut vm: JsVm,
+    target_kind: u8,
+    target_node: u32,
+    raw_type: str,
+    callback_cid: u32,
+    capture: bool,
+) {
+    let ev_type = dom_ascii_lower(raw_type.trim())
+    for i in 0..vm.listeners.len() {
+        if !vm.listeners[i].removed
+            && vm.listeners[i].target_kind == target_kind
+            && vm.listeners[i].target_node == target_node
+            && vm.listeners[i].event_type == ev_type
+            && vm.listeners[i].callback_cid == callback_cid
+            && vm.listeners[i].capture == capture {
+            vm.listeners[i].removed = true
+            return
+        }
+    }
+}
+
+pub fn event_set_handler_prop(mut vm: JsVm, target_kind: u8, target_node: u32, ev_type: str, move val: JsVal) {
+    let key = ev_handler_key(target_kind, target_node, ev_type)
+    if val is .Func(cid) {
+        vm.event_handler_props.insert(move key, cid)
+    } else {
+        let _ = vm.event_handler_props.remove(key)
+    }
+}
+
+pub fn event_get_handler_prop(vm: JsVm, target_kind: u8, target_node: u32, ev_type: str) -> JsVal {
+    let key = ev_handler_key(target_kind, target_node, ev_type)
+    match vm.event_handler_props.lookup(key) {
+        .Some(cid) => .Func(cid),
+        .None => .Null,
+    }
+}
+
+priv fn make_event_obj(mut vm: JsVm, ev_type: str, bubbles: bool, cancelable: bool, trusted: bool) -> u32 {
+    let oid = alloc_obj(mut vm)
+    let norm = dom_ascii_lower(ev_type)
+    obj_set(mut vm, oid, "__is_event", .Bool(true))
+    obj_set(mut vm, oid, "__stop_prop", .Bool(false))
+    obj_set(mut vm, oid, "__stop_imm", .Bool(false))
+    obj_set(mut vm, oid, "type", .Str(move norm))
+    obj_set(mut vm, oid, "bubbles", .Bool(bubbles))
+    obj_set(mut vm, oid, "cancelable", .Bool(cancelable))
+    obj_set(mut vm, oid, "defaultPrevented", .Bool(false))
+    obj_set(mut vm, oid, "isTrusted", .Bool(trusted))
+    obj_set(mut vm, oid, "eventPhase", .Num(EV_PHASE_NONE))
+    obj_set(mut vm, oid, "target", .Null)
+    obj_set(mut vm, oid, "currentTarget", .Null)
+    obj_set(mut vm, oid, "timeStamp", .Num(vm.clock_ms.to_f64()))
+    oid
+}
+
+pub fn construct_event_obj(mut vm: JsVm, ev_kind: u8, args: [JsVal]) -> u32 {
+    let ev_type = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+    let bubbles = false
+    let cancelable = false
+    let init_oid: Option<u32> = if args.len() > 1u64 && args[1u64] is .Obj(io) {
+        bubbles = match obj_get_own(vm, io, "bubbles") {
+            .Some(v) => js_val_is_truthy(v),
+            .None => false,
+        }
+        cancelable = match obj_get_own(vm, io, "cancelable") {
+            .Some(v) => js_val_is_truthy(v),
+            .None => false,
+        }
+        .Some(io)
+    } else {
+        .None
+    }
+    let oid = make_event_obj(mut vm, ev_type, bubbles, cancelable, false)
+    if ev_kind == EV_KIND_CUSTOM {
+        let detail: JsVal = match init_oid {
+            .Some(io) => obj_get_own(vm, io, "detail") ?? .Null,
+            .None => .Null,
+        }
+        obj_set(mut vm, oid, "detail", move detail)
+    } else if ev_kind == EV_KIND_MOUSE {
+        let cx = match init_oid {
+            .Some(io) => match obj_get_own(vm, io, "clientX") { .Some(v) => js_val_to_num(v), .None => 0.0 },
+            .None => 0.0,
+        }
+        let cy = match init_oid {
+            .Some(io) => match obj_get_own(vm, io, "clientY") { .Some(v) => js_val_to_num(v), .None => 0.0 },
+            .None => 0.0,
+        }
+        let btn = match init_oid {
+            .Some(io) => match obj_get_own(vm, io, "button") { .Some(v) => js_val_to_num(v), .None => 0.0 },
+            .None => 0.0,
+        }
+        obj_set(mut vm, oid, "clientX", .Num(cx))
+        obj_set(mut vm, oid, "clientY", .Num(cy))
+        obj_set(mut vm, oid, "button", .Num(btn))
+        obj_set(mut vm, oid, "shiftKey", .Bool(match init_oid { .Some(io) => js_val_is_truthy(obj_get_own(vm, io, "shiftKey") ?? .Bool(false)), .None => false }))
+        obj_set(mut vm, oid, "ctrlKey", .Bool(match init_oid { .Some(io) => js_val_is_truthy(obj_get_own(vm, io, "ctrlKey") ?? .Bool(false)), .None => false }))
+        obj_set(mut vm, oid, "altKey", .Bool(match init_oid { .Some(io) => js_val_is_truthy(obj_get_own(vm, io, "altKey") ?? .Bool(false)), .None => false }))
+        obj_set(mut vm, oid, "metaKey", .Bool(match init_oid { .Some(io) => js_val_is_truthy(obj_get_own(vm, io, "metaKey") ?? .Bool(false)), .None => false }))
+    } else if ev_kind == EV_KIND_KEYBOARD {
+        let key = match init_oid {
+            .Some(io) => match obj_get_own(vm, io, "key") { .Some(v) => js_val_to_str(v), .None => "" },
+            .None => "",
+        }
+        let code = match init_oid {
+            .Some(io) => match obj_get_own(vm, io, "code") { .Some(v) => js_val_to_str(v), .None => "" },
+            .None => "",
+        }
+        obj_set(mut vm, oid, "key", .Str(move key))
+        obj_set(mut vm, oid, "code", .Str(move code))
+        obj_set(mut vm, oid, "repeat", .Bool(match init_oid { .Some(io) => js_val_is_truthy(obj_get_own(vm, io, "repeat") ?? .Bool(false)), .None => false }))
+        obj_set(mut vm, oid, "shiftKey", .Bool(match init_oid { .Some(io) => js_val_is_truthy(obj_get_own(vm, io, "shiftKey") ?? .Bool(false)), .None => false }))
+        obj_set(mut vm, oid, "ctrlKey", .Bool(match init_oid { .Some(io) => js_val_is_truthy(obj_get_own(vm, io, "ctrlKey") ?? .Bool(false)), .None => false }))
+        obj_set(mut vm, oid, "altKey", .Bool(match init_oid { .Some(io) => js_val_is_truthy(obj_get_own(vm, io, "altKey") ?? .Bool(false)), .None => false }))
+        obj_set(mut vm, oid, "metaKey", .Bool(match init_oid { .Some(io) => js_val_is_truthy(obj_get_own(vm, io, "metaKey") ?? .Bool(false)), .None => false }))
+    }
+    oid
+}
+
+pub fn event_handle_method(mut vm: JsVm, oid: u32, method: str) -> Option<JsVal> {
+    if method == "preventDefault" {
+        let cancelable = match obj_get_own(vm, oid, "cancelable") {
+            .Some(.Bool(b)) => b,
+            _ => false,
+        }
+        if cancelable {
+            obj_set(mut vm, oid, "defaultPrevented", .Bool(true))
+        }
+        return .Some(.Undefined)
+    }
+    if method == "stopPropagation" {
+        obj_set(mut vm, oid, "__stop_prop", .Bool(true))
+        return .Some(.Undefined)
+    }
+    if method == "stopImmediatePropagation" {
+        obj_set(mut vm, oid, "__stop_prop", .Bool(true))
+        obj_set(mut vm, oid, "__stop_imm", .Bool(true))
+        return .Some(.Undefined)
+    }
+    .None
+}
+
+priv fn event_build_path(doc: fireblood_gecko_html5.HtmlDocument, target_kind: u8, target_node: u32) -> Vec<EventTargetRef> {
+    let path: Vec<EventTargetRef> = []
+    if target_kind == EV_TARGET_WINDOW {
+        path.push(EventTargetRef { kind: EV_TARGET_WINDOW, node_id: 0u32 })
+        return path
+    }
+    if target_kind == EV_TARGET_DOCUMENT {
+        path.push(EventTargetRef { kind: EV_TARGET_DOCUMENT, node_id: 0u32 })
+        path.push(EventTargetRef { kind: EV_TARGET_WINDOW, node_id: 0u32 })
+        return path
+    }
+    let cur = target_node
+    let steps: u64 = 0u64
+    while cur != fireblood_gecko_html5.NO_NODE && cur.to_u64() < doc.nodes.len() && steps < MAX_EVENT_PATH_DEPTH {
+        path.push(EventTargetRef { kind: EV_TARGET_NODE, node_id: cur })
+        cur = doc.nodes[cur.to_u64()].parent
+        steps += 1u64
+    }
+    path.push(EventTargetRef { kind: EV_TARGET_DOCUMENT, node_id: 0u32 })
+    path.push(EventTargetRef { kind: EV_TARGET_WINDOW, node_id: 0u32 })
+    path
+}
+
+priv fn event_is_stopped(vm: JsVm, ev_oid: u32, immediate: bool) -> bool {
+    let key = if immediate { "__stop_imm" } else { "__stop_prop" }
+    match obj_get_own(vm, ev_oid, key) {
+        .Some(.Bool(b)) => b,
+        _ => false,
+    }
+}
+
+priv fn event_invoke_inline_attr(
+    mut vm: JsVm,
+    mut doc: fireblood_gecko_html5.HtmlDocument,
+    node_id: u32,
+    ev_type: str,
+    ev_oid: u32,
+) {
+    let attr_name = "on$ev_type"
+    let .Some(code) = fireblood_gecko_html5.node_attr(doc, node_id, attr_name) else {
+        return
+    }
+    if code.trim().is_empty() || vm.fuel_hit {
+        return
+    }
+    let wrapped = "(function(event){$code})"
+    let base_fid = vm.funcs.len().to_u32()
+    let comp = compile_script(wrapped, base_fid)
+    if !comp.ok {
+        return
+    }
+    for i in 0..comp.funcs.len() {
+        vm.funcs.push(comp.funcs[i].clone())
+    }
+    let saved_top = vm.top_chunk.clone()
+    let saved_tries = vm.tries.len()
+    let saved_depth = vm.frames.len()
+    let saved_stack = vm.stack.len()
+    vm.top_chunk = move comp.chunk
+    vm.frames.push(CallFrame {
+        chunk_is_top: true,
+        func_id: 0u32,
+        pc: 0u32,
+        env_id: 0u32,
+        base_stack: saved_stack,
+        return_to_sync: true,
+    })
+    let ok = vm_run_loop(mut vm, mut doc, saved_depth)
+    vm.top_chunk = move saved_top
+    while vm.tries.len() > saved_tries {
+        vm.tries.pop() catch { NotFound { .. } => break }
+    }
+    if ok {
+        let handler = pop_val(mut vm)
+        if handler is .Func(cid) {
+            let rv = vm_call_closure_sync_this(mut vm, mut doc, cid, [.Obj(ev_oid)], .DomNode(node_id))
+            if rv is .Bool(false) {
+                let _ = event_handle_method(mut vm, ev_oid, "preventDefault")
+            }
+        }
+    }
+}
+
+priv fn event_invoke_target(
+    mut vm: JsVm,
+    mut doc: fireblood_gecko_html5.HtmlDocument,
+    ev_oid: u32,
+    ev_type: str,
+    target: EventTargetRef,
+    phase: f64,
+    capture_only: bool,
+) {
+    let this_val = ev_target_to_js(target.kind, target.node_id)
+    obj_set(mut vm, ev_oid, "currentTarget", this_val.clone())
+    obj_set(mut vm, ev_oid, "eventPhase", .Num(phase))
+
+    // Snapshot matching listener indices so mutations during dispatch are safe.
+    let snap: Vec<u32> = []
+    for i in 0..vm.listeners.len() {
+        let e = vm.listeners[i]
+        if e.removed
+            || e.target_kind != target.kind
+            || e.target_node != target.node_id
+            || e.event_type != ev_type {
+            continue
+        }
+        if phase == EV_PHASE_CAPTURING && !e.capture {
+            continue
+        }
+        if phase == EV_PHASE_BUBBLING && e.capture {
+            continue
+        }
+        if capture_only && !e.capture {
+            continue
+        }
+        snap.push(i.to_u32())
+    }
+
+    for si in 0..snap.len() {
+        if event_is_stopped(vm, ev_oid, true) || vm.fuel_hit {
+            return
+        }
+        let li = snap[si].to_u64()
+        if li >= vm.listeners.len() || vm.listeners[li].removed {
+            continue
+        }
+        let cid = vm.listeners[li].callback_cid
+        if vm.listeners[li].once {
+            vm.listeners[li].removed = true
+        }
+        let _ = vm_call_closure_sync_this(mut vm, mut doc, cid, [.Obj(ev_oid)], this_val)
+    }
+
+    if phase == EV_PHASE_CAPTURING || event_is_stopped(vm, ev_oid, true) || vm.fuel_hit {
+        return
+    }
+    let hkey = ev_handler_key(target.kind, target.node_id, ev_type)
+    if vm.event_handler_props.lookup(hkey) is .Some(hcid) {
+        let rv = vm_call_closure_sync_this(mut vm, mut doc, hcid, [.Obj(ev_oid)], this_val)
+        if rv is .Bool(false) {
+            let _ = event_handle_method(mut vm, ev_oid, "preventDefault")
+        }
+    }
+    if target.kind == EV_TARGET_NODE && !event_is_stopped(vm, ev_oid, true) && !vm.fuel_hit {
+        event_invoke_inline_attr(mut vm, mut doc, target.node_id, ev_type, ev_oid)
+    }
+}
+
+pub fn vm_dispatch_event_obj(
+    mut vm: JsVm,
+    mut doc: fireblood_gecko_html5.HtmlDocument,
+    target_kind: u8,
+    target_node: u32,
+    ev_oid: u32,
+) -> bool {
+    if obj_get_own(vm, ev_oid, "__is_event").is_none() {
+        return true
+    }
+    let ev_type = match obj_get_own(vm, ev_oid, "type") {
+        .Some(.Str(s)) => dom_ascii_lower(s),
+        _ => "",
+    }
+    if ev_type.is_empty() {
+        return true
+    }
+    let bubbles = match obj_get_own(vm, ev_oid, "bubbles") {
+        .Some(.Bool(b)) => b,
+        _ => false,
+    }
+    obj_set(mut vm, ev_oid, "__stop_prop", .Bool(false))
+    obj_set(mut vm, ev_oid, "__stop_imm", .Bool(false))
+    obj_set(mut vm, ev_oid, "target", ev_target_to_js(target_kind, target_node))
+
+    let path = event_build_path(doc, target_kind, target_node)
+    let plen = path.len()
+
+    // Phase 1: CAPTURING_PHASE (window -> document -> ... -> parent)
+    let ci = plen
+    while ci > 1u64 {
+        ci -= 1u64
+        if event_is_stopped(vm, ev_oid, false) || vm.fuel_hit {
+            break
+        }
+        event_invoke_target(mut vm, mut doc, ev_oid, ev_type, path[ci], EV_PHASE_CAPTURING, true)
+    }
+
+    // Phase 2: AT_TARGET
+    if plen > 0u64 && !event_is_stopped(vm, ev_oid, false) && !vm.fuel_hit {
+        event_invoke_target(mut vm, mut doc, ev_oid, ev_type, path[0u64], EV_PHASE_AT_TARGET, false)
+    }
+
+    // Phase 3: BUBBLING_PHASE (parent -> ... -> document -> window)
+    if bubbles {
+        for bi in 1..plen {
+            if event_is_stopped(vm, ev_oid, false) || vm.fuel_hit {
+                break
+            }
+            event_invoke_target(mut vm, mut doc, ev_oid, ev_type, path[bi], EV_PHASE_BUBBLING, false)
+        }
+    }
+
+    obj_set(mut vm, ev_oid, "eventPhase", .Num(EV_PHASE_NONE))
+    obj_set(mut vm, ev_oid, "currentTarget", .Null)
+    let prevented = match obj_get_own(vm, ev_oid, "defaultPrevented") {
+        .Some(.Bool(b)) => b,
+        _ => false,
+    }
+    !prevented
+}
+
+pub fn JsVm.dispatch_dom_event(
+    mut vm: JsVm,
+    mut doc: fireblood_gecko_html5.HtmlDocument,
+    target_node: u32,
+    event_type: str,
+    flags: EventFlags,
+) -> bool {
+    vm.fuel_remaining = vm.cfg.max_ops_per_script
+    vm.fuel_hit = false
+    let ev_oid = make_event_obj(mut vm, event_type, flags.bubbles, flags.cancelable, true)
+    let not_prevented = vm_dispatch_event_obj(mut vm, mut doc, EV_TARGET_NODE, target_node, ev_oid)
+    let _ = vm.drain_microtasks(mut doc)
+    not_prevented
+}
+
+pub fn JsVm.dispatch_mouse_event(
+    mut vm: JsVm,
+    mut doc: fireblood_gecko_html5.HtmlDocument,
+    target_node: u32,
+    event_type: str,
+    client_x: f64,
+    client_y: f64,
+    button: i64,
+) -> bool {
+    vm.fuel_remaining = vm.cfg.max_ops_per_script
+    vm.fuel_hit = false
+    let ev_oid = make_event_obj(mut vm, event_type, true, true, true)
+    obj_set(mut vm, ev_oid, "clientX", .Num(client_x))
+    obj_set(mut vm, ev_oid, "clientY", .Num(client_y))
+    obj_set(mut vm, ev_oid, "button", .Num(button.to_f64()))
+    let not_prevented = vm_dispatch_event_obj(mut vm, mut doc, EV_TARGET_NODE, target_node, ev_oid)
+    let _ = vm.drain_microtasks(mut doc)
+    not_prevented
+}
+
+pub fn JsVm.dispatch_keyboard_event(
+    mut vm: JsVm,
+    mut doc: fireblood_gecko_html5.HtmlDocument,
+    target_node: u32,
+    event_type: str,
+    key: str,
+    code: str,
+) -> bool {
+    vm.fuel_remaining = vm.cfg.max_ops_per_script
+    vm.fuel_hit = false
+    let ev_oid = make_event_obj(mut vm, event_type, true, true, true)
+    obj_set(mut vm, ev_oid, "key", .Str(key.clone()))
+    obj_set(mut vm, ev_oid, "code", .Str(code.clone()))
+    let not_prevented = vm_dispatch_event_obj(mut vm, mut doc, EV_TARGET_NODE, target_node, ev_oid)
+    let _ = vm.drain_microtasks(mut doc)
+    not_prevented
+}
+
+pub fn JsVm.click_element(
+    mut vm: JsVm,
+    mut doc: fireblood_gecko_html5.HtmlDocument,
+    node_id: u32,
+) -> bool {
+    let not_prevented = vm.dispatch_dom_event(mut doc, node_id, "click", EventFlags { bubbles: true, cancelable: true })
+    if not_prevented && node_id.to_u64() < doc.nodes.len() {
+        let tag = doc.nodes[node_id.to_u64()].tag
+        if tag == "input" {
+            let itype = dom_ascii_lower(fireblood_gecko_html5.node_attr(doc, node_id, "type") ?? "")
+            if itype == "checkbox" {
+                if fireblood_gecko_html5.node_attr(doc, node_id, "checked").is_some() {
+                    dom_remove_attr(mut doc, node_id, "checked")
+                } else {
+                    dom_set_attr(mut doc, node_id, "checked", "")
+                }
+                vm.dom_mutations += 1u32
+                let _ = vm.dispatch_dom_event(mut doc, node_id, "change", EventFlags { bubbles: true, cancelable: false })
+            } else if itype == "radio" {
+                dom_set_attr(mut doc, node_id, "checked", "")
+                vm.dom_mutations += 1u32
+                let _ = vm.dispatch_dom_event(mut doc, node_id, "change", EventFlags { bubbles: true, cancelable: false })
+            }
+        }
+    }
+    not_prevented
+}
+
+pub fn JsVm.set_input_value(
+    mut vm: JsVm,
+    mut doc: fireblood_gecko_html5.HtmlDocument,
+    node_id: u32,
+    new_val: str,
+) {
+    dom_set_input_value(mut doc, node_id, new_val)
+    vm.dom_mutations += 1u32
+    let _ = vm.dispatch_dom_event(mut doc, node_id, "input", EventFlags { bubbles: true, cancelable: false })
+}

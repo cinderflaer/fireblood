@@ -23,6 +23,11 @@ pub enum NativeFnKind {
     UrlCtor
     PerformanceObj
     SetTimeout
+    ClearTimeout
+    SetInterval
+    ClearInterval
+    QueueMicrotask
+    RemoveEventListener
     Fetch
     UrlSearchParams
     Noop
@@ -56,6 +61,8 @@ pub enum JsVal {
     DateObj
     MathObj
     PromiseCtor
+    EventCtor(u8)
+    PromiseResolver { promise_id: u32, is_resolve: bool }
     JsonObj
     NativeFn(NativeFnKind)
     Noop
@@ -119,6 +126,13 @@ pub struct JsVm {
     pub session_storage: Map<str, str>
     pub dom_loaded_listeners: Vec<u32>
     pub load_listeners: Vec<u32>
+    pub listeners: Vec<EventListenerEntry>
+    pub event_handler_props: Map<str, u32>
+    pub timers: Vec<TimerEntry>
+    pub next_timer_id: u32
+    pub clock_ms: u64
+    pub microtasks: Vec<MicrotaskEntry>
+    pub promise_reactions: Vec<PromiseReaction>
     pub dom_mutations: u32
     pub ops_executed: u64
     pub fuel_remaining: u64
@@ -157,6 +171,13 @@ pub fn JsVm.new(cfg: JsEnvConfig) -> JsVm {
         session_storage: Map.new(),
         dom_loaded_listeners: [],
         load_listeners: [],
+        listeners: [],
+        event_handler_props: Map.new(),
+        timers: [],
+        next_timer_id: 1u32,
+        clock_ms: 0u64,
+        microtasks: [],
+        promise_reactions: [],
         dom_mutations: 0u32,
         ops_executed: 0u64,
         fuel_hit: false,
@@ -224,6 +245,7 @@ priv fn obj_get(vm: JsVm, oid: u32, key: str) -> JsVal {
 
 priv fn make_promise_obj(mut vm: JsVm, ok: bool, move val: JsVal) -> u32 {
     let oid = alloc_obj(mut vm)
+    obj_set(mut vm, oid, "__promise_state", .Num(if ok { 1.0 } else { 2.0 }))
     obj_set(mut vm, oid, "__promise_ok", .Bool(ok))
     obj_set(mut vm, oid, "__promise_val", val)
     oid
@@ -317,6 +339,9 @@ pub fn js_val_typeof(val: JsVal) -> str {
         .Str(_) => "string",
         .Func(_) => "function",
         .NativeFn(_) => "function",
+        .PromiseResolver { .. } => "function",
+        .PromiseCtor => "function",
+        .EventCtor(_) => "function",
         .ArrayCtor => "function",
         .ObjectCtor => "function",
         .StringCtor => "function",
@@ -430,6 +455,10 @@ priv fn lookup_global(vm: JsVm, env_id: u32, name: str) -> JsVal {
         "Date" => .DateObj,
         "Math" => .MathObj,
         "Promise" => .PromiseCtor,
+        "Event" => .EventCtor(EV_KIND_EVENT),
+        "CustomEvent" => .EventCtor(EV_KIND_CUSTOM),
+        "MouseEvent" => .EventCtor(EV_KIND_MOUSE),
+        "KeyboardEvent" => .EventCtor(EV_KIND_KEYBOARD),
         "JSON" => .JsonObj,
         "navigator" => .Obj(vm.navigator_obj),
         "Intl" => .Obj(vm.intl_obj),
@@ -451,11 +480,14 @@ priv fn lookup_global(vm: JsVm, env_id: u32, name: str) -> JsVal {
         "URL" => .NativeFn(.UrlCtor),
         "performance" => .NativeFn(.PerformanceObj),
         "addEventListener" => .NativeFn(.AddEventListener),
-        "removeEventListener" => .NativeFn(.Noop),
+        "removeEventListener" => .NativeFn(.RemoveEventListener),
         "requestAnimationFrame" => .NativeFn(.Noop),
         "cancelAnimationFrame" => .NativeFn(.Noop),
-        "queueMicrotask" => .NativeFn(.Noop),
+        "queueMicrotask" => .NativeFn(.QueueMicrotask),
         "setTimeout" => .NativeFn(.SetTimeout),
+        "clearTimeout" => .NativeFn(.ClearTimeout),
+        "setInterval" => .NativeFn(.SetInterval),
+        "clearInterval" => .NativeFn(.ClearInterval),
         "matchMedia" => .NativeFn(.MatchMedia),
         "fetch" => .NativeFn(.Fetch),
         "URLSearchParams" => .NativeFn(.UrlSearchParams),
@@ -549,15 +581,30 @@ priv fn get_prop_val(mut vm: JsVm, doc: fireblood_gecko_html5.HtmlDocument, recv
                 "scrollY" => .Num(0.0),
                 "matchMedia" => .NativeFn(.MatchMedia),
                 "addEventListener" => .NativeFn(.AddEventListener),
+                "removeEventListener" => .NativeFn(.RemoveEventListener),
                 "decodeURI" => .NativeFn(.DecodeUri),
                 "decodeURIComponent" => .NativeFn(.DecodeUri),
                 "encodeURI" => .NativeFn(.EncodeUri),
                 "encodeURIComponent" => .NativeFn(.EncodeUri),
                 "setTimeout" => .NativeFn(.SetTimeout),
+                "clearTimeout" => .NativeFn(.ClearTimeout),
+                "setInterval" => .NativeFn(.SetInterval),
+                "clearInterval" => .NativeFn(.ClearInterval),
+                "queueMicrotask" => .NativeFn(.QueueMicrotask),
+                "Event" => .EventCtor(EV_KIND_EVENT),
+                "CustomEvent" => .EventCtor(EV_KIND_CUSTOM),
+                "MouseEvent" => .EventCtor(EV_KIND_MOUSE),
+                "KeyboardEvent" => .EventCtor(EV_KIND_KEYBOARD),
                 "fetch" => .NativeFn(.Fetch),
                 "URLSearchParams" => .NativeFn(.UrlSearchParams),
                 "scrollTo" => .NativeFn(.Noop),
-                _ => .Undefined,
+                _ => {
+                    if ev_normalize_handler_prop(prop) is .Some(ev) {
+                        event_get_handler_prop(vm, EV_TARGET_WINDOW, 0u32, ev)
+                    } else {
+                        .Undefined
+                    }
+                }
             }
             .Ok(res)
         }
@@ -712,14 +759,36 @@ priv fn get_prop_val(mut vm: JsVm, doc: fireblood_gecko_html5.HtmlDocument, recv
                 "scrollTop" => .Num(0.0),
                 "clientTop" => .Num(0.0),
                 "checked" => .Bool(fireblood_gecko_html5.node_attr(doc, nid, "checked").is_some()),
+                "disabled" => .Bool(fireblood_gecko_html5.node_attr(doc, nid, "disabled").is_some()),
+                "hidden" => .Bool(fireblood_gecko_html5.node_attr(doc, nid, "hidden").is_some()),
+                "value" => .Str(dom_get_input_value(doc, nid)),
                 "addEventListener" => .NativeFn(.AddEventListener),
+                "removeEventListener" => .NativeFn(.RemoveEventListener),
+                _ => {
+                    if ev_normalize_handler_prop(prop) is .Some(ev) {
+                        event_get_handler_prop(vm, EV_TARGET_NODE, nid, ev)
+                    } else {
+                        .Undefined
+                    }
+                }
+            }
+            .Ok(res)
+        }
+        .ClassList(nid) => {
+            let res: JsVal = match prop {
+                "length" => .Num(dom_class_list_length(doc, nid).to_f64()),
+                "value" => .Str(fireblood_gecko_html5.node_attr(doc, nid, "class") ?? ""),
                 _ => .Undefined,
             }
             .Ok(res)
         }
         .StyleDecl(nid) => {
-            let kebab = dom_camel_to_kebab(prop)
-            .Ok(.Str(dom_style_get_property(doc, nid, kebab)))
+            if prop == "cssText" {
+                .Ok(.Str(fireblood_gecko_html5.node_attr(doc, nid, "style") ?? ""))
+            } else {
+                let kebab = dom_camel_to_kebab(prop)
+                .Ok(.Str(dom_style_get_property(doc, nid, kebab)))
+            }
         }
         .Dataset(nid) => {
             let attr = "data-${dom_camel_to_kebab(prop)}"
@@ -812,7 +881,18 @@ priv fn get_prop_val(mut vm: JsVm, doc: fireblood_gecko_html5.HtmlDocument, recv
 priv fn set_prop_val(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, recv: JsVal, prop: str, move val: JsVal) {
     match recv {
         .Obj(oid) => { obj_set(mut vm, oid, prop, move val) }
-        .Window => { env_decl(mut vm, 0u32, prop, move val) }
+        .Window => {
+            if ev_normalize_handler_prop(prop) is .Some(ev) {
+                event_set_handler_prop(mut vm, EV_TARGET_WINDOW, 0u32, ev, move val)
+            } else {
+                env_decl(mut vm, 0u32, prop, move val)
+            }
+        }
+        .Document => {
+            if ev_normalize_handler_prop(prop) is .Some(ev) {
+                event_set_handler_prop(mut vm, EV_TARGET_DOCUMENT, 0u32, ev, move val)
+            }
+        }
         .DomNode(nid) => {
             if prop == "className" {
                 dom_set_attr(mut doc, nid, "class", js_val_to_str(val))
@@ -820,11 +900,28 @@ priv fn set_prop_val(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, 
             } else if prop == "id" {
                 dom_set_attr(mut doc, nid, "id", js_val_to_str(val))
                 vm.dom_mutations += 1u32
+            } else if prop == "value" {
+                dom_set_input_value(mut doc, nid, js_val_to_str(val))
+                vm.dom_mutations += 1u32
             } else if prop == "checked" {
                 if js_val_is_truthy(val) {
                     dom_set_attr(mut doc, nid, "checked", "")
                 } else {
                     dom_remove_attr(mut doc, nid, "checked")
+                }
+                vm.dom_mutations += 1u32
+            } else if prop == "disabled" {
+                if js_val_is_truthy(val) {
+                    dom_set_attr(mut doc, nid, "disabled", "")
+                } else {
+                    dom_remove_attr(mut doc, nid, "disabled")
+                }
+                vm.dom_mutations += 1u32
+            } else if prop == "hidden" {
+                if js_val_is_truthy(val) {
+                    dom_set_attr(mut doc, nid, "hidden", "")
+                } else {
+                    dom_remove_attr(mut doc, nid, "hidden")
                 }
                 vm.dom_mutations += 1u32
             } else if prop == "textContent" {
@@ -840,11 +937,23 @@ priv fn set_prop_val(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, 
             } else if prop == "src" || prop == "href" || prop == "async" || prop == "type" {
                 dom_set_attr(mut doc, nid, prop, js_val_to_str(val))
                 vm.dom_mutations += 1u32
+            } else if ev_normalize_handler_prop(prop) is .Some(ev) {
+                event_set_handler_prop(mut vm, EV_TARGET_NODE, nid, ev, move val)
             }
         }
         .StyleDecl(nid) => {
-            dom_style_set_property(mut doc, nid, dom_camel_to_kebab(prop), js_val_to_str(val))
-            vm.dom_mutations += 1u32
+            if prop == "cssText" {
+                let css = js_val_to_str(val)
+                if css.trim().is_empty() {
+                    dom_remove_attr(mut doc, nid, "style")
+                } else {
+                    dom_set_attr(mut doc, nid, "style", css)
+                }
+                vm.dom_mutations += 1u32
+            } else {
+                dom_style_set_property(mut doc, nid, dom_camel_to_kebab(prop), js_val_to_str(val))
+                vm.dom_mutations += 1u32
+            }
         }
         .Dataset(nid) => {
             dom_set_attr(mut doc, nid, "data-${dom_camel_to_kebab(prop)}", js_val_to_str(val))
@@ -939,6 +1048,71 @@ priv fn call_native(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, k
         .IsFinite => {
             let n = js_val_to_num(arg0)
             .Bool(n == n && n != 1.0 / 0.0 && n != -1.0 / 0.0)
+        }
+        .SetTimeout => {
+            if arg0 is .Func(cid) {
+                let delay = if args.len() >= 2u64 { js_val_to_num(args[1u64].clone()) } else { 0.0 }
+                let extra: Vec<JsVal> = []
+                if args.len() > 2u64 {
+                    for i in 2..args.len() {
+                        extra.push(args[i].clone())
+                    }
+                }
+                .Num(timer_schedule(mut vm, cid, delay, false, extra.view_of()).to_f64())
+            } else {
+                .Num(0.0)
+            }
+        }
+        .ClearTimeout | .ClearInterval => {
+            let tid_f = js_val_to_num(arg0)
+            if tid_f == tid_f && tid_f > 0.0 {
+                timer_cancel(mut vm, tid_f.to_u32())
+            }
+            .Undefined
+        }
+        .SetInterval => {
+            if arg0 is .Func(cid) {
+                let delay = if args.len() >= 2u64 { js_val_to_num(args[1u64].clone()) } else { 0.0 }
+                let extra: Vec<JsVal> = []
+                if args.len() > 2u64 {
+                    for i in 2..args.len() {
+                        extra.push(args[i].clone())
+                    }
+                }
+                .Num(timer_schedule(mut vm, cid, delay, true, extra.view_of()).to_f64())
+            } else {
+                .Num(0.0)
+            }
+        }
+        .QueueMicrotask => {
+            if arg0 is .Func(cid) {
+                microtask_enqueue_cb(mut vm, cid)
+            }
+            .Undefined
+        }
+        .AddEventListener => {
+            if args.len() >= 2u64 && args[1u64] is .Func(cid) {
+                let ev = js_val_to_str(arg0)
+                let (cap, once) = if args.len() >= 3u64 {
+                    event_parse_listener_opts(vm, args[2u64].clone())
+                } else {
+                    (false, false)
+                }
+                event_add_listener(mut vm, EV_TARGET_WINDOW, 0u32, ev, cid, ListenerFlags { capture: cap, once: once })
+            }
+            .Undefined
+        }
+        .RemoveEventListener => {
+            if args.len() >= 2u64 && args[1u64] is .Func(cid) {
+                let ev = js_val_to_str(arg0)
+                let cap = if args.len() >= 3u64 {
+                    event_parse_capture_opt(vm, args[2u64].clone())
+                } else {
+                    false
+                }
+                event_remove_listener(mut vm, EV_TARGET_WINDOW, 0u32, ev, cid, cap)
+            }
+            .Undefined
         }
         .Fetch => {
             // Strictly sandboxed: zero network I/O, immediately rejects Promise.
@@ -2221,6 +2395,18 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                     vm.dom_mutations += 1u32
                     .Ok(.Bool(r))
                 }
+                "item" => {
+                    let idx_f = if args.len() > 0u64 { js_val_to_num(args[0u64].clone()) } else { -1.0 }
+                    if idx_f != idx_f || idx_f < 0.0 {
+                        .Ok(.Null)
+                    } else {
+                        match dom_class_list_item(doc, nid, idx_f.to_u64()) {
+                            .Some(c) => .Ok(.Str(move c)),
+                            .None => .Ok(.Null),
+                        }
+                    }
+                }
+                "toString" => .Ok(.Str(fireblood_gecko_html5.node_attr(doc, nid, "class") ?? "")),
                 _ => .Ok(.Undefined),
             }
         }
@@ -2374,6 +2560,39 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                     }
                     .Ok(.Arr(alloc_arr(mut vm, move items)))
                 }
+                "addEventListener" => {
+                    if args.len() >= 2u64 && args[1u64] is .Func(cid) {
+                        let ev = js_val_to_str(args[0u64].clone())
+                        let (cap, once) = if args.len() >= 3u64 {
+                            event_parse_listener_opts(vm, args[2u64].clone())
+                        } else {
+                            (false, false)
+                        }
+                        event_add_listener(mut vm, EV_TARGET_NODE, nid, ev, cid, ListenerFlags { capture: cap, once: once })
+                    }
+                    .Ok(.Undefined)
+                }
+                "removeEventListener" => {
+                    if args.len() >= 2u64 && args[1u64] is .Func(cid) {
+                        let ev = js_val_to_str(args[0u64].clone())
+                        let cap = if args.len() >= 3u64 {
+                            event_parse_capture_opt(vm, args[2u64].clone())
+                        } else {
+                            false
+                        }
+                        event_remove_listener(mut vm, EV_TARGET_NODE, nid, ev, cid, cap)
+                    }
+                    .Ok(.Undefined)
+                }
+                "dispatchEvent" => {
+                    if args.len() >= 1u64 && args[0u64] is .Obj(ev_oid) {
+                        .Ok(.Bool(vm_dispatch_event_obj(mut vm, mut doc, EV_TARGET_NODE, nid, ev_oid)))
+                    } else {
+                        .Ok(.Bool(true))
+                    }
+                }
+                "click" => .Ok(.Bool(vm.click_element(mut doc, nid))),
+                "focus" | "blur" => .Ok(.Undefined),
                 _ => .Ok(.Undefined),
             }
         }
@@ -2418,9 +2637,34 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                             if ev == "domcontentloaded" {
                                 vm.dom_loaded_listeners.push(cid)
                             }
+                            let (cap, once) = if args.len() >= 3u64 {
+                                event_parse_listener_opts(vm, args[2u64].clone())
+                            } else {
+                                (false, false)
+                            }
+                            event_add_listener(mut vm, EV_TARGET_DOCUMENT, 0u32, ev, cid, ListenerFlags { capture: cap, once: once })
                         }
                     }
                     .Ok(.Undefined)
+                }
+                "removeEventListener" => {
+                    if args.len() >= 2u64 && args[1u64] is .Func(cid) {
+                        let ev = js_val_to_str(args[0u64].clone())
+                        let cap = if args.len() >= 3u64 {
+                            event_parse_capture_opt(vm, args[2u64].clone())
+                        } else {
+                            false
+                        }
+                        event_remove_listener(mut vm, EV_TARGET_DOCUMENT, 0u32, ev, cid, cap)
+                    }
+                    .Ok(.Undefined)
+                }
+                "dispatchEvent" => {
+                    if args.len() >= 1u64 && args[0u64] is .Obj(ev_oid) {
+                        .Ok(.Bool(vm_dispatch_event_obj(mut vm, mut doc, EV_TARGET_DOCUMENT, 0u32, ev_oid)))
+                    } else {
+                        .Ok(.Bool(true))
+                    }
                 }
                 "write" | "writeln" => .Ok(.Undefined),
                 _ => .Ok(.Undefined),
@@ -2433,6 +2677,11 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                 "decodeURIComponent" => .Ok(call_native(mut vm, mut doc, .DecodeUri, args)),
                 "encodeURI" => .Ok(call_native(mut vm, mut doc, .EncodeUri, args)),
                 "encodeURIComponent" => .Ok(call_native(mut vm, mut doc, .EncodeUri, args)),
+                "setTimeout" => .Ok(call_native(mut vm, mut doc, .SetTimeout, args)),
+                "clearTimeout" => .Ok(call_native(mut vm, mut doc, .ClearTimeout, args)),
+                "setInterval" => .Ok(call_native(mut vm, mut doc, .SetInterval, args)),
+                "clearInterval" => .Ok(call_native(mut vm, mut doc, .ClearInterval, args)),
+                "queueMicrotask" => .Ok(call_native(mut vm, mut doc, .QueueMicrotask, args)),
                 "addEventListener" => {
                     if args.len() >= 2u64 {
                         let ev = dom_ascii_lower(js_val_to_str(args[0u64].clone()))
@@ -2442,9 +2691,34 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                             } else if ev == "load" {
                                 vm.load_listeners.push(cid)
                             }
+                            let (cap, once) = if args.len() >= 3u64 {
+                                event_parse_listener_opts(vm, args[2u64].clone())
+                            } else {
+                                (false, false)
+                            }
+                            event_add_listener(mut vm, EV_TARGET_WINDOW, 0u32, ev, cid, ListenerFlags { capture: cap, once: once })
                         }
                     }
                     .Ok(.Undefined)
+                }
+                "removeEventListener" => {
+                    if args.len() >= 2u64 && args[1u64] is .Func(cid) {
+                        let ev = js_val_to_str(args[0u64].clone())
+                        let cap = if args.len() >= 3u64 {
+                            event_parse_capture_opt(vm, args[2u64].clone())
+                        } else {
+                            false
+                        }
+                        event_remove_listener(mut vm, EV_TARGET_WINDOW, 0u32, ev, cid, cap)
+                    }
+                    .Ok(.Undefined)
+                }
+                "dispatchEvent" => {
+                    if args.len() >= 1u64 && args[0u64] is .Obj(ev_oid) {
+                        .Ok(.Bool(vm_dispatch_event_obj(mut vm, mut doc, EV_TARGET_WINDOW, 0u32, ev_oid)))
+                    } else {
+                        .Ok(.Bool(true))
+                    }
                 }
                 _ => {
                     if env_get(vm, 0u32, method) is .Some(v) {
@@ -2510,6 +2784,11 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                             for i in 0..vm.objs[oid.to_u64()].keys.len() {
                                 items.push(.Str(vm.objs[oid.to_u64()].keys[i].clone()))
                             }
+                        }
+                    } else if args[0u64] is .Dataset(nid) {
+                        let dks = dom_dataset_keys(doc, nid)
+                        for i in 0..dks.len() {
+                            items.push(.Str(dks[i].clone()))
                         }
                     }
                 }
@@ -3001,37 +3280,23 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                 if method == "has" { return .Ok(.Bool(false)) }
                 if method == "toString" { return .Ok(.Str("")) }
             }
+            if obj_get_own(vm, oid, "__is_event").is_some() {
+                if event_handle_method(mut vm, oid, method) is .Some(rv) {
+                    return .Ok(rv)
+                }
+            }
             if (method == "then" || method == "catch" || method == "finally") {
-                if obj_get_own(vm, oid, "__promise_ok") is .Some(.Bool(pok)) {
-                    let pv = obj_get_own(vm, oid, "__promise_val") ?? .Undefined
+                if promise_state(vm, oid) >= 0 {
                     if method == "then" {
-                        if pok {
-                            if args.len() > 0u64 && args[0u64] is .Func(cb) {
-                                let rv = vm_call_closure_sync(mut vm, mut doc, cb, [pv])
-                                if rv is .Obj(roid) && obj_get_own(vm, roid, "__promise_ok").is_some() {
-                                    return .Ok(.Obj(roid))
-                                }
-                                return .Ok(.Obj(make_promise_obj(mut vm, true, move rv)))
-                            }
-                            return .Ok(.Obj(oid))
-                        } else {
-                            if args.len() > 1u64 && args[1u64] is .Func(cb) {
-                                let rv = vm_call_closure_sync(mut vm, mut doc, cb, [pv])
-                                return .Ok(.Obj(make_promise_obj(mut vm, true, move rv)))
-                            }
-                            return .Ok(.Obj(oid))
-                        }
+                        let on_ok: Option<u32> = if args.len() > 0u64 && args[0u64] is .Func(cb) { .Some(cb) } else { .None }
+                        let on_err: Option<u32> = if args.len() > 1u64 && args[1u64] is .Func(cb) { .Some(cb) } else { .None }
+                        return .Ok(.Obj(promise_attach_then(mut vm, oid, on_ok, on_err)))
                     } else if method == "catch" {
-                        if !pok && args.len() > 0u64 && args[0u64] is .Func(cb) {
-                            let rv = vm_call_closure_sync(mut vm, mut doc, cb, [pv])
-                            return .Ok(.Obj(make_promise_obj(mut vm, true, move rv)))
-                        }
-                        return .Ok(.Obj(oid))
+                        let on_err: Option<u32> = if args.len() > 0u64 && args[0u64] is .Func(cb) { .Some(cb) } else { .None }
+                        return .Ok(.Obj(promise_attach_then(mut vm, oid, .None, on_err)))
                     } else {
-                        if args.len() > 0u64 && args[0u64] is .Func(cb) {
-                            let _ = vm_call_closure_sync(mut vm, mut doc, cb, [])
-                        }
-                        return .Ok(.Obj(oid))
+                        let on_fin: Option<u32> = if args.len() > 0u64 && args[0u64] is .Func(cb) { .Some(cb) } else { .None }
+                        return .Ok(.Obj(promise_attach_finally(mut vm, oid, on_fin)))
                     }
                 }
             }
@@ -3101,9 +3366,23 @@ priv fn vm_construct(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, 
             }
         }
         .DateObj => .DateObj,
+        .EventCtor(ev_kind) => .Obj(construct_event_obj(mut vm, ev_kind, args)),
         .PromiseCtor => {
-            let out_oid = make_promise_obj(mut vm, true, .Undefined)
-            .Obj(out_oid)
+            let pid = promise_make_pending(mut vm)
+            if args.len() > 0u64 && args[0u64] is .Func(exec_cid) {
+                let res_fn = JsVal.PromiseResolver { promise_id: pid, is_resolve: true }
+                let rej_fn = JsVal.PromiseResolver { promise_id: pid, is_resolve: false }
+                let saved_err = vm.uncaught_err.clone()
+                vm.uncaught_err = .None
+                let _ = vm_call_closure_sync(mut vm, mut doc, exec_cid, [res_fn, rej_fn])
+                if vm.uncaught_err is .Some(err_msg) {
+                    let msg_copy = err_msg.clone()
+                    vm.uncaught_err = .None
+                    promise_settle(mut vm, pid, false, .Str(move msg_copy))
+                }
+                vm.uncaught_err = move saved_err
+            }
+            .Obj(pid)
         }
         .NativeFn(.UrlSearchParams) => {
             let oid = alloc_obj(mut vm)
@@ -3128,6 +3407,11 @@ priv fn vm_invoke_callee(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocume
             }
         }
         .NativeFn(nk) => { vm.stack.push(call_native(mut vm, mut doc, nk, args)) }
+        .PromiseResolver { promise_id, is_resolve } => {
+            let v: JsVal = if args.len() > 0u64 { args[0u64].clone() } else { .Undefined }
+            promise_settle(mut vm, promise_id, is_resolve, move v)
+            vm.stack.push(.Undefined)
+        }
         .StringCtor => {
             let a0 = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
             vm.stack.push(.Str(move a0))
