@@ -1,0 +1,592 @@
+namespace fireblood_gecko_noise_protocol
+
+// Noise Protocol Framework Revision 34 in Pure Blood v0.0.26 (zero unsafe).
+// Supports Noise_{NN, XX, IK}_25519_{ChaChaPoly, AESGCM}_SHA256 using
+// gecko/ed25519_x25519 and std.crypto.{sha256, hmac_sha256, chacha20_poly1305, aes_gcm}.
+
+@derive(Copy, Eq)
+pub enum NoiseCipher {
+    ChaChaPoly
+    AesGcm
+}
+
+@derive(Copy, Eq)
+pub enum NoisePattern {
+    NN
+    XX
+    IK
+}
+
+@derive(Copy, Eq)
+pub enum NoiseError {
+    NonceExhausted
+    CipherError
+    AuthFailed
+    KeyError
+    MissingStaticKey
+    MissingRemoteStatic
+    UnexpectedRole
+    HandshakeComplete
+    HandshakeIncomplete
+    MessageTooShort
+    MessageTooLong
+}
+
+pub const MAX_NOISE_MESSAGE_LEN: u64 = 65535u64
+pub const AEAD_TAG_LEN: u64 = 16u64
+pub const DH_LEN: u64 = 32u64
+
+priv fn zero32() -> [u8; 32] {
+    [
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    ]
+}
+
+priv fn nonce_bytes(cipher: NoiseCipher, n: u64) -> [u8; 12] {
+    match cipher {
+        // Noise Rev 34 §4.1: ChaChaPoly uses 4 zero bytes + 64-bit little-endian nonce.
+        .ChaChaPoly => [
+            0u8, 0u8, 0u8, 0u8,
+            (n & 0xffu64).to_u8(),
+            ((n >> 8u64) & 0xffu64).to_u8(),
+            ((n >> 16u64) & 0xffu64).to_u8(),
+            ((n >> 24u64) & 0xffu64).to_u8(),
+            ((n >> 32u64) & 0xffu64).to_u8(),
+            ((n >> 40u64) & 0xffu64).to_u8(),
+            ((n >> 48u64) & 0xffu64).to_u8(),
+            ((n >> 56u64) & 0xffu64).to_u8(),
+        ],
+        // Noise Rev 34 §4.1: AESGCM uses 4 zero bytes + 64-bit big-endian nonce.
+        .AesGcm => [
+            0u8, 0u8, 0u8, 0u8,
+            ((n >> 56u64) & 0xffu64).to_u8(),
+            ((n >> 48u64) & 0xffu64).to_u8(),
+            ((n >> 40u64) & 0xffu64).to_u8(),
+            ((n >> 32u64) & 0xffu64).to_u8(),
+            ((n >> 24u64) & 0xffu64).to_u8(),
+            ((n >> 16u64) & 0xffu64).to_u8(),
+            ((n >> 8u64) & 0xffu64).to_u8(),
+            (n & 0xffu64).to_u8(),
+        ],
+    }
+}
+
+priv fn aead_encrypt(cipher: NoiseCipher, key: [u8; 32], n: u64, aad: [u8], plain: [u8]) -> Vec<u8> fails { NoiseError } {
+    let nonce = nonce_bytes(cipher, n)
+    let out = std.bytes.Bytes.with_capacity(plain.len() + AEAD_TAG_LEN)
+    match cipher {
+        .ChaChaPoly => {
+            std.crypto.chacha20_poly1305_seal(key, nonce, aad, plain, mut out) catch { _ => { fail .CipherError } }
+        },
+        .AesGcm => {
+            std.crypto.aes_gcm_seal(key, nonce, aad, plain, mut out) catch { _ => { fail .CipherError } }
+        },
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn aead_decrypt(cipher: NoiseCipher, key: [u8; 32], n: u64, aad: [u8], sealed: [u8]) -> Vec<u8> fails { NoiseError } {
+    if sealed.len() < AEAD_TAG_LEN {
+        fail .MessageTooShort
+    }
+    let nonce = nonce_bytes(cipher, n)
+    let out = std.bytes.Bytes.with_capacity(sealed.len() - AEAD_TAG_LEN)
+    match cipher {
+        .ChaChaPoly => {
+            std.crypto.chacha20_poly1305_open(key, nonce, aad, sealed, mut out) catch { _ => { fail .AuthFailed } }
+        },
+        .AesGcm => {
+            std.crypto.aes_gcm_open(key, nonce, aad, sealed, mut out) catch { _ => { fail .AuthFailed } }
+        },
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn copy_to_32(src: [u8]) -> [u8; 32] {
+    let out = zero32()
+    let lim = if src.len() < 32u64 { src.len() } else { 32u64 }
+    for i in 0u64..lim {
+        out[i] = src[i]
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// CipherState (Noise Rev 34 §5.1)
+// ---------------------------------------------------------------------------
+
+// Do not copy a live CipherState; reusing a (key, nonce) pair breaks AEAD security.
+@derive(Copy)
+pub struct CipherState {
+    pub cipher: NoiseCipher
+    pub has_key: bool
+    pub k: [u8; 32]
+    pub n: u64
+}
+
+pub fn cipher_state_empty(cipher: NoiseCipher) -> CipherState {
+    CipherState { cipher: cipher, has_key: false, k: zero32(), n: 0u64 }
+}
+
+pub fn cipher_state_init(cipher: NoiseCipher, key: [u8; 32]) -> CipherState {
+    CipherState { cipher: cipher, has_key: true, k: key, n: 0u64 }
+}
+
+pub fn cipher_encrypt_with_ad(mut cs: CipherState, aad: [u8], plain: [u8]) -> Vec<u8> fails { NoiseError } {
+    if !cs.has_key {
+        let out: Vec<u8> = Vec.with_capacity<u8>(plain.len())
+        for i in 0u64..plain.len() { out.push(plain[i]) }
+        return out
+    }
+    if cs.n == std.u64.MAX {
+        fail .NonceExhausted
+    }
+    let ct = aead_encrypt(cs.cipher, cs.k, cs.n, aad, plain)?
+    cs.n += 1u64
+    ct
+}
+
+pub fn cipher_decrypt_with_ad(mut cs: CipherState, aad: [u8], ct: [u8]) -> Vec<u8> fails { NoiseError } {
+    if !cs.has_key {
+        let out: Vec<u8> = Vec.with_capacity<u8>(ct.len())
+        for i in 0u64..ct.len() { out.push(ct[i]) }
+        return out
+    }
+    if cs.n == std.u64.MAX {
+        fail .NonceExhausted
+    }
+    let pt = aead_decrypt(cs.cipher, cs.k, cs.n, aad, ct)?
+    cs.n += 1u64
+    pt
+}
+
+pub fn cipher_rekey(mut cs: CipherState) fails { NoiseError } {
+    if !cs.has_key { return }
+    let empty: Vec<u8> = []
+    let zs = zero32()
+    let rk = aead_encrypt(cs.cipher, cs.k, std.u64.MAX, empty.view_of(), zs)?
+    cs.k = copy_to_32(rk.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// SymmetricState (Noise Rev 34 §5.2)
+// ---------------------------------------------------------------------------
+
+priv fn hkdf2(ck: [u8; 32], ikm: [u8]) -> ([u8; 32], [u8; 32]) {
+    let temp = std.crypto.hmac_sha256(ck, ikm)
+    let o1 = std.crypto.hmac_sha256(temp, [1u8])
+    let buf2: Vec<u8> = Vec.with_capacity<u8>(33u64)
+    for i in 0u64..32u64 { buf2.push(o1[i]) }
+    buf2.push(2u8)
+    let o2 = std.crypto.hmac_sha256(temp, buf2.view_of())
+    (o1, o2)
+}
+
+pub struct SymmetricState {
+    pub cs: CipherState
+    pub ck: [u8; 32]
+    pub h: [u8; 32]
+}
+
+pub fn protocol_name(pattern: NoisePattern, cipher: NoiseCipher) -> str {
+    match (pattern, cipher) {
+        (.NN, .ChaChaPoly) => "Noise_NN_25519_ChaChaPoly_SHA256",
+        (.NN, .AesGcm) => "Noise_NN_25519_AESGCM_SHA256",
+        (.XX, .ChaChaPoly) => "Noise_XX_25519_ChaChaPoly_SHA256",
+        (.XX, .AesGcm) => "Noise_XX_25519_AESGCM_SHA256",
+        (.IK, .ChaChaPoly) => "Noise_IK_25519_ChaChaPoly_SHA256",
+        (.IK, .AesGcm) => "Noise_IK_25519_AESGCM_SHA256",
+    }
+}
+
+pub fn symmetric_init(proto_name: str, cipher: NoiseCipher) -> SymmetricState {
+    let pbytes = std.bytes.of_str(proto_name)
+    let h = if pbytes.len() <= 32u64 {
+        copy_to_32(pbytes.view_of())
+    } else {
+        std.crypto.sha256(pbytes.view_of())
+    }
+    SymmetricState {
+        cs: cipher_state_empty(cipher),
+        ck: h,
+        h: h,
+    }
+}
+
+pub fn mix_hash(mut ss: SymmetricState, data: [u8]) {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(32u64 + data.len())
+    for i in 0u64..32u64 { buf.push(ss.h[i]) }
+    for i in 0u64..data.len() { buf.push(data[i]) }
+    ss.h = std.crypto.sha256(buf.view_of())
+}
+
+pub fn mix_key(mut ss: SymmetricState, ikm: [u8]) {
+    let (new_ck, temp_k) = hkdf2(ss.ck, ikm)
+    ss.ck = new_ck
+    ss.cs = cipher_state_init(ss.cs.cipher, temp_k)
+}
+
+pub fn encrypt_and_hash(mut ss: SymmetricState, plain: [u8]) -> Vec<u8> fails { NoiseError } {
+    let ct = cipher_encrypt_with_ad(mut ss.cs, ss.h, plain)?
+    mix_hash(mut ss, ct.view_of())
+    ct
+}
+
+pub fn decrypt_and_hash(mut ss: SymmetricState, ct: [u8]) -> Vec<u8> fails { NoiseError } {
+    let pt = cipher_decrypt_with_ad(mut ss.cs, ss.h, ct)?
+    mix_hash(mut ss, ct)
+    pt
+}
+
+pub fn symmetric_split(ss: SymmetricState) -> (CipherState, CipherState) {
+    let empty: Vec<u8> = []
+    let (k1, k2) = hkdf2(ss.ck, empty.view_of())
+    (cipher_state_init(ss.cs.cipher, k1), cipher_state_init(ss.cs.cipher, k2))
+}
+
+// ---------------------------------------------------------------------------
+// HandshakeState & TransportState (Noise Rev 34 §5.3)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct NoiseKeypair {
+    pub priv_key: [u8; 32]
+    pub pub_key: [u8; 32]
+}
+
+pub fn keypair_from_secret(secret: [u8; 32]) -> NoiseKeypair fails { NoiseError } {
+    let pk = fireblood_gecko_ed25519_x25519.x25519_base(secret) catch { _ => { fail .KeyError } }
+    NoiseKeypair { priv_key: secret, pub_key: pk }
+}
+
+priv fn dh_25519(priv_k: [u8; 32], pub_k: [u8; 32]) -> [u8; 32] fails { NoiseError } {
+    fireblood_gecko_ed25519_x25519.x25519(priv_k, pub_k) catch { _ => { fail .KeyError } }
+}
+
+pub struct TransportState {
+    pub send_cs: CipherState
+    pub recv_cs: CipherState
+    pub handshake_hash: [u8; 32]
+    pub remote_static: Option<[u8; 32]>
+}
+
+pub fn transport_write(mut ts: TransportState, plain: [u8]) -> Vec<u8> fails { NoiseError } {
+    if plain.len() + AEAD_TAG_LEN > MAX_NOISE_MESSAGE_LEN { fail .MessageTooLong }
+    let empty: Vec<u8> = []
+    cipher_encrypt_with_ad(mut ts.send_cs, empty.view_of(), plain)?
+}
+
+pub fn transport_read(mut ts: TransportState, ct: [u8]) -> Vec<u8> fails { NoiseError } {
+    if ct.len() > MAX_NOISE_MESSAGE_LEN { fail .MessageTooLong }
+    let empty: Vec<u8> = []
+    cipher_decrypt_with_ad(mut ts.recv_cs, empty.view_of(), ct)?
+}
+
+pub struct HandshakeState {
+    pub pattern: NoisePattern
+    pub cipher: NoiseCipher
+    pub initiator: bool
+    pub ss: SymmetricState
+    pub s: Option<NoiseKeypair>
+    pub e: Option<NoiseKeypair>
+    pub rs: Option<[u8; 32]>
+    pub re: Option<[u8; 32]>
+    pub step: u8
+    pub done: bool
+}
+
+pub fn handshake_init(
+    pattern: NoisePattern,
+    cipher: NoiseCipher,
+    initiator: bool,
+    prologue: [u8],
+    local_static: Option<NoiseKeypair>,
+    local_ephemeral: NoiseKeypair,
+    remote_static: Option<[u8; 32]>
+) -> HandshakeState fails { NoiseError } {
+    match pattern {
+        .NN => (),
+        .XX => {
+            if local_static.is_none() { fail .MissingStaticKey }
+        },
+        .IK => {
+            if local_static.is_none() { fail .MissingStaticKey }
+            if initiator && remote_static.is_none() { fail .MissingRemoteStatic }
+        },
+    }
+    let pname = protocol_name(pattern, cipher)
+    let ss = symmetric_init(pname, cipher)
+    mix_hash(mut ss, prologue)
+
+    // Pre-message processing for IK: responder's static key (`<- s`) is hashed in.
+    if pattern == .IK {
+        if initiator {
+            let .Some(rsk) = remote_static else { fail .MissingRemoteStatic }
+            mix_hash(mut ss, rsk)
+        } else {
+            let .Some(lsk) = local_static else { fail .MissingStaticKey }
+            mix_hash(mut ss, lsk.pub_key)
+        }
+    }
+
+    HandshakeState {
+        pattern: pattern,
+        cipher: cipher,
+        initiator: initiator,
+        ss: ss,
+        s: local_static,
+        e: .Some(local_ephemeral),
+        rs: remote_static,
+        re: .None,
+        step: 0u8,
+        done: false,
+    }
+}
+
+priv fn push_all(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() { dst.push(src[i]) }
+}
+
+priv fn expect_ephemeral(hs: HandshakeState) -> NoiseKeypair fails { NoiseError } {
+    let .Some(ek) = hs.e else { fail .KeyError }
+    ek
+}
+
+priv fn expect_static(hs: HandshakeState) -> NoiseKeypair fails { NoiseError } {
+    let .Some(sk) = hs.s else { fail .MissingStaticKey }
+    sk
+}
+
+priv fn expect_remote_ephemeral(hs: HandshakeState) -> [u8; 32] fails { NoiseError } {
+    let .Some(rek) = hs.re else { fail .KeyError }
+    rek
+}
+
+priv fn expect_remote_static(hs: HandshakeState) -> [u8; 32] fails { NoiseError } {
+    let .Some(rsk) = hs.rs else { fail .MissingRemoteStatic }
+    rsk
+}
+
+pub fn handshake_write_message(mut hs: HandshakeState, payload: [u8]) -> Vec<u8> fails { NoiseError } {
+    if hs.done { fail .HandshakeComplete }
+    let out: Vec<u8> = []
+    match (hs.pattern, hs.step, hs.initiator) {
+        // Noise_NN: msg 0 (-> e)
+        (.NN, 0u8, true) => {
+            let e = expect_ephemeral(hs)?
+            push_all(mut out, e.pub_key)
+            mix_hash(mut hs.ss, e.pub_key)
+            let enc = encrypt_and_hash(mut hs.ss, payload)?
+            push_all(mut out, enc.view_of())
+            hs.step = 1u8
+        },
+        // Noise_NN: msg 1 (<- e, ee)
+        (.NN, 1u8, false) => {
+            let e = expect_ephemeral(hs)?
+            let re = expect_remote_ephemeral(hs)?
+            push_all(mut out, e.pub_key)
+            mix_hash(mut hs.ss, e.pub_key)
+            mix_key(mut hs.ss, dh_25519(e.priv_key, re)?)
+            let enc = encrypt_and_hash(mut hs.ss, payload)?
+            push_all(mut out, enc.view_of())
+            hs.step = 2u8
+            hs.done = true
+        },
+        // Noise_XX: msg 0 (-> e)
+        (.XX, 0u8, true) => {
+            let e = expect_ephemeral(hs)?
+            push_all(mut out, e.pub_key)
+            mix_hash(mut hs.ss, e.pub_key)
+            let enc = encrypt_and_hash(mut hs.ss, payload)?
+            push_all(mut out, enc.view_of())
+            hs.step = 1u8
+        },
+        // Noise_XX: msg 1 (<- e, ee, s, es)
+        (.XX, 1u8, false) => {
+            let e = expect_ephemeral(hs)?
+            let s = expect_static(hs)?
+            let re = expect_remote_ephemeral(hs)?
+            push_all(mut out, e.pub_key)
+            mix_hash(mut hs.ss, e.pub_key)
+            mix_key(mut hs.ss, dh_25519(e.priv_key, re)?)
+            let enc_s = encrypt_and_hash(mut hs.ss, s.pub_key)?
+            push_all(mut out, enc_s.view_of())
+            mix_key(mut hs.ss, dh_25519(s.priv_key, re)?)
+            let enc = encrypt_and_hash(mut hs.ss, payload)?
+            push_all(mut out, enc.view_of())
+            hs.step = 2u8
+        },
+        // Noise_XX: msg 2 (-> s, se)
+        (.XX, 2u8, true) => {
+            let s = expect_static(hs)?
+            let re = expect_remote_ephemeral(hs)?
+            let enc_s = encrypt_and_hash(mut hs.ss, s.pub_key)?
+            push_all(mut out, enc_s.view_of())
+            mix_key(mut hs.ss, dh_25519(s.priv_key, re)?)
+            let enc = encrypt_and_hash(mut hs.ss, payload)?
+            push_all(mut out, enc.view_of())
+            hs.step = 3u8
+            hs.done = true
+        },
+        // Noise_IK: msg 0 (-> e, es, s, ss)
+        (.IK, 0u8, true) => {
+            let e = expect_ephemeral(hs)?
+            let s = expect_static(hs)?
+            let rs = expect_remote_static(hs)?
+            push_all(mut out, e.pub_key)
+            mix_hash(mut hs.ss, e.pub_key)
+            mix_key(mut hs.ss, dh_25519(e.priv_key, rs)?)
+            let enc_s = encrypt_and_hash(mut hs.ss, s.pub_key)?
+            push_all(mut out, enc_s.view_of())
+            mix_key(mut hs.ss, dh_25519(s.priv_key, rs)?)
+            let enc = encrypt_and_hash(mut hs.ss, payload)?
+            push_all(mut out, enc.view_of())
+            hs.step = 1u8
+        },
+        // Noise_IK: msg 1 (<- e, ee, se)
+        (.IK, 1u8, false) => {
+            let e = expect_ephemeral(hs)?
+            let re = expect_remote_ephemeral(hs)?
+            let rs = expect_remote_static(hs)?
+            push_all(mut out, e.pub_key)
+            mix_hash(mut hs.ss, e.pub_key)
+            mix_key(mut hs.ss, dh_25519(e.priv_key, re)?)
+            mix_key(mut hs.ss, dh_25519(e.priv_key, rs)?)
+            let enc = encrypt_and_hash(mut hs.ss, payload)?
+            push_all(mut out, enc.view_of())
+            hs.step = 2u8
+            hs.done = true
+        },
+        _ => { fail .UnexpectedRole },
+    }
+    if out.len() > MAX_NOISE_MESSAGE_LEN { fail .MessageTooLong }
+    out
+}
+
+pub fn handshake_read_message(mut hs: HandshakeState, msg: [u8]) -> Vec<u8> fails { NoiseError } {
+    if hs.done { fail .HandshakeComplete }
+    if msg.len() > MAX_NOISE_MESSAGE_LEN { fail .MessageTooLong }
+    let n = msg.len()
+    let payload: Vec<u8> = []
+    match (hs.pattern, hs.step, hs.initiator) {
+        // Noise_NN: msg 0 (resp reads e)
+        (.NN, 0u8, false) => {
+            if n < DH_LEN { fail .MessageTooShort }
+            let re = copy_to_32(msg[0u64..DH_LEN])
+            hs.re = .Some(re)
+            mix_hash(mut hs.ss, re)
+            payload = decrypt_and_hash(mut hs.ss, msg[DH_LEN..n])?
+            hs.step = 1u8
+        },
+        // Noise_NN: msg 1 (init reads e, ee)
+        (.NN, 1u8, true) => {
+            if n < DH_LEN + AEAD_TAG_LEN { fail .MessageTooShort }
+            let e = expect_ephemeral(hs)?
+            let re = copy_to_32(msg[0u64..DH_LEN])
+            hs.re = .Some(re)
+            mix_hash(mut hs.ss, re)
+            mix_key(mut hs.ss, dh_25519(e.priv_key, re)?)
+            payload = decrypt_and_hash(mut hs.ss, msg[DH_LEN..n])?
+            hs.step = 2u8
+            hs.done = true
+        },
+        // Noise_XX: msg 0 (resp reads e)
+        (.XX, 0u8, false) => {
+            if n < DH_LEN { fail .MessageTooShort }
+            let re = copy_to_32(msg[0u64..DH_LEN])
+            hs.re = .Some(re)
+            mix_hash(mut hs.ss, re)
+            payload = decrypt_and_hash(mut hs.ss, msg[DH_LEN..n])?
+            hs.step = 1u8
+        },
+        // Noise_XX: msg 1 (init reads e, ee, s, es)
+        (.XX, 1u8, true) => {
+            let s_off = DH_LEN
+            let p_off = DH_LEN + DH_LEN + AEAD_TAG_LEN
+            if n < p_off + AEAD_TAG_LEN { fail .MessageTooShort }
+            let e = expect_ephemeral(hs)?
+            let re = copy_to_32(msg[0u64..DH_LEN])
+            hs.re = .Some(re)
+            mix_hash(mut hs.ss, re)
+            mix_key(mut hs.ss, dh_25519(e.priv_key, re)?)
+            let rs_vec = decrypt_and_hash(mut hs.ss, msg[s_off..p_off])?
+            if rs_vec.len() != DH_LEN { fail .KeyError }
+            let rs = copy_to_32(rs_vec.view_of())
+            hs.rs = .Some(rs)
+            mix_key(mut hs.ss, dh_25519(e.priv_key, rs)?)
+            payload = decrypt_and_hash(mut hs.ss, msg[p_off..n])?
+            hs.step = 2u8
+        },
+        // Noise_XX: msg 2 (resp reads s, se)
+        (.XX, 2u8, false) => {
+            let p_off = DH_LEN + AEAD_TAG_LEN
+            if n < p_off + AEAD_TAG_LEN { fail .MessageTooShort }
+            let e = expect_ephemeral(hs)?
+            let rs_vec = decrypt_and_hash(mut hs.ss, msg[0u64..p_off])?
+            if rs_vec.len() != DH_LEN { fail .KeyError }
+            let rs = copy_to_32(rs_vec.view_of())
+            hs.rs = .Some(rs)
+            mix_key(mut hs.ss, dh_25519(e.priv_key, rs)?)
+            payload = decrypt_and_hash(mut hs.ss, msg[p_off..n])?
+            hs.step = 3u8
+            hs.done = true
+        },
+        // Noise_IK: msg 0 (resp reads e, es, s, ss)
+        (.IK, 0u8, false) => {
+            let s_off = DH_LEN
+            let p_off = DH_LEN + DH_LEN + AEAD_TAG_LEN
+            if n < p_off + AEAD_TAG_LEN { fail .MessageTooShort }
+            let s = expect_static(hs)?
+            let re = copy_to_32(msg[0u64..DH_LEN])
+            hs.re = .Some(re)
+            mix_hash(mut hs.ss, re)
+            mix_key(mut hs.ss, dh_25519(s.priv_key, re)?)
+            let rs_vec = decrypt_and_hash(mut hs.ss, msg[s_off..p_off])?
+            if rs_vec.len() != DH_LEN { fail .KeyError }
+            let rs = copy_to_32(rs_vec.view_of())
+            hs.rs = .Some(rs)
+            mix_key(mut hs.ss, dh_25519(s.priv_key, rs)?)
+            payload = decrypt_and_hash(mut hs.ss, msg[p_off..n])?
+            hs.step = 1u8
+        },
+        // Noise_IK: msg 1 (init reads e, ee, se)
+        (.IK, 1u8, true) => {
+            if n < DH_LEN + AEAD_TAG_LEN { fail .MessageTooShort }
+            let e = expect_ephemeral(hs)?
+            let s = expect_static(hs)?
+            let re = copy_to_32(msg[0u64..DH_LEN])
+            hs.re = .Some(re)
+            mix_hash(mut hs.ss, re)
+            mix_key(mut hs.ss, dh_25519(e.priv_key, re)?)
+            mix_key(mut hs.ss, dh_25519(s.priv_key, re)?)
+            payload = decrypt_and_hash(mut hs.ss, msg[DH_LEN..n])?
+            hs.step = 2u8
+            hs.done = true
+        },
+        _ => { fail .UnexpectedRole },
+    }
+    payload
+}
+
+pub fn handshake_into_transport(hs: HandshakeState) -> TransportState fails { NoiseError } {
+    if !hs.done { fail .HandshakeIncomplete }
+    let (c1, c2) = symmetric_split(hs.ss)
+    if hs.initiator {
+        TransportState {
+            send_cs: c1,
+            recv_cs: c2,
+            handshake_hash: hs.ss.h,
+            remote_static: hs.rs,
+        }
+    } else {
+        TransportState {
+            send_cs: c2,
+            recv_cs: c1,
+            handshake_hash: hs.ss.h,
+            remote_static: hs.rs,
+        }
+    }
+}
