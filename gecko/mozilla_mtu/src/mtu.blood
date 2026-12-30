@@ -1,0 +1,203 @@
+namespace fireblood_gecko_mozilla_mtu
+
+// Pure-Blood port of Mozilla Neqo `mtu` + RFC 8899 DPLPMTUD Path MTU Discovery
+// state machine, QUIC/UDP payload sizing, ICMP Packet Too Big handling, and
+// longest-prefix CIDR route MTU lookup. Zero unsafe.
+
+pub const QUIC_MIN_IPV4_MTU: u16 = 1228u16
+pub const QUIC_MIN_IPV6_MTU: u16 = 1248u16
+pub const IPV4_HEADER_BYTES: u16 = 20u16
+pub const IPV6_HEADER_BYTES: u16 = 40u16
+pub const UDP_HEADER_BYTES: u16 = 8u16
+pub const ETHERNET_MTU: u16 = 1500u16
+pub const JUMBO_MTU: u16 = 9000u16
+pub const MAX_PROBES: u32 = 3u32
+
+pub fn max_udp_payload(mtu: u16, is_ipv6: bool) -> u16 {
+    let hdr = if is_ipv6 { IPV6_HEADER_BYTES + UDP_HEADER_BYTES } else { IPV4_HEADER_BYTES + UDP_HEADER_BYTES }
+    if mtu > hdr { mtu - hdr } else { 0u16 }
+}
+
+@derive(Copy, Eq)
+pub enum PmtudState {
+    Base,
+    Searching,
+    SearchComplete,
+    Error,
+}
+
+@derive(Copy, Eq)
+pub struct PmtudMachine {
+    base_mtu: u16,
+    current_mtu: u16,
+    low_mtu: u16,
+    high_mtu: u16,
+    probe_count: u32,
+    is_ipv6: bool,
+    state: PmtudState,
+}
+
+pub fn pmtud_new(base_mtu: u16, max_mtu: u16, is_ipv6: bool) -> PmtudMachine {
+    let min_allowed = if is_ipv6 { QUIC_MIN_IPV6_MTU } else { QUIC_MIN_IPV4_MTU }
+    let base = if base_mtu < min_allowed { min_allowed } else { base_mtu }
+    let max_m = if max_mtu < base { base } else { max_mtu }
+    let st = if max_m > base { PmtudState.Searching } else { PmtudState.SearchComplete }
+    PmtudMachine {
+        base_mtu: base,
+        current_mtu: base,
+        low_mtu: base,
+        high_mtu: max_m,
+        probe_count: 0u32,
+        is_ipv6: is_ipv6,
+        state: st,
+    }
+}
+
+pub fn pmtud_state(m: PmtudMachine) -> PmtudState { m.state }
+pub fn pmtud_current_mtu(m: PmtudMachine) -> u16 { m.current_mtu }
+pub fn pmtud_current_payload(m: PmtudMachine) -> u16 { max_udp_payload(m.current_mtu, m.is_ipv6) }
+
+pub fn pmtud_next_probe_size(m: PmtudMachine) -> Option<u16> {
+    if m.state is .SearchComplete || m.state is .Error {
+        return .None
+    }
+    if m.low_mtu >= m.high_mtu {
+        return .None
+    }
+    let gap = (m.high_mtu - m.low_mtu).to_u32()
+    let mid = m.low_mtu.to_u32() + ((gap + 1u32) >> 1u32)
+    .Some(mid.to_u16())
+}
+
+pub fn pmtud_on_probe_acked(mut m: PmtudMachine, probe_size: u16) {
+    if m.state is .Error {
+        return
+    }
+    if probe_size > m.high_mtu {
+        return
+    }
+    if probe_size > m.current_mtu {
+        m.current_mtu = probe_size
+    }
+    if probe_size > m.low_mtu {
+        m.low_mtu = probe_size
+    }
+    m.probe_count = 0u32
+    if m.low_mtu >= m.high_mtu {
+        m.state = .SearchComplete
+    } else {
+        m.state = .Searching
+    }
+}
+
+pub fn pmtud_on_probe_lost(mut m: PmtudMachine, probe_size: u16) {
+    if m.state is .SearchComplete || m.state is .Error {
+        return
+    }
+    if probe_size <= m.current_mtu {
+        return
+    }
+    m.probe_count += 1u32
+    if m.probe_count >= MAX_PROBES {
+        m.probe_count = 0u32
+        let new_high = if probe_size > 0u16 { probe_size - 1u16 } else { m.low_mtu }
+        if new_high < m.high_mtu {
+            m.high_mtu = if new_high < m.low_mtu { m.low_mtu } else { new_high }
+        }
+        if m.low_mtu >= m.high_mtu {
+            m.state = .SearchComplete
+        }
+    }
+}
+
+/// Handle ICMP Packet Too Big per RFC 8899 §4.6.2 (clamped to `[base_mtu..=current_mtu]`).
+pub fn pmtud_on_ptb_icmp(mut m: PmtudMachine, reported_mtu: u16) {
+    if reported_mtu < m.base_mtu {
+        m.current_mtu = m.base_mtu
+        m.low_mtu = m.base_mtu
+        m.high_mtu = m.base_mtu
+        m.probe_count = 0u32
+        m.state = .Error
+        return
+    }
+    if reported_mtu < m.current_mtu {
+        m.current_mtu = reported_mtu
+        m.low_mtu = reported_mtu
+    }
+    if reported_mtu < m.high_mtu {
+        m.high_mtu = reported_mtu
+    }
+    m.probe_count = 0u32
+    if m.low_mtu >= m.high_mtu {
+        m.state = .SearchComplete
+    } else {
+        m.state = .Searching
+    }
+}
+
+pub fn pmtud_on_blackhole_detected(mut m: PmtudMachine) {
+    m.current_mtu = m.base_mtu
+    m.low_mtu = m.base_mtu
+    m.probe_count = 0u32
+    m.state = .Base
+}
+
+@derive(Copy)
+priv struct RouteMtuEntry {
+    prefix_v4: u32,
+    mask_v4: u32,
+    prefix_len: u8,
+    mtu: u16,
+}
+
+pub struct InterfaceMtuTable {
+    routes: Vec<RouteMtuEntry>,
+}
+
+priv fn prefix_len_to_mask(prefix_len: u8) -> u32 {
+    if prefix_len == 0u8 {
+        0u32
+    } else if prefix_len >= 32u8 {
+        0xFFFFFFFFu32
+    } else {
+        0xFFFFFFFFu32 << (32u32 - prefix_len.to_u32())
+    }
+}
+
+pub fn mtu_table_new() -> InterfaceMtuTable {
+    InterfaceMtuTable { routes: Vec.new<RouteMtuEntry>() }
+}
+
+pub fn mtu_table_len(t: InterfaceMtuTable) -> u64 {
+    t.routes.len()
+}
+
+pub fn mtu_table_add_route(mut t: InterfaceMtuTable, prefix_v4: u32, prefix_len: u8, mtu: u16) {
+    let plen = if prefix_len > 32u8 { 32u8 } else { prefix_len }
+    let mask = prefix_len_to_mask(plen)
+    t.routes.push(RouteMtuEntry {
+        prefix_v4: prefix_v4 & mask,
+        mask_v4: mask,
+        prefix_len: plen,
+        mtu: mtu,
+    })
+}
+
+/// Exact longest-prefix CIDR route MTU lookup for an IPv4 destination address.
+pub fn mtu_table_lookup_v4(t: InterfaceMtuTable, ip: u32) -> Option<u16> {
+    let found = false
+    let best_plen: u8 = 0u8
+    let best_mtu: u16 = 0u16
+    let n = t.routes.len()
+    for i in 0u64..n {
+        let r = t.routes[i]
+        if (ip & r.mask_v4) == r.prefix_v4 {
+            if !found || r.prefix_len > best_plen {
+                found = true
+                best_plen = r.prefix_len
+                best_mtu = r.mtu
+            }
+        }
+    }
+    if found { .Some(best_mtu) } else { .None }
+}
