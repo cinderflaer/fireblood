@@ -1,0 +1,461 @@
+namespace fireblood_gecko_wasmparser
+
+// Comprehensive test suite for fireblood_gecko_wasmparser including real production
+// .wasm fixtures from Gecko (test_webassembly_compile_sample, mappings, qcms_bg,
+// jbig2, hellbox_bg, openjpeg) and a release MB/s throughput benchmark.
+
+priv fn push_header(mut b: std.bytes.Bytes) {
+    b.push_bytes([0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8])
+}
+
+priv fn push_section(mut b: std.bytes.Bytes, id: u8, payload: [u8]) {
+    b.push_byte(id)
+    push_uleb_u32(mut b, payload.len().to_u32())
+    b.push_bytes(payload)
+}
+
+priv fn push_uleb_u32(mut b: std.bytes.Bytes, value: u32) {
+    let v: u32 = value
+    while true {
+        let byte = (v & 0x7Fu32).to_u8()
+        v >>= 7u32
+        if v == 0u32 {
+            b.push_byte(byte)
+            return
+        }
+        b.push_byte(byte | 0x80u8)
+    }
+}
+
+priv fn push_name(mut b: std.bytes.Bytes, s: str) {
+    let bs = std.bytes.of_str(s)
+    push_uleb_u32(mut b, bs.len().to_u32())
+    b.push_bytes(bs.view_of())
+}
+
+// Helper: build a valid `add(i32, i32) -> i32` module with a `name` custom section.
+priv fn build_add_module() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    push_header(mut b)
+    // Type section (1): (i32, i32) -> i32
+    push_section(mut b, 1u8, [1u8, 0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8])
+    // Function section (3): [type 0]
+    push_section(mut b, 3u8, [1u8, 0u8])
+    // Export section (7): "add" -> func 0
+    let exp = std.bytes.Bytes.new()
+    exp.push_byte(1u8)
+    push_name(mut exp, "add")
+    exp.push_byte(0x00u8)
+    exp.push_byte(0u8)
+    push_section(mut b, 7u8, exp.view_of())
+    // Code section (10): local.get 0; local.get 1; i32.add; end
+    push_section(mut b, 10u8, [1u8, 7u8, 0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x6Au8, 0x0Bu8])
+    // Custom "name" section: module_name = "adder", func 0 = "add"
+    let ns = std.bytes.Bytes.new()
+    push_name(mut ns, "name")
+    ns.push_byte(0u8)
+    let mod_sub = std.bytes.Bytes.new()
+    push_name(mut mod_sub, "adder")
+    push_uleb_u32(mut ns, mod_sub.len().to_u32())
+    ns.push_bytes(mod_sub.view_of())
+    ns.push_byte(1u8)
+    let fn_sub = std.bytes.Bytes.new()
+    fn_sub.push_byte(1u8)
+    fn_sub.push_byte(0u8)
+    push_name(mut fn_sub, "add")
+    push_uleb_u32(mut ns, fn_sub.len().to_u32())
+    ns.push_bytes(fn_sub.view_of())
+    push_section(mut b, 0u8, ns.view_of())
+    b
+}
+
+test "wasmparser__header_and_leb128" {
+    // Valid empty module
+    let ok = validate([0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]) catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(ok.version == 1u32)
+    assert(ok.function_count == 0)
+
+    // Bad magic / bad version / truncated
+    let bad_magic_ok = false
+    let _ = validate([0x00u8, 0x61u8, 0x73u8, 0x6Eu8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]) catch {
+        WasmError.InvalidHeader { .. } => {
+            bad_magic_ok = true
+            empty_report()
+        }
+        e => {
+            let _ = e
+            empty_report()
+        }
+    }
+    assert(bad_magic_ok)
+
+    let bad_ver_ok = false
+    let _ = validate([0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x02u8, 0x00u8, 0x00u8, 0x00u8]) catch {
+        WasmError.InvalidHeader { .. } => {
+            bad_ver_ok = true
+            empty_report()
+        }
+        e => {
+            let _ = e
+            empty_report()
+        }
+    }
+    assert(bad_ver_ok)
+
+    let trunc_ok = false
+    let _ = validate([0x00u8, 0x61u8, 0x73u8]) catch {
+        WasmError.InvalidHeader { .. } => {
+            trunc_ok = true
+            empty_report()
+        }
+        e => {
+            let _ = e
+            empty_report()
+        }
+    }
+    assert(trunc_ok)
+
+    // LEB128 u32 / u64 / i32 / i64 / s33 exact values
+    let r1 = BinaryReader.new([0xE5u8, 0x8Eu8, 0x26u8], 0)
+    let v1 = r1.read_var_u32()?
+    assert(v1 == 624485u32)
+
+    let r2 = BinaryReader.new([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8], 0)
+    let v2 = r2.read_var_u32()?
+    assert(v2 == 0xFFFFFFFFu32)
+
+    // Overflow u32 (byte 5 has high bit 0x10)
+    let r_ov = BinaryReader.new([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x10u8], 0)
+    let ov_failed = false
+    let _ = r_ov.read_var_u32() catch {
+        WasmError.InvalidLeb { .. } => {
+            ov_failed = true
+            0u32
+        }
+        e => fail e
+    }
+    assert(ov_failed)
+
+    // Signed i32: -123456 == 0xC0 0xBB 0x78
+    let r3 = BinaryReader.new([0xC0u8, 0xBBu8, 0x78u8], 0)
+    assert(r3.read_var_i32()? == -123456i32)
+
+    // Signed i32 MIN (-2147483648) & MAX (2147483647)
+    let r_min = BinaryReader.new([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x78u8], 0)
+    assert(r_min.read_var_i32()? == -2147483648i32)
+    let r_max = BinaryReader.new([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x07u8], 0)
+    assert(r_max.read_var_i32()? == 2147483647i32)
+
+    // Bad sign bit on 5th byte of i32
+    let r_bad_s = BinaryReader.new([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x70u8], 0)
+    let bad_s_failed = false
+    let _ = r_bad_s.read_var_i32() catch {
+        WasmError.InvalidLeb { .. } => {
+            bad_s_failed = true
+            0i32
+        }
+        e => fail e
+    }
+    assert(bad_s_failed)
+
+    // Signed i64: -1 == 0x7F
+    let r_i64 = BinaryReader.new([0x7Fu8], 0)
+    assert(r_i64.read_var_i64()? == -1i64)
+
+    // s33: -16 (funcref heap type)
+    let r_s33 = BinaryReader.new([0x70u8], 0)
+    assert(r_s33.read_var_s33()? == -16i64)
+}
+
+test "wasmparser__sections_control_simd_bulk_memory" {
+    let add_b = build_add_module()
+    let m = parse_module(add_b.view_of()) catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(m.types.len() == 1)
+    assert(m.functions.len() == 1)
+    assert(m.exports.len() == 1)
+    assert(m.exports[0].name == "add")
+    assert(m.names.module_name is .Some(mn) && mn == "adder")
+    assert(m.names.function_names.len() == 1)
+    assert(m.names.function_names[0].name == "add")
+
+    let rep = validate(add_b.view_of()) catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(rep.operator_count == 4)
+    assert(rep.function_count == 1)
+    assert(rep.custom_count == 1)
+
+    // Complex module: import + table + memory + global + start + elem + data_count + data + bulk memory + SIMD + unreachable polymorphism
+    let b = std.bytes.Bytes.new()
+    push_header(mut b)
+    // Type 0: () -> (), Type 1: () -> v128, Type 2: (i32) -> i32
+    push_section(mut b, 1u8, [
+        3u8,
+        0x60u8, 0u8, 0u8,
+        0x60u8, 0u8, 1u8, 0x7Bu8,
+        0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8,
+    ])
+    // Import: "env"."hook" : func type 0
+    let imp = std.bytes.Bytes.new()
+    imp.push_byte(1u8)
+    push_name(mut imp, "env")
+    push_name(mut imp, "hook")
+    imp.push_byte(0x00u8)
+    imp.push_byte(0u8)
+    push_section(mut b, 2u8, imp.view_of())
+    // Functions: func1 (type 0 start), func2 (type 1 simd), func3 (type 2 poly/loop/bulk)
+    push_section(mut b, 3u8, [3u8, 0u8, 1u8, 2u8])
+    // Table: funcref min 1 max 4
+    push_section(mut b, 4u8, [1u8, 0x70u8, 0x01u8, 1u8, 4u8])
+    // Memory: min 1 max 2
+    push_section(mut b, 5u8, [1u8, 0x01u8, 1u8, 2u8])
+    // Global: mut i32 = 42
+    push_section(mut b, 6u8, [1u8, 0x7Fu8, 0x01u8, 0x41u8, 42u8, 0x0Bu8])
+    // Export: "simd" -> func 2, "mem" -> mem 0
+    let ex = std.bytes.Bytes.new()
+    ex.push_byte(2u8)
+    push_name(mut ex, "simd")
+    ex.push_byte(0x00u8)
+    ex.push_byte(2u8)
+    push_name(mut ex, "mem")
+    ex.push_byte(0x02u8)
+    ex.push_byte(0u8)
+    push_section(mut b, 7u8, ex.view_of())
+    // Start: func 1
+    push_section(mut b, 8u8, [1u8])
+    // Element: active table 0, offset 0, [func 1]
+    push_section(mut b, 9u8, [1u8, 0x00u8, 0x41u8, 0u8, 0x0Bu8, 1u8, 1u8])
+    // DataCount: 1
+    push_section(mut b, 12u8, [1u8])
+    // Code section (3 bodies)
+    let code = std.bytes.Bytes.new()
+    code.push_byte(3u8)
+    // Body 1 (start): call 0; i32.const 10; global.set 0; end
+    let f1 = [0u8, 0x10u8, 0u8, 0x41u8, 10u8, 0x24u8, 0u8, 0x0Bu8]
+    push_uleb_u32(mut code, f1.len().to_u32())
+    code.push_bytes(f1)
+    // Body 2 (simd): v128.const (16 bytes); i32.const 0; v128.load; i32x4.add (0xfd 0xae 0x01); end
+    let f2 = [
+        0u8,
+        0xFDu8, 12u8, 1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8,
+        0x41u8, 0u8,
+        0xFDu8, 0u8, 4u8, 0u8,
+        0xFDu8, 0xAEu8, 0x01u8,
+        0x0Bu8,
+    ]
+    push_uleb_u32(mut code, f2.len().to_u32())
+    code.push_bytes(f2)
+    // Body 3 (bulk memory + loop + if + unreachable polymorphism):
+    //   0 locals;
+    //   i32.const 0; i32.const 0; i32.const 4; memory.init 0 0;
+    //   data.drop 0;
+    //   local.get 0; if (result i32) { unreachable; i32.add } else { i32.const 7 }; end
+    let f3 = [
+        0u8,
+        0x41u8, 0u8, 0x41u8, 0u8, 0x41u8, 4u8, 0xFCu8, 8u8, 0u8, 0u8,
+        0xFCu8, 9u8, 0u8,
+        0x20u8, 0u8, 0x04u8, 0x7Fu8, 0x00u8, 0x6Au8, 0x05u8, 0x41u8, 7u8, 0x0Bu8,
+        0x0Bu8,
+    ]
+    push_uleb_u32(mut code, f3.len().to_u32())
+    code.push_bytes(f3)
+    push_section(mut b, 10u8, code.view_of())
+    // Data: passive segment "ABCD"
+    push_section(mut b, 11u8, [1u8, 0x01u8, 4u8, 65u8, 66u8, 67u8, 68u8])
+
+    let rep2 = validate(b.view_of()) catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(rep2.function_count == 4)
+    assert(rep2.import_count == 1)
+    assert(rep2.table_count == 1)
+    assert(rep2.memory_count == 1)
+    assert(rep2.global_count == 1)
+    assert(rep2.element_count == 1)
+    assert(rep2.data_count == 1)
+    assert(rep2.has_start)
+}
+
+priv fn empty_report() -> ValidationReport {
+    ValidationReport {
+        version: 0u32, type_count: 0, import_count: 0, function_count: 0, table_count: 0,
+        memory_count: 0, tag_count: 0, global_count: 0, export_count: 0, element_count: 0,
+        data_count: 0, custom_count: 0, operator_count: 0, has_start: false, bytes_validated: 0,
+        module_name: .None,
+    }
+}
+
+priv fn must_fail(data: [u8], label: str) {
+    let ok = true
+    let _ = validate(data) catch {
+        WasmError.UnexpectedEof { .. } | WasmError.InvalidHeader { .. } | WasmError.InvalidLeb { .. }
+        | WasmError.InvalidSection { .. } | WasmError.InvalidType { .. } | WasmError.InvalidOperator { .. }
+        | WasmError.InvalidUtf8 { .. } | WasmError.LimitExceeded { .. } | WasmError.ValidationError { .. } => {
+            ok = false
+            empty_report()
+        }
+    }
+    let _ = label
+    assert(!ok)
+}
+
+test "wasmparser__negative_validation_cases" {
+    // 1. Duplicate export name
+    let dup = std.bytes.Bytes.new()
+    push_header(mut dup)
+    push_section(mut dup, 1u8, [1u8, 0x60u8, 0u8, 0u8])
+    push_section(mut dup, 3u8, [1u8, 0u8])
+    push_section(mut dup, 7u8, [2u8, 1u8, 97u8, 0u8, 0u8, 1u8, 97u8, 0u8, 0u8])
+    push_section(mut dup, 10u8, [1u8, 2u8, 0u8, 0x0Bu8])
+    must_fail(dup.view_of(), "duplicate export")
+
+    // 2. Section out of order (Function before Type)
+    let ooo = std.bytes.Bytes.new()
+    push_header(mut ooo)
+    push_section(mut ooo, 3u8, [1u8, 0u8])
+    push_section(mut ooo, 1u8, [1u8, 0x60u8, 0u8, 0u8])
+    must_fail(ooo.view_of(), "section out of order")
+
+    // 3. Mismatched Function vs Code count
+    let mis = std.bytes.Bytes.new()
+    push_header(mut mis)
+    push_section(mut mis, 1u8, [1u8, 0x60u8, 0u8, 0u8])
+    push_section(mut mis, 3u8, [1u8, 0u8])
+    must_fail(mis.view_of(), "function/code mismatch")
+
+    // 4. Type mismatch (i32.const 1; f32.const 0; i32.add)
+    let tm = std.bytes.Bytes.new()
+    push_header(mut tm)
+    push_section(mut tm, 1u8, [1u8, 0x60u8, 0u8, 1u8, 0x7Fu8])
+    push_section(mut tm, 3u8, [1u8, 0u8])
+    push_section(mut tm, 10u8, [1u8, 10u8, 0u8, 0x41u8, 1u8, 0x43u8, 0u8, 0u8, 0u8, 0u8, 0x6Au8, 0x0Bu8])
+    must_fail(tm.view_of(), "i32.add type mismatch")
+
+    // 5. Stack underflow
+    let uf = std.bytes.Bytes.new()
+    push_header(mut uf)
+    push_section(mut uf, 1u8, [1u8, 0x60u8, 0u8, 1u8, 0x7Fu8])
+    push_section(mut uf, 3u8, [1u8, 0u8])
+    push_section(mut uf, 10u8, [1u8, 3u8, 0u8, 0x6Au8, 0x0Bu8])
+    must_fail(uf.view_of(), "stack underflow")
+
+    // 6. Unclosed block
+    let uc = std.bytes.Bytes.new()
+    push_header(mut uc)
+    push_section(mut uc, 1u8, [1u8, 0x60u8, 0u8, 0u8])
+    push_section(mut uc, 3u8, [1u8, 0u8])
+    push_section(mut uc, 10u8, [1u8, 4u8, 0u8, 0x02u8, 0x40u8, 0x0Bu8])
+    must_fail(uc.view_of(), "unclosed block")
+
+    // 7. Writing immutable global
+    let imm = std.bytes.Bytes.new()
+    push_header(mut imm)
+    push_section(mut imm, 1u8, [1u8, 0x60u8, 0u8, 0u8])
+    push_section(mut imm, 3u8, [1u8, 0u8])
+    push_section(mut imm, 6u8, [1u8, 0x7Fu8, 0x00u8, 0x41u8, 0u8, 0x0Bu8])
+    push_section(mut imm, 10u8, [1u8, 6u8, 0u8, 0x41u8, 1u8, 0x24u8, 0u8, 0x0Bu8])
+    must_fail(imm.view_of(), "mutate immutable global")
+
+    // 8. Alignment exceeds natural alignment (i32.load align=3 > 2)
+    let al = std.bytes.Bytes.new()
+    push_header(mut al)
+    push_section(mut al, 1u8, [1u8, 0x60u8, 0u8, 1u8, 0x7Fu8])
+    push_section(mut al, 3u8, [1u8, 0u8])
+    push_section(mut al, 5u8, [1u8, 0x00u8, 1u8])
+    push_section(mut al, 10u8, [1u8, 7u8, 0u8, 0x41u8, 0u8, 0x28u8, 3u8, 0u8, 0x0Bu8])
+    must_fail(al.view_of(), "bad memory alignment")
+
+    // 9. Start function with non-empty signature
+    let st = std.bytes.Bytes.new()
+    push_header(mut st)
+    push_section(mut st, 1u8, [1u8, 0x60u8, 0u8, 1u8, 0x7Fu8])
+    push_section(mut st, 3u8, [1u8, 0u8])
+    push_section(mut st, 8u8, [0u8])
+    push_section(mut st, 10u8, [1u8, 4u8, 0u8, 0x41u8, 0u8, 0x0Bu8])
+    must_fail(st.view_of(), "invalid start signature")
+
+    // 10. Invalid UTF-8 in export name
+    let u8b = std.bytes.Bytes.new()
+    push_header(mut u8b)
+    push_section(mut u8b, 1u8, [1u8, 0x60u8, 0u8, 0u8])
+    push_section(mut u8b, 3u8, [1u8, 0u8])
+    push_section(mut u8b, 7u8, [1u8, 2u8, 0xFFu8, 0xFEu8, 0u8, 0u8])
+    push_section(mut u8b, 10u8, [1u8, 2u8, 0u8, 0x0Bu8])
+    must_fail(u8b.view_of(), "invalid utf8 export")
+
+    // 11. DataCount mismatch
+    let dc = std.bytes.Bytes.new()
+    push_header(mut dc)
+    push_section(mut dc, 12u8, [2u8])
+    push_section(mut dc, 11u8, [1u8, 0x01u8, 1u8, 0u8])
+    must_fail(dc.view_of(), "datacount mismatch")
+
+    // 12. Invalid local index
+    let li = std.bytes.Bytes.new()
+    push_header(mut li)
+    push_section(mut li, 1u8, [1u8, 0x60u8, 0u8, 1u8, 0x7Fu8])
+    push_section(mut li, 3u8, [1u8, 0u8])
+    push_section(mut li, 10u8, [1u8, 4u8, 0u8, 0x20u8, 0u8, 0x0Bu8])
+    must_fail(li.view_of(), "invalid local index")
+}
+
+test "wasmparser__real_gecko_wasm_corpus_and_bench" {
+    provide { std.sys.Host } {
+    let files = [
+        "/home/cinder/.gemini/antigravity/scratch/gargo/engine/dom/promise/tests/test_webassembly_compile_sample.wasm",
+        "/home/cinder/.gemini/antigravity/scratch/gargo/engine/devtools/client/shared/vendor/source-map/lib/mappings.wasm",
+        "/home/cinder/.gemini/antigravity/scratch/gargo/engine/toolkit/components/pdfjs/content/web/wasm/qcms_bg.wasm",
+        "/home/cinder/.gemini/antigravity/scratch/gargo/engine/toolkit/components/pdfjs/content/web/wasm/jbig2.wasm",
+        "/home/cinder/.gemini/antigravity/scratch/gargo/engine/toolkit/components/pdfjs/content/web/wasm/hellbox_bg.wasm",
+        "/home/cinder/.gemini/antigravity/scratch/gargo/engine/toolkit/components/pdfjs/content/web/wasm/openjpeg.wasm",
+    ]
+    let total_bytes: u64 = 0
+    let total_ops: u64 = 0
+    let total_funcs: u64 = 0
+    let loaded: Vec<Vec<u8>> = []
+    for i in 0..files.len() {
+        let bytes = std.sys.Fs.read(files[i])?
+        let rep = validate(bytes.view_of())?
+        assert(rep.version == 1u32)
+        assert(rep.bytes_validated == bytes.len())
+        total_bytes += rep.bytes_validated
+        total_ops += rep.operator_count
+        total_funcs += rep.function_count
+        loaded.push(bytes)
+    }
+
+    // Release throughput benchmark over the full 600 KB real Gecko corpus (40 full passes = ~24 MB validated)
+    let passes: u64 = 40
+    let t0 = std.sys.Clock.now()
+    let bench_ops: u64 = 0
+    for _ in 0..passes {
+        for j in 0..loaded.len() {
+            let r = validate(loaded[j].view_of())?
+            bench_ops += r.operator_count
+        }
+    }
+    let dt_ns = std.sys.Clock.now() - t0
+    let total_bench_bytes = total_bytes * passes
+    let mb_per_sec = if dt_ns > 0 { (total_bench_bytes.to_f64() * 1000.0) / dt_ns.to_f64() } else { 0.0 }
+    let ops_m_per_sec = if dt_ns > 0 { (bench_ops.to_f64() * 1000.0) / dt_ns.to_f64() } else { 0.0 }
+    std.sys.Stdio.write_out(std.bytes.of_str("WASMPARSER_RELEASE_BENCH bytes=$total_bench_bytes ops=$bench_ops dt_ns=$dt_ns MB_s=$mb_per_sec Mops_s=$ops_m_per_sec\n").view_of())?
+    assert(total_funcs == 809)
+    assert(total_ops == 277890)
+    }
+}
