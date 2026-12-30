@@ -1,0 +1,596 @@
+namespace fireblood_gecko_mozilla_procfs_core
+
+// Pure-Blood port of `procfs-core` (`engine/third_party/rust/procfs-core/`):
+// Pure in-memory Linux `/proc/<pid>/{stat,maps,status}` and `/proc/meminfo`
+// parsers powering Firefox `about:memory`, CrashReporter, and Sandbox
+// diagnostics. Zero host FS reads, zero unsafe.
+
+pub const PERM_READ: u8 = 1u8
+pub const PERM_WRITE: u8 = 2u8
+pub const PERM_EXEC: u8 = 4u8
+pub const PERM_PRIVATE: u8 = 8u8
+pub const PERM_SHARED: u8 = 16u8
+
+/// Errors returned by strict `/proc` parsers.
+@derive(Copy, Eq)
+pub enum ProcParseErr {
+    EmptyInput,
+    MissingCommParens,
+    TooFewFields,
+    InvalidNumber,
+    InvalidPerms,
+    InvalidDevice,
+    InvalidAddressRange,
+}
+
+/// Parsed `/proc/<pid>/stat` record (subset matching `procfs_core::process::Stat`).
+pub struct ProcStat {
+    pub pid: i32,
+    pub comm: str,
+    pub state: u8,
+    pub ppid: i32,
+    pub pgrp: i32,
+    pub session: i32,
+    pub utime: u64,
+    pub stime: u64,
+    pub num_threads: i64,
+    pub vsize: u64,
+    pub rss: i64,
+}
+
+/// Parsed `/proc/<pid>/maps` entry.
+pub struct MemoryMap {
+    pub start_addr: u64,
+    pub end_addr: u64,
+    pub perms: u8,
+    pub offset: u64,
+    pub dev_major: u32,
+    pub dev_minor: u32,
+    pub inode: u64,
+    pub pathname: str,
+}
+
+/// Parsed `/proc/<pid>/status` record.
+pub struct ProcStatus {
+    pub name: str,
+    pub pid: i32,
+    pub ppid: i32,
+    pub threads: u32,
+    pub vm_size_kb: u64,
+    pub vm_rss_kb: u64,
+    pub uid: u32,
+    pub gid: u32,
+    pub seccomp: u32,
+}
+
+/// Parsed `/proc/meminfo` record (values in KiB).
+@derive(Copy, Eq)
+pub struct MemInfo {
+    pub mem_total_kb: u64,
+    pub mem_free_kb: u64,
+    pub mem_available_kb: u64,
+    pub buffers_kb: u64,
+    pub cached_kb: u64,
+    pub swap_total_kb: u64,
+    pub swap_free_kb: u64,
+}
+
+@derive(Copy)
+priv struct Span {
+    start: u64,
+    end: u64,
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    s[start..end].clone()
+}
+
+priv fn trim_span(s: str, start: u64, end: u64) -> Span {
+    let a = start
+    let b = end
+    while a < b && is_ws(s.byte(a)) {
+        a += 1u64
+    }
+    while b > a && is_ws(s.byte(b - 1u64)) {
+        b -= 1u64
+    }
+    Span { start: a, end: b }
+}
+
+priv fn span_eq(s: str, start: u64, end: u64, lit: str) -> bool {
+    let n = lit.len()
+    if end - start != n {
+        return false
+    }
+    let i = 0u64
+    while i < n {
+        if s.byte(start + i) != lit.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_u64_dec(s: str, start: u64, end: u64) -> Result<u64, ProcParseErr> {
+    if start >= end {
+        return .Err(.InvalidNumber)
+    }
+    let acc = 0u64
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .Err(.InvalidNumber)
+        }
+        let d = (b - 48u8).to_u64()
+        if acc > (0xFFFFFFFFFFFFFFFFu64 - d) / 10u64 {
+            return .Err(.InvalidNumber)
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Ok(acc)
+}
+
+priv fn parse_i64_dec(s: str, start: u64, end: u64) -> Result<i64, ProcParseErr> {
+    if start >= end {
+        return .Err(.InvalidNumber)
+    }
+    let neg = false
+    let i = start
+    if s.byte(i) == 45u8 { // '-'
+        neg = true
+        i += 1u64
+        if i >= end {
+            return .Err(.InvalidNumber)
+        }
+    }
+    let mag = match parse_u64_dec(s, i, end) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if neg {
+        if mag > 9223372036854775808u64 {
+            return .Err(.InvalidNumber)
+        }
+        if mag == 9223372036854775808u64 {
+            .Ok(-9223372036854775807i64 - 1i64)
+        } else {
+            .Ok(-mag.to_i64())
+        }
+    } else {
+        if mag > 9223372036854775807u64 {
+            return .Err(.InvalidNumber)
+        }
+        .Ok(mag.to_i64())
+    }
+}
+
+priv fn parse_i32_dec(s: str, start: u64, end: u64) -> Result<i32, ProcParseErr> {
+    let v = match parse_i64_dec(s, start, end) {
+        .Ok(x) => x,
+        .Err(e) => return .Err(e),
+    }
+    if v < -2147483648i64 || v > 2147483647i64 {
+        return .Err(.InvalidNumber)
+    }
+    .Ok(v.to_i32())
+}
+
+priv fn parse_u64_hex(s: str, start: u64, end: u64) -> Result<u64, ProcParseErr> {
+    if start >= end {
+        return .Err(.InvalidNumber)
+    }
+    let acc = 0u64
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        let d = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 97u8 + 10u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 65u8 + 10u8).to_u64()
+        } else {
+            return .Err(.InvalidNumber)
+        }
+        if acc > 0x0FFFFFFFFFFFFFFFu64 {
+            return .Err(.InvalidNumber)
+        }
+        acc = (acc << 4u32) | d
+        i += 1u64
+    }
+    .Ok(acc)
+}
+
+priv fn split_ws_spans(s: str, start: u64, end: u64) -> Vec<Span> {
+    let out: Vec<Span> = Vec.new()
+    let i = start
+    while i < end {
+        while i < end && is_ws(s.byte(i)) {
+            i += 1u64
+        }
+        if i >= end {
+            break
+        }
+        let tok_s = i
+        while i < end && !is_ws(s.byte(i)) {
+            i += 1u64
+        }
+        out.push(Span { start: tok_s, end: i })
+    }
+    out
+}
+
+/// Parse a Linux `/proc/<pid>/stat` line.
+/// Locates the first `'('` and the **last `')'`** so process names containing
+/// spaces or nested parentheses such as `(Web Content (1))` parse cleanly.
+pub fn parse_proc_stat(line: str) -> Result<ProcStat, ProcParseErr> {
+    let n = line.len()
+    let end = n
+    while end > 0u64 && (line.byte(end - 1u64) == 10u8 || line.byte(end - 1u64) == 13u8) {
+        end -= 1u64
+    }
+    let sp = trim_span(line, 0u64, end)
+    if sp.start >= sp.end {
+        return .Err(.EmptyInput)
+    }
+
+    let first_open = sp.end
+    let last_close = sp.end
+    let i = sp.start
+    while i < sp.end {
+        let b = line.byte(i)
+        if b == 40u8 && first_open == sp.end { // '('
+            first_open = i
+        }
+        if b == 41u8 { // ')'
+            last_close = i
+        }
+        i += 1u64
+    }
+    if first_open == sp.end || last_close == sp.end || last_close <= first_open {
+        return .Err(.MissingCommParens)
+    }
+
+    let pid_sp = trim_span(line, sp.start, first_open)
+    let pid = match parse_i32_dec(line, pid_sp.start, pid_sp.end) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let comm = slice_str(line, first_open + 1u64, last_close)
+    let toks = split_ws_spans(line, last_close + 1u64, sp.end)
+    if toks.len() < 22u64 {
+        return .Err(.TooFewFields)
+    }
+    if toks[0u64].end - toks[0u64].start != 1u64 {
+        return .Err(.InvalidNumber)
+    }
+    let state = line.byte(toks[0u64].start)
+    let ppid = match parse_i32_dec(line, toks[1u64].start, toks[1u64].end) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let pgrp = match parse_i32_dec(line, toks[2u64].start, toks[2u64].end) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let session = match parse_i32_dec(line, toks[3u64].start, toks[3u64].end) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let utime = match parse_u64_dec(line, toks[11u64].start, toks[11u64].end) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let stime = match parse_u64_dec(line, toks[12u64].start, toks[12u64].end) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let num_threads = match parse_i64_dec(line, toks[17u64].start, toks[17u64].end) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let vsize = match parse_u64_dec(line, toks[20u64].start, toks[20u64].end) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let rss = match parse_i64_dec(line, toks[21u64].start, toks[21u64].end) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+
+    .Ok(ProcStat {
+        pid: pid,
+        comm: comm,
+        state: state,
+        ppid: ppid,
+        pgrp: pgrp,
+        session: session,
+        utime: utime,
+        stime: stime,
+        num_threads: num_threads,
+        vsize: vsize,
+        rss: rss,
+    })
+}
+
+priv fn parse_perms(s: str, start: u64, end: u64) -> Result<u8, ProcParseErr> {
+    if end - start != 4u64 {
+        return .Err(.InvalidPerms)
+    }
+    let flags = 0u8
+    let b0 = s.byte(start)
+    if b0 == 114u8 { flags |= PERM_READ } // 'r'
+    else if b0 != 45u8 { return .Err(.InvalidPerms) }
+    let b1 = s.byte(start + 1u64)
+    if b1 == 119u8 { flags |= PERM_WRITE } // 'w'
+    else if b1 != 45u8 { return .Err(.InvalidPerms) }
+    let b2 = s.byte(start + 2u64)
+    if b2 == 120u8 { flags |= PERM_EXEC } // 'x'
+    else if b2 != 45u8 { return .Err(.InvalidPerms) }
+    let b3 = s.byte(start + 3u64)
+    if b3 == 112u8 { flags |= PERM_PRIVATE } // 'p'
+    else if b3 == 115u8 { flags |= PERM_SHARED } // 's'
+    else { return .Err(.InvalidPerms) }
+    .Ok(flags)
+}
+
+/// Parse Linux `/proc/<pid>/maps` text into structured `MemoryMap` entries.
+pub fn parse_proc_maps(text: str) -> Result<Vec<MemoryMap>, ProcParseErr> {
+    let out: Vec<MemoryMap> = Vec.new()
+    let n = text.len()
+    let pos = 0u64
+    while pos < n {
+        let line_s = pos
+        while pos < n && text.byte(pos) != 10u8 {
+            pos += 1u64
+        }
+        let line_e = pos
+        if pos < n {
+            pos += 1u64
+        }
+        let sp = trim_span(text, line_s, line_e)
+        if sp.start >= sp.end {
+            continue
+        }
+
+        let toks = split_ws_spans(text, sp.start, sp.end)
+        if toks.len() < 5u64 {
+            return .Err(.TooFewFields)
+        }
+
+        // Field 0: start-end (hex)
+        let addr_sp = toks[0u64]
+        let dash = addr_sp.end
+        let k = addr_sp.start
+        while k < addr_sp.end {
+            if text.byte(k) == 45u8 { // '-'
+                dash = k
+                break
+            }
+            k += 1u64
+        }
+        if dash == addr_sp.end || dash == addr_sp.start || dash + 1u64 >= addr_sp.end {
+            return .Err(.InvalidAddressRange)
+        }
+        let start_addr = match parse_u64_hex(text, addr_sp.start, dash) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let end_addr = match parse_u64_hex(text, dash + 1u64, addr_sp.end) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+
+        // Field 1: perms (rwx[ps])
+        let perms = match parse_perms(text, toks[1u64].start, toks[1u64].end) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+
+        // Field 2: offset (hex)
+        let offset = match parse_u64_hex(text, toks[2u64].start, toks[2u64].end) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+
+        // Field 3: dev_major:dev_minor (hex)
+        let dev_sp = toks[3u64]
+        let colon = dev_sp.end
+        let d = dev_sp.start
+        while d < dev_sp.end {
+            if text.byte(d) == 58u8 { // ':'
+                colon = d
+                break
+            }
+            d += 1u64
+        }
+        if colon == dev_sp.end || colon == dev_sp.start || colon + 1u64 >= dev_sp.end {
+            return .Err(.InvalidDevice)
+        }
+        let dev_maj = match parse_u64_hex(text, dev_sp.start, colon) {
+            .Ok(v) => v.to_u32(),
+            .Err(e) => return .Err(e),
+        }
+        let dev_min = match parse_u64_hex(text, colon + 1u64, dev_sp.end) {
+            .Ok(v) => v.to_u32(),
+            .Err(e) => return .Err(e),
+        }
+
+        // Field 4: inode (dec)
+        let inode = match parse_u64_dec(text, toks[4u64].start, toks[4u64].end) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+
+        // Optional field 5+: pathname (preserve spaces inside paths)
+        let pathname = if toks.len() >= 6u64 {
+            let p_sp = trim_span(text, toks[5u64].start, sp.end)
+            slice_str(text, p_sp.start, p_sp.end)
+        } else {
+            ""
+        }
+
+        out.push(MemoryMap {
+            start_addr: start_addr,
+            end_addr: end_addr,
+            perms: perms,
+            offset: offset,
+            dev_major: dev_maj,
+            dev_minor: dev_min,
+            inode: inode,
+            pathname: pathname,
+        })
+    }
+    .Ok(out)
+}
+
+priv fn first_u64_token(s: str, start: u64, end: u64) -> u64 {
+    let sp = trim_span(s, start, end)
+    let p = sp.start
+    while p < sp.end && !is_ws(s.byte(p)) {
+        p += 1u64
+    }
+    match parse_u64_dec(s, sp.start, p) {
+        .Ok(v) => v,
+        .Err(_) => 0u64,
+    }
+}
+
+/// Parse Linux `/proc/<pid>/status` key-value text.
+pub fn parse_proc_status(text: str) -> ProcStatus {
+    let name = ""
+    let pid = 0i32
+    let ppid = 0i32
+    let threads = 0u32
+    let vm_size_kb = 0u64
+    let vm_rss_kb = 0u64
+    let uid = 0u32
+    let gid = 0u32
+    let seccomp = 0u32
+
+    let n = text.len()
+    let pos = 0u64
+    while pos < n {
+        let line_s = pos
+        while pos < n && text.byte(pos) != 10u8 {
+            pos += 1u64
+        }
+        let line_e = pos
+        if pos < n {
+            pos += 1u64
+        }
+        let colon = line_e
+        let k = line_s
+        while k < line_e {
+            if text.byte(k) == 58u8 {
+                colon = k
+                break
+            }
+            k += 1u64
+        }
+        if colon == line_e {
+            continue
+        }
+        let val_sp = trim_span(text, colon + 1u64, line_e)
+        if span_eq(text, line_s, colon, "Name") {
+            name = slice_str(text, val_sp.start, val_sp.end)
+        } else if span_eq(text, line_s, colon, "Pid") {
+            pid = first_u64_token(text, val_sp.start, val_sp.end).to_i32()
+        } else if span_eq(text, line_s, colon, "PPid") {
+            ppid = first_u64_token(text, val_sp.start, val_sp.end).to_i32()
+        } else if span_eq(text, line_s, colon, "Threads") {
+            threads = first_u64_token(text, val_sp.start, val_sp.end).to_u32()
+        } else if span_eq(text, line_s, colon, "VmSize") {
+            vm_size_kb = first_u64_token(text, val_sp.start, val_sp.end)
+        } else if span_eq(text, line_s, colon, "VmRSS") {
+            vm_rss_kb = first_u64_token(text, val_sp.start, val_sp.end)
+        } else if span_eq(text, line_s, colon, "Uid") {
+            uid = first_u64_token(text, val_sp.start, val_sp.end).to_u32()
+        } else if span_eq(text, line_s, colon, "Gid") {
+            gid = first_u64_token(text, val_sp.start, val_sp.end).to_u32()
+        } else if span_eq(text, line_s, colon, "Seccomp") {
+            seccomp = first_u64_token(text, val_sp.start, val_sp.end).to_u32()
+        }
+    }
+
+    ProcStatus {
+        name: name,
+        pid: pid,
+        ppid: ppid,
+        threads: threads,
+        vm_size_kb: vm_size_kb,
+        vm_rss_kb: vm_rss_kb,
+        uid: uid,
+        gid: gid,
+        seccomp: seccomp,
+    }
+}
+
+/// Parse Linux `/proc/meminfo` key-value text (values in KiB).
+pub fn parse_proc_meminfo(text: str) -> MemInfo {
+    let mem_total_kb = 0u64
+    let mem_free_kb = 0u64
+    let mem_available_kb = 0u64
+    let buffers_kb = 0u64
+    let cached_kb = 0u64
+    let swap_total_kb = 0u64
+    let swap_free_kb = 0u64
+
+    let n = text.len()
+    let pos = 0u64
+    while pos < n {
+        let line_s = pos
+        while pos < n && text.byte(pos) != 10u8 {
+            pos += 1u64
+        }
+        let line_e = pos
+        if pos < n {
+            pos += 1u64
+        }
+        let colon = line_e
+        let k = line_s
+        while k < line_e {
+            if text.byte(k) == 58u8 {
+                colon = k
+                break
+            }
+            k += 1u64
+        }
+        if colon == line_e {
+            continue
+        }
+        let val = first_u64_token(text, colon + 1u64, line_e)
+        if span_eq(text, line_s, colon, "MemTotal") {
+            mem_total_kb = val
+        } else if span_eq(text, line_s, colon, "MemFree") {
+            mem_free_kb = val
+        } else if span_eq(text, line_s, colon, "MemAvailable") {
+            mem_available_kb = val
+        } else if span_eq(text, line_s, colon, "Buffers") {
+            buffers_kb = val
+        } else if span_eq(text, line_s, colon, "Cached") {
+            cached_kb = val
+        } else if span_eq(text, line_s, colon, "SwapTotal") {
+            swap_total_kb = val
+        } else if span_eq(text, line_s, colon, "SwapFree") {
+            swap_free_kb = val
+        }
+    }
+
+    MemInfo {
+        mem_total_kb: mem_total_kb,
+        mem_free_kb: mem_free_kb,
+        mem_available_kb: mem_available_kb,
+        buffers_kb: buffers_kb,
+        cached_kb: cached_kb,
+        swap_total_kb: swap_total_kb,
+        swap_free_kb: swap_free_kb,
+    }
+}
