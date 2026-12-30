@@ -1,0 +1,156 @@
+namespace fireblood_gecko_cookie_jar
+
+// WPT / RFC 6265bis conformance & security test suite for `gecko/cookie_jar`.
+
+priv fn https_ctx(host: str, path: str, now: i64) -> RequestContext {
+    RequestContext {
+        host: host.clone()
+        path: path.clone()
+        is_secure: true
+        is_http_api: true
+        is_same_site: true
+        is_top_level_nav: true
+        partition_key: ""
+        now_secs: now
+    }
+}
+
+test "rfc6265_date_parser_and_edge_cases" {
+    // Classic HTTP-date (RFC 6265 §5.1.1).
+    assert(parse_cookie_date("Sun, 06 Nov 1994 08:49:37 GMT") == .Some(784111777i64))
+    // 2-digit year pivot: 70..99 -> 1970..1999, 0..69 -> 2000..2069.
+    assert(parse_cookie_date("01-Jan-70 00:00:00 GMT") == .Some(0i64))
+    assert(parse_cookie_date("01-Jan-00 00:00:00 GMT") == .Some(946684800i64))
+    // Flexible token ordering + leap year Feb 29, 2024 vs non-leap 2023.
+    assert(parse_cookie_date("2024 Feb 29 12:30:00") == .Some(1709209800i64))
+    assert(parse_cookie_date("2023 Feb 29 12:30:00") == .None)
+    // Reject invalid times/years.
+    assert(parse_cookie_date("01 Jan 2025 24:00:00") == .None)
+    assert(parse_cookie_date("01 Jan 2025 12:60:00") == .None)
+    assert(parse_cookie_date("01 Jan 1600 00:00:00") == .None)
+}
+
+test "security_prefixes_samesite_chips_and_domain_smuggling" {
+    let now = 1700000000i64
+    let sec = https_ctx("app.example.com", "/login", now)
+    let insec = RequestContext {
+        host: "app.example.com"
+        path: "/login"
+        is_secure: false
+        is_http_api: true
+        is_same_site: true
+        is_top_level_nav: true
+        partition_key: ""
+        now_secs: now
+    }
+
+    // __Host- valid (Secure + no Domain + explicit Path=/).
+    assert(match parse_set_cookie("__Host-sid=abc; Secure; Path=/", sec) { .Ok(_) => true, .Err(_) => false })
+    // __Host- without explicit Path=/ MUST fail even though default_path("/login") would be "/".
+    assert(match parse_set_cookie("__Host-sid=abc; Secure", sec) { .Err(e) => e == .PrefixViolation, .Ok(_) => false })
+    // __Host- with Domain MUST fail.
+    assert(match parse_set_cookie("__Host-sid=abc; Secure; Path=/; Domain=app.example.com", sec) { .Err(e) => e == .PrefixViolation, .Ok(_) => false })
+    // Case-insensitive prefix enforcement (RFC 6265bis §5.4).
+    assert(match parse_set_cookie("__host-sid=abc; Path=/", sec) { .Err(e) => e == .PrefixViolation, .Ok(_) => false })
+    assert(match parse_set_cookie("__HOST-HTTP-s=1; Secure; Path=/", sec) { .Err(e) => e == .PrefixViolation, .Ok(_) => false })
+    assert(match parse_set_cookie("__Host-Http-s=1; Secure; HttpOnly; Path=/", sec) { .Ok(_) => true, .Err(_) => false })
+    assert(match parse_set_cookie("__Secure-tok=x; Secure", sec) { .Ok(_) => true, .Err(_) => false })
+    assert(match parse_set_cookie("__Secure-tok=x", sec) { .Err(e) => e == .PrefixViolation, .Ok(_) => false })
+    assert(match parse_set_cookie("__Secure-tok=x; Secure", insec) { .Err(e) => e == .InsecureOrigin, .Ok(_) => false })
+
+    // SameSite=None and Partitioned both require Secure.
+    assert(match parse_set_cookie("a=1; SameSite=None", sec) { .Err(e) => e == .SameSiteNoneRequiresSecure, .Ok(_) => false })
+    assert(match parse_set_cookie("a=1; SameSite=None; Secure", sec) { .Ok(_) => true, .Err(_) => false })
+    assert(match parse_set_cookie("a=1; Partitioned", sec) { .Err(e) => e == .PartitionedRequiresSecure, .Ok(_) => false })
+    assert(match parse_set_cookie("a=1; Partitioned; Secure", sec) { .Ok(_) => true, .Err(_) => false })
+
+    // Domain-suffix smuggling & IP literal domain rejection.
+    assert(match parse_set_cookie("a=1; Domain=evil-example.com", sec) { .Err(e) => e == .DomainMismatch, .Ok(_) => false })
+    assert(match parse_set_cookie("a=1; Domain=com", sec) { .Err(e) => e == .DomainMismatch, .Ok(_) => false })
+    assert(match parse_set_cookie("a=1; Domain=notapp.example.com", sec) { .Err(e) => e == .DomainMismatch, .Ok(_) => false })
+    let ip_ctx = https_ctx("127.0.0.1", "/", now)
+    assert(match parse_set_cookie("a=1; Domain=0.0.1", ip_ctx) { .Err(e) => e == .DomainMismatch, .Ok(_) => false })
+    assert(match parse_set_cookie("a=1; Domain=127.0.0.1", ip_ctx) { .Ok(_) => true, .Err(_) => false })
+
+    // CTL & 4096B size rejections.
+    assert(match parse_set_cookie("a=1\rb=2", sec) { .Err(e) => e == .ControlChar, .Ok(_) => false })
+    let big_str: str = "k="
+    for _ in 0..4096u64 { big_str.push("a") }
+    assert(match parse_set_cookie(big_str, sec) { .Err(e) => e == .TooLarge, .Ok(_) => false })
+
+    // Max-Age capped at 400 days (34,560,000s) and overrides Expires.
+    let .Ok(capped) = parse_set_cookie("c=1; Expires=Wed, 01 Jan 2025 00:00:00 GMT; Max-Age=999999999", sec) else { assert(false); return }
+    assert(capped.expires_at == .Some(now + MAX_AGE_CAP_SECS))
+}
+
+test "jar_matching_sorting_chips_samesite_and_eviction" {
+    let now = 1700000000i64
+    let jar = jar_new()
+    let ctx_root = https_ctx("sub.example.com", "/app/docs/index.html", now)
+
+    assert(match jar_set_cookie(mut jar, "root=1; Path=/", ctx_root) { .Ok(_) => true, .Err(_) => false })
+    assert(match jar_set_cookie(mut jar, "docs=2; Path=/app/docs", ctx_root) { .Ok(_) => true, .Err(_) => false })
+    assert(match jar_set_cookie(mut jar, "app=3; Path=/app", ctx_root) { .Ok(_) => true, .Err(_) => false })
+    assert(match jar_set_cookie(mut jar, "sec=4; Path=/; Secure; HttpOnly; SameSite=Strict", ctx_root) { .Ok(_) => true, .Err(_) => false })
+    assert(match jar_set_cookie(mut jar, "dom=5; Domain=.example.com; Path=/", ctx_root) { .Ok(_) => true, .Err(_) => false })
+
+    // Descending path length, then ascending creation_seq.
+    let hdr = jar_cookie_header(mut jar, ctx_root)
+    assert(hdr == "docs=2; app=3; root=1; sec=4; dom=5")
+
+    // Default-path strips last segment: /app/docs/index.html -> /app/docs.
+    assert(default_path("/app/docs/index.html") == "/app/docs")
+    assert(default_path("/single") == "/")
+    assert(default_path("no-leading-slash") == "/")
+
+    // Non-matching prefix (/app/docs2 must NOT match /app/docs!).
+    let ctx_docs2 = https_ctx("sub.example.com", "/app/docs2", now)
+    assert(jar_cookie_header(mut jar, ctx_docs2) == "app=3; root=1; sec=4; dom=5")
+
+    // Cross-site subresource blocks Strict and Lax cookies; top-level nav sends Lax.
+    let xsite_sub = RequestContext {
+        host: "sub.example.com", path: "/", is_secure: true, is_http_api: true,
+        is_same_site: false, is_top_level_nav: false, partition_key: "", now_secs: now
+    }
+    assert(jar_cookie_header(mut jar, xsite_sub) == "")
+
+    // Non-HTTP API (document.cookie) cannot read or overwrite HttpOnly cookie.
+    let js_ctx = RequestContext {
+        host: "sub.example.com", path: "/", is_secure: true, is_http_api: false,
+        is_same_site: true, is_top_level_nav: true, partition_key: "", now_secs: now
+    }
+    assert(!jar_cookie_header(mut jar, js_ctx).contains("sec="))
+    assert(match jar_set_cookie(mut jar, "sec=evil; Path=/", js_ctx) { .Err(e) => e == .PrefixViolation, .Ok(_) => false })
+
+    // CHIPS partition isolation.
+    let p_a = RequestContext {
+        host: "cdn.example.net", path: "/", is_secure: true, is_http_api: true,
+        is_same_site: false, is_top_level_nav: false, partition_key: "https://site-a.test", now_secs: now
+    }
+    let p_b = RequestContext {
+        host: "cdn.example.net", path: "/", is_secure: true, is_http_api: true,
+        is_same_site: false, is_top_level_nav: false, partition_key: "https://site-b.test", now_secs: now
+    }
+    assert(match jar_set_cookie(mut jar, "chip=A; Secure; SameSite=None; Partitioned; Path=/", p_a) { .Ok(_) => true, .Err(_) => false })
+    assert(jar_cookie_header(mut jar, p_a) == "chip=A")
+    assert(jar_cookie_header(mut jar, p_b) == "")
+
+    // Host-only cookie NOT sent to subdomain; Domain cookie IS sent.
+    let child = https_ctx("deep.sub.example.com", "/", now)
+    assert(jar_cookie_header(mut jar, child) == "dom=5")
+
+    // Max-Age=0 deletes existing cookie.
+    assert(match jar_set_cookie(mut jar, "root=x; Path=/; Max-Age=0", ctx_root) { .Ok(_) => true, .Err(_) => false })
+    assert(!jar_cookie_header(mut jar, ctx_root).contains("root="))
+
+    // Per-host eviction cap.
+    let small = jar_new()
+    small.max_per_host = 3u64
+    let h = https_ctx("cap.test", "/", now)
+    assert(match jar_set_cookie(mut small, "k1=1; Path=/", h) { .Ok(_) => true, .Err(_) => false })
+    assert(match jar_set_cookie(mut small, "k2=2; Path=/", h) { .Ok(_) => true, .Err(_) => false })
+    assert(match jar_set_cookie(mut small, "k3=3; Path=/", h) { .Ok(_) => true, .Err(_) => false })
+    assert(match jar_set_cookie(mut small, "k4=4; Path=/", h) { .Ok(_) => true, .Err(_) => false })
+    assert(small.cookies.len() == 3u64)
+    assert(jar_cookie_header(mut small, h) == "k2=2; k3=3; k4=4")
+}

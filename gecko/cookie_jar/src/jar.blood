@@ -1,0 +1,212 @@
+namespace fireblood_gecko_cookie_jar
+
+// In-memory CookieJar with RFC 6265bis matching, SameSite, CHIPS partitioning,
+// path/creation-order serialization, and per-host/global eviction caps.
+
+pub struct CookieJar {
+    pub cookies: Vec<Cookie>
+    pub next_seq: u64
+    pub max_per_host: u64
+    pub max_total: u64
+}
+
+pub fn jar_new() -> CookieJar {
+    CookieJar {
+        cookies: []
+        next_seq: 1u64
+        max_per_host: MAX_COOKIES_PER_HOST
+        max_total: MAX_TOTAL_COOKIES
+    }
+}
+
+priv fn is_expired(c: Cookie, now_secs: i64) -> bool {
+    if c.expires_at is .Some(ts) {
+        return ts <= now_secs
+    }
+    false
+}
+
+pub fn jar_prune_expired(mut jar: CookieJar, now_secs: i64) {
+    let kept: Vec<Cookie> = []
+    for c in jar.cookies {
+        if !is_expired(c, now_secs) {
+            kept.push(c.clone())
+        }
+    }
+    jar.cookies = kept
+}
+
+priv fn evict_oldest_matching(mut jar: CookieJar, domain_filter: str) {
+    let victim: Option<u64> = .None
+    let oldest_seq: u64 = std.u64.MAX
+    for i in 0..jar.cookies.len() {
+        let c = jar.cookies[i]
+        if domain_filter.is_empty() || c.domain == domain_filter {
+            if c.last_access_seq < oldest_seq {
+                oldest_seq = c.last_access_seq
+                victim = .Some(i)
+            }
+        }
+    }
+    if victim is .Some(idx) {
+        let kept: Vec<Cookie> = []
+        for i in 0..jar.cookies.len() {
+            if i != idx {
+                kept.push(jar.cookies[i].clone())
+            }
+        }
+        jar.cookies = kept
+    }
+}
+
+pub fn jar_set_cookie(mut jar: CookieJar, header: str, ctx: RequestContext) -> Result<(), CookieError> {
+    let c = parse_set_cookie(header, ctx)?
+    // Non-HTTP APIs (e.g. document.cookie) cannot set HttpOnly cookies.
+    if !ctx.is_http_api && c.http_only {
+        return .Err(.PrefixViolation)
+    }
+
+    jar_prune_expired(mut jar, ctx.now_secs)
+
+    let seq = jar.next_seq
+    jar.next_seq += 1u64
+    c.creation_seq = seq
+    c.last_access_seq = seq
+
+    // Find existing cookie with identical (name, domain, path, partition_key).
+    let match_idx: Option<u64> = .None
+    for i in 0..jar.cookies.len() {
+        let ex = jar.cookies[i]
+        if ex.name == c.name && ex.domain == c.domain && ex.path == c.path && ex.partition_key == c.partition_key {
+            match_idx = .Some(i)
+            break
+        }
+    }
+
+    let expired = is_expired(c, ctx.now_secs)
+    if match_idx is .Some(idx) {
+        let old = jar.cookies[idx]
+        if !ctx.is_http_api && old.http_only {
+            return .Err(.PrefixViolation)
+        }
+        c.creation_seq = old.creation_seq
+        if expired {
+            let kept: Vec<Cookie> = []
+            for i in 0..jar.cookies.len() {
+                if i != idx {
+                    kept.push(jar.cookies[i].clone())
+                }
+            }
+            jar.cookies = kept
+        } else {
+            jar.cookies[idx] = c
+        }
+        return .Ok(())
+    }
+
+    if expired {
+        return .Ok(())
+    }
+
+    // Enforce per-host cap.
+    let host_count: u64 = 0u64
+    for ex in jar.cookies {
+        if ex.domain == c.domain { host_count += 1u64 }
+    }
+    if host_count >= jar.max_per_host {
+        evict_oldest_matching(mut jar, c.domain)
+    }
+    // Enforce global cap.
+    if jar.cookies.len() >= jar.max_total {
+        evict_oldest_matching(mut jar, "")
+    }
+    jar.cookies.push(c)
+    .Ok(())
+}
+
+priv fn cookie_matches_request(c: Cookie, ctx: RequestContext, req_host: str) -> bool {
+    if is_expired(c, ctx.now_secs) {
+        return false
+    }
+    if c.host_only {
+        if req_host != c.domain { return false }
+    } else {
+        if !domain_matches(req_host, c.domain) { return false }
+    }
+    let req_path = if ctx.path.is_empty() { "/" } else { ctx.path }
+    if !path_matches(req_path, c.path) {
+        return false
+    }
+    if c.secure && !ctx.is_secure {
+        return false
+    }
+    if c.http_only && !ctx.is_http_api {
+        return false
+    }
+    if c.partitioned && c.partition_key != ctx.partition_key {
+        return false
+    }
+    if !ctx.is_same_site {
+        if c.same_site == .Strict {
+            return false
+        }
+        if (c.same_site == .Lax || c.same_site == .Default) && !ctx.is_top_level_nav {
+            return false
+        }
+    }
+    true
+}
+
+pub fn jar_get_matching_indices(mut jar: CookieJar, ctx: RequestContext) -> Vec<u64> {
+    let req_host = normalize_host(ctx.host)
+    let idxs: Vec<u64> = []
+    let seq = jar.next_seq
+    for i in 0..jar.cookies.len() {
+        if cookie_matches_request(jar.cookies[i], ctx, req_host) {
+            idxs.push(i)
+            jar.cookies[i].last_access_seq = seq
+        }
+    }
+    if !idxs.is_empty() {
+        jar.next_seq += 1u64
+    }
+    // Sort by descending path.len(), then ascending creation_seq (RFC 6265 §5.4).
+    let n = idxs.len()
+    for i in 1..n {
+        let key = idxs[i]
+        let kp = jar.cookies[key].path.len()
+        let kc = jar.cookies[key].creation_seq
+        let j = i
+        while j > 0u64 {
+            let prev = idxs[j - 1u64]
+            let pp = jar.cookies[prev].path.len()
+            let pc = jar.cookies[prev].creation_seq
+            if pp < kp || (pp == kp && pc > kc) {
+                idxs[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        idxs[j] = key
+    }
+    idxs
+}
+
+pub fn jar_cookie_header(mut jar: CookieJar, ctx: RequestContext) -> str {
+    let idxs = jar_get_matching_indices(mut jar, ctx)
+    if idxs.is_empty() {
+        return ""
+    }
+    let out: str = ""
+    for k in 0..idxs.len() {
+        if k > 0u64 {
+            out.push("; ")
+        }
+        let c = jar.cookies[idxs[k]]
+        out.push(c.name)
+        out.push("=")
+        out.push(c.value)
+    }
+    out
+}
