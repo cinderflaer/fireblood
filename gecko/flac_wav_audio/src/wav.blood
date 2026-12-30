@@ -1,0 +1,143 @@
+namespace fireblood_gecko_flac_wav_audio
+
+// RIFF / WAVE parser & PCM decoder (PCM 8/16/24/32-bit, IEEE Float, A-law, mu-law, EXTENSIBLE).
+
+pub const WAV_FMT_PCM: u16 = 1u16
+pub const WAV_FMT_IEEE_FLOAT: u16 = 3u16
+pub const WAV_FMT_ALAW: u16 = 6u16
+pub const WAV_FMT_MULAW: u16 = 7u16
+pub const WAV_FMT_EXTENSIBLE: u16 = 0xFFFEu16
+
+@derive(Copy, Eq)
+pub struct WavAudio {
+    pub format_tag: u16
+    pub sub_format_tag: u16 // valid when format_tag == 0xFFFE
+    pub channels: u16
+    pub sample_rate: u32
+    pub byte_rate: u32
+    pub block_align: u16
+    pub bits_per_sample: u16
+    pub channel_mask: u32
+    pub data_offset: u64
+    pub data_len: u64
+    pub frame_count: u64
+}
+
+pub fn parse_wav(data: [u8]) -> Result<WavAudio, AudioError> {
+    parse_wav_inner(data, false)
+}
+
+/// Lenient RIFF/WAVE parser matching `ffmpeg` streaming behavior (clamps a truncated trailing
+/// `data` chunk to the remaining bytes in the buffer instead of failing with `Truncated`).
+pub fn parse_wav_lenient(data: [u8]) -> Result<WavAudio, AudioError> {
+    parse_wav_inner(data, true)
+}
+
+priv fn parse_wav_inner(data: [u8], allow_truncated_data: bool) -> Result<WavAudio, AudioError> {
+    if data.len() < 12u64 { return .Err(.Truncated) }
+    if data[0u64] != 'R' || data[1u64] != 'I' || data[2u64] != 'F' || data[3u64] != 'F' {
+        return .Err(.BadMagic)
+    }
+    if data[8u64] != 'W' || data[9u64] != 'A' || data[10u64] != 'V' || data[11u64] != 'E' {
+        return .Err(.BadMagic)
+    }
+
+    let pos: u64 = 12u64
+    let has_fmt = false
+    let has_data = false
+    let fmt_tag: u16 = 0u16
+    let sub_fmt: u16 = 0u16
+    let channels: u16 = 0u16
+    let sample_rate: u32 = 0u32
+    let byte_rate: u32 = 0u32
+    let block_align: u16 = 0u16
+    let bps: u16 = 0u16
+    let ch_mask: u32 = 0u32
+    let data_off: u64 = 0u64
+    let data_len: u64 = 0u64
+
+    while pos + 8u64 <= data.len() {
+        let id0 = data[pos]; let id1 = data[pos + 1u64]; let id2 = data[pos + 2u64]; let id3 = data[pos + 3u64]
+        let csize = read_u32_le(data, pos + 4u64).to_u64()
+        let body = pos + 8u64
+        if id0 == 'd' && id1 == 'a' && id2 == 't' && id3 == 'a' {
+            data_off = body
+            if body + csize > data.len() {
+                if !allow_truncated_data { return .Err(.Truncated) }
+                let avail = data.len() - body
+                let aligned = if block_align > 0u16 { (avail / block_align.to_u64()) * block_align.to_u64() } else { avail }
+                data_len = aligned
+            } else {
+                data_len = csize
+            }
+            has_data = true
+            break
+        }
+        if body + csize > data.len() { return .Err(.Truncated) }
+
+        if id0 == 'f' && id1 == 'm' && id2 == 't' && id3 == ' ' {
+            if csize < 16u64 { return .Err(.BadHeader) }
+            fmt_tag = read_u16_le(data, body)
+            channels = read_u16_le(data, body + 2u64)
+            sample_rate = read_u32_le(data, body + 4u64)
+            byte_rate = read_u32_le(data, body + 8u64)
+            block_align = read_u16_le(data, body + 12u64)
+            bps = read_u16_le(data, body + 14u64)
+            if fmt_tag == WAV_FMT_EXTENSIBLE && csize >= 40u64 {
+                ch_mask = read_u32_le(data, body + 20u64)
+                sub_fmt = read_u16_le(data, body + 24u64)
+            }
+            has_fmt = true
+        }
+
+        // RIFF chunks are padded to an even byte boundary
+        pos = body + csize + (csize & 1u64)
+    }
+
+    if !has_fmt || !has_data { return .Err(.Truncated) }
+    if channels == 0u16 || block_align == 0u16 { return .Err(.BadHeader) }
+    let frame_count = data_len / block_align.to_u64()
+    .Ok(WavAudio {
+        format_tag: fmt_tag,
+        sub_format_tag: sub_fmt,
+        channels,
+        sample_rate,
+        byte_rate,
+        block_align,
+        bits_per_sample: bps,
+        channel_mask: ch_mask,
+        data_offset: data_off,
+        data_len,
+        frame_count,
+    })
+}
+
+/// Decodes 8/16/24/32-bit integer PCM `data` chunk into interleaved native-width `i32` samples.
+pub fn wav_decode_pcm_i32(data: [u8], wav: WavAudio) -> Result<Vec<i32>, AudioError> {
+    let eff_fmt = if wav.format_tag == WAV_FMT_EXTENSIBLE { wav.sub_format_tag } else { wav.format_tag }
+    if eff_fmt != WAV_FMT_PCM { return .Err(.UnsupportedFormat) }
+    let bps = wav.bits_per_sample.to_u64()
+    if bps != 8u64 && bps != 16u64 && bps != 24u64 && bps != 32u64 {
+        return .Err(.UnsupportedFormat)
+    }
+    let bytes_per_sample = bps / 8u64
+    let nsamples = wav.data_len / bytes_per_sample
+    let out: Vec<i32> = Vec.with_capacity(nsamples)
+    let off = wav.data_offset
+    for _ in 0..nsamples {
+        let s: i32 = if bps == 8u64 {
+            data[off].to_i32() - 128i32
+        } else if bps == 16u64 {
+            let u = read_u16_le(data, off)
+            if (u & 0x8000u16) != 0u16 { (u.to_u32() | 0xFFFF0000u32).to_i32() } else { u.to_i32() }
+        } else if bps == 24u64 {
+            let u = data[off].to_u32() | (data[off + 1u64].to_u32() << 8) | (data[off + 2u64].to_u32() << 16)
+            if (u & 0x800000u32) != 0u32 { (u | 0xFF000000u32).to_i32() } else { u.to_i32() }
+        } else {
+            read_u32_le(data, off).to_i32()
+        }
+        out.push(s)
+        off += bytes_per_sample
+    }
+    .Ok(out)
+}

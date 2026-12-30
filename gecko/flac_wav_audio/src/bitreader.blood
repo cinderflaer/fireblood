@@ -1,0 +1,210 @@
+namespace fireblood_gecko_flac_wav_audio
+
+// Shared error type, MSB-first bit reader, UTF-8 coded frame/sample numbers,
+// FLAC CRC-8 (0x07), and FLAC CRC-16 (0x8005) for RFC 9639 FLAC + RIFF WAVE.
+
+@derive(Copy, Eq, std.Show)
+pub enum AudioError {
+    BadMagic,
+    Truncated,
+    BadCrc8,
+    BadCrc16,
+    BadSync,
+    BadHeader,
+    BadSubframe,
+    BadResidual,
+    BadUtf8Number,
+    UnsupportedFormat,
+    LimitExceeded,
+}
+
+// =============================================================================
+// FLAC CRC-8 (polynomial x^8 + x^2 + x + 1 = 0x07, unreflected)
+// =============================================================================
+
+pub fn flac_crc8(data: [u8]) -> u8 {
+    let crc: u8 = 0u8
+    for i in 0..data.len() {
+        crc = crc ^ data[i]
+        for _ in 0u64..8u64 {
+            if (crc & 0x80u8) != 0u8 {
+                crc = (crc << 1) ^ 0x07u8
+            } else {
+                crc = crc << 1
+            }
+        }
+    }
+    crc
+}
+
+// =============================================================================
+// FLAC CRC-16 (polynomial x^16 + x^15 + x^2 + 1 = 0x8005, unreflected)
+// =============================================================================
+
+pub fn flac_crc16_table() -> Vec<u16> {
+    let tbl: Vec<u16> = Vec.with_capacity(256u64)
+    for i in 0u64..256u64 {
+        let crc: u16 = i.to_u16() << 8
+        for _ in 0u64..8u64 {
+            if (crc & 0x8000u16) != 0u16 {
+                crc = (crc << 1) ^ 0x8005u16
+            } else {
+                crc = crc << 1
+            }
+        }
+        tbl.push(crc)
+    }
+    tbl
+}
+
+pub fn flac_crc16_fast(tbl: [u16], data: [u8], start: u64, end: u64) -> u16 {
+    let crc: u16 = 0u16
+    for i in start..end {
+        let idx = ((crc >> 8).to_u64() ^ data[i].to_u64()) & 0xFFu64
+        crc = (crc << 8) ^ tbl[idx]
+    }
+    crc
+}
+
+// =============================================================================
+// MSB-first Bit Reader (refilled 64-bit accumulator)
+// =============================================================================
+
+@derive(Copy)
+pub struct BitReader {
+    pub byte_pos: u64
+    pub bit_buf: u64
+    pub bit_count: u64
+}
+
+pub fn BitReader.new(start_byte: u64) -> BitReader {
+    BitReader { byte_pos: start_byte, bit_buf: 0u64, bit_count: 0u64 }
+}
+
+pub fn BitReader.refill(mut br: BitReader, data: [u8]) {
+    while br.bit_count <= 56u64 && br.byte_pos < data.len() {
+        br.bit_buf = (br.bit_buf << 8) | data[br.byte_pos].to_u64()
+        br.byte_pos += 1u64
+        br.bit_count += 8u64
+    }
+}
+
+pub fn BitReader.read_bits(mut br: BitReader, data: [u8], n: u64) -> Result<u64, AudioError> {
+    if n == 0u64 { return .Ok(0u64) }
+    if n > 32u64 { return .Err(.BadSubframe) }
+    if br.bit_count < n {
+        br.refill(data)
+        if br.bit_count < n { return .Err(.Truncated) }
+    }
+    let shift = br.bit_count - n
+    let mask = if n == 64u64 { 0xFFFFFFFFFFFFFFFFu64 } else { (1u64 << n) - 1u64 }
+    let val = (br.bit_buf >> shift) & mask
+    br.bit_count = shift
+    .Ok(val)
+}
+
+pub fn BitReader.read_bits_signed(mut br: BitReader, data: [u8], n: u64) -> Result<i64, AudioError> {
+    if n == 0u64 { return .Ok(0i64) }
+    let v = br.read_bits(data, n)?
+    let sign_bit = 1u64 << (n - 1u64)
+    if (v & sign_bit) != 0u64 {
+        let extend = (0xFFFFFFFFFFFFFFFFu64 ^ ((1u64 << n) - 1u64))
+        .Ok((v | extend).to_i64())
+    } else {
+        .Ok(v.to_i64())
+    }
+}
+
+/// Counts consecutive zero bits until a terminating `1` bit (consuming the `1`).
+pub fn BitReader.read_unary_zeros(mut br: BitReader, data: [u8]) -> Result<u64, AudioError> {
+    let count: u64 = 0u64
+    loop {
+        if br.bit_count == 0u64 {
+            br.refill(data)
+            if br.bit_count == 0u64 { return .Err(.Truncated) }
+        }
+        let bit = (br.bit_buf >> (br.bit_count - 1u64)) & 1u64
+        br.bit_count -= 1u64
+        if bit != 0u64 {
+            return .Ok(count)
+        }
+        count += 1u64
+        if count > 1000000u64 { return .Err(.BadResidual) }
+    }
+}
+
+/// Consumes padding bits to reach the next byte boundary.
+pub fn BitReader.align_to_byte(mut br: BitReader) {
+    let rem = br.bit_count & 7u64
+    br.bit_count -= rem
+}
+
+/// Returns the exact byte offset where the next aligned byte starts.
+pub fn BitReader.aligned_byte_pos(br: BitReader) -> u64 {
+    br.byte_pos - (br.bit_count >> 3)
+}
+
+/// Reads an RFC 9639 §9.1.5 UTF-8 coded 1..7-byte unsigned frame/sample number.
+pub fn BitReader.read_utf8_u64(mut br: BitReader, data: [u8]) -> Result<u64, AudioError> {
+    let b0 = br.read_bits(data, 8u64)?
+    if (b0 & 0x80u64) == 0u64 {
+        return .Ok(b0)
+    }
+    let extra: u64 = 0u64
+    let val: u64 = 0u64
+    if (b0 & 0xE0u64) == 0xC0u64 {
+        extra = 1u64; val = b0 & 0x1Fu64
+    } else if (b0 & 0xF0u64) == 0xE0u64 {
+        extra = 2u64; val = b0 & 0x0Fu64
+    } else if (b0 & 0xF8u64) == 0xF0u64 {
+        extra = 3u64; val = b0 & 0x07u64
+    } else if (b0 & 0xFCu64) == 0xF8u64 {
+        extra = 4u64; val = b0 & 0x03u64
+    } else if (b0 & 0xFEu64) == 0xFCu64 {
+        extra = 5u64; val = b0 & 0x01u64
+    } else if b0 == 0xFEu64 {
+        extra = 6u64; val = 0u64
+    } else {
+        return .Err(.BadUtf8Number)
+    }
+    for _ in 0..extra {
+        let bx = br.read_bits(data, 8u64)?
+        if (bx & 0xC0u64) != 0x80u64 { return .Err(.BadUtf8Number) }
+        val = (val << 6) | (bx & 0x3Fu64)
+    }
+    .Ok(val)
+}
+
+// =============================================================================
+// Little-endian & Big-endian slice helpers
+// =============================================================================
+
+pub fn read_u16_le(d: [u8], off: u64) -> u16 {
+    d[off].to_u16() | (d[off + 1u64].to_u16() << 8)
+}
+
+pub fn read_u32_le(d: [u8], off: u64) -> u32 {
+    d[off].to_u32()
+        | (d[off + 1u64].to_u32() << 8)
+        | (d[off + 2u64].to_u32() << 16)
+        | (d[off + 3u64].to_u32() << 24)
+}
+
+pub fn read_u16_be(d: [u8], off: u64) -> u16 {
+    (d[off].to_u16() << 8) | d[off + 1u64].to_u16()
+}
+
+pub fn read_u24_be(d: [u8], off: u64) -> u32 {
+    (d[off].to_u32() << 16) | (d[off + 1u64].to_u32() << 8) | d[off + 2u64].to_u32()
+}
+
+pub fn read_u32_be(d: [u8], off: u64) -> u32 {
+    (d[off].to_u32() << 24)
+        | (d[off + 1u64].to_u32() << 16)
+        | (d[off + 2u64].to_u32() << 8)
+        | d[off + 3u64].to_u32()
+}
+
+pub fn read_u64_be(d: [u8], off: u64) -> u64 {
+    (read_u32_be(d, off).to_u64() << 32) | read_u32_be(d, off + 4u64).to_u64()
+}
