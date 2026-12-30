@@ -1,0 +1,223 @@
+namespace fireblood_gecko_mozilla_fragile
+
+// Pure-Blood port of `fragile` (`engine/third_party/rust/fragile/`):
+// deterministic thread-affinity guarded `FragileCell<T>` and generational
+// ABA-safe multi-thread `StickyRegistry<T>` with per-thread teardown. Zero unsafe.
+
+@derive(Copy, Eq)
+pub enum ThreadAffinityErr {
+    InvalidThreadAccess { owner: u64, caller: u64 },
+    AlreadyConsumed,
+    InvalidThreadId,
+    InvalidHandle,
+}
+
+// ============================================================================
+// FragileCell<T>: single-value thread-affinity guard with exact-once take
+// ============================================================================
+
+@derive(Copy)
+pub struct FragileCell<T> {
+    owner_tid: u64,
+    value: Option<T>,
+}
+
+pub fn fragile_new<T>(move val: T, owner_tid: u64) -> Result<FragileCell<T>, ThreadAffinityErr> {
+    if owner_tid == 0u64 {
+        return .Err(.InvalidThreadId)
+    }
+    .Ok(FragileCell {
+        owner_tid: owner_tid,
+        value: .Some(move val),
+    })
+}
+
+pub fn fragile_owner_tid<T>(cell: FragileCell<T>) -> u64 {
+    cell.owner_tid
+}
+
+pub fn fragile_is_valid_on<T>(cell: FragileCell<T>, tid: u64) -> bool {
+    tid != 0u64 && tid == cell.owner_tid
+}
+
+pub fn fragile_is_consumed<T>(cell: FragileCell<T>) -> bool {
+    cell.value is .None
+}
+
+pub fn fragile_try_get<T: std.Storable + std.Clone>(cell: FragileCell<T>, caller_tid: u64) -> Result<T, ThreadAffinityErr> {
+    if caller_tid == 0u64 {
+        return .Err(.InvalidThreadId)
+    }
+    if caller_tid != cell.owner_tid {
+        return .Err(.InvalidThreadAccess { owner: cell.owner_tid, caller: caller_tid })
+    }
+    match cell.value {
+        .Some(v) => .Ok(v.clone()),
+        .None => .Err(.AlreadyConsumed),
+    }
+}
+
+pub fn fragile_try_set<T>(mut cell: FragileCell<T>, caller_tid: u64, move new_val: T) -> Result<(), ThreadAffinityErr> {
+    if caller_tid == 0u64 {
+        return .Err(.InvalidThreadId)
+    }
+    if caller_tid != cell.owner_tid {
+        return .Err(.InvalidThreadAccess { owner: cell.owner_tid, caller: caller_tid })
+    }
+    if cell.value is .None {
+        return .Err(.AlreadyConsumed)
+    }
+    cell.value = .Some(move new_val)
+    .Ok(())
+}
+
+pub fn fragile_try_take<T: std.Storable + std.Clone>(mut cell: FragileCell<T>, caller_tid: u64) -> Result<T, ThreadAffinityErr> {
+    if caller_tid == 0u64 {
+        return .Err(.InvalidThreadId)
+    }
+    if caller_tid != cell.owner_tid {
+        return .Err(.InvalidThreadAccess { owner: cell.owner_tid, caller: caller_tid })
+    }
+    match cell.value {
+        .Some(v) => {
+            let out = v.clone()
+            cell.value = .None
+            .Ok(out)
+        }
+        .None => .Err(.AlreadyConsumed),
+    }
+}
+
+// ============================================================================
+// StickyRegistry<T>: generational multi-thread slot table w/ thread teardown
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct StickyHandle {
+    pub slot: u32,
+    pub gen: u32,
+}
+
+@derive(Copy)
+priv struct StickySlot<T> {
+    gen: u32,
+    owner_tid: u64,
+    occupied: bool,
+    value: Option<T>,
+}
+
+pub struct StickyRegistry<T> {
+    slots: Vec<StickySlot<T>>,
+    free_list: Vec<u32>,
+    active_count: u64,
+}
+
+pub fn sticky_reg_new<T>() -> StickyRegistry<T> {
+    StickyRegistry {
+        slots: Vec.new<StickySlot<T>>(),
+        free_list: Vec.new<u32>(),
+        active_count: 0u64,
+    }
+}
+
+pub fn sticky_reg_len<T>(r: StickyRegistry<T>) -> u64 { r.active_count }
+pub fn sticky_reg_is_empty<T>(r: StickyRegistry<T>) -> bool { r.active_count == 0u64 }
+
+pub fn sticky_reg_insert<T>(mut r: StickyRegistry<T>, move val: T, owner_tid: u64) -> Result<StickyHandle, ThreadAffinityErr> {
+    if owner_tid == 0u64 {
+        return .Err(.InvalidThreadId)
+    }
+    if r.free_list.len() > 0u64 {
+        let slot_id = (try { r.free_list.pop()? }).ok() ?? 0u32
+        let idx = slot_id.to_u64()
+        let next_gen = r.slots[idx].gen.wrapping_add(1u32)
+        if next_gen == 0u32 {
+            next_gen = 1u32
+        }
+        r.slots[idx] = StickySlot {
+            gen: next_gen,
+            owner_tid: owner_tid,
+            occupied: true,
+            value: .Some(move val),
+        }
+        r.active_count += 1u64
+        return .Ok(StickyHandle { slot: slot_id, gen: next_gen })
+    }
+    let slot_id = r.slots.len().to_u32()
+    r.slots.push(StickySlot {
+        gen: 1u32,
+        owner_tid: owner_tid,
+        occupied: true,
+        value: .Some(move val),
+    })
+    r.active_count += 1u64
+    .Ok(StickyHandle { slot: slot_id, gen: 1u32 })
+}
+
+pub fn sticky_reg_try_get<T: std.Storable + std.Clone>(r: StickyRegistry<T>, h: StickyHandle, caller_tid: u64) -> Result<T, ThreadAffinityErr> {
+    if caller_tid == 0u64 {
+        return .Err(.InvalidThreadId)
+    }
+    let idx = h.slot.to_u64()
+    if idx >= r.slots.len() || !r.slots[idx].occupied || r.slots[idx].gen != h.gen {
+        return .Err(.InvalidHandle)
+    }
+    if caller_tid != r.slots[idx].owner_tid {
+        return .Err(.InvalidThreadAccess { owner: r.slots[idx].owner_tid, caller: caller_tid })
+    }
+    match r.slots[idx].value {
+        .Some(v) => .Ok(v.clone()),
+        .None => .Err(.AlreadyConsumed),
+    }
+}
+
+pub fn sticky_reg_try_remove<T: std.Storable + std.Clone>(mut r: StickyRegistry<T>, h: StickyHandle, caller_tid: u64) -> Result<T, ThreadAffinityErr> {
+    if caller_tid == 0u64 {
+        return .Err(.InvalidThreadId)
+    }
+    let idx = h.slot.to_u64()
+    if idx >= r.slots.len() || !r.slots[idx].occupied || r.slots[idx].gen != h.gen {
+        return .Err(.InvalidHandle)
+    }
+    if caller_tid != r.slots[idx].owner_tid {
+        return .Err(.InvalidThreadAccess { owner: r.slots[idx].owner_tid, caller: caller_tid })
+    }
+    let out = match r.slots[idx].value {
+        .Some(v) => v.clone(),
+        .None => return .Err(.AlreadyConsumed),
+    }
+    let bumped = r.slots[idx].gen.wrapping_add(1u32)
+    r.slots[idx] = StickySlot {
+        gen: if bumped == 0u32 { 1u32 } else { bumped },
+        owner_tid: 0u64,
+        occupied: false,
+        value: .None,
+    }
+    r.free_list.push(h.slot)
+    r.active_count -= 1u64
+    .Ok(out)
+}
+
+/// Drop every live entry owned by exiting thread `tid`, bumping slot generations for ABA safety.
+pub fn sticky_reg_drop_all_for_thread<T>(mut r: StickyRegistry<T>, tid: u64) -> u64 {
+    if tid == 0u64 {
+        return 0u64
+    }
+    let dropped: u64 = 0u64
+    let n = r.slots.len()
+    for i in 0u64..n {
+        if r.slots[i].occupied && r.slots[i].owner_tid == tid {
+            let bumped = r.slots[i].gen.wrapping_add(1u32)
+            r.slots[i] = StickySlot {
+                gen: if bumped == 0u32 { 1u32 } else { bumped },
+                owner_tid: 0u64,
+                occupied: false,
+                value: .None,
+            }
+            r.free_list.push(i.to_u32())
+            r.active_count -= 1u64
+            dropped += 1u64
+        }
+    }
+    dropped
+}
