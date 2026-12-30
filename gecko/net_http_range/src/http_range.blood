@@ -1,0 +1,259 @@
+namespace fireblood_gecko_net_http_range
+
+// Pure-Blood RFC 9110 §14 HTTP Byte Range (Range, Content-Range) & §13.1.5 If-Range codec.
+// Clean-room zero-unsafe implementation for media seeking & download resume.
+
+pub const MAX_RANGES: u64 = 64u64
+
+@derive(Copy)
+pub enum RangeError {
+    Empty
+    UnsupportedUnit
+    InvalidSyntax
+    InvertedRange
+    Overflow
+    LimitExceeded
+    InvalidContentRange
+}
+
+@derive(Copy)
+pub enum ByteRangeSpec {
+    FromTo { start: u64, end: u64 }
+    From { start: u64 }
+    Suffix { len: u64 }
+}
+
+@derive(Copy)
+pub struct ResolvedByteRange {
+    pub start: u64
+    pub end: u64
+}
+
+pub enum RangeResolution {
+    Satisfiable(Vec<ResolvedByteRange>)
+    Unsatisfiable { total_len: u64 }
+}
+
+@derive(Copy)
+pub enum ContentRange {
+    ByteRange { first: u64, last: u64, complete_length: Option<u64> }
+    Unsatisfied { complete_length: u64 }
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn trim_ows(s: str) -> str {
+    let sb = std.bytes.of_str(s)
+    let lo: u64 = 0u64
+    let hi = sb.len()
+    while lo < hi && (sb[lo] == 32u8 || sb[lo] == 9u8) { lo += 1u64 }
+    while hi > lo && (sb[hi - 1u64] == 32u8 || sb[hi - 1u64] == 9u8) { hi -= 1u64 }
+    s[lo..hi].clone()
+}
+
+priv fn parse_u64_strict(b: [u8]) -> u64 fails { RangeError } {
+    if b.is_empty() { fail .InvalidSyntax }
+    let val: u64 = 0u64
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { fail .InvalidSyntax }
+        let d = (c - 48u8).to_u64()
+        if val > (std.u64.MAX - d) / 10u64 { fail .Overflow }
+        val = val * 10u64 + d
+    }
+    val
+}
+
+priv fn has_bytes_unit_prefix(b: [u8], sep: u8) -> bool {
+    // "bytes" + sep (e.g. '=' or ' ')
+    b.len() >= 6u64
+        && ascii_lower(b[0u64]) == 98u8  // 'b'
+        && ascii_lower(b[1u64]) == 121u8 // 'y'
+        && ascii_lower(b[2u64]) == 116u8 // 't'
+        && ascii_lower(b[3u64]) == 101u8 // 'e'
+        && ascii_lower(b[4u64]) == 115u8 // 's'
+        && b[5u64] == sep
+}
+
+// RFC 9110 §14.1.2: parses Range header value (e.g. "bytes=0-499, -500").
+pub fn parse_range_header(val: str) -> Vec<ByteRangeSpec> fails { RangeError } {
+    let t = trim_ows(val)
+    if t.is_empty() { fail .Empty }
+    let tb = std.bytes.of_str(t)
+    if !has_bytes_unit_prefix(tb.view_of(), 61u8) { fail .UnsupportedUnit } // '='
+    let rest = t[6u64..t.len()].clone()
+    let parts = rest.split(",")
+    if parts.is_empty() { fail .InvalidSyntax }
+    let out: Vec<ByteRangeSpec> = []
+    for i in 0u64..parts.len() {
+        if out.len() >= MAX_RANGES { fail .LimitExceeded }
+        let seg = trim_ows(parts[i])
+        if seg.is_empty() { fail .InvalidSyntax }
+        let sb = std.bytes.of_str(seg)
+        let dash_pos: Option<u64> = .None
+        for j in 0u64..sb.len() {
+            if sb[j] == 45u8 { // '-'
+                dash_pos = .Some(j)
+                break
+            }
+        }
+        let .Some(dp) = dash_pos else { fail .InvalidSyntax }
+        let left = sb[0u64..dp]
+        let right = sb[dp + 1u64..sb.len()]
+        if left.is_empty() && right.is_empty() { fail .InvalidSyntax }
+        if left.is_empty() {
+            let slen = parse_u64_strict(right)?
+            out.push(ByteRangeSpec.Suffix { len: slen })
+        } else if right.is_empty() {
+            let s = parse_u64_strict(left)?
+            out.push(ByteRangeSpec.From { start: s })
+        } else {
+            let s = parse_u64_strict(left)?
+            let e = parse_u64_strict(right)?
+            if s > e { fail .InvertedRange }
+            out.push(ByteRangeSpec.FromTo { start: s, end: e })
+        }
+    }
+    out
+}
+
+pub fn resolve_byte_ranges(specs: [ByteRangeSpec], total_len: u64, coalesce: bool) -> RangeResolution {
+    if total_len == 0u64 || specs.is_empty() {
+        return RangeResolution.Unsatisfiable { total_len: total_len }
+    }
+    let last_valid = total_len - 1u64
+    let resolved: Vec<ResolvedByteRange> = []
+    for i in 0u64..specs.len() {
+        match specs[i] {
+            .FromTo { start, end } => {
+                if start < total_len {
+                    let clamped_end = if end > last_valid { last_valid } else { end }
+                    resolved.push(ResolvedByteRange { start: start, end: clamped_end })
+                }
+            }
+            .From { start } => {
+                if start < total_len {
+                    resolved.push(ResolvedByteRange { start: start, end: last_valid })
+                }
+            }
+            .Suffix { len } => {
+                if len > 0u64 {
+                    let start = if len >= total_len { 0u64 } else { total_len - len }
+                    resolved.push(ResolvedByteRange { start: start, end: last_valid })
+                }
+            }
+        }
+    }
+    if resolved.is_empty() {
+        return RangeResolution.Unsatisfiable { total_len: total_len }
+    }
+    if !coalesce || resolved.len() <= 1u64 {
+        return RangeResolution.Satisfiable(resolved)
+    }
+    // Sort by start ascending (insertion sort; bounded by MAX_RANGES).
+    for i in 1u64..resolved.len() {
+        let cur = resolved[i]
+        let j = i
+        while j > 0u64 && resolved[j - 1u64].start > cur.start {
+            resolved[j] = resolved[j - 1u64]
+            j -= 1u64
+        }
+        resolved[j] = cur
+    }
+    let merged: Vec<ResolvedByteRange> = [resolved[0u64]]
+    for i in 1u64..resolved.len() {
+        let r = resolved[i]
+        let last_idx = merged.len() - 1u64
+        let prev = merged[last_idx]
+        let adjacent_or_overlap = r.start <= prev.end || (prev.end < std.u64.MAX && r.start == prev.end + 1u64)
+        if adjacent_or_overlap {
+            let new_end = if r.end > prev.end { r.end } else { prev.end }
+            merged[last_idx] = ResolvedByteRange { start: prev.start, end: new_end }
+        } else {
+            merged.push(r)
+        }
+    }
+    RangeResolution.Satisfiable(merged)
+}
+
+// RFC 9110 §14.4: parses Content-Range header value.
+pub fn parse_content_range(val: str) -> ContentRange fails { RangeError } {
+    let t = trim_ows(val)
+    if t.is_empty() { fail .InvalidContentRange }
+    let tb = std.bytes.of_str(t)
+    if !has_bytes_unit_prefix(tb.view_of(), 32u8) { fail .UnsupportedUnit } // ' '
+    let rest = trim_ows(t[6u64..t.len()].clone())
+    let rb = std.bytes.of_str(rest)
+    let slash_pos: Option<u64> = .None
+    for i in 0u64..rb.len() {
+        if rb[i] == 47u8 { // '/'
+            slash_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(sp) = slash_pos else { fail .InvalidContentRange }
+    let range_part = rb[0u64..sp]
+    let total_part = rb[sp + 1u64..rb.len()]
+    if range_part.is_empty() || total_part.is_empty() { fail .InvalidContentRange }
+
+    let complete_len: Option<u64> = if total_part.len() == 1u64 && total_part[0u64] == 42u8 {
+        .None
+    } else {
+        .Some(parse_u64_strict(total_part)?)
+    }
+
+    if range_part.len() == 1u64 && range_part[0u64] == 42u8 {
+        let .Some(cl) = complete_len else { fail .InvalidContentRange }
+        return ContentRange.Unsatisfied { complete_length: cl }
+    }
+
+    let dash_pos: Option<u64> = .None
+    for i in 0u64..range_part.len() {
+        if range_part[i] == 45u8 {
+            dash_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(dp) = dash_pos else { fail .InvalidContentRange }
+    let first = parse_u64_strict(range_part[0u64..dp])?
+    let last = parse_u64_strict(range_part[dp + 1u64..range_part.len()])?
+    if first > last { fail .InvalidContentRange }
+    if complete_len is .Some(cl) {
+        if last >= cl { fail .InvalidContentRange }
+    }
+    ContentRange.ByteRange { first: first, last: last, complete_length: complete_len }
+}
+
+pub fn format_content_range(cr: ContentRange) -> str {
+    match cr {
+        .Unsatisfied { complete_length } => "bytes */$complete_length"
+        .ByteRange { first, last, complete_length } => {
+            match complete_length {
+                .Some(cl) => "bytes $first-$last/$cl"
+                .None => "bytes $first-$last/*"
+            }
+        }
+    }
+}
+
+priv fn is_strong_etag(tag: str) -> bool {
+    tag.len() >= 2u64 && tag.starts_with("\"") && tag.ends_with("\"")
+}
+
+// RFC 9110 §13.1.5: evaluates If-Range; rejects weak ETags (W/"...").
+pub fn eval_if_range(if_range: str, etag: Option<str>, last_modified: Option<str>) -> bool {
+    let cond = trim_ows(if_range)
+    if cond.is_empty() { return false }
+    if cond.starts_with("W/") || cond.starts_with("w/") { return false }
+    if cond.starts_with("\"") {
+        if !is_strong_etag(cond) { return false }
+        let .Some(cur) = etag else { return false }
+        let cur_t = trim_ows(cur)
+        if !is_strong_etag(cur_t) { return false }
+        return cond == cur_t
+    }
+    let .Some(lm) = last_modified else { return false }
+    cond == trim_ows(lm)
+}
