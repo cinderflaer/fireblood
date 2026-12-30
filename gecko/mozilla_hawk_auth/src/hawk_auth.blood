@@ -1,0 +1,466 @@
+namespace fireblood_gecko_mozilla_hawk_auth
+
+// HAWK v1 HTTP MAC authentication (Mozilla Firefox Accounts / Sync `hawk` crate).
+// Composes `std.crypto.{sha256, hmac_sha256, ct_eq}` and `fireblood_gecko_data_encoding` (Base64).
+
+/// Errors produced when parsing, formatting, or verifying HAWK v1 headers.
+@derive(Copy, Eq)
+pub enum HawkError {
+    MalformedHeader,
+    InvalidQuote,
+    InvalidTimestamp,
+    InvalidBase64,
+    UnknownField,
+    MissingId,
+    MissingTs,
+    MissingNonce,
+    MissingMac,
+    ClockSkewExpired,
+    MissingPayloadHash,
+    PayloadHashMismatch,
+    MacMismatch,
+}
+
+/// MAC calculation kind corresponding to the first line of the normalized HAWK string.
+@derive(Copy, Eq)
+pub enum MacType {
+    Header,
+    Response,
+}
+
+/// Parsed HAWK `Authorization` / `Server-Authorization` header fields.
+@derive(Eq)
+pub struct HawkHeader {
+    pub id: Option<str>,
+    pub ts: Option<u64>,
+    pub nonce: Option<str>,
+    pub mac: Option<str>,
+    pub ext: Option<str>,
+    pub hash: Option<str>,
+    pub app: Option<str>,
+    pub dlg: Option<str>,
+}
+
+/// HTTP request context used for HAWK MAC computation and verification.
+pub struct HawkRequest {
+    pub method: str,
+    pub host: str,
+    pub port: u16,
+    pub resource: str,
+    pub hash: Option<str>,
+    pub ext: Option<str>,
+}
+
+/// Empty `HawkHeader` with all fields set to `.None`.
+pub fn empty_hawk_header() -> HawkHeader {
+    HawkHeader {
+        id: .None,
+        ts: .None,
+        nonce: .None,
+        mac: .None,
+        ext: .None,
+        hash: .None,
+        app: .None,
+        dlg: .None,
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97 && b <= 122 { b - 32 } else { b }
+}
+
+priv fn push_ascii_lower(mut out: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        i += 1
+    }
+}
+
+priv fn push_ascii_upper(mut out: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        out.push_byte(ascii_upper_byte(s.byte(i)))
+        i += 1
+    }
+}
+
+/// Extract the lowercase Content-Type essence (stripping `; params` and surrounding ASCII whitespace).
+pub fn content_type_essence(content_type: str) -> str {
+    let n = content_type.len()
+    let end: u64 = 0
+    while end < n && content_type.byte(end) != 59 {
+        end += 1
+    }
+    let lo: u64 = 0
+    while lo < end && is_ascii_ws(content_type.byte(lo)) {
+        lo += 1
+    }
+    let hi = end
+    while hi > lo && is_ascii_ws(content_type.byte(hi - 1)) {
+        hi -= 1
+    }
+    let b = std.text.Builder.with_capacity(hi - lo)
+    for c in content_type[lo..hi].chars() {
+        let cp: u32 = c
+        if cp >= 65 && cp <= 90 {
+            b.push_byte((cp + 32).to_u8())
+        } else {
+            b.push_char(c)
+        }
+    }
+    b.finish()
+}
+
+priv fn base64_encode(data: [u8]) -> str {
+    fireblood_gecko_data_encoding.encode(fireblood_gecko_data_encoding.spec_base64(), data)
+}
+
+priv fn validate_base64_str(s: str) -> bool {
+    let spec = fireblood_gecko_data_encoding.spec_base64()
+    match fireblood_gecko_data_encoding.decode_str(spec, s) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn check_no_quote(field: Option<str>) fails { HawkError } {
+    if field is .Some(v) {
+        let n = v.len()
+        let i: u64 = 0
+        while i < n {
+            if v.byte(i) == 34 {
+                fail .InvalidQuote
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn parse_u64_strict(s: str) -> u64 fails { HawkError } {
+    let n = s.len()
+    if n == 0 {
+        fail .InvalidTimestamp
+    }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c < 48 || c > 57 {
+            fail .InvalidTimestamp
+        }
+        let d = (c - 48).to_u64()
+        if acc > (std.u64.MAX - d) / 10 {
+            fail .InvalidTimestamp
+        }
+        acc = acc * 10 + d
+        i += 1
+    }
+    acc
+}
+
+priv fn strip_hawk_scheme(input: str) -> str {
+    let n = input.len()
+    let lo: u64 = 0
+    while lo < n && is_ascii_ws(input.byte(lo)) {
+        lo += 1
+    }
+    if n - lo >= 5 {
+        let b0 = ascii_lower_byte(input.byte(lo))
+        let b1 = ascii_lower_byte(input.byte(lo + 1))
+        let b2 = ascii_lower_byte(input.byte(lo + 2))
+        let b3 = ascii_lower_byte(input.byte(lo + 3))
+        let b4 = input.byte(lo + 4)
+        if b0 == 104 && b1 == 97 && b2 == 119 && b3 == 107 && is_ascii_ws(b4) {
+            return input[lo + 5..n].clone()
+        }
+    }
+    input[lo..n].clone()
+}
+
+/// Parse a HAWK `Authorization` header (with or without leading `"Hawk "` scheme prefix).
+pub fn parse_hawk_header(raw: str) -> HawkHeader fails { HawkError } {
+    let s = strip_hawk_scheme(raw)
+    let hdr = empty_hawk_header()
+    let n = s.len()
+    let pos: u64 = 0
+
+    while pos < n {
+        // Skip commas and ASCII whitespace between attributes.
+        while pos < n && (s.byte(pos) == 44 || is_ascii_ws(s.byte(pos))) {
+            pos += 1
+        }
+        if pos >= n {
+            break
+        }
+        // Scan attribute name up to '='.
+        let key_start = pos
+        while pos < n && s.byte(pos) != 61 {
+            pos += 1
+        }
+        if pos >= n {
+            fail .MalformedHeader
+        }
+        let key_end = pos
+        while key_end > key_start && is_ascii_ws(s.byte(key_end - 1)) {
+            key_end -= 1
+        }
+        let key = s[key_start..key_end].clone()
+        pos += 1 // consume '='
+
+        while pos < n && is_ascii_ws(s.byte(pos)) {
+            pos += 1
+        }
+        if pos >= n || s.byte(pos) != 34 {
+            fail .MalformedHeader
+        }
+        pos += 1 // consume opening '"'
+
+        let val_start = pos
+        while pos < n && s.byte(pos) != 34 {
+            pos += 1
+        }
+        if pos >= n {
+            fail .MalformedHeader
+        }
+        let val = s[val_start..pos].clone()
+        pos += 1 // consume closing '"'
+
+        match key {
+            "id" => { hdr.id = .Some(val) }
+            "ts" => { hdr.ts = .Some(parse_u64_strict(val)?) }
+            "nonce" => { hdr.nonce = .Some(val) }
+            "mac" => {
+                if !validate_base64_str(val) {
+                    fail .InvalidBase64
+                }
+                hdr.mac = .Some(val)
+            }
+            "ext" => { hdr.ext = .Some(val) }
+            "hash" => {
+                if !validate_base64_str(val) {
+                    fail .InvalidBase64
+                }
+                hdr.hash = .Some(val)
+            }
+            "app" => { hdr.app = .Some(val) }
+            "dlg" => { hdr.dlg = .Some(val) }
+            _ => { fail .UnknownField }
+        }
+    }
+    hdr
+}
+
+priv fn push_attr(mut out: std.text.Builder, first: bool, name: str, val: str) {
+    if !first {
+        out.push_str(", ")
+    }
+    out.push_str(name)
+    out.push_str("=\"")
+    out.push_str(val)
+    out.push_byte(34)
+}
+
+/// Format a `HawkHeader` into canonical `id="...", ts="...", ...` form (without `"Hawk "` prefix).
+/// Rejects embedded double-quote characters matching Mozilla `rust-hawk`.
+pub fn format_hawk_header(hdr: HawkHeader) -> str fails { HawkError } {
+    check_no_quote(hdr.id)?
+    check_no_quote(hdr.nonce)?
+    check_no_quote(hdr.mac)?
+    check_no_quote(hdr.ext)?
+    check_no_quote(hdr.hash)?
+    check_no_quote(hdr.app)?
+    check_no_quote(hdr.dlg)?
+
+    let out = std.text.Builder.with_capacity(128)
+    let first = true
+    if hdr.id is .Some(v) {
+        push_attr(mut out, first, "id", v)
+        first = false
+    }
+    if hdr.ts is .Some(v) {
+        if !first {
+            out.push_str(", ")
+        }
+        out.push_str("ts=\"")
+        out.push_u64(v)
+        out.push_byte(34)
+        first = false
+    }
+    if hdr.nonce is .Some(v) {
+        push_attr(mut out, first, "nonce", v)
+        first = false
+    }
+    if hdr.mac is .Some(v) {
+        push_attr(mut out, first, "mac", v)
+        first = false
+    }
+    if hdr.ext is .Some(v) {
+        push_attr(mut out, first, "ext", v)
+        first = false
+    }
+    if hdr.hash is .Some(v) {
+        push_attr(mut out, first, "hash", v)
+        first = false
+    }
+    if hdr.app is .Some(v) {
+        push_attr(mut out, first, "app", v)
+        first = false
+    }
+    if hdr.dlg is .Some(v) {
+        push_attr(mut out, first, "dlg", v)
+    }
+    out.finish()
+}
+
+/// Compute raw 32-byte HAWK v1 payload SHA-256 digest:
+/// `SHA-256("hawk.1.payload\n" + lower(essence(content_type)) + "\n" + payload + "\n")`.
+pub fn compute_payload_hash_bytes(content_type: str, payload: [u8]) -> [u8; 32] {
+    let essence = content_type_essence(content_type)
+    let buf = std.bytes.Bytes.with_capacity(16 + essence.len() + payload.len() + 2)
+    buf.push_str("hawk.1.payload\n")
+    buf.push_str(essence)
+    buf.push_byte(10)
+    buf.push_bytes(payload)
+    buf.push_byte(10)
+    std.crypto.sha256(buf.view_of())
+}
+
+/// Compute Base64-encoded HAWK v1 payload hash.
+pub fn compute_payload_hash(content_type: str, payload: [u8]) -> str {
+    let digest = compute_payload_hash_bytes(content_type, payload)
+    base64_encode(digest)
+}
+
+/// Compute raw 32-byte HAWK v1 HMAC-SHA256 tag over the normalized artifact string.
+pub fn compute_mac_bytes(
+    mac_type: MacType,
+    key: [u8],
+    ts: u64,
+    nonce: str,
+    req: HawkRequest,
+) -> [u8; 32] {
+    let hash_b64 = req.hash.clone().unwrap_or("")
+    let ext = req.ext.clone().unwrap_or("")
+    let cap = 24 + nonce.len() + req.method.len() + req.resource.len() + req.host.len() + hash_b64.len() + ext.len() + 16
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    match mac_type {
+        .Header => buf.push_str("hawk.1.header\n"),
+        .Response => buf.push_str("hawk.1.response\n"),
+    }
+    buf.push_u64(ts)
+    buf.push_byte(10)
+    buf.push_str(nonce)
+    buf.push_byte(10)
+    push_ascii_upper(mut buf, req.method)
+    buf.push_byte(10)
+    buf.push_str(req.resource)
+    buf.push_byte(10)
+    push_ascii_lower(mut buf, req.host)
+    buf.push_byte(10)
+    buf.push_u64(req.port.to_u64())
+    buf.push_byte(10)
+    buf.push_str(hash_b64)
+    buf.push_byte(10)
+    buf.push_str(ext)
+    buf.push_byte(10)
+    std.crypto.hmac_sha256(key, buf.view_of())
+}
+
+/// Compute Base64-encoded HAWK v1 request MAC (`hawk.1.header`).
+pub fn compute_request_mac(key: [u8], ts: u64, nonce: str, req: HawkRequest) -> str {
+    base64_encode(compute_mac_bytes(.Header, key, ts, nonce, req))
+}
+
+/// Compute Base64-encoded HAWK v1 response MAC (`hawk.1.response`).
+pub fn compute_response_mac(key: [u8], ts: u64, nonce: str, req: HawkRequest) -> str {
+    base64_encode(compute_mac_bytes(.Response, key, ts, nonce, req))
+}
+
+priv fn ct_eq_str(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    std.crypto.ct_eq(ab.view_of(), bb.view_of())
+}
+
+/// Verify a parsed HAWK request header using constant-time MAC and optional payload-hash checks
+/// plus symmetric clock-skew enforcement (`|header.ts - now_ts| <= ts_skew_secs`).
+pub fn verify_hawk_request(
+    hdr: HawkHeader,
+    req: HawkRequest,
+    key: [u8],
+    now_ts: u64,
+    ts_skew_secs: u64,
+) fails { HawkError } {
+    let .Some(_id) = hdr.id.clone() else { fail .MissingId }
+    let .Some(ts) = hdr.ts else { fail .MissingTs }
+    let .Some(nonce) = hdr.nonce.clone() else { fail .MissingNonce }
+    let .Some(hdr_mac_b64) = hdr.mac.clone() else { fail .MissingMac }
+
+    let diff = if now_ts >= ts { now_ts - ts } else { ts - now_ts }
+    if diff > ts_skew_secs {
+        fail .ClockSkewExpired
+    }
+
+    let mac_req = HawkRequest {
+        method: req.method.clone(),
+        host: req.host.clone(),
+        port: req.port,
+        resource: req.resource.clone(),
+        hash: hdr.hash.clone(),
+        ext: hdr.ext.clone(),
+    }
+    let expected_mac = compute_request_mac(key, ts, nonce, mac_req)
+    if !ct_eq_str(expected_mac, hdr_mac_b64) {
+        fail .MacMismatch
+    }
+
+    if req.hash is .Some(local_hash) {
+        let .Some(remote_hash) = hdr.hash.clone() else { fail .MissingPayloadHash }
+        if !ct_eq_str(local_hash, remote_hash) {
+            fail .PayloadHashMismatch
+        }
+    }
+}
+
+/// Verify a HAWK `Server-Authorization` response header against the originating request's `ts`/`nonce`.
+pub fn verify_hawk_response(
+    req_hdr: HawkHeader,
+    resp_hdr: HawkHeader,
+    req: HawkRequest,
+    key: [u8],
+) fails { HawkError } {
+    let .Some(ts) = req_hdr.ts else { fail .MissingTs }
+    let .Some(nonce) = req_hdr.nonce.clone() else { fail .MissingNonce }
+    let .Some(resp_mac_b64) = resp_hdr.mac.clone() else { fail .MissingMac }
+
+    let mac_req = HawkRequest {
+        method: req.method.clone(),
+        host: req.host.clone(),
+        port: req.port,
+        resource: req.resource.clone(),
+        hash: resp_hdr.hash.clone(),
+        ext: resp_hdr.ext.clone(),
+    }
+    let expected_mac = compute_response_mac(key, ts, nonce, mac_req)
+    if !ct_eq_str(expected_mac, resp_mac_b64) {
+        fail .MacMismatch
+    }
+
+    if req.hash is .Some(local_hash) {
+        let .Some(remote_hash) = resp_hdr.hash.clone() else { fail .MissingPayloadHash }
+        if !ct_eq_str(local_hash, remote_hash) {
+            fail .PayloadHashMismatch
+        }
+    }
+}
