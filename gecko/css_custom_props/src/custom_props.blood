@@ -1,0 +1,312 @@
+namespace fireblood_gecko_css_custom_props
+
+// W3C CSS Custom Properties `var()` substitution, cycle detection, and inheritance.
+
+priv fn is_ident_char(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8)
+        || (b >= 0x30u8 && b <= 0x39u8) || b == 0x2Du8 || b == 0x5Fu8
+}
+
+pub fn set_custom_prop(mut m: CustomPropsMap, name: str, value: str) fails { CustomPropError } {
+    if name.len() < 3 || !name.starts_with("--") {
+        fail CustomPropError.InvalidPropertyRule
+    }
+    let trimmed = value.trim()
+    if ascii_lower(trimmed) == "initial" {
+        m.entries.insert(name.clone(), .None)
+    } else {
+        m.entries.insert(name.clone(), .Some(trimmed))
+    }
+}
+
+pub fn set_custom_prop_initial(mut m: CustomPropsMap, name: str) fails { CustomPropError } {
+    if name.len() < 3 || !name.starts_with("--") {
+        fail CustomPropError.InvalidPropertyRule
+    }
+    m.entries.insert(name.clone(), .None)
+}
+
+/// Build the effective custom-properties map for a child element given its parent and `@property` registry.
+pub fn inherit_custom_props(
+    parent: CustomPropsMap,
+    child_decls: CustomPropsMap,
+    registry: PropertyRegistry,
+) -> CustomPropsMap {
+    let out = new_custom_props()
+    // 1. Copy inheritable parent entries.
+    parent.entries.for_each { k, v => {
+        let should_inherit = match registry.defs.get_view(k) {
+            .Some(def) => def.inherits
+            .None => true
+        }
+        if should_inherit {
+            out.entries.insert(k.clone(), v.clone())
+        } else if registry.defs.get_view(k) is .Some(def) {
+            if def.has_initial {
+                out.entries.insert(k.clone(), .Some(def.initial_value.clone()))
+            }
+        }
+    } }
+    // 2. Apply child declarations (handling `inherit` and `unset`).
+    child_decls.entries.for_each { k, v => {
+        match v {
+            .Some(s) => {
+                let lv = ascii_lower(s.trim())
+                if lv == "inherit" {
+                    if parent.entries.lookup(k) is .Some(pv) {
+                        out.entries.insert(k.clone(), pv)
+                    } else if registry.defs.get_view(k) is .Some(def) {
+                        if def.has_initial {
+                            out.entries.insert(k.clone(), .Some(def.initial_value.clone()))
+                        }
+                    }
+                } else if lv == "unset" {
+                    let inh = match registry.defs.get_view(k) {
+                        .Some(def) => def.inherits
+                        .None => true
+                    }
+                    if inh {
+                        if parent.entries.lookup(k) is .Some(pv) {
+                            out.entries.insert(k.clone(), pv)
+                        }
+                    } else {
+                        out.entries.insert(k.clone(), .None)
+                    }
+                } else {
+                    out.entries.insert(k.clone(), .Some(s.clone()))
+                }
+            }
+            .None => out.entries.insert(k.clone(), .None)
+        }
+    } }
+    // 3. Ensure non-inheriting registered properties have their initial value when unset.
+    registry.defs.for_each { k, def => {
+        if !out.entries.contains(k) && def.has_initial {
+            out.entries.insert(k.clone(), .Some(def.initial_value.clone()))
+        }
+    } }
+    out
+}
+
+priv fn find_var_close_and_comma(s: str, open_paren: u64) -> (u64, i64) fails { CustomPropError } {
+    let depth: u64 = 1
+    let first_comma: i64 = -1
+    let pos = open_paren + 1
+    let n = s.len()
+    let in_quote: u8 = 0u8
+    while pos < n {
+        let b = s.byte(pos)
+        if in_quote != 0u8 {
+            if b == 0x5Cu8 && pos + 1 < n {
+                pos += 2
+                continue
+            }
+            if b == in_quote { in_quote = 0u8 }
+            pos += 1
+            continue
+        }
+        // Skip CSS comments `/* ... */`
+        if b == 0x2Fu8 && pos + 1 < n && s.byte(pos + 1) == 0x2Au8 {
+            pos += 2
+            while pos + 1 < n && !(s.byte(pos) == 0x2Au8 && s.byte(pos + 1) == 0x2Fu8) {
+                pos += 1
+            }
+            pos = if pos + 1 < n { pos + 2 } else { n }
+            continue
+        }
+        if b == 0x22u8 || b == 0x27u8 {
+            in_quote = b
+            pos += 1
+            continue
+        }
+        if b == 0x28u8 {
+            depth += 1
+        } else if b == 0x29u8 {
+            depth -= 1
+            if depth == 0 {
+                return (pos, first_comma)
+            }
+        } else if b == 0x2Cu8 && depth == 1 && first_comma < 0 {
+            first_comma = pos.to_i64()
+        }
+        pos += 1
+    }
+    fail CustomPropError.InvalidVarSyntax
+}
+
+priv fn is_var_call_at(s: str, pos: u64) -> bool {
+    if pos + 4 > s.len() { return false }
+    if pos > 0 && is_ident_char(s.byte(pos - 1)) { return false }
+    let b0 = s.byte(pos)
+    let b1 = s.byte(pos + 1)
+    let b2 = s.byte(pos + 2)
+    let b3 = s.byte(pos + 3)
+    (b0 == 0x76u8 || b0 == 0x56u8)
+        && (b1 == 0x61u8 || b1 == 0x41u8)
+        && (b2 == 0x72u8 || b2 == 0x52u8)
+        && b3 == 0x28u8
+}
+
+priv fn expand_str(
+    input: str,
+    props: CustomPropsMap,
+    registry: PropertyRegistry,
+    depth: u64,
+    mut visiting: Vec<str>,
+    mut budget_used: u64,
+) -> str fails { CustomPropError } {
+    if depth > MAX_VAR_DEPTH {
+        fail CustomPropError.DepthExceeded
+    }
+    let out = ""
+    let pos: u64 = 0
+    let n = input.len()
+    let run_start: u64 = 0
+    let in_quote: u8 = 0u8
+
+    while pos < n {
+        let b = input.byte(pos)
+        if in_quote != 0u8 {
+            if b == 0x5Cu8 && pos + 1 < n { pos += 2; continue }
+            if b == in_quote { in_quote = 0u8 }
+            pos += 1
+            continue
+        }
+        // Skip comments cleanly
+        if b == 0x2Fu8 && pos + 1 < n && input.byte(pos + 1) == 0x2Au8 {
+            pos += 2
+            while pos + 1 < n && !(input.byte(pos) == 0x2Au8 && input.byte(pos + 1) == 0x2Fu8) {
+                pos += 1
+            }
+            pos = if pos + 1 < n { pos + 2 } else { n }
+            continue
+        }
+        if b == 0x22u8 || b == 0x27u8 {
+            in_quote = b
+            pos += 1
+            continue
+        }
+        if is_var_call_at(input, pos) {
+            if pos > run_start {
+                let chunk = input[run_start..pos]
+                budget_used += chunk.len()
+                if budget_used > MAX_EXPANSION_BYTES { fail CustomPropError.ExpansionTooLarge }
+                out.push(chunk)
+            }
+            let (close_p, comma_p) = find_var_close_and_comma(input, pos + 3)?
+            let name_end = if comma_p >= 0 { comma_p.to_u64() } else { close_p }
+            let prop_name = input[pos + 4..name_end].trim()
+            if prop_name.len() < 3 || !prop_name.starts_with("--") {
+                fail CustomPropError.InvalidVarSyntax
+            }
+            let has_fallback = comma_p >= 0
+            let fallback_raw = if has_fallback {
+                input[comma_p.to_u64() + 1..close_p].trim()
+            } else {
+                ""
+            }
+
+            // W3C §3.1 cycle detection
+            let is_cycle = for vi in 0..visiting.len() {
+                if visiting[vi] == prop_name { break true }
+            } else {
+                false
+            }
+            let resolved_ok = false
+            let saw_cycle = is_cycle
+            let resolved_val = ""
+            if !is_cycle {
+                match props.entries.lookup(prop_name) {
+                    .Some(.Some(raw_val)) => {
+                        visiting.push(prop_name.clone())
+                        let exp_res: Result<str, CustomPropError> = try {
+                            let v = expand_str(raw_val, props, registry, depth + 1, mut visiting, mut budget_used)?
+                            .Ok(v)
+                        } catch {
+                            CustomPropError.CycleDetected => .Err(CustomPropError.CycleDetected)
+                            CustomPropError.GuaranteedInvalid => .Err(CustomPropError.GuaranteedInvalid)
+                            e => {
+                                let _ = visiting.pop() catch { NotFound { .. } => fail e }
+                                fail e
+                            }
+                        }
+                        let _ = visiting.pop() catch { NotFound { .. } => fail CustomPropError.CycleDetected }
+                        match exp_res {
+                            .Ok(v) => {
+                                if registry.defs.get_view(prop_name) is .Some(def) {
+                                    if validate_typed_value(def.syntax, v) {
+                                        resolved_val = v.clone()
+                                        resolved_ok = true
+                                    }
+                                } else {
+                                    resolved_val = v.clone()
+                                    resolved_ok = true
+                                }
+                            }
+                            .Err(CustomPropError.CycleDetected) => saw_cycle = true
+                            .Err(_) => ()
+                        }
+                    }
+                    .Some(.None) => ()
+                    .None => {
+                        if registry.defs.get_view(prop_name) is .Some(def) {
+                            if def.has_initial {
+                                resolved_val = def.initial_value.clone()
+                                resolved_ok = true
+                            }
+                        }
+                    }
+                }
+            }
+
+            if resolved_ok {
+                budget_used += resolved_val.len()
+                if budget_used > MAX_EXPANSION_BYTES { fail CustomPropError.ExpansionTooLarge }
+                out.push(resolved_val)
+            } else if has_fallback {
+                let fb = expand_str(fallback_raw, props, registry, depth + 1, mut visiting, mut budget_used)?
+                budget_used += fb.len()
+                if budget_used > MAX_EXPANSION_BYTES { fail CustomPropError.ExpansionTooLarge }
+                out.push(fb)
+            } else if saw_cycle {
+                fail CustomPropError.CycleDetected
+            } else {
+                fail CustomPropError.GuaranteedInvalid
+            }
+            pos = close_p + 1
+            run_start = pos
+            continue
+        }
+        pos += 1
+    }
+    if run_start < n {
+        let tail = input[run_start..n]
+        budget_used += tail.len()
+        if budget_used > MAX_EXPANSION_BYTES { fail CustomPropError.ExpansionTooLarge }
+        out.push(tail)
+    }
+    out
+}
+
+/// Expand all `var(--name[, fallback])` references with cycle detection and billion-laughs bomb cap.
+pub fn substitute_var(
+    input: str,
+    props: CustomPropsMap,
+    registry: PropertyRegistry,
+) -> str fails { CustomPropError } {
+    let visiting: Vec<str> = []
+    let budget: u64 = 0
+    expand_str(input, props, registry, 0, mut visiting, mut budget)?
+}
+
+/// Resolve the final computed value of a registered or unregistered custom property `--name`.
+pub fn resolve_custom_prop(
+    name: str,
+    props: CustomPropsMap,
+    registry: PropertyRegistry,
+) -> str fails { CustomPropError } {
+    let expr = "var("
+    expr.push(name)
+    expr.push(")")
+    substitute_var(expr, props, registry)?
+}
