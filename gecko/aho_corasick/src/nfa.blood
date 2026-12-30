@@ -1,0 +1,923 @@
+namespace fireblood_gecko_aho_corasick
+
+/// Cursor state for `find_overlapping` iteration.
+@derive(Copy, Eq)
+pub struct OverlappingState {
+    pub mat: Option<Match>
+    pub sid: u32
+    pub match_index: u64
+    pub next_pos: u64
+    pub started: bool
+}
+
+pub fn OverlappingState.start() -> OverlappingState {
+    OverlappingState {
+        mat: .None
+        sid: STATE_NONE
+        match_index: 0
+        next_pos: 0
+        started: false
+    }
+}
+
+priv struct NfaState {
+    fail: u32
+    depth: u32
+    trans_start: u64
+    trans_len: u64
+    match_start: u64
+    match_len: u64
+}
+
+/// Noncontiguous Aho-Corasick NFA with sparse trie transitions, direct root
+/// lookup tables, BFS failure links, and exact `Standard`/`LeftmostFirst`/
+/// `LeftmostLongest` semantics (ported from `nfa/noncontiguous.rs`).
+pub struct NoncontiguousNfa {
+    pub patterns: Patterns
+    pub classes: ByteClasses
+    pub match_kind: MatchKind
+    pub start_kind: StartKind
+    pub prefilter: Prefilter
+    pub use_prefilter: bool
+    pub start_unanchored: u32
+    pub start_anchored: u32
+    pub root_unanchored: Vec<u32>
+    pub root_anchored: Vec<u32>
+    priv states: Vec<NfaState>
+    priv trans_cls: Vec<u8>
+    priv trans_next: Vec<u32>
+    pub match_pids: Vec<u64>
+    pub match_lens: Vec<u64>
+    pub max_pattern_len: u64
+    pub min_pattern_len: u64
+}
+
+priv fn push_state_trans(
+    mut state_trans_cls: Vec<Vec<u8>>,
+    mut state_trans_next: Vec<Vec<u32>>,
+    sid: u64,
+    cls: u8,
+    next: u32,
+) {
+    let cs = state_trans_cls[sid].view_of()
+    for i in 0..cs.len() {
+        if cs[i] == cls {
+            state_trans_next[sid][i] = next
+            return
+        }
+    }
+    state_trans_cls[sid].push(cls)
+    state_trans_next[sid].push(next)
+}
+
+priv fn get_state_trans(
+    state_trans_cls: [Vec<u8>],
+    state_trans_next: [Vec<u32>],
+    sid: u64,
+    cls: u8,
+) -> u32 {
+    let cs = state_trans_cls[sid].view_of()
+    for i in 0..cs.len() {
+        if cs[i] == cls {
+            return state_trans_next[sid][i]
+        }
+    }
+    STATE_FAIL
+}
+
+priv fn push_state_match(
+    mut state_matches: Vec<Vec<u64>>,
+    sid: u64,
+    pid: u64,
+) {
+    let existing = state_matches[sid].view_of()
+    for i in 0..existing.len() {
+        if existing[i] == pid {
+            return
+        }
+    }
+    state_matches[sid].push(pid)
+}
+
+/// Builds a `NoncontiguousNfa` from `patterns`.
+pub fn NoncontiguousNfa.build(
+    patterns: Patterns,
+    match_kind: MatchKind,
+    start_kind: StartKind,
+    use_prefilter: bool,
+) -> Result<NoncontiguousNfa, BuildError> {
+    let classes = ByteClasses.from_patterns(patterns)
+    let alpha = classes.alphabet_len()
+    let is_leftmost = match_kind.is_leftmost()
+    let is_lfirst = match_kind.is_leftmost_first()
+
+    // Allocate special states: 0=DEAD, 1=FAIL, 2=START_U, 3=START_A.
+    let states: Vec<NfaState> = []
+    let st_cls: Vec<Vec<u8>> = []
+    let st_next: Vec<Vec<u32>> = []
+    let st_matches: Vec<Vec<u64>> = []
+
+    for i in 0..4u64 {
+        let fail_id = if i == STATE_START_UNANCHORED.to_u64() {
+            STATE_START_UNANCHORED
+        } else {
+            STATE_DEAD
+        }
+        states.push(NfaState {
+            fail: fail_id
+            depth: 0
+            trans_start: 0
+            trans_len: 0
+            match_start: 0
+            match_len: 0
+        })
+        st_cls.push([])
+        st_next.push([])
+        st_matches.push([])
+    }
+
+    // 1. Build trie for unanchored and anchored start states.
+    let num_pats = patterns.len()
+    if start_kind.supports_unanchored() {
+        for pid in 0..num_pats {
+            let pat = patterns.get_bytes(pid)
+            let sid = STATE_START_UNANCHORED.to_u64()
+            let skip = false
+            for j in 0..pat.len() {
+                if is_lfirst && st_matches[sid].len() > 0 {
+                    // Earlier pattern is a prefix of this pattern; under
+                    // LeftmostFirst, this longer pattern can never win.
+                    skip = true
+                    break
+                }
+                let cls = classes.get_u8(pat[j])
+                let nxt = get_state_trans(st_cls.view_of(), st_next.view_of(), sid, cls)
+                if nxt == STATE_FAIL {
+                    if states.len() >= MAX_STATES {
+                        return .Err(BuildError.StateIDOverflow { max: MAX_STATES, requested: states.len() + 1 })
+                    }
+                    let new_id = states.len().to_u32()
+                    states.push(NfaState {
+                        fail: STATE_START_UNANCHORED
+                        depth: (j + 1).to_u32()
+                        trans_start: 0
+                        trans_len: 0
+                        match_start: 0
+                        match_len: 0
+                    })
+                    st_cls.push([])
+                    st_next.push([])
+                    st_matches.push([])
+                    push_state_trans(mut st_cls, mut st_next, sid, cls, new_id)
+                    sid = new_id.to_u64()
+                } else {
+                    sid = nxt.to_u64()
+                }
+            }
+            if !skip {
+                push_state_match(mut st_matches, sid, pid)
+            }
+        }
+    }
+
+    if start_kind.supports_anchored() {
+        for pid in 0..num_pats {
+            let pat = patterns.get_bytes(pid)
+            let sid = STATE_START_ANCHORED.to_u64()
+            let skip = false
+            for j in 0..pat.len() {
+                if is_lfirst && st_matches[sid].len() > 0 {
+                    skip = true
+                    break
+                }
+                let cls = classes.get_u8(pat[j])
+                let nxt = get_state_trans(st_cls.view_of(), st_next.view_of(), sid, cls)
+                if nxt == STATE_FAIL {
+                    if states.len() >= MAX_STATES {
+                        return .Err(BuildError.StateIDOverflow { max: MAX_STATES, requested: states.len() + 1 })
+                    }
+                    let new_id = states.len().to_u32()
+                    states.push(NfaState {
+                        fail: STATE_DEAD
+                        depth: (j + 1).to_u32()
+                        trans_start: 0
+                        trans_len: 0
+                        match_start: 0
+                        match_len: 0
+                    })
+                    st_cls.push([])
+                    st_next.push([])
+                    st_matches.push([])
+                    push_state_trans(mut st_cls, mut st_next, sid, cls, new_id)
+                    sid = new_id.to_u64()
+                } else {
+                    sid = nxt.to_u64()
+                }
+            }
+            if !skip {
+                push_state_match(mut st_matches, sid, pid)
+            }
+        }
+    }
+
+    // 2. Build direct root transition tables for start_unanchored and start_anchored.
+    let root_unanchored: Vec<u32> = Vec.filled(alpha, STATE_START_UNANCHORED)
+    if start_kind.supports_unanchored() {
+        let su = STATE_START_UNANCHORED.to_u64()
+        let cs = st_cls[su].view_of()
+        let ns = st_next[su].view_of()
+        for i in 0..cs.len() {
+            root_unanchored[cs[i].to_u64()] = ns[i]
+        }
+    }
+    let root_anchored: Vec<u32> = Vec.filled(alpha, STATE_DEAD)
+    if start_kind.supports_anchored() {
+        let sa = STATE_START_ANCHORED.to_u64()
+        let cs = st_cls[sa].view_of()
+        let ns = st_next[sa].view_of()
+        for i in 0..cs.len() {
+            root_anchored[cs[i].to_u64()] = ns[i]
+        }
+    }
+
+    // 3. BFS failure link construction for unanchored trie (exact AG leftmost rule).
+    if start_kind.supports_unanchored() {
+        let queue: Vec<u32> = []
+        let qhead: u64 = 0
+        let seen: Vec<bool> = Vec.filled(states.len(), false)
+        seen[STATE_DEAD.to_u64()] = true
+        seen[STATE_FAIL.to_u64()] = true
+        seen[STATE_START_UNANCHORED.to_u64()] = true
+        seen[STATE_START_ANCHORED.to_u64()] = true
+
+        let su = STATE_START_UNANCHORED.to_u64()
+        let root_cs = st_cls[su].view_of()
+        let root_ns = st_next[su].view_of()
+        for i in 0..root_cs.len() {
+            let nxt = root_ns[i]
+            let nu = nxt.to_u64()
+            if !seen[nu] {
+                seen[nu] = true
+                queue.push(nxt)
+                if is_leftmost && st_matches[nu].len() > 0 {
+                    states[nu].fail = STATE_DEAD
+                } else {
+                    states[nu].fail = STATE_START_UNANCHORED
+                }
+            }
+        }
+
+        // If empty pattern matched at start_unanchored, copy to all states
+        // only in Standard mode (for overlapping match reporting).
+        let empty_matches: Vec<u64> = []
+        for m in 0..st_matches[su].len() {
+            empty_matches.push(st_matches[su][m])
+        }
+        while qhead < queue.len() {
+            let id = queue[qhead]
+            qhead += 1
+            let iu = id.to_u64()
+            let child_cs = st_cls[iu].view_of()
+            let child_ns = st_next[iu].view_of()
+            for i in 0..child_cs.len() {
+                let cls = child_cs[i]
+                let nxt = child_ns[i]
+                let nu = nxt.to_u64()
+                if seen[nu] {
+                    continue
+                }
+                seen[nu] = true
+                queue.push(nxt)
+
+                if is_leftmost && st_matches[nu].len() > 0 {
+                    states[nu].fail = STATE_DEAD
+                    continue
+                }
+
+                let fail = states[iu].fail
+                loop {
+                    if fail == STATE_DEAD {
+                        break
+                    }
+                    if fail == STATE_START_UNANCHORED {
+                        fail = root_unanchored[cls.to_u64()]
+                        break
+                    }
+                    let step = get_state_trans(st_cls.view_of(), st_next.view_of(), fail.to_u64(), cls)
+                    if step != STATE_FAIL {
+                        fail = step
+                        break
+                    }
+                    fail = states[fail.to_u64()].fail
+                }
+                states[nu].fail = fail
+                if fail != STATE_DEAD && fail != STATE_START_UNANCHORED {
+                    let fu = fail.to_u64()
+                    let fcount = st_matches[fu].len()
+                    for m in 0..fcount {
+                        let pid_m = st_matches[fu][m]
+                        push_state_match(mut st_matches, nu, pid_m)
+                    }
+                }
+            }
+            if !is_leftmost && empty_matches.len() > 0 {
+                for m in 0..empty_matches.len() {
+                    push_state_match(mut st_matches, iu, empty_matches[m])
+                }
+            }
+        }
+    }
+
+    // 4. Flatten sparse transitions and match lists into compact contiguous arrays.
+    let trans_cls: Vec<u8> = []
+    let trans_next: Vec<u32> = []
+    let match_pids: Vec<u64> = []
+    let match_lens: Vec<u64> = []
+
+    for s in 0..states.len() {
+        let tstart = trans_cls.len()
+        let cs = st_cls[s].view_of()
+        let ns = st_next[s].view_of()
+        for k in 0..cs.len() {
+            trans_cls.push(cs[k])
+            trans_next.push(ns[k])
+        }
+        let mstart = match_pids.len()
+        let ms = st_matches[s].view_of()
+        for k in 0..ms.len() {
+            let pid = ms[k]
+            match_pids.push(pid)
+            match_lens.push(patterns.pat_len(pid))
+        }
+        states[s].trans_start = tstart
+        states[s].trans_len = cs.len()
+        states[s].match_start = mstart
+        states[s].match_len = ms.len()
+    }
+
+    let prefilter = if use_prefilter && start_kind.supports_unanchored() {
+        Prefilter.from_patterns(patterns)
+    } else {
+        Prefilter.none()
+    }
+
+    let min_plen = patterns.min_len
+    let max_plen = patterns.max_len
+    .Ok(NoncontiguousNfa {
+        patterns: patterns.duplicate()
+        classes
+        match_kind
+        start_kind
+        prefilter
+        use_prefilter
+        start_unanchored: STATE_START_UNANCHORED
+        start_anchored: STATE_START_ANCHORED
+        root_unanchored
+        root_anchored
+        states
+        trans_cls
+        trans_next
+        match_pids
+        match_lens
+        max_pattern_len: max_plen
+        min_pattern_len: min_plen
+    })
+}
+
+pub fn NoncontiguousNfa.state_count(val: NoncontiguousNfa) -> u64 {
+    val.states.len()
+}
+
+pub fn NoncontiguousNfa.state_fail(val: NoncontiguousNfa, sid: u32) -> u32 {
+    val.states[sid.to_u64()].fail
+}
+
+pub fn NoncontiguousNfa.state_is_match(val: NoncontiguousNfa, sid: u32) -> bool {
+    val.states[sid.to_u64()].match_len > 0
+}
+
+pub fn NoncontiguousNfa.state_match_start(val: NoncontiguousNfa, sid: u32) -> u64 {
+    val.states[sid.to_u64()].match_start
+}
+
+pub fn NoncontiguousNfa.state_match_len(val: NoncontiguousNfa, sid: u32) -> u64 {
+    val.states[sid.to_u64()].match_len
+}
+
+pub fn NoncontiguousNfa.state_trans_start(val: NoncontiguousNfa, sid: u32) -> u64 {
+    val.states[sid.to_u64()].trans_start
+}
+
+pub fn NoncontiguousNfa.state_trans_len(val: NoncontiguousNfa, sid: u32) -> u64 {
+    val.states[sid.to_u64()].trans_len
+}
+
+pub fn NoncontiguousNfa.trans_class_at(val: NoncontiguousNfa, idx: u64) -> u8 {
+    val.trans_cls[idx]
+}
+
+pub fn NoncontiguousNfa.trans_next_at(val: NoncontiguousNfa, idx: u64) -> u32 {
+    val.trans_next[idx]
+}
+
+/// Follows a single transition on byte equivalence class `cls`, returning
+/// `STATE_FAIL` if no direct edge exists.
+pub fn NoncontiguousNfa.next_state_no_fail(val: NoncontiguousNfa, sid: u32, cls: u8) -> u32 {
+    if sid == STATE_START_UNANCHORED {
+        return val.root_unanchored[cls.to_u64()]
+    }
+    if sid == STATE_START_ANCHORED {
+        return val.root_anchored[cls.to_u64()]
+    }
+    if sid == STATE_DEAD {
+        return STATE_DEAD
+    }
+    let st = val.states[sid.to_u64()]
+    let start = st.trans_start
+    let end = start + st.trans_len
+    let i = start
+    while i < end {
+        if val.trans_cls[i] == cls {
+            return val.trans_next[i]
+        }
+        i += 1
+    }
+    STATE_FAIL
+}
+
+/// Follows transitions and failure links for class `cls` from state `sid`.
+pub fn NoncontiguousNfa.next_state(val: NoncontiguousNfa, sid: u32, cls: u8) -> u32 {
+    let cur = sid
+    loop {
+        if cur == STATE_DEAD {
+            return STATE_DEAD
+        }
+        if cur == STATE_START_UNANCHORED {
+            return val.root_unanchored[cls.to_u64()]
+        }
+        if cur == STATE_START_ANCHORED {
+            return val.root_anchored[cls.to_u64()]
+        }
+        let nxt = val.next_state_no_fail(cur, cls)
+        if nxt != STATE_FAIL {
+            return nxt
+        }
+        cur = val.states[cur.to_u64()].fail
+    }
+}
+
+/// Computes the exact start state for `anchored`, or returns a `MatchError`.
+pub fn NoncontiguousNfa.validate_start(val: NoncontiguousNfa, anchored: Anchored) -> Result<u32, MatchError> {
+    match anchored {
+        Anchored.No => {
+            if !val.start_kind.supports_unanchored() {
+                .Err(MatchError.InvalidInputUnanchored)
+            } else {
+                .Ok(val.start_unanchored)
+            }
+        }
+        Anchored.Yes => {
+            if !val.start_kind.supports_anchored() {
+                .Err(MatchError.InvalidInputAnchored)
+            } else {
+                .Ok(val.start_anchored)
+            }
+        }
+        Anchored.Pattern(_) => {
+            if !val.start_kind.supports_anchored() {
+                .Err(MatchError.InvalidInputAnchored)
+            } else {
+                .Ok(val.start_anchored)
+            }
+        }
+    }
+}
+
+/// Picks the best match stored at state `sid` ending at byte offset `end_pos`.
+pub fn NoncontiguousNfa.best_match_at(val: NoncontiguousNfa, sid: u32, end_pos: u64) -> Match {
+    let st = val.states[sid.to_u64()]
+    let ms = st.match_start
+    let ml = st.match_len
+    let best_pid = val.match_pids[ms]
+    let best_len = val.match_lens[ms]
+    let best_start = end_pos - best_len
+    for k in 1..ml {
+        let c_pid = val.match_pids[ms + k]
+        let c_len = val.match_lens[ms + k]
+        let c_start = end_pos - c_len
+        if match_is_better(val.match_kind, best_start, end_pos, best_pid, c_start, end_pos, c_pid) {
+            best_pid = c_pid
+            best_len = c_len
+            best_start = c_start
+        }
+    }
+    Match.new(best_pid, best_start, end_pos)
+}
+
+/// Executes a single search respecting `Input` (span, anchored, match kind).
+pub fn NoncontiguousNfa.try_find(val: NoncontiguousNfa, haystack: [u8], input: Input) -> Result<Option<Match>, MatchError> {
+    let inp = input.clamp(haystack.len())
+    let start_sid = val.validate_start(inp.anchored)?
+    if val.patterns.is_empty() {
+        return .Ok(.None)
+    }
+    if inp.anchored is Anchored.Pattern(pid) {
+        if pid >= val.patterns.len() {
+            return .Ok(.None)
+        }
+        let pat = val.patterns.get_bytes(pid)
+        if inp.start + pat.len() <= inp.end && match_bytes_at(haystack, inp.start, pat, val.patterns.case_insensitive) {
+            return .Ok(.Some(Match.new(pid, inp.start, inp.start + pat.len())))
+        }
+        return .Ok(.None)
+    }
+
+    let is_unanchored = !inp.anchored.is_anchored()
+    let is_leftmost = val.match_kind.is_leftmost()
+    let sid = start_sid
+    let pos = inp.start
+    let best: Option<Match> = .None
+
+    if val.state_is_match(sid) {
+        let m = val.best_match_at(sid, pos)
+        if !is_leftmost || inp.earliest {
+            return .Ok(.Some(m))
+        }
+        best = .Some(m)
+    }
+
+    let fast_pf = is_unanchored && val.use_prefilter && val.prefilter.is_fast()
+    if fast_pf {
+        pos = val.prefilter.find_candidate(haystack, pos, inp.end)
+    }
+
+    while pos < inp.end {
+        let cls = val.classes.get_u8(haystack[pos])
+        sid = val.next_state(sid, cls)
+        pos += 1
+        if sid == STATE_DEAD {
+            break
+        }
+        if val.state_is_match(sid) {
+            let cand = val.best_match_at(sid, pos)
+            if !is_leftmost {
+                return .Ok(.Some(cand))
+            }
+            if best is .Some(b) {
+                if match_is_better(val.match_kind, b.start, b.end, b.pattern, cand.start, cand.end, cand.pattern) {
+                    best = .Some(cand)
+                }
+            } else {
+                best = .Some(cand)
+            }
+            if inp.earliest {
+                return .Ok(best)
+            }
+        } else if fast_pf && sid == val.start_unanchored && pos < inp.end {
+            pos = val.prefilter.find_candidate(haystack, pos, inp.end)
+        }
+    }
+    .Ok(best)
+}
+
+/// Advances an `OverlappingState` to the next overlapping match (Standard only).
+pub fn NoncontiguousNfa.try_find_overlapping(
+    val: NoncontiguousNfa,
+    haystack: [u8],
+    input: Input,
+    mut state: OverlappingState,
+) -> Result<(), MatchError> {
+    if !val.match_kind.is_standard() {
+        return .Err(MatchError.UnsupportedOverlapping { got: val.match_kind })
+    }
+    let inp = input.clamp(haystack.len())
+    let start_sid = val.validate_start(inp.anchored)?
+    state.mat = .None
+    if val.patterns.is_empty() {
+        return .Ok(())
+    }
+
+    if inp.anchored is Anchored.Pattern(pid) {
+        if state.started {
+            return .Ok(())
+        }
+        state.started = true
+        if pid < val.patterns.len() {
+            let pat = val.patterns.get_bytes(pid)
+            if inp.start + pat.len() <= inp.end && match_bytes_at(haystack, inp.start, pat, val.patterns.case_insensitive) {
+                state.mat = .Some(Match.new(pid, inp.start, inp.start + pat.len()))
+            }
+        }
+        return .Ok(())
+    }
+
+    let sid = state.sid
+    let pos = state.next_pos
+    let midx = state.match_index
+    if !state.started {
+        state.started = true
+        sid = start_sid
+        pos = inp.start
+        midx = 0
+    } else if sid != STATE_DEAD && sid != STATE_NONE && midx < val.state_match_len(sid) {
+        let ms = val.state_match_start(sid)
+        let pid = val.match_pids[ms + midx]
+        let plen = val.match_lens[ms + midx]
+        state.mat = .Some(Match.new(pid, pos - plen, pos))
+        state.match_index = midx + 1
+        return .Ok(())
+    }
+
+    if midx == 0 && val.state_is_match(sid) && pos == inp.start {
+        let ms = val.state_match_start(sid)
+        let pid = val.match_pids[ms]
+        let plen = val.match_lens[ms]
+        state.sid = sid
+        state.next_pos = pos
+        state.match_index = 1
+        state.mat = .Some(Match.new(pid, pos - plen, pos))
+        return .Ok(())
+    }
+
+    let is_unanchored = !inp.anchored.is_anchored()
+    let fast_pf = is_unanchored && val.use_prefilter && val.prefilter.is_fast()
+    if fast_pf && sid == val.start_unanchored {
+        pos = val.prefilter.find_candidate(haystack, pos, inp.end)
+    }
+
+    while pos < inp.end {
+        let cls = val.classes.get_u8(haystack[pos])
+        sid = val.next_state(sid, cls)
+        pos += 1
+        if sid == STATE_DEAD {
+            break
+        }
+        if val.state_is_match(sid) {
+            let ms = val.state_match_start(sid)
+            let pid = val.match_pids[ms]
+            let plen = val.match_lens[ms]
+            state.sid = sid
+            state.next_pos = pos
+            state.match_index = 1
+            state.mat = .Some(Match.new(pid, pos - plen, pos))
+            return .Ok(())
+        } else if fast_pf && sid == val.start_unanchored && pos < inp.end {
+            pos = val.prefilter.find_candidate(haystack, pos, inp.end)
+        }
+    }
+    state.sid = STATE_DEAD
+    state.next_pos = pos
+    state.match_index = 0
+    .Ok(())
+}
+
+pub fn NoncontiguousNfa.memory_usage(val: NoncontiguousNfa) -> u64 {
+    val.patterns.memory_usage()
+        + val.classes.memory_usage()
+        + (val.root_unanchored.len() + val.root_anchored.len()) * 4
+        + val.states.len() * 32
+        + val.trans_cls.len()
+        + val.trans_next.len() * 4
+        + val.match_pids.len() * 8
+        + val.match_lens.len() * 8
+}
+
+/// Compact contiguous NFA packing state headers, transitions, and match metadata
+/// into flat `Vec<u32>` storage (inspired by `nfa/contiguous.rs`).
+pub struct ContiguousNfa {
+    pub patterns: Patterns
+    pub classes: ByteClasses
+    pub match_kind: MatchKind
+    pub start_kind: StartKind
+    pub prefilter: Prefilter
+    pub use_prefilter: bool
+    pub start_unanchored: u32
+    pub start_anchored: u32
+    /// Per-state layout in `table`:
+    /// `[fail, match_start, match_len, trans_count, (cls, next)...]`
+    priv table: Vec<u32>
+    priv root_unanchored: Vec<u32>
+    priv root_anchored: Vec<u32>
+    priv match_pids: Vec<u64>
+    priv match_lens: Vec<u64>
+    priv state_count: u64
+}
+
+pub fn ContiguousNfa.from_noncontiguous(nfa: NoncontiguousNfa) -> ContiguousNfa {
+    let sc = nfa.state_count()
+    let offsets: Vec<u32> = Vec.filled(sc, 0)
+    let table: Vec<u32> = []
+
+    // Pass 1: assign packed table offsets for every state ID.
+    let cursor: u64 = 0
+    for s in 0..sc {
+        let su = s.to_u32()
+        offsets[s] = cursor.to_u32()
+        cursor += 4 + nfa.state_trans_len(su) * 2
+    }
+
+    // Pass 2: emit remapped transitions and headers.
+    for s in 0..sc {
+        let su = s.to_u32()
+        let fail_orig = nfa.state_fail(su)
+        let fail_new = if fail_orig == STATE_DEAD || fail_orig == STATE_FAIL {
+            fail_orig
+        } else {
+            offsets[fail_orig.to_u64()]
+        }
+        table.push(fail_new)
+        table.push(nfa.state_match_start(su).to_u32())
+        table.push(nfa.state_match_len(su).to_u32())
+        let tstart = nfa.state_trans_start(su)
+        let tlen = nfa.state_trans_len(su)
+        table.push(tlen.to_u32())
+        for k in 0..tlen {
+            let cls = nfa.trans_class_at(tstart + k).to_u32()
+            let nxt = nfa.trans_next_at(tstart + k)
+            let nxt_off = if nxt == STATE_DEAD || nxt == STATE_FAIL {
+                nxt
+            } else {
+                offsets[nxt.to_u64()]
+            }
+            table.push(cls)
+            table.push(nxt_off)
+        }
+    }
+
+    let alpha = nfa.classes.alphabet_len()
+    let root_unanchored: Vec<u32> = Vec.with_capacity(alpha)
+    let root_anchored: Vec<u32> = Vec.with_capacity(alpha)
+    for c in 0..alpha {
+        let ru = nfa.root_unanchored[c]
+        root_unanchored.push(if ru == STATE_DEAD || ru == STATE_FAIL { ru } else { offsets[ru.to_u64()] })
+        let ra = nfa.root_anchored[c]
+        root_anchored.push(if ra == STATE_DEAD || ra == STATE_FAIL { ra } else { offsets[ra.to_u64()] })
+    }
+
+    let match_pids: Vec<u64> = Vec.with_capacity(nfa.match_pids.len())
+    let match_lens: Vec<u64> = Vec.with_capacity(nfa.match_lens.len())
+    for i in 0..nfa.match_pids.len() {
+        match_pids.push(nfa.match_pids[i])
+        match_lens.push(nfa.match_lens[i])
+    }
+
+    ContiguousNfa {
+        patterns: nfa.patterns.duplicate()
+        classes: nfa.classes.duplicate()
+        match_kind: nfa.match_kind
+        start_kind: nfa.start_kind
+        prefilter: nfa.prefilter
+        use_prefilter: nfa.use_prefilter
+        start_unanchored: offsets[nfa.start_unanchored.to_u64()]
+        start_anchored: offsets[nfa.start_anchored.to_u64()]
+        table
+        root_unanchored
+        root_anchored
+        match_pids
+        match_lens
+        state_count: sc
+    }
+}
+
+pub fn ContiguousNfa.next_state(val: ContiguousNfa, sid: u32, cls: u32) -> u32 {
+    let cur = sid
+    loop {
+        if cur == STATE_DEAD {
+            return STATE_DEAD
+        }
+        if cur == val.start_unanchored {
+            return val.root_unanchored[cls.to_u64()]
+        }
+        if cur == val.start_anchored {
+            return val.root_anchored[cls.to_u64()]
+        }
+        let base = cur.to_u64()
+        let tcount = val.table[base + 3].to_u64()
+        let i: u64 = 0
+        let found = false
+        let next: u32 = STATE_FAIL
+        while i < tcount {
+            let off = base + 4 + i * 2
+            if val.table[off] == cls {
+                next = val.table[off + 1]
+                found = true
+                break
+            }
+            i += 1
+        }
+        if found {
+            return next
+        }
+        cur = val.table[base]
+    }
+}
+
+priv fn ContiguousNfa.best_match_at(val: ContiguousNfa, sid: u32, end_pos: u64) -> Match {
+    let base = sid.to_u64()
+    let ms = val.table[base + 1].to_u64()
+    let ml = val.table[base + 2].to_u64()
+    let best_pid = val.match_pids[ms]
+    let best_len = val.match_lens[ms]
+    let best_start = end_pos - best_len
+    for k in 1..ml {
+        let c_pid = val.match_pids[ms + k]
+        let c_len = val.match_lens[ms + k]
+        let c_start = end_pos - c_len
+        if match_is_better(val.match_kind, best_start, end_pos, best_pid, c_start, end_pos, c_pid) {
+            best_pid = c_pid
+            best_len = c_len
+            best_start = c_start
+        }
+    }
+    Match.new(best_pid, best_start, end_pos)
+}
+
+pub fn ContiguousNfa.try_find(val: ContiguousNfa, haystack: [u8], input: Input) -> Result<Option<Match>, MatchError> {
+    let inp = input.clamp(haystack.len())
+    let start_sid = match inp.anchored {
+        Anchored.No => {
+            if !val.start_kind.supports_unanchored() {
+                return .Err(MatchError.InvalidInputUnanchored)
+            }
+            val.start_unanchored
+        }
+        Anchored.Yes => {
+            if !val.start_kind.supports_anchored() {
+                return .Err(MatchError.InvalidInputAnchored)
+            }
+            val.start_anchored
+        }
+        Anchored.Pattern(pid) => {
+            if !val.start_kind.supports_anchored() {
+                return .Err(MatchError.InvalidInputAnchored)
+            }
+            if pid >= val.patterns.len() {
+                return .Ok(.None)
+            }
+            let pat = val.patterns.get_bytes(pid)
+            if inp.start + pat.len() <= inp.end && match_bytes_at(haystack, inp.start, pat, val.patterns.case_insensitive) {
+                return .Ok(.Some(Match.new(pid, inp.start, inp.start + pat.len())))
+            }
+            return .Ok(.None)
+        }
+    }
+    if val.patterns.is_empty() {
+        return .Ok(.None)
+    }
+
+    let is_unanchored = !inp.anchored.is_anchored()
+    let is_leftmost = val.match_kind.is_leftmost()
+    let sid = start_sid
+    let pos = inp.start
+    let best: Option<Match> = .None
+
+    if sid != STATE_DEAD && val.table[sid.to_u64() + 2] > 0 {
+        let m = val.best_match_at(sid, pos)
+        if !is_leftmost || inp.earliest {
+            return .Ok(.Some(m))
+        }
+        best = .Some(m)
+    }
+
+    let fast_pf = is_unanchored && val.use_prefilter && val.prefilter.is_fast()
+    if fast_pf {
+        pos = val.prefilter.find_candidate(haystack, pos, inp.end)
+    }
+
+    while pos < inp.end {
+        let cls = val.classes.get(haystack[pos]).to_u32()
+        sid = val.next_state(sid, cls)
+        pos += 1
+        if sid == STATE_DEAD {
+            break
+        }
+        if val.table[sid.to_u64() + 2] > 0 {
+            let cand = val.best_match_at(sid, pos)
+            if !is_leftmost {
+                return .Ok(.Some(cand))
+            }
+            if best is .Some(b) {
+                if match_is_better(val.match_kind, b.start, b.end, b.pattern, cand.start, cand.end, cand.pattern) {
+                    best = .Some(cand)
+                }
+            } else {
+                best = .Some(cand)
+            }
+            if inp.earliest {
+                return .Ok(best)
+            }
+        } else if fast_pf && sid == val.start_unanchored && pos < inp.end {
+            pos = val.prefilter.find_candidate(haystack, pos, inp.end)
+        }
+    }
+    .Ok(best)
+}
+
+pub fn ContiguousNfa.memory_usage(val: ContiguousNfa) -> u64 {
+    val.patterns.memory_usage()
+        + val.classes.memory_usage()
+        + val.table.len() * 4
+        + (val.root_unanchored.len() + val.root_anchored.len()) * 4
+        + val.match_pids.len() * 8
+        + val.match_lens.len() * 8
+}

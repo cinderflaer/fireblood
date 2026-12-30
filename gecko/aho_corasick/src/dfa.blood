@@ -1,0 +1,492 @@
+namespace fireblood_gecko_aho_corasick
+
+/// Fully determinized dense Aho-Corasick DFA with pre-multiplied state IDs,
+/// power-of-two alphabet row stride, and shuffled state layout:
+/// `0 = DEAD, [1..=max_match_sid] = MATCH, START/NON_MATCH...`.
+///
+/// The hot inner loop performs a single table lookup per byte with zero
+/// failure-link chasing.
+pub struct Dfa {
+    pub patterns: Patterns
+    pub classes: ByteClasses
+    pub match_kind: MatchKind
+    pub start_kind: StartKind
+    pub prefilter: Prefilter
+    pub use_prefilter: bool
+    pub start_unanchored: u32
+    pub start_anchored: u32
+    pub max_match_premult: u32
+    pub stride_shift: u64
+    pub stride: u64
+    pub state_count: u64
+    /// Pre-multiplied dense transition table (`trans[sid + cls]`).
+    priv trans: Vec<u32>
+    /// Best match metadata indexed by dense state index (`sid >> stride_shift`).
+    priv best_pid: Vec<u64>
+    priv best_len: Vec<u64>
+    /// Full match lists for `find_overlapping`.
+    priv match_start: Vec<u64>
+    priv match_len: Vec<u64>
+    priv match_pids: Vec<u64>
+    priv match_lens: Vec<u64>
+    /// Byte class lookup table cached directly on the DFA for tight loop speed.
+    priv cls_map: Vec<u32>
+}
+
+pub fn Dfa.from_noncontiguous(nfa: NoncontiguousNfa) -> Result<Dfa, BuildError> {
+    let classes = nfa.classes.duplicate()
+    let alpha = classes.alphabet_len()
+    let stride = classes.stride2()
+    let stride_shift = classes.stride_shift()
+    let nfa_sc = nfa.state_count()
+
+    // Shuffle NFA state IDs into:
+    //   0 = DEAD
+    //   1..=num_match = MATCH states
+    //   num_match+1.. = NON_MATCH states (including start states)
+    // Skip NFA state 1 (STATE_FAIL), which never exists after determinization.
+    let remap: Vec<u32> = Vec.filled(nfa_sc, 0)
+    let ordered_nfa: Vec<u32> = [STATE_DEAD]
+
+    for s in 2..nfa_sc {
+        let su = s.to_u32()
+        if nfa.state_is_match(su) {
+            remap[s] = ordered_nfa.len().to_u32()
+            ordered_nfa.push(su)
+        }
+    }
+    let max_match_idx = ordered_nfa.len() - 1
+
+    for s in 2..nfa_sc {
+        let su = s.to_u32()
+        if !nfa.state_is_match(su) {
+            remap[s] = ordered_nfa.len().to_u32()
+            ordered_nfa.push(su)
+        }
+    }
+
+    let dfa_sc = ordered_nfa.len()
+    let table_len = dfa_sc * stride
+    if table_len > 67108864 {
+        return .Err(BuildError.StateIDOverflow { max: 67108864, requested: table_len })
+    }
+    let trans: Vec<u32> = Vec.filled(table_len, 0)
+    let best_pid: Vec<u64> = Vec.filled(max_match_idx + 1, 0)
+    let best_len: Vec<u64> = Vec.filled(max_match_idx + 1, 0)
+    let match_start: Vec<u64> = Vec.filled(max_match_idx + 1, 0)
+    let match_len: Vec<u64> = Vec.filled(max_match_idx + 1, 0)
+    let match_pids: Vec<u64> = []
+    let match_lens: Vec<u64> = []
+
+    for d_idx in 1..dfa_sc {
+        let n_sid = ordered_nfa[d_idx]
+        let row_base = d_idx * stride
+        for cls in 0..alpha {
+            let nxt_nfa = nfa.next_state(n_sid, cls.to_u8())
+            let nxt_dfa = if nxt_nfa == STATE_DEAD || nxt_nfa == STATE_FAIL {
+                0u32
+            } else {
+                remap[nxt_nfa.to_u64()]
+            }
+            trans[row_base + cls] = (nxt_dfa.to_u64() * stride).to_u32()
+        }
+        if d_idx <= max_match_idx {
+            let ms = nfa.state_match_start(n_sid)
+            let ml = nfa.state_match_len(n_sid)
+            match_start[d_idx] = match_pids.len()
+            match_len[d_idx] = ml
+            let b_pid = nfa.match_pids[ms]
+            let b_len = nfa.match_lens[ms]
+            match_pids.push(b_pid)
+            match_lens.push(b_len)
+            for k in 1..ml {
+                let c_pid = nfa.match_pids[ms + k]
+                let c_len = nfa.match_lens[ms + k]
+                match_pids.push(c_pid)
+                match_lens.push(c_len)
+                // Compare relative to the same match end position (e.g. `end = max_pattern_len`).
+                let ref_end = nfa.max_pattern_len + 1
+                if match_is_better(nfa.match_kind, ref_end - b_len, ref_end, b_pid, ref_end - c_len, ref_end, c_pid) {
+                    b_pid = c_pid
+                    b_len = c_len
+                }
+            }
+            best_pid[d_idx] = b_pid
+            best_len[d_idx] = b_len
+        }
+    }
+
+    let cls_map: Vec<u32> = Vec.with_capacity(256)
+    for b in 0..256u64 {
+        cls_map.push(classes.get(b.to_u8()).to_u32())
+    }
+
+    let su_premult = (remap[nfa.start_unanchored.to_u64()].to_u64() * stride).to_u32()
+    let sa_premult = (remap[nfa.start_anchored.to_u64()].to_u64() * stride).to_u32()
+    let max_match_premult = (max_match_idx * stride).to_u32()
+
+    .Ok(Dfa {
+        patterns: nfa.patterns.duplicate()
+        classes
+        match_kind: nfa.match_kind
+        start_kind: nfa.start_kind
+        prefilter: nfa.prefilter
+        use_prefilter: nfa.use_prefilter
+        start_unanchored: su_premult
+        start_anchored: sa_premult
+        max_match_premult
+        stride_shift
+        stride
+        state_count: dfa_sc
+        trans
+        best_pid
+        best_len
+        match_start
+        match_len
+        match_pids
+        match_lens
+        cls_map
+    })
+}
+
+/// Executes a single dense-table DFA search respecting `Input`.
+pub fn Dfa.try_find(val: Dfa, haystack: [u8], input: Input) -> Result<Option<Match>, MatchError> {
+    let inp = input.clamp(haystack.len())
+    let start_sid = match inp.anchored {
+        Anchored.No => {
+            if !val.start_kind.supports_unanchored() {
+                return .Err(MatchError.InvalidInputUnanchored)
+            }
+            val.start_unanchored
+        }
+        Anchored.Yes => {
+            if !val.start_kind.supports_anchored() {
+                return .Err(MatchError.InvalidInputAnchored)
+            }
+            val.start_anchored
+        }
+        Anchored.Pattern(pid) => {
+            if !val.start_kind.supports_anchored() {
+                return .Err(MatchError.InvalidInputAnchored)
+            }
+            if pid >= val.patterns.len() {
+                return .Ok(.None)
+            }
+            let pat = val.patterns.get_bytes(pid)
+            if inp.start + pat.len() <= inp.end && match_bytes_at(haystack, inp.start, pat, val.patterns.case_insensitive) {
+                return .Ok(.Some(Match.new(pid, inp.start, inp.start + pat.len())))
+            }
+            return .Ok(.None)
+        }
+    }
+    if val.patterns.is_empty() {
+        return .Ok(.None)
+    }
+
+    let is_unanchored = !inp.anchored.is_anchored()
+    let is_leftmost = val.match_kind.is_leftmost()
+    let sid = start_sid
+    let pos = inp.start
+    let end = inp.end
+    let max_m = val.max_match_premult
+    let shift = val.stride_shift.to_u32()
+    let su = val.start_unanchored
+    let trans = val.trans.view_of()
+    let cmap = val.cls_map.view_of()
+
+    // Check match at start state (empty pattern).
+    let best_found = false
+    let best_pid: u64 = 0
+    let best_start: u64 = 0
+    let best_end: u64 = 0
+    if sid != 0 && sid <= max_m {
+        let idx = (sid >> shift).to_u64()
+        let pid = val.best_pid[idx]
+        let plen = val.best_len[idx]
+        if !is_leftmost || inp.earliest {
+            return .Ok(.Some(Match.new(pid, pos - plen, pos)))
+        }
+        best_found = true
+        best_pid = pid
+        best_start = pos - plen
+        best_end = pos
+    }
+
+    let fast_pf = is_unanchored && val.use_prefilter && val.prefilter.is_fast()
+    if fast_pf {
+        pos = val.prefilter.find_candidate(haystack, pos, end)
+    }
+
+    if !is_leftmost {
+        while pos < end {
+            let cls = cmap[haystack[pos].to_u64()].to_u64()
+            sid = trans[sid.to_u64() + cls]
+            pos += 1
+            if sid == 0 {
+                return .Ok(.None)
+            }
+            if sid <= max_m {
+                let idx = (sid >> shift).to_u64()
+                let pid = val.best_pid[idx]
+                let plen = val.best_len[idx]
+                return .Ok(.Some(Match.new(pid, pos - plen, pos)))
+            }
+            if fast_pf && sid == su && pos < end {
+                pos = val.prefilter.find_candidate(haystack, pos, end)
+            }
+        }
+        return .Ok(.None)
+    }
+
+    while pos < end {
+        let cls = cmap[haystack[pos].to_u64()].to_u64()
+        sid = trans[sid.to_u64() + cls]
+        pos += 1
+        if sid == 0 {
+            break
+        }
+        if sid <= max_m {
+            let idx = (sid >> shift).to_u64()
+            let c_pid = val.best_pid[idx]
+            let c_len = val.best_len[idx]
+            let c_start = pos - c_len
+            if !best_found || match_is_better(val.match_kind, best_start, best_end, best_pid, c_start, pos, c_pid) {
+                best_found = true
+                best_pid = c_pid
+                best_start = c_start
+                best_end = pos
+            }
+            if inp.earliest {
+                return .Ok(.Some(Match.new(best_pid, best_start, best_end)))
+            }
+        } else if fast_pf && sid == su && pos < end {
+            pos = val.prefilter.find_candidate(haystack, pos, end)
+        }
+    }
+    if best_found {
+        .Ok(.Some(Match.new(best_pid, best_start, best_end)))
+    } else {
+        .Ok(.None)
+    }
+}
+
+/// Fast zero-allocation match counter over `haystack` for benchmarking and
+/// batch counting across Standard/LeftmostFirst/LeftmostLongest.
+pub fn Dfa.count_matches(val: Dfa, haystack: [u8]) -> u64 {
+    if val.patterns.is_empty() || !val.start_kind.supports_unanchored() {
+        return 0
+    }
+    let end = haystack.len()
+    let max_m = val.max_match_premult
+    let shift = val.stride_shift.to_u32()
+    let su = val.start_unanchored
+    let trans = val.trans.view_of()
+    let cmap = val.cls_map.view_of()
+    let is_leftmost = val.match_kind.is_leftmost()
+    let fast_pf = val.use_prefilter && val.prefilter.is_fast()
+    let count: u64 = 0
+    let pos: u64 = 0
+
+    if !is_leftmost {
+        let sid = su
+        if sid != 0 && sid <= max_m {
+            count += 1
+        }
+        if fast_pf {
+            pos = val.prefilter.find_candidate(haystack, pos, end)
+        }
+        while pos < end {
+            let cls = cmap[haystack[pos].to_u64()].to_u64()
+            sid = trans[sid.to_u64() + cls]
+            pos += 1
+            if sid == 0 {
+                break
+            }
+            if sid <= max_m {
+                count += 1
+                sid = su
+            } else if fast_pf && sid == su && pos < end {
+                pos = val.prefilter.find_candidate(haystack, pos, end)
+            }
+        }
+        return count
+    }
+
+    loop {
+        let sid = su
+        let best_found = false
+        let best_pid: u64 = 0
+        let best_end: u64 = pos
+        let best_start: u64 = pos
+        if sid != 0 && sid <= max_m {
+            let idx = (sid >> shift).to_u64()
+            best_found = true
+            best_pid = val.best_pid[idx]
+            best_start = pos - val.best_len[idx]
+            best_end = pos
+        }
+        if fast_pf && !best_found {
+            pos = val.prefilter.find_candidate(haystack, pos, end)
+        }
+        while pos < end {
+            let cls = cmap[haystack[pos].to_u64()].to_u64()
+            sid = trans[sid.to_u64() + cls]
+            pos += 1
+            if sid == 0 {
+                break
+            }
+            if sid <= max_m {
+                let idx = (sid >> shift).to_u64()
+                let c_pid = val.best_pid[idx]
+                let c_start = pos - val.best_len[idx]
+                if !best_found || match_is_better(val.match_kind, best_start, best_end, best_pid, c_start, pos, c_pid) {
+                    best_found = true
+                    best_pid = c_pid
+                    best_start = c_start
+                    best_end = pos
+                }
+            } else if fast_pf && sid == su && pos < end {
+                pos = val.prefilter.find_candidate(haystack, pos, end)
+            }
+        }
+        if !best_found {
+            break
+        }
+        count += 1
+        if best_end == best_start {
+            if best_end >= end {
+                break
+            }
+            pos = best_end + 1
+        } else {
+            pos = best_end
+        }
+    }
+    count
+}
+
+/// Advances an `OverlappingState` on the dense DFA (Standard mode only).
+pub fn Dfa.try_find_overlapping(
+    val: Dfa,
+    haystack: [u8],
+    input: Input,
+    mut state: OverlappingState,
+) -> Result<(), MatchError> {
+    if !val.match_kind.is_standard() {
+        return .Err(MatchError.UnsupportedOverlapping { got: val.match_kind })
+    }
+    let inp = input.clamp(haystack.len())
+    let start_sid = match inp.anchored {
+        Anchored.No => {
+            if !val.start_kind.supports_unanchored() {
+                return .Err(MatchError.InvalidInputUnanchored)
+            }
+            val.start_unanchored
+        }
+        Anchored.Yes => {
+            if !val.start_kind.supports_anchored() {
+                return .Err(MatchError.InvalidInputAnchored)
+            }
+            val.start_anchored
+        }
+        Anchored.Pattern(pid) => {
+            state.mat = .None
+            if !val.start_kind.supports_anchored() {
+                return .Err(MatchError.InvalidInputAnchored)
+            }
+            if state.started {
+                return .Ok(())
+            }
+            state.started = true
+            if pid < val.patterns.len() {
+                let pat = val.patterns.get_bytes(pid)
+                if inp.start + pat.len() <= inp.end && match_bytes_at(haystack, inp.start, pat, val.patterns.case_insensitive) {
+                    state.mat = .Some(Match.new(pid, inp.start, inp.start + pat.len()))
+                }
+            }
+            return .Ok(())
+        }
+    }
+    state.mat = .None
+    if val.patterns.is_empty() {
+        return .Ok(())
+    }
+
+    let max_m = val.max_match_premult
+    let shift = val.stride_shift.to_u32()
+    let sid = state.sid
+    let pos = state.next_pos
+    let midx = state.match_index
+
+    if !state.started {
+        state.started = true
+        sid = start_sid
+        pos = inp.start
+        midx = 0
+        if sid != 0 && sid <= max_m {
+            let sidx = (sid >> shift).to_u64()
+            let ms = val.match_start[sidx]
+            state.sid = sid
+            state.next_pos = pos
+            state.match_index = 1
+            state.mat = .Some(Match.new(val.match_pids[ms], pos - val.match_lens[ms], pos))
+            return .Ok(())
+        }
+    } else if sid != 0 && sid != STATE_NONE && sid <= max_m {
+        let sidx = (sid >> shift).to_u64()
+        let ml = val.match_len[sidx]
+        if midx < ml {
+            let ms = val.match_start[sidx]
+            state.match_index = midx + 1
+            state.mat = .Some(Match.new(val.match_pids[ms + midx], pos - val.match_lens[ms + midx], pos))
+            return .Ok(())
+        }
+    }
+
+    let is_unanchored = !inp.anchored.is_anchored()
+    let fast_pf = is_unanchored && val.use_prefilter && val.prefilter.is_fast()
+    let su = val.start_unanchored
+    let trans = val.trans.view_of()
+    let cmap = val.cls_map.view_of()
+    let end = inp.end
+
+    if fast_pf && sid == su {
+        pos = val.prefilter.find_candidate(haystack, pos, end)
+    }
+    while pos < end {
+        let cls = cmap[haystack[pos].to_u64()].to_u64()
+        sid = trans[sid.to_u64() + cls]
+        pos += 1
+        if sid == 0 {
+            break
+        }
+        if sid <= max_m {
+            let sidx = (sid >> shift).to_u64()
+            let ms = val.match_start[sidx]
+            state.sid = sid
+            state.next_pos = pos
+            state.match_index = 1
+            state.mat = .Some(Match.new(val.match_pids[ms], pos - val.match_lens[ms], pos))
+            return .Ok(())
+        } else if fast_pf && sid == su && pos < end {
+            pos = val.prefilter.find_candidate(haystack, pos, end)
+        }
+    }
+    state.sid = 0
+    state.next_pos = pos
+    state.match_index = 0
+    .Ok(())
+}
+
+pub fn Dfa.memory_usage(val: Dfa) -> u64 {
+    val.patterns.memory_usage()
+        + val.classes.memory_usage()
+        + val.trans.len() * 4
+        + val.best_pid.len() * 8
+        + val.best_len.len() * 8
+        + val.match_start.len() * 8
+        + val.match_len.len() * 8
+        + val.match_pids.len() * 8
+        + val.match_lens.len() * 8
+        + val.cls_map.len() * 4
+}
