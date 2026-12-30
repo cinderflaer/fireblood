@@ -1,0 +1,188 @@
+namespace fireblood_gecko_mozilla_qlog
+
+// Tests for IETF QLOG 0.3 JSON-SEQ (RFC 7464) streaming serializer & record validator.
+
+priv fn expect_parse_err(data: [u8], expected: QlogError) -> bool {
+    match (try { parse_qlog_seq_records(data)? }) {
+        .Ok(_) => false,
+        .Err(e) => e == expected,
+    }
+}
+
+test "qlog JSON-SEQ full QUIC + HTTP/3 trace roundtrip" {
+    let s = streamer_new()
+    let hdr = QlogTraceHeader {
+        qlog_format: "JSON-SEQ",
+        qlog_version: "0.3",
+        title: "neqo client trace",
+        description: "HTTP/3 GET /index.html",
+        vantage_point: .Client,
+        reference_time: 1700000000.0,
+    }
+    write_header(mut s, hdr) catch {
+        _ => { assert(false); return }
+    }
+
+    add_event(mut s, QlogEvent {
+        time_ms: 0.25,
+        data: .ConnectionStarted {
+            src_ip: "127.0.0.1",
+            src_port: 54321,
+            dst_ip: "1.1.1.1",
+            dst_port: 443,
+            dcid: "36ce104eee50101c",
+            scid: "7e37e4dcc6682da8",
+        },
+    }) catch {
+        _ => { assert(false); return }
+    }
+
+    let sent_frames: Vec<QuicFrame> = [
+        .Crypto { offset: 0, length: 240 },
+        .Stream { stream_id: 0, offset: 0, length: 100, fin: true },
+        .Padding { length: 900 },
+    ]
+    add_event(mut s, QlogEvent {
+        time_ms: 1.5,
+        data: .PacketSent {
+            packet_type: .Initial,
+            packet_number: 0,
+            raw_length: 1251,
+            frames: sent_frames,
+        },
+    }) catch {
+        _ => { assert(false); return }
+    }
+
+    let recv_frames: Vec<QuicFrame> = [
+        .Ack { ack_delay: 2, largest_acked: 0 },
+        .ConnectionClose { error_code: 0, reason: "bye \"peer\" \\ ok\n" },
+    ]
+    add_event(mut s, QlogEvent {
+        time_ms: 12.75,
+        data: .PacketReceived {
+            packet_type: .OneRtt,
+            packet_number: 7,
+            raw_length: 128,
+            frames: recv_frames,
+        },
+    }) catch {
+        _ => { assert(false); return }
+    }
+
+    add_event(mut s, QlogEvent {
+        time_ms: 13.0,
+        data: .MetricsUpdated {
+            min_rtt_ms: 10.5,
+            smoothed_rtt_ms: 12.25,
+            congestion_window: 14720,
+            bytes_in_flight: 1251,
+        },
+    }) catch {
+        _ => { assert(false); return }
+    }
+
+    add_event(mut s, QlogEvent {
+        time_ms: 14.0,
+        data: .Http3FrameParsed {
+            stream_id: 0,
+            frame_kind: .Headers,
+            length: 84,
+        },
+    }) catch {
+        _ => { assert(false); return }
+    }
+
+    assert(streamer_event_count(s) == 5)
+    let raw = finish_bytes(move s) catch {
+        _ => { assert(false); return }
+    }
+    assert(raw[0] == QLOG_RECORD_SEPARATOR)
+    assert(raw[raw.len() - 1] == 10)
+
+    let recs = parse_qlog_seq_records(raw.view_of()) catch {
+        _ => { assert(false); return }
+    }
+    assert(recs.len() == 6)
+    assert(recs[0].contains("\"qlog_format\":\"JSON-SEQ\""))
+    assert(recs[0].contains("\"qlog_version\":\"0.3\""))
+    assert(recs[0].contains("\"type\":\"client\""))
+    assert(recs[1].contains("\"name\":\"quic:connection_started\""))
+    assert(recs[2].contains("\"name\":\"quic:packet_sent\""))
+    assert(recs[2].contains("\"frame_type\":\"stream\""))
+    assert(recs[3].contains("\"name\":\"quic:packet_received\""))
+    assert(recs[3].contains("bye \\\"peer\\\" \\\\ ok\\n"))
+    assert(recs[4].contains("\"name\":\"quic:metrics_updated\""))
+    assert(recs[5].contains("\"name\":\"http3:frame_parsed\""))
+    assert(recs[5].contains("\"frame_type\":\"headers\""))
+}
+
+test "qlog JSON escaping edge cases and strict corrupt-RS rejections" {
+    // Control chars + quotes + backslash + UTF-8
+    let b = std.text.Builder.new()
+    push_json_string(mut b, "a\"b\\c\nd\re\tf\u{0008}\u{000c}\u{001f}é")
+    assert(b.finish() == "\"a\\\"b\\\\c\\nd\\re\\tf\\b\\f\\u001fé\"")
+
+    // Missing leading RS
+    let no_rs = std.bytes.of_str("{\"a\":1}\n")
+    assert(expect_parse_err(no_rs.view_of(), .MissingRecordSeparator))
+
+    // Empty record
+    let empty_rec: [u8; 2] = [30, 10]
+    assert(expect_parse_err(empty_rec, .EmptyRecord))
+
+    // Unclosed brace
+    let unclosed = std.bytes.of_str("\u{001e}{\"a\":1\n")
+    assert(expect_parse_err(unclosed.view_of(), .MalformedJson))
+
+    // Trailing garbage after valid object
+    let trailing = std.bytes.of_str("\u{001e}{\"a\":1} junk\n")
+    assert(expect_parse_err(trailing.view_of(), .MalformedJson))
+
+    // Raw control char inside JSON string
+    let raw_ctrl = std.bytes.of_str("\u{001e}{\"a\":\"x\u{0001}y\"}\n")
+    assert(expect_parse_err(raw_ctrl.view_of(), .MalformedJson))
+
+    // Bad escape sequence
+    let bad_esc = std.bytes.of_str("\u{001e}{\"a\":\"\\q\"}\n")
+    assert(expect_parse_err(bad_esc.view_of(), .MalformedJson))
+
+    // State machine enforcement: add_event before write_header & double write_header
+    let s = streamer_new()
+    let bad_add = (try {
+        add_event(mut s, QlogEvent {
+            time_ms: 0.0,
+            data: .Http3FrameParsed { stream_id: 0, frame_kind: .Settings, length: 12 },
+        })?
+    }).ok().is_none()
+    assert(bad_add)
+
+    write_header(mut s, QlogTraceHeader {
+        qlog_format: "JSON-SEQ",
+        qlog_version: "0.3",
+        title: "t",
+        description: "d",
+        vantage_point: .Server,
+        reference_time: 0.0,
+    }) catch {
+        _ => { assert(false); return }
+    }
+    let bad_hdr = (try {
+        write_header(mut s, QlogTraceHeader {
+            qlog_format: "JSON-SEQ",
+            qlog_version: "0.3",
+            title: "t2",
+            description: "d2",
+            vantage_point: .Server,
+            reference_time: 0.0,
+        })?
+    }).ok().is_none()
+    assert(bad_hdr)
+
+    // Empty input returns 0 records cleanly
+    let empty_in: [u8; 0] = []
+    let empty_recs = parse_qlog_seq_records(empty_in) catch {
+        _ => { assert(false); return }
+    }
+    assert(empty_recs.len() == 0)
+}
