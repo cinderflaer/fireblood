@@ -1623,6 +1623,99 @@ priv fn blob_from_bytes(mut vm: JsVm, data: [u8], mime_raw: str) -> u32 {
     oid
 }
 
+priv fn blob_url_origin(raw_url: str) -> str {
+    if raw_url.is_empty() || raw_url == "about:blank" {
+        return "null"
+    }
+    let scheme_end = raw_url.find("://") catch { NotFound { .. } => return "null" }
+    let scheme = dom_ascii_lower(raw_url[0u64..scheme_end].clone())
+    let rest = raw_url[(scheme_end + 3u64)..raw_url.len()].clone()
+    let end = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 { // '/', '?', '#'
+            end = i
+            break
+        }
+    }
+    let authority = rest[0u64..end].clone()
+    let at_idx = authority.find("@") catch { NotFound { .. } => authority.len() }
+    let host = if at_idx < authority.len() {
+        authority[(at_idx + 1u64)..authority.len()].clone()
+    } else {
+        authority
+    }
+    if host.is_empty() { "null" } else { "$scheme://$host" }
+}
+
+pub fn js_url_create_object_url(mut vm: JsVm, args: [JsVal]) -> Result<JsVal, str> {
+    if args.len() == 0u64 {
+        return .Err("TypeError: URL.createObjectURL requires a Blob or File")
+    }
+    let .Obj(boid) = args[0u64] else {
+        return .Err("TypeError: URL.createObjectURL requires a Blob or File")
+    }
+    let .Some(.Arr(baid)) = obj_get_own(vm, boid, "__blob_bytes") else {
+        return .Err("TypeError: URL.createObjectURL requires a Blob or File")
+    }
+    let bi = baid.to_u64()
+    if bi >= vm.arrs.len() {
+        return .Err("TypeError: Invalid Blob backing store")
+    }
+    let data: Vec<u8> = Vec.with_capacity(vm.arrs[bi].items.len())
+    for i in 0u64..vm.arrs[bi].items.len() {
+        data.push(clamp_u8_f64(js_val_to_num(vm.arrs[bi].items[i].clone())))
+    }
+    let mime = match obj_get_own(vm, boid, "type") {
+        .Some(.Str(s)) => s.clone(),
+        _ => "",
+    }
+    let snap_oid = blob_from_bytes(mut vm, data.view_of(), mime)
+    let origin = blob_url_origin(vm.cfg.url)
+    let id = vm.next_object_url_id
+    vm.next_object_url_id += 1u64
+    let url = "blob:$origin/00000000-0000-4000-8000-$id"
+    vm.object_urls.insert(url.clone(), snap_oid)
+    .Ok(.Str(url))
+}
+
+pub fn js_url_revoke_object_url(mut vm: JsVm, args: [JsVal]) {
+    if args.len() == 0u64 {
+        return
+    }
+    let url = js_val_to_str(args[0u64].clone())
+    let _ = vm.object_urls.remove(url)
+}
+
+pub fn js_fetch_sandboxed(mut vm: JsVm, args: [JsVal]) -> u32 {
+    let raw_url = if args.len() == 0u64 {
+        ""
+    } else {
+        match args[0u64] {
+            .Obj(roid) => match obj_get_own(vm, roid, "url") {
+                .Some(uv) => js_val_to_str(uv),
+                .None => js_val_to_str(args[0u64].clone()),
+            },
+            _ => js_val_to_str(args[0u64].clone()),
+        }
+    }
+    if raw_url.starts_with("blob:") {
+        if vm.object_urls.lookup(raw_url) is .Some(snap_oid) {
+            let resp_oid = js_make_response_obj(mut vm, [.Obj(snap_oid)])
+            obj_set(mut vm, resp_oid, "url", .Str(raw_url))
+            obj_set(mut vm, resp_oid, "type", .Str("basic"))
+            if obj_get_own(vm, snap_oid, "__blob_bytes") is .Some(.Arr(baid)) && baid.to_u64() < vm.arrs.len() {
+                let copied = alloc_arr(mut vm, vm.arrs[baid.to_u64()].items.clone())
+                obj_set(mut vm, resp_oid, "__blob_bytes", .Arr(copied))
+            }
+            return make_promise_obj(mut vm, true, .Obj(resp_oid))
+        }
+        return make_promise_obj(mut vm, false, .Str("TypeError: Failed to fetch revoked or unknown blob URL"))
+    }
+    // Strictly sandboxed: zero network I/O, immediately rejects Promise.
+    make_promise_obj(mut vm, false, .Str("NetworkError: fetch disabled in sandbox"))
+}
+
 pub fn js_make_blob_obj(mut vm: JsVm, args: [JsVal]) -> u32 {
     let data: Vec<u8> = if args.len() > 0u64 && args[0u64] is .Arr(aid) {
         blob_bytes_from_arr(vm, aid)
@@ -1911,7 +2004,7 @@ pub fn js_make_request_obj(mut vm: JsVm, args: [JsVal]) -> u32 {
 pub fn http_msg_call_method(mut vm: JsVm, oid: u32, method: str) -> Result<JsVal, str> {
     let used = obj_get_own(vm, oid, "__body_used") is .Some(.Bool(true))
     match method {
-        "text" | "json" | "arrayBuffer" => {
+        "text" | "json" | "arrayBuffer" | "bytes" => {
             if used {
                 return .Ok(.Obj(make_promise_obj(mut vm, false, .Str("TypeError: Body is unusable"))))
             }
@@ -1928,6 +2021,9 @@ pub fn http_msg_call_method(mut vm: JsVm, oid: u32, method: str) -> Result<JsVal
                     .Ok(parsed) => .Ok(.Obj(make_promise_obj(mut vm, true, move parsed)))
                     .Err(em) => .Ok(.Obj(make_promise_obj(mut vm, false, .Str(em))))
                 }
+            } else if obj_get_own(vm, oid, "__blob_bytes") is .Some(.Arr(baid)) && baid.to_u64() < vm.arrs.len() {
+                let copied = alloc_arr(mut vm, vm.arrs[baid.to_u64()].items.clone())
+                .Ok(.Obj(make_promise_obj(mut vm, true, .Arr(copied))))
             } else {
                 let raw = std.bytes.of_str(body)
                 let items: Vec<JsVal> = Vec.with_capacity(raw.len())
@@ -1956,7 +2052,12 @@ pub fn http_msg_call_method(mut vm: JsVm, oid: u32, method: str) -> Result<JsVal
                 let st_txt = match obj_get_own(vm, oid, "statusText") { .Some(v) => js_val_to_str(v), .None => "" }
                 let u = match obj_get_own(vm, oid, "url") { .Some(v) => js_val_to_str(v), .None => "" }
                 let rt = match obj_get_own(vm, oid, "type") { .Some(v) => js_val_to_str(v), .None => "default" }
-                .Ok(.Obj(make_response_raw(mut vm, body, st, st_txt, cloned_hdr, u, rt)))
+                let roid = make_response_raw(mut vm, body, st, st_txt, cloned_hdr, u, rt)
+                if obj_get_own(vm, oid, "__blob_bytes") is .Some(.Arr(baid)) && baid.to_u64() < vm.arrs.len() {
+                    let copied = alloc_arr(mut vm, vm.arrs[baid.to_u64()].items.clone())
+                    obj_set(mut vm, roid, "__blob_bytes", .Arr(copied))
+                }
+                .Ok(.Obj(roid))
             } else {
                 let u = match obj_get_own(vm, oid, "url") { .Some(v) => js_val_to_str(v), .None => "" }
                 let m = match obj_get_own(vm, oid, "method") { .Some(v) => js_val_to_str(v), .None => "GET" }
