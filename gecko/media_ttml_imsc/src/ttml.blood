@@ -1,0 +1,491 @@
+namespace fireblood_gecko_media_ttml_imsc
+
+// Clean-room W3C TTML2 / IMSC 1.1 timed-text subtitle parser supporting
+// styling, layout regions, all TTML time expressions (clock, frames, ticks,
+// offsets), XML entities, <br/>, active-cue query, and WebVTT export.
+// Zero unsafe code, deps: [].
+
+pub const MAX_TTML_STYLES: u64 = 1024
+pub const MAX_TTML_REGIONS: u64 = 256
+pub const MAX_TTML_CUES: u64 = 65536
+
+@derive(Copy, Eq)
+pub enum TtmlError {
+    MissingRoot
+    MalformedXml
+    InvalidTimestamp
+    InvalidTimingParams
+    LimitExceeded
+}
+
+@derive(Copy, Eq)
+pub struct TtmlTiming {
+    pub tick_rate: u64
+    pub frame_rate: f64
+}
+
+pub struct TtmlStyle {
+    pub id: str
+    pub color: Option<str>
+    pub bg_color: Option<str>
+    pub font_family: Option<str>
+    pub font_size: Option<str>
+    pub font_weight: Option<str>
+    pub font_style: Option<str>
+    pub text_align: Option<str>
+}
+
+pub struct TtmlRegion {
+    pub id: str
+    pub origin: Option<str>
+    pub extent: Option<str>
+    pub display_align: Option<str>
+}
+
+pub struct TtmlCue {
+    pub begin_ms: u64
+    pub end_ms: u64
+    pub region_id: Option<str>
+    pub style_id: Option<str>
+    pub text: str
+}
+
+pub struct TtmlDocument {
+    pub lang: Option<str>
+    pub timing: TtmlTiming
+    pub styles: Vec<TtmlStyle>
+    pub regions: Vec<TtmlRegion>
+    pub cues: Vec<TtmlCue>
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0au8 || b == 0x0du8
+}
+
+priv fn local_name(raw: str) -> str {
+    for i in 0..raw.len() {
+        if raw.byte(i) == 0x3au8 {
+            return raw[(i + 1)..raw.len()].clone()
+        }
+    }
+    raw.clone()
+}
+
+priv fn parse_u64_dec(s: str) -> u64 fails { TtmlError } {
+    if s.len() == 0 { fail .InvalidTimestamp }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x30u8 || b > 0x39u8 { fail .InvalidTimestamp }
+        v = v * 10 + (b - 0x30u8).to_u64()
+    }
+    v
+}
+
+priv fn parse_f64_pos(s: str) -> f64 fails { TtmlError } {
+    let v = try { std.num.parse_f64(s.trim())? } catch {
+        std.Malformed { .. } => fail .InvalidTimestamp,
+    }
+    if v < 0.0 { fail .InvalidTimestamp }
+    v
+}
+
+/// Parses a W3C TTML time expression (clock `HH:MM:SS.mmm`, frames `HH:MM:SS:FF`,
+/// or offset `12.5s`, `1500ms`, `2m`, `1h`, `30f`, `50000t`) into milliseconds.
+pub fn parse_ttml_time_ms(raw: str, timing: TtmlTiming) -> u64 fails { TtmlError } {
+    let s = raw.trim()
+    if s.len() == 0 { fail .InvalidTimestamp }
+    if s.ends_with("ms") {
+        let v = parse_f64_pos(s[0..(s.len() - 2)].clone())?
+        return v.round().to_u64()
+    }
+    if s.ends_with("s") {
+        let v = parse_f64_pos(s[0..(s.len() - 1)].clone())?
+        return (v * 1000.0).round().to_u64()
+    }
+    if s.ends_with("m") {
+        let v = parse_f64_pos(s[0..(s.len() - 1)].clone())?
+        return (v * 60000.0).round().to_u64()
+    }
+    if s.ends_with("h") {
+        let v = parse_f64_pos(s[0..(s.len() - 1)].clone())?
+        return (v * 3600000.0).round().to_u64()
+    }
+    if s.ends_with("f") {
+        if timing.frame_rate <= 0.0 { fail .InvalidTimingParams }
+        let frames = parse_f64_pos(s[0..(s.len() - 1)].clone())?
+        return ((frames / timing.frame_rate) * 1000.0).round().to_u64()
+    }
+    if s.ends_with("t") {
+        if timing.tick_rate == 0 { fail .InvalidTimingParams }
+        let ticks = parse_f64_pos(s[0..(s.len() - 1)].clone())?
+        return ((ticks / timing.tick_rate.to_f64()) * 1000.0).round().to_u64()
+    }
+
+    // Clock time: HH:MM:SS[.frac] or HH:MM:SS:FF[.subframe]
+    let parts = s.split(":")
+    if parts.len() != 3 && parts.len() != 4 { fail .InvalidTimestamp }
+    let hh = parse_u64_dec(parts[0])?
+    let mm = parse_u64_dec(parts[1])?
+    if mm >= 60 { fail .InvalidTimestamp }
+    let base_s = hh * 3600 + mm * 60
+    if parts.len() == 4 {
+        let ss = parse_u64_dec(parts[2])?
+        if ss >= 60 || timing.frame_rate <= 0.0 { fail .InvalidTimestamp }
+        let ff = parse_f64_pos(parts[3])?
+        return ((base_s + ss) * 1000) + ((ff / timing.frame_rate) * 1000.0).round().to_u64()
+    }
+    let sf = parse_f64_pos(parts[2])?
+    if sf >= 60.0 { fail .InvalidTimestamp }
+    (base_s * 1000) + (sf * 1000.0).round().to_u64()
+}
+
+priv fn push_utf8_cp(mut out: Vec<u8>, cp: u32) {
+    if cp <= 0x7fu32 {
+        out.push(cp.to_u8())
+    } else if cp <= 0x7ffu32 {
+        out.push((0xc0u32 | (cp >> 6)).to_u8())
+        out.push((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0xffffu32 {
+        if cp < 0xd800u32 || cp > 0xdfffu32 {
+            out.push((0xe0u32 | (cp >> 12)).to_u8())
+            out.push((0x80u32 | ((cp >> 6) & 0x3fu32)).to_u8())
+            out.push((0x80u32 | (cp & 0x3fu32)).to_u8())
+        }
+    } else if cp <= 0x10ffffu32 {
+        out.push((0xf0u32 | (cp >> 18)).to_u8())
+        out.push((0x80u32 | ((cp >> 12) & 0x3fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+priv fn hex_digit(b: u8) -> Option<u32> {
+    if b >= 0x30u8 && b <= 0x39u8 { return .Some((b - 0x30u8).to_u32()) }
+    if b >= 0x61u8 && b <= 0x66u8 { return .Some((b - 0x61u8 + 10u8).to_u32()) }
+    if b >= 0x41u8 && b <= 0x46u8 { return .Some((b - 0x41u8 + 10u8).to_u32()) }
+    .None
+}
+
+/// Decodes standard XML character entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#N;`, `&#xH;`).
+pub fn decode_xml_entities(raw: str) -> str {
+    if !raw.contains("&") { return raw.clone() }
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 0x26u8 {
+            let semi: u64 = raw.len()
+            let j = i + 1
+            while j < raw.len() && j < i + 12 {
+                if raw.byte(j) == 0x3bu8 {
+                    semi = j
+                    break
+                }
+                j += 1
+            }
+            if semi < raw.len() {
+                let ent = raw[(i + 1)..semi].clone()
+                if ent == "amp" { out.push(0x26u8); i = semi + 1; continue }
+                if ent == "lt" { out.push(0x3cu8); i = semi + 1; continue }
+                if ent == "gt" { out.push(0x3eu8); i = semi + 1; continue }
+                if ent == "quot" { out.push(0x22u8); i = semi + 1; continue }
+                if ent == "apos" { out.push(0x27u8); i = semi + 1; continue }
+                if ent.starts_with("#x") || ent.starts_with("#X") {
+                    let cp: u32 = 0u32
+                    let ok = ent.len() > 2
+                    for k in 2..ent.len() {
+                        if hex_digit(ent.byte(k)) is .Some(d) {
+                            cp = (cp << 4) | d
+                        } else {
+                            ok = false
+                            break
+                        }
+                    }
+                    if ok {
+                        push_utf8_cp(mut out, cp)
+                        i = semi + 1
+                        continue
+                    }
+                } else if ent.starts_with("#") && ent.len() > 1 {
+                    let cp: u32 = 0u32
+                    let ok = for k in 1..ent.len() {
+                        let ch = ent.byte(k)
+                        if ch >= 0x30u8 && ch <= 0x39u8 {
+                            cp = cp * 10u32 + (ch - 0x30u8).to_u32()
+                        } else {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if ok {
+                        push_utf8_cp(mut out, cp)
+                        i = semi + 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push(b)
+        i += 1
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+priv fn parse_attrs(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        while i < raw.len() && is_ws(raw.byte(i)) { i += 1 }
+        if i >= raw.len() { break }
+        let kstart = i
+        while i < raw.len() && raw.byte(i) != 0x3du8 && !is_ws(raw.byte(i)) { i += 1 }
+        let key = raw[kstart..i].clone()
+        while i < raw.len() && is_ws(raw.byte(i)) { i += 1 }
+        if i >= raw.len() || raw.byte(i) != 0x3du8 { break }
+        i += 1
+        while i < raw.len() && is_ws(raw.byte(i)) { i += 1 }
+        if i >= raw.len() { break }
+        let q = raw.byte(i)
+        if q != 0x22u8 && q != 0x27u8 { break }
+        i += 1
+        let vstart = i
+        while i < raw.len() && raw.byte(i) != q { i += 1 }
+        let val = decode_xml_entities(raw[vstart..i].clone())
+        if i < raw.len() { i += 1 }
+        out.push((key, val))
+    }
+    out
+}
+
+priv fn find_attr(attrs: [(str, str)], local: str) -> Option<str> {
+    for i in 0..attrs.len() {
+        let (k, v) = attrs[i]
+        if local_name(k) == local {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+/// Parses a W3C TTML2 / IMSC 1.1 XML subtitle document.
+pub fn parse_ttml(xml: str) -> TtmlDocument fails { TtmlError } {
+    let timing = TtmlTiming { tick_rate: 1u64, frame_rate: 30.0 }
+    let lang: Option<str> = .None
+    let styles: Vec<TtmlStyle> = []
+    let regions: Vec<TtmlRegion> = []
+    let cues: Vec<TtmlCue> = []
+    let seen_tt = false
+
+    let in_p = false
+    let cur_begin: u64 = 0
+    let cur_end: u64 = 0
+    let cur_region: Option<str> = .None
+    let cur_style: Option<str> = .None
+    let cur_text = ""
+
+    let i: u64 = 0
+    while i < xml.len() {
+        let lt: u64 = xml.len()
+        let scan = i
+        while scan < xml.len() {
+            if xml.byte(scan) == 0x3cu8 {
+                lt = scan
+                break
+            }
+            scan += 1
+        }
+        if in_p && lt > i {
+            let txt = decode_xml_entities(xml[i..lt].clone())
+            cur_text.push(txt)
+        }
+        if lt >= xml.len() { break }
+
+        // Skip comments <!-- ... --> and XML declarations <? ... ?>
+        if lt + 4 <= xml.len() && xml[lt..(lt + 4)] == "<!--" {
+            let end_c: u64 = xml.len()
+            let c = lt + 4
+            while c + 3 <= xml.len() {
+                if xml[c..(c + 3)] == "-->" {
+                    end_c = c + 3
+                    break
+                }
+                c += 1
+            }
+            if end_c >= xml.len() { fail .MalformedXml }
+            i = end_c
+            continue
+        }
+        if lt + 2 <= xml.len() && xml[lt..(lt + 2)] == "<?" {
+            let end_p: u64 = xml.len()
+            let c = lt + 2
+            while c + 2 <= xml.len() {
+                if xml[c..(c + 2)] == "?>" {
+                    end_p = c + 2
+                    break
+                }
+                c += 1
+            }
+            if end_p >= xml.len() { fail .MalformedXml }
+            i = end_p
+            continue
+        }
+
+        let gt: u64 = xml.len()
+        let g = lt + 1
+        let quote: u8 = 0u8
+        while g < xml.len() {
+            let ch = xml.byte(g)
+            if quote != 0u8 {
+                if ch == quote { quote = 0u8 }
+            } else if ch == 0x22u8 || ch == 0x27u8 {
+                quote = ch
+            } else if ch == 0x3eu8 {
+                gt = g
+                break
+            }
+            g += 1
+        }
+        if gt >= xml.len() { fail .MalformedXml }
+        i = gt + 1
+
+        let inner = xml[(lt + 1)..gt].trim()
+        if inner.is_empty() { continue }
+        let is_close = inner.starts_with("/")
+        let is_self_close = inner.ends_with("/")
+        let t_start: u64 = if is_close { 1 } else { 0 }
+        let t_end: u64 = if is_self_close { inner.len() - 1 } else { inner.len() }
+        let body = inner[t_start..t_end].trim()
+        let n_end: u64 = 0
+        while n_end < body.len() && !is_ws(body.byte(n_end)) { n_end += 1 }
+        let tag_local = local_name(body[0..n_end].clone())
+        let attr_str = if n_end < body.len() { body[n_end..body.len()].clone() } else { "" }
+
+        if is_close {
+            if tag_local == "p" && in_p {
+                if cues.len() >= MAX_TTML_CUES { fail .LimitExceeded }
+                cues.push(TtmlCue {
+                    begin_ms: cur_begin,
+                    end_ms: cur_end,
+                    region_id: cur_region,
+                    style_id: cur_style,
+                    text: cur_text.trim(),
+                })
+                in_p = false
+                cur_text = ""
+                cur_region = .None
+                cur_style = .None
+            }
+            continue
+        }
+
+        let attrs = parse_attrs(attr_str)
+        let av = attrs.view_of()
+
+        if tag_local == "tt" {
+            seen_tt = true
+            lang = find_attr(av, "lang")
+            if find_attr(av, "tickRate") is .Some(tr_s) {
+                let tr = parse_u64_dec(tr_s)?
+                if tr == 0 { fail .InvalidTimingParams }
+                timing.tick_rate = tr
+            }
+            if find_attr(av, "frameRate") is .Some(fr_s) {
+                let fr = parse_f64_pos(fr_s)?
+                if fr <= 0.0 { fail .InvalidTimingParams }
+                timing.frame_rate = fr
+            }
+        } else if tag_local == "style" {
+            if styles.len() >= MAX_TTML_STYLES { fail .LimitExceeded }
+            let sid = find_attr(av, "id") ?? ""
+            styles.push(TtmlStyle {
+                id: sid,
+                color: find_attr(av, "color"),
+                bg_color: find_attr(av, "backgroundColor"),
+                font_family: find_attr(av, "fontFamily"),
+                font_size: find_attr(av, "fontSize"),
+                font_weight: find_attr(av, "fontWeight"),
+                font_style: find_attr(av, "fontStyle"),
+                text_align: find_attr(av, "textAlign"),
+            })
+        } else if tag_local == "region" {
+            if regions.len() >= MAX_TTML_REGIONS { fail .LimitExceeded }
+            let rid = find_attr(av, "id") ?? ""
+            regions.push(TtmlRegion {
+                id: rid,
+                origin: find_attr(av, "origin"),
+                extent: find_attr(av, "extent"),
+                display_align: find_attr(av, "displayAlign"),
+            })
+        } else if tag_local == "p" {
+            let begin_s = find_attr(av, "begin") ?? "0s"
+            cur_begin = parse_ttml_time_ms(begin_s, timing)?
+            if find_attr(av, "end") is .Some(end_s) {
+                cur_end = parse_ttml_time_ms(end_s, timing)?
+            } else if find_attr(av, "dur") is .Some(dur_s) {
+                cur_end = cur_begin + parse_ttml_time_ms(dur_s, timing)?
+            } else {
+                cur_end = cur_begin
+            }
+            cur_region = find_attr(av, "region")
+            cur_style = find_attr(av, "style")
+            cur_text = ""
+            if !is_self_close {
+                in_p = true
+            }
+        } else if tag_local == "br" && in_p {
+            cur_text.push("\n")
+        }
+    }
+
+    if !seen_tt { fail .MissingRoot }
+    TtmlDocument { lang, timing, styles, regions, cues }
+}
+
+/// Returns all cues active at `time_ms` (`begin_ms <= time_ms < end_ms`).
+pub fn active_cues_at(doc: TtmlDocument, time_ms: u64) -> Vec<TtmlCue> {
+    let out: Vec<TtmlCue> = []
+    for i in 0..doc.cues.len() {
+        let c = doc.cues[i]
+        if time_ms >= c.begin_ms && time_ms < c.end_ms {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+priv fn push_2d(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((0x30 + ((v / 10) % 10)).to_u8())
+    out.push_byte((0x30 + (v % 10)).to_u8())
+}
+
+priv fn push_vtt_ts(mut out: std.bytes.Bytes, ms: u64) {
+    let total_s = ms / 1000
+    let rem_ms = ms % 1000
+    push_2d(mut out, total_s / 3600)
+    out.push_byte(0x3au8)
+    push_2d(mut out, (total_s % 3600) / 60)
+    out.push_byte(0x3au8)
+    push_2d(mut out, total_s % 60)
+    out.push_byte(0x2eu8)
+    out.push_byte((0x30 + (rem_ms / 100)).to_u8())
+    out.push_byte((0x30 + ((rem_ms / 10) % 10)).to_u8())
+    out.push_byte((0x30 + (rem_ms % 10)).to_u8())
+}
+
+/// Exports a parsed TTML document's cues as `WEBVTT`.
+pub fn export_webvtt(doc: TtmlDocument) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("WEBVTT\n\n")
+    for i in 0..doc.cues.len() {
+        let c = doc.cues[i]
+        push_vtt_ts(mut out, c.begin_ms)
+        out.push_str(" --> ")
+        push_vtt_ts(mut out, c.end_ms)
+        out.push_byte(0x0au8)
+        out.push_str(c.text)
+        out.push_str("\n\n")
+    }
+    out.to_str() ?? "WEBVTT\n\n"
+}
