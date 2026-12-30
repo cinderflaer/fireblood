@@ -1,0 +1,650 @@
+namespace fireblood_gecko_textwrap_knuth
+
+/// Overflow error returned by `wrap_optimal_fit` on infinite/astronomical widths.
+@derive(Copy, Eq)
+pub enum OverflowError {
+    CostOverflow,
+}
+
+/// Line wrapping algorithm selector.
+@derive(Copy, Eq)
+pub enum WrapMode {
+    FirstFit,
+    OptimalFit,
+}
+
+/// Penalty configuration for `wrap_optimal_fit` (matching `textwrap::wrap_algorithms::Penalties`).
+@derive(Copy, Eq)
+pub struct Penalties {
+    pub nline_penalty: u64,
+    pub overflow_penalty: u64,
+    pub short_last_line_fraction: u64,
+    pub short_last_line_penalty: u64,
+    pub hyphen_penalty: u64,
+}
+
+/// Default monospace penalties (`1000, 2500, 4, 25, 25`).
+pub fn default_penalties() -> Penalties {
+    Penalties {
+        nline_penalty: 1000,
+        overflow_penalty: 2500,
+        short_last_line_fraction: 4,
+        short_last_line_penalty: 25,
+        hyphen_penalty: 25,
+    }
+}
+
+/// Options controlling `wrap`, `fill`, and `refill`.
+pub struct WrapOptions {
+    pub width: u64,
+    pub initial_indent: str,
+    pub subsequent_indent: str,
+    pub break_words: bool,
+    pub mode: WrapMode,
+    pub penalties: Penalties,
+    pub line_ending: str,
+}
+
+/// Default options with `WrapMode.OptimalFit`, `break_words: true`, and LF endings.
+pub fn default_options(width: u64) -> WrapOptions {
+    WrapOptions {
+        width: width,
+        initial_indent: "",
+        subsequent_indent: "",
+        break_words: true,
+        mode: WrapMode.OptimalFit,
+        penalties: default_penalties(),
+        line_ending: "\n",
+    }
+}
+
+/// Abstract word fragment with trailing whitespace and break penalty.
+pub struct Word {
+    pub text: str,
+    pub whitespace: str,
+    pub penalty: str,
+    pub width: f64,
+    pub ws_width: f64,
+    pub penalty_width: f64,
+}
+
+/// Result returned by `unfill`.
+pub struct UnfillResult {
+    pub text: str,
+    pub width: u64,
+    pub initial_indent: str,
+    pub subsequent_indent: str,
+    pub line_ending: str,
+}
+
+/// Compute Unicode terminal display width of `s`.
+pub fn display_width(s: str) -> u64 {
+    let n = s.len()
+    let total: u64 = 0
+    let pos: u64 = 0
+    while pos < n {
+        let d = std.text.decode_char_bounded(s, pos, n)
+        if d.len == 0 {
+            break
+        }
+        total += std.text.char_width(d.c)
+        pos += d.len
+    }
+    total
+}
+
+/// Construct a `Word` fragment computing display widths automatically.
+pub fn make_word(text: str, whitespace: str, penalty: str) -> Word {
+    Word {
+        text: text.clone(),
+        whitespace: whitespace.clone(),
+        penalty: penalty.clone(),
+        width: display_width(text).to_f64(),
+        ws_width: display_width(whitespace).to_f64(),
+        penalty_width: display_width(penalty).to_f64(),
+    }
+}
+
+/// Split a single line into `Word` fragments separated by ASCII spaces/tabs.
+pub fn split_words(s: str) -> Vec<Word> {
+    let words: Vec<Word> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        // Skip leading whitespace only before first word; attach trailing whitespace to word.
+        let word_start = i
+        while i < n {
+            let b = s.byte(i)
+            if b == 32 || b == 9 {
+                break
+            }
+            i += 1
+        }
+        let word_end = i
+        let ws_start = i
+        while i < n {
+            let b = s.byte(i)
+            if b != 32 && b != 9 {
+                break
+            }
+            i += 1
+        }
+        let ws_end = i
+        if word_end > word_start || ws_end > ws_start {
+            let w_txt = s[word_start..word_end].clone()
+            let ws_txt = s[ws_start..ws_end].clone()
+            words.push(make_word(w_txt, ws_txt, ""))
+        }
+    }
+    words
+}
+
+/// Split any word whose display width exceeds `max_width` along UTF-8 scalar boundaries.
+pub fn break_long_words(words: Vec<Word>, max_width: u64) -> Vec<Word> {
+    if max_width == 0 {
+        return words.clone()
+    }
+    let out = Vec.with_capacity<Word>(words.len())
+    let limit = max_width.to_f64()
+    let wi: u64 = 0
+    while wi < words.len() {
+        let w = words[wi].text.clone()
+        let ws = words[wi].whitespace.clone()
+        let pen = words[wi].penalty.clone()
+        if words[wi].width <= limit {
+            out.push(make_word(w, ws, pen))
+        } else {
+            let n = w.len()
+            let start: u64 = 0
+            let pos: u64 = 0
+            let cur_w: u64 = 0
+            while pos < n {
+                let d = std.text.decode_char_bounded(w, pos, n)
+                if d.len == 0 {
+                    break
+                }
+                let cw = std.text.char_width(d.c)
+                if cur_w + cw > max_width && pos > start {
+                    out.push(make_word(w[start..pos].clone(), "", ""))
+                    start = pos
+                    cur_w = 0
+                }
+                cur_w += cw
+                pos += d.len
+            }
+            out.push(make_word(w[start..n].clone(), ws, pen))
+        }
+        wi += 1
+    }
+    out
+}
+
+/// Compute `line_number` for node `i` from `minima`, memoized in `cache`.
+priv fn get_line_number(i: u64, minima: Vec<MinEntry>, mut cache: Vec<u64>) -> u64 {
+    while cache.len() <= i {
+        let pos = cache.len()
+        let prev = minima[pos].row
+        let ln = if prev < cache.len() {
+            1 + cache[prev]
+        } else {
+            1 + get_line_number(prev, minima, mut cache)
+        }
+        cache.push(ln)
+    }
+    cache[i]
+}
+
+/// Check IEEE 754 `f64` finiteness (handles both ±Inf and NaN without std helpers).
+priv fn is_non_finite(x: f64) -> bool {
+    let inf = 1.0e308 * 10.0
+    x != x || x >= inf || x <= 0.0 - inf
+}
+
+/// Greedy first-fit line breaker returning slices `[start, end)` of `words`.
+pub fn wrap_first_fit_ranges(words: Vec<Word>, line_widths: Vec<f64>) -> Vec<(u64, u64)> {
+    let n = words.len()
+    if n == 0 {
+        return []
+    }
+    let default_lw = if line_widths.is_empty() {
+        0.0
+    } else {
+        line_widths[line_widths.len() - 1]
+    }
+    let ranges: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let width = 0.0
+    let idx: u64 = 0
+    while idx < n {
+        let lw = if ranges.len() < line_widths.len() {
+            line_widths[ranges.len()]
+        } else {
+            default_lw
+        }
+        let ww = words[idx].width
+        let pw = words[idx].penalty_width
+        if width + ww + pw > lw && idx > start {
+            ranges.push((start, idx))
+            start = idx
+            width = 0.0
+        }
+        width = width + ww + words[idx].ws_width
+        idx += 1
+    }
+    ranges.push((start, n))
+    ranges
+}
+
+/// Optimal Knuth-Plass line breaker using O(N) `smawk_online_column_minima`.
+pub fn wrap_optimal_fit_ranges(
+    words: Vec<Word>,
+    line_widths: Vec<f64>,
+    penalties: Penalties,
+) -> Vec<(u64, u64)> fails { OverflowError } {
+    let n = words.len()
+    if n == 0 {
+        return []
+    }
+    let default_lw = if line_widths.is_empty() {
+        0.0
+    } else {
+        line_widths[line_widths.len() - 1]
+    }
+
+    let widths = Vec.with_capacity<f64>(n + 1)
+    widths.push(0.0)
+    let running = 0.0
+    let wi: u64 = 0
+    while wi < n {
+        running = running + words[wi].width + words[wi].ws_width
+        widths.push(running)
+        wi += 1
+    }
+
+    let line_cache = Vec.with_capacity<u64>(n + 1)
+    line_cache.push(0)
+
+    let minima = smawk_online_column_minima(0.0, n + 1, { mins, i, j =>
+        let line_no = get_line_number(i, mins, mut line_cache)
+        let lw_raw = if line_no < line_widths.len() {
+            line_widths[line_no]
+        } else {
+            default_lw
+        }
+        let target = if lw_raw > 1.0 { lw_raw } else { 1.0 }
+        let line_w = widths[j] - widths[i] - words[j - 1].ws_width + words[j - 1].penalty_width
+        let cost = mins[i].cost + penalties.nline_penalty.to_f64()
+
+        if line_w > target {
+            cost = cost + (line_w - target) * penalties.overflow_penalty.to_f64()
+        } else if j < n {
+            let gap = target - line_w
+            cost = cost + gap * gap
+        } else if i + 1 == j && penalties.short_last_line_fraction > 0 && line_w < target / penalties.short_last_line_fraction.to_f64() {
+            cost = cost + penalties.short_last_line_penalty.to_f64()
+        }
+
+        if words[j - 1].penalty_width > 0.0 {
+            cost = cost + penalties.hyphen_penalty.to_f64()
+        }
+        cost
+    })
+
+    let mi: u64 = 0
+    while mi < minima.len() {
+        if is_non_finite(minima[mi].cost) {
+            fail .CostOverflow
+        }
+        mi += 1
+    }
+
+    let rev: Vec<(u64, u64)> = []
+    let pos = n
+    while pos > 0 {
+        let prev = minima[pos].row
+        rev.push((prev, pos))
+        pos = prev
+    }
+
+    let out = Vec.with_capacity<(u64, u64)>(rev.len())
+    let k = rev.len()
+    while k > 0 {
+        k -= 1
+        out.push(rev[k])
+    }
+    out
+}
+
+/// Render a word slice `[start, end)` into a single trimmed line string.
+priv fn render_line(words: Vec<Word>, start: u64, end: u64, prefix: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str(prefix)
+    let i = start
+    while i < end {
+        b.push_str(words[i].text)
+        if i + 1 < end {
+            b.push_str(words[i].whitespace)
+        } else if words[i].penalty.len() > 0 {
+            b.push_str(words[i].penalty)
+        }
+        i += 1
+    }
+    std.text.Builder.finish(move b)
+}
+
+/// Wrap text into lines according to `opts`.
+pub fn wrap(text: str, opts: WrapOptions) -> Vec<str> {
+    let lines_out: Vec<str> = []
+    let init_w = display_width(opts.initial_indent)
+    let sub_w = display_width(opts.subsequent_indent)
+    let first_avail = if opts.width > init_w { opts.width - init_w } else { 0 }
+    let sub_avail = if opts.width > sub_w { opts.width - sub_w } else { 0 }
+    let line_widths: Vec<f64> = [first_avail.to_f64(), sub_avail.to_f64()]
+
+    let para_lines = text.split("\n")
+    let pi: u64 = 0
+    while pi < para_lines.len() {
+        let raw_line = para_lines[pi]
+        // Strip trailing CR if CRLF.
+        let line_len = raw_line.len()
+        let line = if line_len > 0 && raw_line.byte(line_len - 1) == 13 {
+            raw_line[0..line_len - 1].clone()
+        } else {
+            raw_line.clone()
+        }
+        // Ignore final empty element after trailing '\n'.
+        if pi == para_lines.len() - 1 && line.is_empty() && text.ends_with("\n") {
+            break
+        }
+        let words = split_words(line)
+        if words.is_empty() {
+            lines_out.push(opts.initial_indent.trim_end())
+            pi += 1
+            continue
+        }
+        if opts.break_words && sub_avail > 0 {
+            words = break_long_words(words, sub_avail)
+        }
+        let ranges = match opts.mode {
+            .FirstFit => wrap_first_fit_ranges(words, line_widths),
+            .OptimalFit => {
+                wrap_optimal_fit_ranges(words, line_widths, opts.penalties) catch {
+                    OverflowError.CostOverflow => wrap_first_fit_ranges(words, line_widths),
+                }
+            }
+        }
+        let ri: u64 = 0
+        while ri < ranges.len() {
+            let (s, e) = ranges[ri]
+            let pfx = if ri == 0 { opts.initial_indent } else { opts.subsequent_indent }
+            lines_out.push(render_line(words, s, e, pfx))
+            ri += 1
+        }
+        pi += 1
+    }
+    lines_out
+}
+
+/// Wrap text and join lines with `opts.line_ending`.
+pub fn fill(text: str, opts: WrapOptions) -> str {
+    let lines = wrap(text, opts)
+    let b = std.text.Builder.new()
+    let i: u64 = 0
+    while i < lines.len() {
+        if i > 0 {
+            b.push_str(opts.line_ending)
+        }
+        b.push_str(lines[i])
+        i += 1
+    }
+    std.text.Builder.finish(move b)
+}
+
+priv fn is_ws_only(s: str) -> bool {
+    let n = s.len()
+    let pos: u64 = 0
+    while pos < n {
+        let d = std.text.decode_char_bounded(s, pos, n)
+        if d.len == 0 {
+            break
+        }
+        if !std.text.is_whitespace(d.c) {
+            return false
+        }
+        pos += d.len
+    }
+    true
+}
+
+/// Indent every line by `prefix`, stripping trailing whitespace from `prefix` on empty lines.
+pub fn indent(s: str, prefix: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let trimmed = prefix.trim_end()
+    let b = std.text.Builder.new()
+    let parts = s.split("\n")
+    let has_trailing = s.ends_with("\n")
+    let count = if has_trailing { parts.len() - 1 } else { parts.len() }
+    let i: u64 = 0
+    while i < count {
+        if i > 0 {
+            b.push_str("\n")
+        }
+        let line = parts[i]
+        if is_ws_only(line) {
+            b.push_str(trimmed)
+        } else {
+            b.push_str(prefix)
+        }
+        b.push_str(line)
+        i += 1
+    }
+    if has_trailing {
+        b.push_str("\n")
+    }
+    std.text.Builder.finish(move b)
+}
+
+/// Remove the common leading whitespace prefix across all non-whitespace lines.
+pub fn dedent(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let has_trailing = s.ends_with("\n")
+    let parts = s.split("\n")
+    let count = if has_trailing { parts.len() - 1 } else { parts.len() }
+
+    let prefix = ""
+    let found = false
+    let i: u64 = 0
+    while i < count {
+        let line = parts[i]
+        let n = line.len()
+        let pos: u64 = 0
+        while pos < n {
+            let d = std.text.decode_char_bounded(line, pos, n)
+            if d.len == 0 || !std.text.is_whitespace(d.c) {
+                break
+            }
+            pos += d.len
+        }
+        if pos < n {
+            if !found {
+                prefix = line[0..pos].clone()
+                found = true
+            } else {
+                // Shorten prefix to longest common byte prefix along char boundaries.
+                let pl = prefix.len()
+                let common: u64 = 0
+                while common < pos && common < pl {
+                    let da = std.text.decode_char_bounded(line, common, pos)
+                    let db = std.text.decode_char_bounded(prefix, common, pl)
+                    if da.len == 0 || db.len == 0 || da.c != db.c {
+                        break
+                    }
+                    common += da.len
+                }
+                if common < pl {
+                    prefix = prefix[0..common].clone()
+                }
+            }
+        }
+        i += 1
+    }
+
+    let b = std.text.Builder.new()
+    let pl = prefix.len()
+    let j: u64 = 0
+    while j < count {
+        if j > 0 {
+            b.push_str("\n")
+        }
+        let line = parts[j]
+        if !is_ws_only(line) && line.starts_with(prefix) {
+            b.push_str(line[pl..line.len()].clone())
+        }
+        j += 1
+    }
+    if has_trailing {
+        b.push_str("\n")
+    }
+    std.text.Builder.finish(move b)
+}
+
+priv fn is_unfill_prefix_byte(b: u8) -> bool {
+    b == 32 || b == 45 || b == 43 || b == 42 || b == 62 || b == 35 || b == 47
+}
+
+priv fn prefix_len_unfill(line: str) -> u64 {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && is_unfill_prefix_byte(line.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+/// Unpack a wrapped paragraph recovering its text, max width, indents, and line ending.
+pub fn unfill(text: str) -> UnfillResult {
+    let n = text.len()
+    let lines: Vec<str> = []
+    let endings: Vec<str> = []
+    let pos: u64 = 0
+    while pos < n {
+        let start = pos
+        while pos < n && text.byte(pos) != 10 {
+            pos += 1
+        }
+        let line_end = pos
+        let ending = ""
+        if pos < n && text.byte(pos) == 10 {
+            if line_end > start && text.byte(line_end - 1) == 13 {
+                line_end -= 1
+                ending = "\r\n"
+            } else {
+                ending = "\n"
+            }
+            pos += 1
+        }
+        lines.push(text[start..line_end].clone())
+        endings.push(ending)
+    }
+
+    let max_w: u64 = 0
+    let init_ind = ""
+    let sub_ind = ""
+    let detected = ""
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        let lw = display_width(line)
+        if lw > max_w {
+            max_w = lw
+        }
+        let pl = prefix_len_unfill(line)
+        let pfx = line[0..pl].clone()
+        if i == 0 {
+            init_ind = pfx
+        } else if i == 1 {
+            sub_ind = pfx
+        } else {
+            let sl = sub_ind.len()
+            let common: u64 = 0
+            while common < pl && common < sl && pfx.byte(common) == sub_ind.byte(common) {
+                common += 1
+            }
+            sub_ind = pfx[0..common].clone()
+        }
+        let end = endings[i]
+        if end.len() > 0 {
+            if detected.is_empty() || (detected == "\r\n" && end == "\n") {
+                detected = end.clone()
+            }
+        }
+        i += 1
+    }
+
+    let b = std.text.Builder.new()
+    let wrote_any = false
+    let j: u64 = 0
+    while j < lines.len() {
+        let line = lines[j]
+        if !line.is_empty() {
+            if !wrote_any {
+                let off = init_ind.len()
+                if off <= line.len() {
+                    b.push_str(line[off..line.len()].clone())
+                }
+                wrote_any = true
+            } else {
+                b.push_str(" ")
+                let off = sub_ind.len()
+                if off <= line.len() {
+                    b.push_str(line[off..line.len()].clone())
+                }
+            }
+        }
+        j += 1
+    }
+    let out_end = if detected.is_empty() { "\n" } else { detected.clone() }
+    if !detected.is_empty() && text.ends_with(detected) {
+        b.push_str(detected)
+    }
+    UnfillResult {
+        text: std.text.Builder.finish(move b),
+        width: max_w,
+        initial_indent: init_ind,
+        subsequent_indent: sub_ind,
+        line_ending: out_end,
+    }
+}
+
+/// Unfill a wrapped paragraph and refill it using `opts.width` and `opts.mode`.
+pub fn refill(text: str, opts: WrapOptions) -> str {
+    let uf = unfill(text)
+    let stripped = uf.text.clone()
+    let had_end = false
+    if uf.text.ends_with(uf.line_ending) {
+        stripped = uf.text[0..uf.text.len() - uf.line_ending.len()].clone()
+        had_end = true
+    }
+    let ropts = WrapOptions {
+        width: opts.width,
+        initial_indent: uf.initial_indent,
+        subsequent_indent: uf.subsequent_indent,
+        break_words: opts.break_words,
+        mode: opts.mode,
+        penalties: opts.penalties,
+        line_ending: opts.line_ending.clone(),
+    }
+    let refilled = fill(stripped, ropts)
+    if had_end {
+        let b = std.text.Builder.new()
+        b.push_str(refilled)
+        b.push_str(opts.line_ending)
+        std.text.Builder.finish(move b)
+    } else {
+        refilled
+    }
+}
