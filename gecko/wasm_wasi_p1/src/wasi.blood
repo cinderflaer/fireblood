@@ -1,0 +1,284 @@
+namespace fireblood_gecko_wasm_wasi_p1
+
+// Sandboxed WASI Preview 1 (`wasi_snapshot_preview1`) host environment on top of gecko/wasm_interp.
+// Supports fd_write (stdout/stderr only; EBADF otherwise), args_sizes_get, args_get,
+// environ_sizes_get, environ_get, clock_time_get, random_get, and clean proc_exit.
+// Zero unsafe.
+
+pub const WASI_ESUCCESS: i32 = 0i32
+pub const WASI_EBADF: i32 = 8i32
+pub const WASI_EFAULT: i32 = 21i32
+pub const WASI_EINVAL: i32 = 28i32
+
+pub struct WasiCtx {
+    pub args: Vec<str>
+    pub env: Vec<str>
+    pub stdout: Vec<u8>
+    pub stderr: Vec<u8>
+    pub clock_ns: u64
+    pub rng_state: u64
+    pub exit_code: Option<u32>
+}
+
+pub fn wasi_ctx_new(args: [str], env: [str], clock_ns: u64, rng_seed: u64) -> WasiCtx {
+    let a: Vec<str> = []
+    for i in 0u64..args.len() { a.push(args[i].clone()) }
+    let e: Vec<str> = []
+    for i in 0u64..env.len() { e.push(env[i].clone()) }
+    let seed = if rng_seed == 0u64 { 0x9e3779b97f4a7c15u64 } else { rng_seed }
+    WasiCtx {
+        args: a,
+        env: e,
+        stdout: [],
+        stderr: [],
+        clock_ns: clock_ns,
+        rng_state: seed,
+        exit_code: .None,
+    }
+}
+
+priv fn check_mem_range(mem_len: u64, ptr: u32, len: u64) -> bool {
+    let p = ptr.to_u64()
+    p <= mem_len && len <= mem_len - p
+}
+
+priv fn mem_read_u32_le(mem: [u8], addr: u64) -> u32 {
+    mem[addr].to_u32() |
+    (mem[addr + 1u64].to_u32() << 8u32) |
+    (mem[addr + 2u64].to_u32() << 16u32) |
+    (mem[addr + 3u64].to_u32() << 24u32)
+}
+
+priv fn mem_write_u32_le(mut mem: Vec<u8>, addr: u64, v: u32) {
+    mem[addr] = (v & 0xffu32).to_u8()
+    mem[addr + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    mem[addr + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    mem[addr + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn mem_write_u64_le(mut mem: Vec<u8>, addr: u64, v: u64) {
+    for i in 0u64..8u64 {
+        mem[addr + i] = ((v >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+}
+
+@overflow(wrap)
+priv fn xorshift64(mut ctx: WasiCtx) -> u64 {
+    let x = ctx.rng_state
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    ctx.rng_state = x
+    x * 0x2545f4914f6cdd1du64
+}
+
+priv fn wasi_fd_write(
+    fd: i32,
+    iovs_ptr: u32,
+    iovs_len: u32,
+    nwritten_ptr: u32,
+    mut mem: Vec<u8>,
+    mut ctx: WasiCtx
+) -> i32 {
+    if fd != 1i32 && fd != 2i32 {
+        return WASI_EBADF
+    }
+    let ml = mem.len()
+    let iov_bytes = iovs_len.to_u64() * 8u64
+    if !check_mem_range(ml, iovs_ptr, iov_bytes) || !check_mem_range(ml, nwritten_ptr, 4u64) {
+        return WASI_EFAULT
+    }
+    let total: u64 = 0u64
+    for i in 0u64..iovs_len.to_u64() {
+        let base = iovs_ptr.to_u64() + i * 8u64
+        let ptr = mem_read_u32_le(mem.view_of(), base)
+        let len = mem_read_u32_le(mem.view_of(), base + 4u64).to_u64()
+        if !check_mem_range(ml, ptr, len) {
+            return WASI_EFAULT
+        }
+        let start = ptr.to_u64()
+        if fd == 1i32 {
+            for k in 0u64..len { ctx.stdout.push(mem[start + k]) }
+        } else {
+            for k in 0u64..len { ctx.stderr.push(mem[start + k]) }
+        }
+        total += len
+    }
+    mem_write_u32_le(mut mem, nwritten_ptr.to_u64(), (total & 0xffffffffu64).to_u32())
+    WASI_ESUCCESS
+}
+
+priv fn write_string_table_sizes(items: [str], count_ptr: u32, buf_sz_ptr: u32, mut mem: Vec<u8>) -> i32 {
+    let ml = mem.len()
+    if !check_mem_range(ml, count_ptr, 4u64) || !check_mem_range(ml, buf_sz_ptr, 4u64) {
+        return WASI_EFAULT
+    }
+    let total: u64 = 0u64
+    for i in 0u64..items.len() {
+        total += items[i].len() + 1u64
+    }
+    mem_write_u32_le(mut mem, count_ptr.to_u64(), items.len().to_u32())
+    mem_write_u32_le(mut mem, buf_sz_ptr.to_u64(), total.to_u32())
+    WASI_ESUCCESS
+}
+
+priv fn write_string_table(items: [str], ptrs_ptr: u32, buf_ptr: u32, mut mem: Vec<u8>) -> i32 {
+    let ml = mem.len()
+    let n = items.len()
+    if !check_mem_range(ml, ptrs_ptr, n * 4u64) {
+        return WASI_EFAULT
+    }
+    let total: u64 = 0u64
+    for i in 0u64..n {
+        total += items[i].len() + 1u64
+    }
+    if !check_mem_range(ml, buf_ptr, total) {
+        return WASI_EFAULT
+    }
+    let cur = buf_ptr.to_u64()
+    for i in 0u64..n {
+        mem_write_u32_le(mut mem, ptrs_ptr.to_u64() + i * 4u64, cur.to_u32())
+        let bs = std.bytes.of_str(items[i])
+        for k in 0u64..bs.len() {
+            mem[cur + k] = bs[k]
+        }
+        mem[cur + bs.len()] = 0u8
+        cur += bs.len() + 1u64
+    }
+    WASI_ESUCCESS
+}
+
+priv fn wasi_dispatch_inner(
+    module: str,
+    name: str,
+    args: [fireblood_gecko_wasm_interp.Val],
+    mut mem: Vec<u8>,
+    mut ctx: WasiCtx
+) -> Vec<fireblood_gecko_wasm_interp.Val> fails { fireblood_gecko_wasm_interp.TrapError } {
+    if module != "wasi_snapshot_preview1" {
+        fail .ImportMissing
+    }
+    if name == "fd_write" {
+        if args.len() != 4u64 { fail .TypeMismatch }
+        let fd = fireblood_gecko_wasm_interp.val_as_i32(args[0u64])?
+        let iovs = fireblood_gecko_wasm_interp.val_as_i32(args[1u64])?.to_u32()
+        let iovs_len = fireblood_gecko_wasm_interp.val_as_i32(args[2u64])?.to_u32()
+        let nwritten = fireblood_gecko_wasm_interp.val_as_i32(args[3u64])?.to_u32()
+        let rc = wasi_fd_write(fd, iovs, iovs_len, nwritten, mut mem, mut ctx)
+        return [.I32 { v: rc }]
+    }
+    if name == "args_sizes_get" {
+        if args.len() != 2u64 { fail .TypeMismatch }
+        let cptr = fireblood_gecko_wasm_interp.val_as_i32(args[0u64])?.to_u32()
+        let bptr = fireblood_gecko_wasm_interp.val_as_i32(args[1u64])?.to_u32()
+        let rc = write_string_table_sizes(ctx.args.view_of(), cptr, bptr, mut mem)
+        return [.I32 { v: rc }]
+    }
+    if name == "args_get" {
+        if args.len() != 2u64 { fail .TypeMismatch }
+        let aptr = fireblood_gecko_wasm_interp.val_as_i32(args[0u64])?.to_u32()
+        let bptr = fireblood_gecko_wasm_interp.val_as_i32(args[1u64])?.to_u32()
+        let rc = write_string_table(ctx.args.view_of(), aptr, bptr, mut mem)
+        return [.I32 { v: rc }]
+    }
+    if name == "environ_sizes_get" {
+        if args.len() != 2u64 { fail .TypeMismatch }
+        let cptr = fireblood_gecko_wasm_interp.val_as_i32(args[0u64])?.to_u32()
+        let bptr = fireblood_gecko_wasm_interp.val_as_i32(args[1u64])?.to_u32()
+        let rc = write_string_table_sizes(ctx.env.view_of(), cptr, bptr, mut mem)
+        return [.I32 { v: rc }]
+    }
+    if name == "environ_get" {
+        if args.len() != 2u64 { fail .TypeMismatch }
+        let eptr = fireblood_gecko_wasm_interp.val_as_i32(args[0u64])?.to_u32()
+        let bptr = fireblood_gecko_wasm_interp.val_as_i32(args[1u64])?.to_u32()
+        let rc = write_string_table(ctx.env.view_of(), eptr, bptr, mut mem)
+        return [.I32 { v: rc }]
+    }
+    if name == "clock_time_get" {
+        if args.len() != 3u64 { fail .TypeMismatch }
+        let cid = fireblood_gecko_wasm_interp.val_as_i32(args[0u64])?
+        let _prec = fireblood_gecko_wasm_interp.val_as_i64(args[1u64])?
+        let out_ptr = fireblood_gecko_wasm_interp.val_as_i32(args[2u64])?.to_u32()
+        if cid != 0i32 && cid != 1i32 {
+            return [.I32 { v: WASI_EINVAL }]
+        }
+        if !check_mem_range(mem.len(), out_ptr, 8u64) {
+            return [.I32 { v: WASI_EFAULT }]
+        }
+        mem_write_u64_le(mut mem, out_ptr.to_u64(), ctx.clock_ns)
+        return [.I32 { v: WASI_ESUCCESS }]
+    }
+    if name == "random_get" {
+        if args.len() != 2u64 { fail .TypeMismatch }
+        let buf_ptr = fireblood_gecko_wasm_interp.val_as_i32(args[0u64])?.to_u32()
+        let buf_len = fireblood_gecko_wasm_interp.val_as_i32(args[1u64])?.to_u32().to_u64()
+        if !check_mem_range(mem.len(), buf_ptr, buf_len) {
+            return [.I32 { v: WASI_EFAULT }]
+        }
+        let i: u64 = 0u64
+        while i < buf_len {
+            let rnd = xorshift64(mut ctx)
+            let b: u64 = 0u64
+            while b < 8u64 && i < buf_len {
+                mem[buf_ptr.to_u64() + i] = ((rnd >> (b * 8u64)) & 0xffu64).to_u8()
+                i += 1u64
+                b += 1u64
+            }
+        }
+        return [.I32 { v: WASI_ESUCCESS }]
+    }
+    if name == "proc_exit" {
+        if args.len() != 1u64 { fail .TypeMismatch }
+        let code = fireblood_gecko_wasm_interp.val_as_i32(args[0u64])?.to_u32()
+        ctx.exit_code = .Some(code)
+        fail .ProcExit { code: code }
+    }
+    fail .ImportMissing
+}
+
+impl fireblood_gecko_wasm_interp.WasmHost for WasiCtx {
+    fn call_host(
+        mut ctx: WasiCtx,
+        module: str,
+        name: str,
+        args: [fireblood_gecko_wasm_interp.Val],
+        mut mem: Vec<u8>
+    ) -> Result<Vec<fireblood_gecko_wasm_interp.Val>, fireblood_gecko_wasm_interp.TrapError> {
+        try { wasi_dispatch_inner(module, name, args, mut mem, mut ctx)? }
+    }
+}
+
+// Runs a WASI Preview 1 module's `_start` export inside the sandbox with fuel metering.
+// A `proc_exit(code)` trap is converted cleanly into `ctx.exit_code = Some(code)` and returns Ok(()).
+pub fn run_wasi_start(
+    mut inst: fireblood_gecko_wasm_interp.WasmInstance,
+    mut ctx: WasiCtx,
+    max_steps: u64
+) fails { fireblood_gecko_wasm_interp.TrapError } {
+    let empty: Vec<fireblood_gecko_wasm_interp.Val> = []
+    let r = try {
+        fireblood_gecko_wasm_interp.invoke_with_host(mut inst, "_start", empty.view_of(), max_steps, mut ctx)?
+    }
+    match r {
+        .Ok(_) => {
+            if ctx.exit_code.is_none() {
+                ctx.exit_code = .Some(0u32)
+            }
+        },
+        .Err(.ProcExit { code }) => {
+            ctx.exit_code = .Some(code)
+        },
+        .Err(e) => {
+            fail e
+        },
+    }
+}
+
+pub fn wasi_stdout_str(ctx: WasiCtx) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(ctx.stdout.view_of())?
+}
+
+pub fn wasi_stderr_str(ctx: WasiCtx) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(ctx.stderr.view_of())?
+}
