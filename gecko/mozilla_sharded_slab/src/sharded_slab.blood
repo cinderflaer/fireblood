@@ -1,0 +1,387 @@
+namespace fireblood_gecko_mozilla_sharded_slab
+
+// Pure-Blood port of `sharded-slab` (`engine/third_party/rust/sharded-slab/`):
+// Bit-packed generational `SlabKey`, doubling-page sharded `ShardedSlab<T>`,
+// and specialized `ShardedSlabU64` fast path. Zero unsafe.
+
+pub const INITIAL_PAGE_SIZE: u64 = 32u64
+pub const MAX_SHARDS: u64 = 64u64
+pub const MAX_PAGES: u64 = 64u64
+
+pub const SLOT_MASK: u64 = 0xFFFFFFu64        // 24 bits: slot_idx (0..16M)
+pub const PAGE_SHIFT: u32 = 24u32
+pub const PAGE_MASK: u64 = 0x3Fu64            // 6 bits:  page_idx (0..63)
+pub const SHARD_SHIFT: u32 = 30u32
+pub const SHARD_MASK: u64 = 0x3Fu64           // 6 bits:  shard_idx (0..63)
+pub const GEN_SHIFT: u32 = 36u32
+pub const GEN_MASK: u64 = 0xFFFFFFFu64        // 28 bits: generation (ABA guard)
+
+/// Unpacked fields of a bit-packed 64-bit `SlabKey`.
+@derive(Copy, Eq)
+pub struct UnpackedKey {
+    pub shard_idx: u32,
+    pub page_idx: u32,
+    pub slot_idx: u32,
+    pub generation: u32,
+}
+
+/// Packs `(shard_idx, page_idx, slot_idx, generation)` into a single 64-bit key.
+pub fn pack_key(shard_idx: u32, page_idx: u32, slot_idx: u32, generation: u32) -> u64 {
+    (slot_idx.to_u64() & SLOT_MASK)
+        | ((page_idx.to_u64() & PAGE_MASK) << PAGE_SHIFT)
+        | ((shard_idx.to_u64() & SHARD_MASK) << SHARD_SHIFT)
+        | ((generation.to_u64() & GEN_MASK) << GEN_SHIFT)
+}
+
+/// Unpacks a 64-bit `SlabKey` into its `(shard_idx, page_idx, slot_idx, generation)` components.
+pub fn unpack_key(key: u64) -> UnpackedKey {
+    UnpackedKey {
+        slot_idx: (key & SLOT_MASK).to_u32(),
+        page_idx: ((key >> PAGE_SHIFT) & PAGE_MASK).to_u32(),
+        shard_idx: ((key >> SHARD_SHIFT) & SHARD_MASK).to_u32(),
+        generation: ((key >> GEN_SHIFT) & GEN_MASK).to_u32(),
+    }
+}
+
+/// Capacity of page `page_idx` (`32, 64, 128, 256, ...`).
+pub fn page_capacity(page_idx: u64) -> u64 {
+    INITIAL_PAGE_SIZE << page_idx.to_u32()
+}
+
+priv fn normalize_shard_count(requested: u64) -> u64 {
+    if requested <= 1u64 {
+        return 1u64
+    }
+    if requested >= MAX_SHARDS {
+        return MAX_SHARDS
+    }
+    let p: u64 = 1u64
+    while p < requested {
+        p = p << 1u32
+    }
+    p
+}
+
+priv struct Page<T> {
+    slots: Vec<Option<T>>,
+    gens: Vec<u32>,
+}
+
+priv struct Shard<T> {
+    pages: Vec<Page<T>>,
+    free_pages: Vec<u32>,
+    free_slots: Vec<u32>,
+    live: u64,
+}
+
+/// Generational sharded slab allocator with doubling pages (`32, 64, 128, ...`).
+pub struct ShardedSlab<T> {
+    shards: Vec<Shard<T>>,
+    total_live: u64,
+}
+
+pub fn ShardedSlab.new<T>(shard_count: u64) -> ShardedSlab<T> {
+    let n = normalize_shard_count(shard_count)
+    let shards: Vec<Shard<T>> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        shards.push(Shard {
+            pages: Vec.new(),
+            free_pages: Vec.new(),
+            free_slots: Vec.new(),
+            live: 0u64,
+        })
+        i += 1u64
+    }
+    ShardedSlab { shards: shards, total_live: 0u64 }
+}
+
+pub fn ShardedSlab.shard_count<T>(s: ShardedSlab<T>) -> u64 {
+    s.shards.len()
+}
+
+pub fn ShardedSlab.len<T>(s: ShardedSlab<T>) -> u64 {
+    s.total_live
+}
+
+pub fn ShardedSlab.is_empty<T>(s: ShardedSlab<T>) -> bool {
+    s.total_live == 0u64
+}
+
+pub fn ShardedSlab.insert_on_shard<T: std.Storable>(
+    mut s: ShardedSlab<T>,
+    shard: u64,
+    move val: T,
+) -> Option<u64> {
+    if shard >= s.shards.len() {
+        return .None
+    }
+    let sh_free = s.shards[shard].free_pages.len()
+    if sh_free > 0u64 {
+        let p_idx = (s.shards[shard].free_pages.pop() catch { std.NotFound { .. } => 0u32 }).to_u64()
+        let sl_idx = (s.shards[shard].free_slots.pop() catch { std.NotFound { .. } => 0u32 }).to_u64()
+        let gen = s.shards[shard].pages[p_idx].gens[sl_idx]
+        s.shards[shard].pages[p_idx].slots[sl_idx] = .Some(val)
+        s.shards[shard].live = s.shards[shard].live + 1u64
+        s.total_live = s.total_live + 1u64
+        return .Some(pack_key(shard.to_u32(), p_idx.to_u32(), sl_idx.to_u32(), gen))
+    }
+
+    let num_pages = s.shards[shard].pages.len()
+    if num_pages > 0u64 {
+        let tail = num_pages - 1u64
+        let cap = page_capacity(tail)
+        let cur_len = s.shards[shard].pages[tail].slots.len()
+        if cur_len < cap {
+            s.shards[shard].pages[tail].slots.push(.Some(val))
+            s.shards[shard].pages[tail].gens.push(0u32)
+            s.shards[shard].live = s.shards[shard].live + 1u64
+            s.total_live = s.total_live + 1u64
+            return .Some(pack_key(shard.to_u32(), tail.to_u32(), cur_len.to_u32(), 0u32))
+        }
+    }
+
+    if num_pages >= MAX_PAGES {
+        return .None
+    }
+    let new_cap = page_capacity(num_pages)
+    let slots: Vec<Option<T>> = Vec.with_capacity(new_cap)
+    let gens: Vec<u32> = Vec.with_capacity(new_cap)
+    slots.push(.Some(val))
+    gens.push(0u32)
+    s.shards[shard].pages.push(Page { slots: slots, gens: gens })
+    s.shards[shard].live = s.shards[shard].live + 1u64
+    s.total_live = s.total_live + 1u64
+    .Some(pack_key(shard.to_u32(), num_pages.to_u32(), 0u32, 0u32))
+}
+
+pub fn ShardedSlab.contains<T>(s: ShardedSlab<T>, key: u64) -> bool {
+    let u = unpack_key(key)
+    let sh = u.shard_idx.to_u64()
+    if sh >= s.shards.len() {
+        return false
+    }
+    let p = u.page_idx.to_u64()
+    if p >= s.shards[sh].pages.len() {
+        return false
+    }
+    let sl = u.slot_idx.to_u64()
+    if sl >= s.shards[sh].pages[p].gens.len() {
+        return false
+    }
+    s.shards[sh].pages[p].gens[sl] == u.generation && s.shards[sh].pages[p].slots[sl].is_some()
+}
+
+pub fn ShardedSlab.get<T: std.Clone>(s: ShardedSlab<T>, key: u64) -> Option<T> {
+    let u = unpack_key(key)
+    let sh = u.shard_idx.to_u64()
+    if sh >= s.shards.len() {
+        return .None
+    }
+    let p = u.page_idx.to_u64()
+    if p >= s.shards[sh].pages.len() {
+        return .None
+    }
+    let sl = u.slot_idx.to_u64()
+    if sl >= s.shards[sh].pages[p].gens.len() {
+        return .None
+    }
+    if s.shards[sh].pages[p].gens[sl] != u.generation {
+        return .None
+    }
+    match s.shards[sh].pages[p].slots[sl] {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+}
+
+pub fn ShardedSlab.take<T: std.Storable>(mut s: ShardedSlab<T>, key: u64) -> Option<T> {
+    let u = unpack_key(key)
+    let sh = u.shard_idx.to_u64()
+    if sh >= s.shards.len() {
+        return .None
+    }
+    let p = u.page_idx.to_u64()
+    if p >= s.shards[sh].pages.len() {
+        return .None
+    }
+    let sl = u.slot_idx.to_u64()
+    if sl >= s.shards[sh].pages[p].gens.len() {
+        return .None
+    }
+    if s.shards[sh].pages[p].gens[sl] != u.generation {
+        return .None
+    }
+    if s.shards[sh].pages[p].slots[sl].is_none() {
+        return .None
+    }
+    let extracted = std.mem.replace(mut s.shards[sh].pages[p].slots[sl], .None)
+    let next_gen = ((u.generation.to_u64() + 1u64) & GEN_MASK).to_u32()
+    s.shards[sh].pages[p].gens[sl] = next_gen
+    s.shards[sh].free_pages.push(p.to_u32())
+    s.shards[sh].free_slots.push(sl.to_u32())
+    s.shards[sh].live = s.shards[sh].live - 1u64
+    s.total_live = s.total_live - 1u64
+    extracted
+}
+
+pub fn ShardedSlab.remove<T: std.Storable>(mut s: ShardedSlab<T>, key: u64) -> bool {
+    s.take(key).is_some()
+}
+
+pub fn ShardedSlab.clear_all<T: std.Storable>(mut s: ShardedSlab<T>) {
+    let sh: u64 = 0u64
+    while sh < s.shards.len() {
+        s.shards[sh].free_pages.clear()
+        s.shards[sh].free_slots.clear()
+        let p: u64 = 0u64
+        while p < s.shards[sh].pages.len() {
+            let sl: u64 = 0u64
+            while sl < s.shards[sh].pages[p].slots.len() {
+                if s.shards[sh].pages[p].slots[sl].is_some() {
+                    s.shards[sh].pages[p].slots[sl] = .None
+                }
+                let next_gen = ((s.shards[sh].pages[p].gens[sl].to_u64() + 1u64) & GEN_MASK).to_u32()
+                s.shards[sh].pages[p].gens[sl] = next_gen
+                s.shards[sh].free_pages.push(p.to_u32())
+                s.shards[sh].free_slots.push(sl.to_u32())
+                sl += 1u64
+            }
+            p += 1u64
+        }
+        s.shards[sh].live = 0u64
+        sh += 1u64
+    }
+    s.total_live = 0u64
+}
+
+priv struct PageU64 {
+    vals: Vec<u64>,
+    occ: Vec<u8>,
+    gens: Vec<u32>,
+}
+
+priv struct ShardU64 {
+    pages: Vec<PageU64>,
+    free_pages: Vec<u32>,
+    free_slots: Vec<u32>,
+    live: u64,
+}
+
+/// Specialized fast-path generational sharded slab for `u64` handles/IDs.
+pub struct ShardedSlabU64 {
+    shards: Vec<ShardU64>,
+    total_live: u64,
+}
+
+pub fn ShardedSlabU64.new(shard_count: u64) -> ShardedSlabU64 {
+    let n = normalize_shard_count(shard_count)
+    let shards: Vec<ShardU64> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        shards.push(ShardU64 {
+            pages: Vec.new(),
+            free_pages: Vec.new(),
+            free_slots: Vec.new(),
+            live: 0u64,
+        })
+        i += 1u64
+    }
+    ShardedSlabU64 { shards: shards, total_live: 0u64 }
+}
+
+pub fn ShardedSlabU64.len(s: ShardedSlabU64) -> u64 {
+    s.total_live
+}
+
+pub fn ShardedSlabU64.insert_on_shard(mut s: ShardedSlabU64, shard: u64, val: u64) -> Option<u64> {
+    if shard >= s.shards.len() {
+        return .None
+    }
+    if s.shards[shard].free_pages.len() > 0u64 {
+        let p_idx = (s.shards[shard].free_pages.pop() catch { std.NotFound { .. } => 0u32 }).to_u64()
+        let sl_idx = (s.shards[shard].free_slots.pop() catch { std.NotFound { .. } => 0u32 }).to_u64()
+        let gen = s.shards[shard].pages[p_idx].gens[sl_idx]
+        s.shards[shard].pages[p_idx].vals[sl_idx] = val
+        s.shards[shard].pages[p_idx].occ[sl_idx] = 1u8
+        s.shards[shard].live = s.shards[shard].live + 1u64
+        s.total_live = s.total_live + 1u64
+        return .Some(pack_key(shard.to_u32(), p_idx.to_u32(), sl_idx.to_u32(), gen))
+    }
+    let num_pages = s.shards[shard].pages.len()
+    if num_pages > 0u64 {
+        let tail = num_pages - 1u64
+        let cap = page_capacity(tail)
+        let cur_len = s.shards[shard].pages[tail].vals.len()
+        if cur_len < cap {
+            s.shards[shard].pages[tail].vals.push(val)
+            s.shards[shard].pages[tail].occ.push(1u8)
+            s.shards[shard].pages[tail].gens.push(0u32)
+            s.shards[shard].live = s.shards[shard].live + 1u64
+            s.total_live = s.total_live + 1u64
+            return .Some(pack_key(shard.to_u32(), tail.to_u32(), cur_len.to_u32(), 0u32))
+        }
+    }
+    if num_pages >= MAX_PAGES {
+        return .None
+    }
+    let new_cap = page_capacity(num_pages)
+    let vals: Vec<u64> = Vec.with_capacity(new_cap)
+    let occ: Vec<u8> = Vec.with_capacity(new_cap)
+    let gens: Vec<u32> = Vec.with_capacity(new_cap)
+    vals.push(val)
+    occ.push(1u8)
+    gens.push(0u32)
+    s.shards[shard].pages.push(PageU64 { vals: vals, occ: occ, gens: gens })
+    s.shards[shard].live = s.shards[shard].live + 1u64
+    s.total_live = s.total_live + 1u64
+    .Some(pack_key(shard.to_u32(), num_pages.to_u32(), 0u32, 0u32))
+}
+
+pub fn ShardedSlabU64.get(s: ShardedSlabU64, key: u64) -> Option<u64> {
+    let u = unpack_key(key)
+    let sh = u.shard_idx.to_u64()
+    if sh >= s.shards.len() {
+        return .None
+    }
+    let p = u.page_idx.to_u64()
+    if p >= s.shards[sh].pages.len() {
+        return .None
+    }
+    let sl = u.slot_idx.to_u64()
+    if sl >= s.shards[sh].pages[p].occ.len() {
+        return .None
+    }
+    if s.shards[sh].pages[p].occ[sl] == 0u8 || s.shards[sh].pages[p].gens[sl] != u.generation {
+        return .None
+    }
+    .Some(s.shards[sh].pages[p].vals[sl])
+}
+
+pub fn ShardedSlabU64.take(mut s: ShardedSlabU64, key: u64) -> Option<u64> {
+    let u = unpack_key(key)
+    let sh = u.shard_idx.to_u64()
+    if sh >= s.shards.len() {
+        return .None
+    }
+    let p = u.page_idx.to_u64()
+    if p >= s.shards[sh].pages.len() {
+        return .None
+    }
+    let sl = u.slot_idx.to_u64()
+    if sl >= s.shards[sh].pages[p].occ.len() {
+        return .None
+    }
+    if s.shards[sh].pages[p].occ[sl] == 0u8 || s.shards[sh].pages[p].gens[sl] != u.generation {
+        return .None
+    }
+    let val = s.shards[sh].pages[p].vals[sl]
+    s.shards[sh].pages[p].occ[sl] = 0u8
+    let next_gen = ((u.generation.to_u64() + 1u64) & GEN_MASK).to_u32()
+    s.shards[sh].pages[p].gens[sl] = next_gen
+    s.shards[sh].free_pages.push(p.to_u32())
+    s.shards[sh].free_slots.push(sl.to_u32())
+    s.shards[sh].live = s.shards[sh].live - 1u64
+    s.total_live = s.total_live - 1u64
+    .Some(val)
+}
