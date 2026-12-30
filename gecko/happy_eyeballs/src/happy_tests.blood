@@ -1,0 +1,84 @@
+namespace fireblood_gecko_happy_eyeballs
+
+test "Real host /etc/hosts and /etc/resolv.conf parsing + strict rejections" {
+    provide { std.sys.Host } {
+        if std.sys.Fs.exists("/etc/hosts")? {
+            let hc = std.sys.Fs.read_text("/etc/hosts")?
+            let ht = parse_hosts(hc)?
+            assert(!ht.entries.is_empty())
+            let lh = lookup_hosts(ht, "LOCALHOST")
+            assert(!lh.is_empty())
+        }
+        if std.sys.Fs.exists("/etc/resolv.conf")? {
+            let rc = std.sys.Fs.read_text("/etc/resolv.conf")?
+            let cfg = parse_resolv_conf(rc)?
+            assert(cfg.ndots <= 15u32 && cfg.timeout_secs >= 1u32 && cfg.attempts >= 1u32)
+        }
+    }
+    // Synthetic resolv.conf with search, domain, options
+    let rtxt = "# dns config\nnameserver 1.1.1.1\nnameserver 2606:4700:4700::1111\nsearch corp.local lan\ndomain example.org\noptions ndots:3 timeout:2 attempts:4\n"
+    let rcfg = parse_resolv_conf(rtxt)?
+    assert(rcfg.nameservers.len() == 2u64)
+    assert(rcfg.search.len() == 2u64 && rcfg.search[0u64] == "corp.local")
+    assert(rcfg.domain == .Some("example.org"))
+    assert(rcfg.ndots == 3u32 && rcfg.timeout_secs == 2u32 && rcfg.attempts == 4u32)
+
+    // Strict rejections
+    let bh = try { parse_hosts_strict("not-an-ip localhost\n")? }
+    assert(bh.err() == .Some(.InvalidHostEntry))
+    let br = try { parse_resolv_conf("nameserver 999.0.0.1\n")? }
+    assert(br.err() == .Some(.InvalidResolvEntry))
+}
+
+test "RFC 6724 precedence sorting (loopback > native IPv6 > IPv4 > 6to4 > Teredo > ULA)" {
+    let ula = fireblood_gecko_net_ip_cidr.parse_ip_addr_strict("fd00::1")?
+    let teredo = fireblood_gecko_net_ip_cidr.parse_ip_addr_strict("2001:0:4136:e378::1")?
+    let sixtofour = fireblood_gecko_net_ip_cidr.parse_ip_addr_strict("2002:c000:0201::1")?
+    let v4 = fireblood_gecko_net_ip_cidr.parse_ip_addr_strict("93.184.216.34")?
+    let v6 = fireblood_gecko_net_ip_cidr.parse_ip_addr_strict("2606:2800:220:1:248:1893:25c8:1946")?
+    let lo = fireblood_gecko_net_ip_cidr.parse_ip_addr_strict("::1")?
+
+    let sorted = sort_destinations_rfc6724([ula, teredo, sixtofour, v4, v6, lo])
+    assert(sorted[0u64] == lo)
+    assert(sorted[1u64] == v6)
+    assert(sorted[2u64] == v4)
+    assert(sorted[3u64] == sixtofour)
+    assert(sorted[4u64] == teredo)
+    assert(sorted[5u64] == ula)
+}
+
+test "RFC 8305 Happy Eyeballs v2 interleaving, 250ms timer, fast-fail, and winner cancel" {
+    let v6a = fireblood_gecko_net_ip_cidr.parse_ip_addr_strict("2606:2800:220:1::1")?
+    let v6b = fireblood_gecko_net_ip_cidr.parse_ip_addr_strict("2606:2800:220:1::2")?
+    let v4a = fireblood_gecko_net_ip_cidr.parse_ip_addr_strict("93.184.216.34")?
+    let v4b = fireblood_gecko_net_ip_cidr.parse_ip_addr_strict("93.184.216.35")?
+
+    let interleaved = interleave_happy_eyeballs([v4a, v4b, v6a, v6b])
+    assert(interleaved[0u64] == v6a)
+    assert(interleaved[1u64] == v4a)
+    assert(interleaved[2u64] == v6b)
+    assert(interleaved[3u64] == v4b)
+
+    let (st, a0) = happy_start([v4a, v4b, v6a, v6b], DEFAULT_ATTEMPT_DELAY_MS, 0u64)
+    assert(a0 == .Some(AttemptAction { idx: 0u64, addr: v6a }))
+    // Before 250ms: no second attempt yet.
+    assert(happy_tick(mut st, 249u64).is_none())
+    // At 250ms: launch v4a.
+    let a1 = happy_tick(mut st, 250u64)
+    assert(a1 == .Some(AttemptAction { idx: 1u64, addr: v4a }))
+    // v4a wins -> cancels v6a (InFlight) and remaining Pending attempts.
+    let won = happy_mark_connected(mut st, 1u64)
+    assert(won == .Some(v4a))
+    assert(st.statuses[0u64] == .Cancelled)
+    assert(st.statuses[1u64] == .Connected)
+    assert(st.statuses[2u64] == .Cancelled)
+    assert(st.statuses[3u64] == .Cancelled)
+    assert(happy_tick(mut st, 1000u64).is_none())
+
+    // Synchronous failure on attempt 0 launches attempt 1 immediately (no 250ms stall).
+    let (st2, _) = happy_start([v6a, v4a], DEFAULT_ATTEMPT_DELAY_MS, 10u64)
+    let fast = happy_mark_failed(mut st2, 0u64, 15u64)
+    assert(fast == .Some(AttemptAction { idx: 1u64, addr: v4a }))
+    let _ = happy_mark_failed(mut st2, 1u64, 20u64)
+    assert(st2.all_failed)
+}

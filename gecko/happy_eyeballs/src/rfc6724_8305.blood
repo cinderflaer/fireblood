@@ -1,0 +1,244 @@
+namespace fireblood_gecko_happy_eyeballs
+
+// RFC 6724 §2.1 Destination Address Selection policy table + RFC 8305 Happy Eyeballs v2
+// address-family interleaver and connection-attempt state machine.
+// Zero unsafe.
+
+pub const DEFAULT_RESOLUTION_DELAY_MS: u64 = 50u64
+pub const DEFAULT_ATTEMPT_DELAY_MS: u64 = 250u64
+
+@derive(Copy, Eq)
+pub struct Rfc6724Policy {
+    pub precedence: u32
+    pub label: u32
+}
+
+priv fn ip_to_v6_bytes(ip: fireblood_gecko_net_ip_cidr.IpAddr) -> [u8; 16] {
+    match ip {
+        .V6 { addr } => addr.octets,
+        .V4 { addr } => [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0xffu8, 0xffu8,
+            addr.octets[0u64], addr.octets[1u64], addr.octets[2u64], addr.octets[3u64],
+        ],
+    }
+}
+
+priv fn is_v6_addr(ip: fireblood_gecko_net_ip_cidr.IpAddr) -> bool {
+    match ip {
+        .V6 { addr } => !fireblood_gecko_net_ip_cidr.is_ipv4_mapped(addr),
+        .V4 { .. } => false,
+    }
+}
+
+priv fn prefix_matches_bits(b: [u8; 16], target: [u8; 16], bits: u64) -> bool {
+    let full = bits / 8u64
+    let rem = bits % 8u64
+    for i in 0u64..full {
+        if b[i] != target[i] { return false }
+    }
+    if rem > 0u64 {
+        let mask = (0xffu32 << (8u32 - rem.to_u32())).to_u8()
+        if (b[full] & mask) != (target[full] & mask) { return false }
+    }
+    true
+}
+
+// RFC 6724 §2.1 default policy table (longest prefix match).
+// IPv4 addresses are normalized to IPv4-mapped IPv6 (`::ffff:0:0/96`, prec 35, label 4).
+pub fn rfc6724_policy(ip: fireblood_gecko_net_ip_cidr.IpAddr) -> Rfc6724Policy {
+    let b = ip_to_v6_bytes(ip)
+    // ::1/128 (loopback) -> prec 50, label 0
+    if prefix_matches_bits(b, [0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,1u8], 128u64) {
+        return Rfc6724Policy { precedence: 50u32, label: 0u32 }
+    }
+    // ::ffff:0:0/96 (IPv4-mapped) -> prec 35, label 4
+    if prefix_matches_bits(b, [0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0xffu8,0xffu8,0u8,0u8,0u8,0u8], 96u64) {
+        return Rfc6724Policy { precedence: 35u32, label: 4u32 }
+    }
+    // ::/96 (IPv4-compatible, deprecated) -> prec 1, label 3
+    if prefix_matches_bits(b, [0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8], 96u64) {
+        return Rfc6724Policy { precedence: 1u32, label: 3u32 }
+    }
+    // 2001::/32 (Teredo) -> prec 5, label 5
+    if prefix_matches_bits(b, [0x20u8,0x01u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8], 32u64) {
+        return Rfc6724Policy { precedence: 5u32, label: 5u32 }
+    }
+    // 2002::/16 (6to4) -> prec 30, label 2
+    if prefix_matches_bits(b, [0x20u8,0x02u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8], 16u64) {
+        return Rfc6724Policy { precedence: 30u32, label: 2u32 }
+    }
+    // 3ffe::/16 (6bone) -> prec 1, label 12
+    if prefix_matches_bits(b, [0x3fu8,0xfeu8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8], 16u64) {
+        return Rfc6724Policy { precedence: 1u32, label: 12u32 }
+    }
+    // fec0::/10 (site-local, deprecated) -> prec 1, label 11
+    if prefix_matches_bits(b, [0xfeu8,0xc0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8], 10u64) {
+        return Rfc6724Policy { precedence: 1u32, label: 11u32 }
+    }
+    // fc00::/7 (ULA) -> prec 3, label 13
+    if prefix_matches_bits(b, [0xfcu8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8], 7u64) {
+        return Rfc6724Policy { precedence: 3u32, label: 13u32 }
+    }
+    // ::/0 (default native IPv6) -> prec 40, label 1
+    Rfc6724Policy { precedence: 40u32, label: 1u32 }
+}
+
+// Stable descending sort by RFC 6724 precedence.
+pub fn sort_destinations_rfc6724(addrs: [fireblood_gecko_net_ip_cidr.IpAddr]) -> Vec<fireblood_gecko_net_ip_cidr.IpAddr> {
+    let out: Vec<fireblood_gecko_net_ip_cidr.IpAddr> = Vec.with_capacity<fireblood_gecko_net_ip_cidr.IpAddr>(addrs.len())
+    let precs: Vec<u32> = Vec.with_capacity<u32>(addrs.len())
+    for i in 0u64..addrs.len() {
+        out.push(addrs[i])
+        precs.push(rfc6724_policy(addrs[i]).precedence)
+    }
+    // Stable insertion sort preserves DNS order on precedence ties.
+    for i in 1u64..out.len() {
+        let cur_ip = out[i]
+        let cur_p = precs[i]
+        let j = i
+        while j > 0u64 && precs[j - 1u64] < cur_p {
+            out[j] = out[j - 1u64]
+            precs[j] = precs[j - 1u64]
+            j -= 1u64
+        }
+        out[j] = cur_ip
+        precs[j] = cur_p
+    }
+    out
+}
+
+// RFC 8305 §4 interleaver: sorts by RFC 6724 precedence, then alternates IPv6 / IPv4
+// starting with the highest-precedence family (IPv6 first when both have native addresses).
+pub fn interleave_happy_eyeballs(addrs: [fireblood_gecko_net_ip_cidr.IpAddr]) -> Vec<fireblood_gecko_net_ip_cidr.IpAddr> {
+    let sorted = sort_destinations_rfc6724(addrs)
+    let v6s: Vec<fireblood_gecko_net_ip_cidr.IpAddr> = []
+    let v4s: Vec<fireblood_gecko_net_ip_cidr.IpAddr> = []
+    for i in 0u64..sorted.len() {
+        let ip = sorted[i]
+        if is_v6_addr(ip) {
+            v6s.push(ip)
+        } else {
+            v4s.push(ip)
+        }
+    }
+    let out: Vec<fireblood_gecko_net_ip_cidr.IpAddr> = Vec.with_capacity<fireblood_gecko_net_ip_cidr.IpAddr>(sorted.len())
+    let first_v6 = !sorted.is_empty() && is_v6_addr(sorted[0u64])
+    let i6: u64 = 0u64
+    let i4: u64 = 0u64
+    let want_v6 = first_v6
+    while i6 < v6s.len() || i4 < v4s.len() {
+        if want_v6 && i6 < v6s.len() {
+            out.push(v6s[i6])
+            i6 += 1u64
+        } else if !want_v6 && i4 < v4s.len() {
+            out.push(v4s[i4])
+            i4 += 1u64
+        } else if i6 < v6s.len() {
+            out.push(v6s[i6])
+            i6 += 1u64
+        } else if i4 < v4s.len() {
+            out.push(v4s[i4])
+            i4 += 1u64
+        }
+        want_v6 = !want_v6
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub struct AttemptAction {
+    pub idx: u64
+    pub addr: fireblood_gecko_net_ip_cidr.IpAddr
+}
+
+@derive(Copy, Eq)
+pub enum AttemptStatus {
+    Pending
+    InFlight
+    Failed
+    Connected
+    Cancelled
+}
+
+pub struct HappyState {
+    pub queue: Vec<fireblood_gecko_net_ip_cidr.IpAddr>
+    pub statuses: Vec<AttemptStatus>
+    pub next_idx: u64
+    pub attempt_delay_ms: u64
+    pub next_launch_ms: u64
+    pub winner: Option<fireblood_gecko_net_ip_cidr.IpAddr>
+    pub all_failed: bool
+}
+
+pub fn happy_start(addrs: [fireblood_gecko_net_ip_cidr.IpAddr], attempt_delay_ms: u64, now_ms: u64) -> (HappyState, Option<AttemptAction>) {
+    let q = interleave_happy_eyeballs(addrs)
+    let st: Vec<AttemptStatus> = Vec.filled<AttemptStatus>(q.len(), .Pending)
+    let delay = if attempt_delay_ms == 0u64 { DEFAULT_ATTEMPT_DELAY_MS } else { attempt_delay_ms }
+    let state = HappyState {
+        queue: q,
+        statuses: st,
+        next_idx: 0u64,
+        attempt_delay_ms: delay,
+        next_launch_ms: now_ms,
+        winner: .None,
+        all_failed: false,
+    }
+    if state.queue.is_empty() {
+        state.all_failed = true
+        return (state, .None)
+    }
+    state.statuses[0u64] = .InFlight
+    let action = AttemptAction { idx: 0u64, addr: state.queue[0u64] }
+    state.next_idx = 1u64
+    state.next_launch_ms = now_ms + delay
+    (state, .Some(action))
+}
+
+pub fn happy_tick(mut state: HappyState, now_ms: u64) -> Option<AttemptAction> {
+    if state.winner.is_some() || state.all_failed { return .None }
+    if state.next_idx >= state.queue.len() { return .None }
+    if now_ms < state.next_launch_ms { return .None }
+    let idx = state.next_idx
+    state.statuses[idx] = .InFlight
+    state.next_idx += 1u64
+    state.next_launch_ms = now_ms + state.attempt_delay_ms
+    .Some(AttemptAction { idx: idx, addr: state.queue[idx] })
+}
+
+pub fn happy_mark_failed(mut state: HappyState, idx: u64, now_ms: u64) -> Option<AttemptAction> {
+    if state.winner.is_some() { return .None }
+    if idx < state.statuses.len() {
+        state.statuses[idx] = .Failed
+    }
+    if state.next_idx < state.queue.len() {
+        let next = state.next_idx
+        state.statuses[next] = .InFlight
+        state.next_idx += 1u64
+        state.next_launch_ms = now_ms + state.attempt_delay_ms
+        return .Some(AttemptAction { idx: next, addr: state.queue[next] })
+    }
+    let any_inflight = for i in 0u64..state.statuses.len() {
+        if state.statuses[i] == .InFlight || state.statuses[i] == .Pending {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_inflight { state.all_failed = true }
+    .None
+}
+
+pub fn happy_mark_connected(mut state: HappyState, idx: u64) -> Option<fireblood_gecko_net_ip_cidr.IpAddr> {
+    if state.winner.is_some() || idx >= state.queue.len() { return .None }
+    let won = state.queue[idx]
+    state.winner = .Some(won)
+    for i in 0u64..state.statuses.len() {
+        if i == idx {
+            state.statuses[i] = .Connected
+        } else if state.statuses[i] == .Pending || state.statuses[i] == .InFlight {
+            state.statuses[i] = .Cancelled
+        }
+    }
+    .Some(won)
+}
