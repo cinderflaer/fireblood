@@ -1,0 +1,352 @@
+namespace fireblood_gecko_media_mpeg_ts
+
+// Clean-room ISO/IEC 13818-1 MPEG-TS 188-byte packet, PAT/PMT (with MPEG-2
+// CRC-32 verification), adaptation-field PCR, and multi-packet PES demuxer
+// with 33-bit PTS/DTS decoding and strict bomb caps. Zero unsafe code.
+
+pub const TS_PACKET_SIZE: u64 = 188
+pub const TS_SYNC_BYTE: u8 = 0x47
+pub const PID_PAT: u16 = 0x0000
+pub const PID_NULL: u16 = 0x1fff
+
+pub const STREAM_TYPE_MPEG2_VIDEO: u8 = 0x02
+pub const STREAM_TYPE_AAC_ADTS: u8 = 0x0f
+pub const STREAM_TYPE_H264: u8 = 0x1b
+pub const STREAM_TYPE_H265: u8 = 0x24
+pub const STREAM_TYPE_AC3: u8 = 0x81
+
+pub const MAX_PES_BYTES: u64 = 16777216
+pub const MAX_PES_PACKETS: u64 = 4096
+
+@derive(Copy, Eq)
+pub enum TsError {
+    Truncated
+    BadSyncByte
+    InvalidAdaptationField
+    InvalidSectionLength
+    InvalidTableId
+    CrcMismatch
+    InvalidPesStartCode
+    InvalidTimestamp
+    LimitExceeded
+}
+
+@derive(Copy, Eq)
+pub struct TsHeader {
+    pub tei: bool
+    pub pusi: bool
+    pub priority: bool
+    pub pid: u16
+    pub scrambling: u8
+    pub has_adaptation: bool
+    pub has_payload: bool
+    pub continuity_counter: u8
+    pub payload_offset: u64
+    pub pcr_base_90k: Option<u64>
+}
+
+@derive(Copy, Eq)
+pub struct PatEntry {
+    pub program_number: u16
+    pub pmt_pid: u16
+}
+
+@derive(Copy, Eq)
+pub struct PmtStream {
+    pub stream_type: u8
+    pub elementary_pid: u16
+}
+
+pub struct PmtTable {
+    pub program_number: u16
+    pub pcr_pid: u16
+    pub streams: Vec<PmtStream>
+}
+
+pub struct PesPacket {
+    pub stream_id: u8
+    pub pts_90k: Option<u64>
+    pub dts_90k: Option<u64>
+    pub payload: Vec<u8>
+}
+
+pub struct DemuxResult {
+    pub pat: Vec<PatEntry>
+    pub pmt: Option<PmtTable>
+    pub packets_parsed: u64
+    pub pes_packets: Vec<PesPacket>
+}
+
+/// Computes ISO/IEC 13818-1 Annex A CRC-32/MPEG-2 (poly `0x04C11DB7`, init `0xFFFFFFFF`).
+@overflow(wrap)
+pub fn mpeg_crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xffffffffu32
+    for i in 0..data.len() {
+        crc = crc ^ (data[i].to_u32() << 24)
+        for _ in 0..8u64 {
+            if (crc & 0x80000000u32) != 0u32 {
+                crc = (crc << 1) ^ 0x04c11db7u32
+            } else {
+                crc = crc << 1
+            }
+        }
+    }
+    crc
+}
+
+priv fn read_u16_be(data: [u8], off: u64) -> u16 {
+    (data[off].to_u16() << 8) | data[off + 1].to_u16()
+}
+
+priv fn read_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24)
+        | (data[off + 1].to_u32() << 16)
+        | (data[off + 2].to_u32() << 8)
+        | data[off + 3].to_u32()
+}
+
+/// Returns a human-readable codec label for an ISO/IEC 13818-1 PMT `stream_type`.
+pub fn stream_type_name(st: u8) -> str {
+    match st {
+        STREAM_TYPE_MPEG2_VIDEO => "mpeg2-video",
+        STREAM_TYPE_AAC_ADTS => "aac-adts",
+        STREAM_TYPE_H264 => "h264",
+        STREAM_TYPE_H265 => "hevc",
+        STREAM_TYPE_AC3 => "ac3",
+        _ => "unknown",
+    }
+}
+
+/// Locates the first offset with 3 consecutive `0x47` sync bytes at 188-byte intervals.
+pub fn find_ts_sync(data: [u8]) -> Option<u64> {
+    if data.len() < TS_PACKET_SIZE { return .None }
+    let limit = if data.len() >= TS_PACKET_SIZE * 3 { data.len() - TS_PACKET_SIZE * 2 } else { data.len() }
+    for i in 0..limit {
+        if data[i] == TS_SYNC_BYTE {
+            if i + TS_PACKET_SIZE * 2 < data.len() {
+                if data[i + TS_PACKET_SIZE] == TS_SYNC_BYTE && data[i + TS_PACKET_SIZE * 2] == TS_SYNC_BYTE {
+                    return .Some(i)
+                }
+            } else {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Parses a single 188-byte MPEG-TS packet header and optional adaptation-field PCR base.
+pub fn parse_ts_packet_header(pkt: [u8]) -> TsHeader fails { TsError } {
+    if pkt.len() < TS_PACKET_SIZE { fail .Truncated }
+    if pkt[0] != TS_SYNC_BYTE { fail .BadSyncByte }
+    let b1 = pkt[1]
+    let b2 = pkt[2]
+    let b3 = pkt[3]
+    let tei = (b1 & 0x80u8) != 0u8
+    let pusi = (b1 & 0x40u8) != 0u8
+    let priority = (b1 & 0x20u8) != 0u8
+    let pid = ((b1 & 0x1fu8).to_u16() << 8) | b2.to_u16()
+    let scrambling = (b3 >> 6) & 0x03u8
+    let afc = (b3 >> 4) & 0x03u8
+    let has_adaptation = (afc & 0x02u8) != 0u8
+    let has_payload = (afc & 0x01u8) != 0u8
+    let continuity_counter = b3 & 0x0fu8
+
+    let off: u64 = 4
+    let pcr_base_90k: Option<u64> = .None
+    if has_adaptation {
+        let af_len = pkt[off].to_u64()
+        off += 1
+        if af_len > TS_PACKET_SIZE - off { fail .InvalidAdaptationField }
+        if af_len >= 7 {
+            let af_flags = pkt[off]
+            if (af_flags & 0x10u8) != 0u8 {
+                // PCR base is 33 bits in bytes off+1..off+5 (top bit of byte off+5).
+                let p0 = pkt[off + 1].to_u64()
+                let p1 = pkt[off + 2].to_u64()
+                let p2 = pkt[off + 3].to_u64()
+                let p3 = pkt[off + 4].to_u64()
+                let p4 = pkt[off + 5].to_u64()
+                let base = (p0 << 25) | (p1 << 17) | (p2 << 9) | (p3 << 1) | (p4 >> 7)
+                pcr_base_90k = .Some(base)
+            }
+        }
+        off += af_len
+    }
+    TsHeader {
+        tei,
+        pusi,
+        priority,
+        pid,
+        scrambling,
+        has_adaptation,
+        has_payload,
+        continuity_counter,
+        payload_offset: off,
+        pcr_base_90k,
+    }
+}
+
+priv fn section_bounds(payload: [u8], pusi: bool, want_table_id: u8) -> (u64, u64) fails { TsError } {
+    let start: u64 = 0
+    if pusi {
+        if payload.len() == 0 { fail .Truncated }
+        let ptr_field = payload[0].to_u64()
+        start = 1 + ptr_field
+    }
+    if start + 3 > payload.len() { fail .Truncated }
+    if payload[start] != want_table_id { fail .InvalidTableId }
+    let sec_len = ((payload[start + 1] & 0x0fu8).to_u64() << 8) | payload[start + 2].to_u64()
+    if sec_len < 9 || sec_len > 1021 || start + 3 + sec_len > payload.len() {
+        fail .InvalidSectionLength
+    }
+    let total_end = start + 3 + sec_len
+    let body_for_crc = payload[start..(total_end - 4)]
+    let want_crc = read_u32_be(payload, total_end - 4)
+    if mpeg_crc32(body_for_crc) != want_crc { fail .CrcMismatch }
+    (start, total_end - 4)
+}
+
+/// Parses and CRC-32 verifies an ISO/IEC 13818-1 PAT (`table_id = 0x00`) section.
+pub fn parse_pat_section(payload: [u8], pusi: bool) -> Vec<PatEntry> fails { TsError } {
+    let (start, data_end) = section_bounds(payload, pusi, 0x00u8)?
+    let pos = start + 8
+    let out: Vec<PatEntry> = []
+    while pos + 4 <= data_end {
+        let program_number = read_u16_be(payload, pos)
+        let pmt_pid = read_u16_be(payload, pos + 2) & 0x1fffu16
+        if program_number != 0u16 {
+            out.push(PatEntry { program_number, pmt_pid })
+        }
+        pos += 4
+    }
+    out
+}
+
+/// Parses and CRC-32 verifies an ISO/IEC 13818-1 PMT (`table_id = 0x02`) section.
+pub fn parse_pmt_section(payload: [u8], pusi: bool) -> PmtTable fails { TsError } {
+    let (start, data_end) = section_bounds(payload, pusi, 0x02u8)?
+    if start + 12 > data_end { fail .InvalidSectionLength }
+    let program_number = read_u16_be(payload, start + 3)
+    let pcr_pid = read_u16_be(payload, start + 8) & 0x1fffu16
+    let prog_info_len = read_u16_be(payload, start + 10).to_u64() & 0x0fffu64
+    let pos = start + 12
+    if prog_info_len > data_end - pos { fail .InvalidSectionLength }
+    pos += prog_info_len
+
+    let streams: Vec<PmtStream> = []
+    while pos + 5 <= data_end {
+        let stream_type = payload[pos]
+        let elementary_pid = read_u16_be(payload, pos + 1) & 0x1fffu16
+        let es_info_len = read_u16_be(payload, pos + 3).to_u64() & 0x0fffu64
+        pos += 5
+        if es_info_len > data_end - pos { fail .InvalidSectionLength }
+        pos += es_info_len
+        streams.push(PmtStream { stream_type, elementary_pid })
+    }
+    PmtTable { program_number, pcr_pid, streams }
+}
+
+/// Decodes a 5-byte ISO/IEC 13818-1 33-bit PTS or DTS timestamp with marker-bit checks.
+pub fn decode_ts_timestamp(b: [u8]) -> u64 fails { TsError } {
+    if b.len() < 5 { fail .Truncated }
+    if (b[0] & 0x01u8) == 0u8 || (b[2] & 0x01u8) == 0u8 || (b[4] & 0x01u8) == 0u8 {
+        fail .InvalidTimestamp
+    }
+    let hi = ((b[0] >> 1) & 0x07u8).to_u64() << 30
+    let mid_hi = b[1].to_u64() << 22
+    let mid = ((b[2] >> 1) & 0x7fu8).to_u64() << 15
+    let mid_lo = b[3].to_u64() << 7
+    let lo = ((b[4] >> 1) & 0x7fu8).to_u64()
+    hi | mid_hi | mid | mid_lo | lo
+}
+
+/// Parses an ISO/IEC 13818-1 PES packet, extracting `stream_id`, 33-bit `PTS`/`DTS`, and payload.
+pub fn parse_pes_packet(buf: [u8]) -> PesPacket fails { TsError } {
+    if buf.len() < 6 { fail .Truncated }
+    if buf[0] != 0u8 || buf[1] != 0u8 || buf[2] != 1u8 { fail .InvalidPesStartCode }
+    let stream_id = buf[3]
+    let pes_len = read_u16_be(buf, 4).to_u64()
+    let data_end = if pes_len == 0 {
+        buf.len()
+    } else if 6 + pes_len <= buf.len() {
+        6 + pes_len
+    } else {
+        buf.len()
+    }
+    // Check optional PES header (stream_id not padding/private_stream_2/etc.)
+    if stream_id == 0xbeu8 || stream_id == 0xbfu8 || stream_id == 0xbcu8 {
+        let pl: Vec<u8> = []
+        for i in 6..data_end { pl.push(buf[i]) }
+        return PesPacket { stream_id, pts_90k: .None, dts_90k: .None, payload: pl }
+    }
+    if data_end < 9 { fail .Truncated }
+    let flags = buf[7]
+    let hdr_len = buf[8].to_u64()
+    let hdr_start: u64 = 9
+    if hdr_len > data_end - hdr_start { fail .Truncated }
+    let pts_dts = (flags >> 6) & 0x03u8
+    let pts_90k: Option<u64> = .None
+    let dts_90k: Option<u64> = .None
+    if pts_dts == 2u8 && hdr_len >= 5 {
+        pts_90k = .Some(decode_ts_timestamp(buf[hdr_start..(hdr_start + 5)])?)
+    } else if pts_dts == 3u8 && hdr_len >= 10 {
+        pts_90k = .Some(decode_ts_timestamp(buf[hdr_start..(hdr_start + 5)])?)
+        dts_90k = .Some(decode_ts_timestamp(buf[(hdr_start + 5)..(hdr_start + 10)])?)
+    }
+    let pl_start = hdr_start + hdr_len
+    let payload: Vec<u8> = Vec.with_capacity(data_end - pl_start)
+    for i in pl_start..data_end { payload.push(buf[i]) }
+    PesPacket { stream_id, pts_90k, dts_90k, payload }
+}
+
+/// Demuxes a byte stream of 188-byte MPEG-TS packets: PAT -> PMT -> reassembled PES packets.
+pub fn demux_mpeg_ts(stream: [u8], target_pid: Option<u16>) -> DemuxResult fails { TsError } {
+    let .Some(sync) = find_ts_sync(stream) else { fail .BadSyncByte }
+    let pos = sync
+    let pat: Vec<PatEntry> = []
+    let pmt_pid: Option<u16> = .None
+    let pmt: Option<PmtTable> = .None
+    let active_pid: Option<u16> = target_pid
+    let cur_pes: Vec<u8> = []
+    let pes_packets: Vec<PesPacket> = []
+    let packets_parsed: u64 = 0
+
+    while pos + TS_PACKET_SIZE <= stream.len() {
+        let pkt = stream[pos..(pos + TS_PACKET_SIZE)]
+        pos += TS_PACKET_SIZE
+        let hdr = parse_ts_packet_header(pkt)?
+        packets_parsed += 1
+        if hdr.pid == PID_NULL || !hdr.has_payload || hdr.payload_offset >= TS_PACKET_SIZE {
+            continue
+        }
+        let pl = pkt[hdr.payload_offset..TS_PACKET_SIZE]
+        if hdr.pid == PID_PAT && hdr.pusi {
+            pat = parse_pat_section(pl, true)?
+            if pat.len() > 0 {
+                pmt_pid = .Some(pat[0].pmt_pid)
+            }
+        } else if pmt_pid is .Some(mp) && hdr.pid == mp && hdr.pusi {
+            let parsed_pmt = parse_pmt_section(pl, true)?
+            if active_pid.is_none() && parsed_pmt.streams.len() > 0 {
+                active_pid = .Some(parsed_pmt.streams[0].elementary_pid)
+            }
+            pmt = .Some(parsed_pmt)
+        } else if active_pid is .Some(tp) && hdr.pid == tp {
+            if hdr.pusi && cur_pes.len() > 0 {
+                if pes_packets.len() >= MAX_PES_PACKETS { fail .LimitExceeded }
+                pes_packets.push(parse_pes_packet(cur_pes.view_of())?)
+                cur_pes.clear()
+            }
+            if cur_pes.len() + pl.len() > MAX_PES_BYTES { fail .LimitExceeded }
+            for i in 0..pl.len() { cur_pes.push(pl[i]) }
+        }
+    }
+
+    if cur_pes.len() > 0 {
+        if pes_packets.len() >= MAX_PES_PACKETS { fail .LimitExceeded }
+        pes_packets.push(parse_pes_packet(cur_pes.view_of())?)
+    }
+
+    DemuxResult { pat, pmt, packets_parsed, pes_packets }
+}
