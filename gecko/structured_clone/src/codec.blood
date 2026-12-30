@@ -1,0 +1,450 @@
+namespace fireblood_gecko_structured_clone
+
+// 64-bit aligned little-endian JSStructuredCloneData serializer & deserializer with BackRef cycle support.
+
+priv fn write_u64_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xFFu64).to_u8())
+    out.push(((v >> 8) & 0xFFu64).to_u8())
+    out.push(((v >> 16) & 0xFFu64).to_u8())
+    out.push(((v >> 24) & 0xFFu64).to_u8())
+    out.push(((v >> 32) & 0xFFu64).to_u8())
+    out.push(((v >> 40) & 0xFFu64).to_u8())
+    out.push(((v >> 48) & 0xFFu64).to_u8())
+    out.push(((v >> 56) & 0xFFu64).to_u8())
+}
+
+priv fn write_pair(mut out: Vec<u8>, tag: u32, data: u32) {
+    write_u64_le(mut out, ((tag.to_u64()) << 32) | (data.to_u64()))
+}
+
+priv fn write_padded_bytes(mut out: Vec<u8>, data: [u8]) fails { CloneError } {
+    if out.len() + data.len() + 8 > SC_MAX_BYTES {
+        fail CloneError.TooManyBytes
+    }
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+    let rem = data.len() & 7
+    if rem != 0 {
+        for _ in 0..(8 - rem) {
+            out.push(0u8)
+        }
+    }
+}
+
+priv fn write_string_payload(mut out: Vec<u8>, s: str) fails { CloneError } {
+    let b = std.bytes.of_str(s)
+    if b.len() > 0xFFFFFFFFu64 {
+        fail CloneError.TooManyBytes
+    }
+    write_pair(mut out, SCTAG_STRING, b.len().to_u32())
+    write_padded_bytes(mut out, b)?
+}
+
+priv fn read_u64_le(buf: [u8], pos: u64) -> u64 fails { CloneError } {
+    if pos + 8 > buf.len() {
+        fail CloneError.Truncated
+    }
+    (buf[pos].to_u64())
+        | ((buf[pos + 1].to_u64()) << 8)
+        | ((buf[pos + 2].to_u64()) << 16)
+        | ((buf[pos + 3].to_u64()) << 24)
+        | ((buf[pos + 4].to_u64()) << 32)
+        | ((buf[pos + 5].to_u64()) << 40)
+        | ((buf[pos + 6].to_u64()) << 48)
+        | ((buf[pos + 7].to_u64()) << 56)
+}
+
+priv fn read_pair(buf: [u8], mut pos: u64) -> (u32, u32) fails { CloneError } {
+    let w = read_u64_le(buf, pos)?
+    pos += 8
+    (((w >> 32) & 0xFFFFFFFFu64).to_u32(), (w & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn read_padded_bytes(buf: [u8], mut pos: u64, len: u64) -> Vec<u8> fails { CloneError } {
+    if len > SC_MAX_BYTES {
+        fail CloneError.TooManyBytes
+    }
+    let padded = (len + 7) & (0xFFFFFFFFFFFFFFF8u64)
+    if pos + padded > buf.len() {
+        fail CloneError.Truncated
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        out.push(buf[pos + i])
+    }
+    pos += padded
+    out
+}
+
+priv fn read_string_payload(buf: [u8], mut pos: u64) -> str fails { CloneError } {
+    let (tag, slen) = read_pair(buf, mut pos)?
+    if tag != SCTAG_STRING {
+        fail CloneError.UnknownTag
+    }
+    let bytes = read_padded_bytes(buf, mut pos, slen.to_u64())?
+    std.text.from_utf8(bytes) catch { Malformed { .. } => fail CloneError.InvalidUtf8 }
+}
+
+priv fn typed_array_kind_to_u32(k: TypedArrayKind) -> u32 {
+    match k {
+        TypedArrayKind.Int8 => 0u32
+        TypedArrayKind.Uint8 => 1u32
+        TypedArrayKind.Uint8Clamped => 2u32
+        TypedArrayKind.Int16 => 3u32
+        TypedArrayKind.Uint16 => 4u32
+        TypedArrayKind.Int32 => 5u32
+        TypedArrayKind.Uint32 => 6u32
+        TypedArrayKind.Float32 => 7u32
+        TypedArrayKind.Float64 => 8u32
+        TypedArrayKind.BigInt64 => 9u32
+        TypedArrayKind.BigUint64 => 10u32
+    }
+}
+
+priv fn u32_to_typed_array_kind(v: u32) -> TypedArrayKind fails { CloneError } {
+    if v == 0u32 { return TypedArrayKind.Int8 }
+    if v == 1u32 { return TypedArrayKind.Uint8 }
+    if v == 2u32 { return TypedArrayKind.Uint8Clamped }
+    if v == 3u32 { return TypedArrayKind.Int16 }
+    if v == 4u32 { return TypedArrayKind.Uint16 }
+    if v == 5u32 { return TypedArrayKind.Int32 }
+    if v == 6u32 { return TypedArrayKind.Uint32 }
+    if v == 7u32 { return TypedArrayKind.Float32 }
+    if v == 8u32 { return TypedArrayKind.Float64 }
+    if v == 9u32 { return TypedArrayKind.BigInt64 }
+    if v == 10u32 { return TypedArrayKind.BigUint64 }
+    fail CloneError.UnknownTag
+}
+
+priv fn write_node(
+    g: CloneGraph,
+    node_id: u64,
+    depth: u64,
+    mut seen_objs: Map<u64, u32>,
+    mut next_obj_id: u32,
+    mut out: Vec<u8>,
+) fails { CloneError } {
+    if depth > SC_MAX_DEPTH {
+        fail CloneError.DepthExceeded
+    }
+    if node_id >= g.nodes.len() {
+        fail CloneError.InvalidBackref
+    }
+    if out.len() > SC_MAX_BYTES {
+        fail CloneError.TooManyBytes
+    }
+
+    // Primitives are encoded inline without BackRef table entries.
+    match g.nodes[node_id] {
+        CloneNode.Undefined => {
+            write_pair(mut out, SCTAG_UNDEFINED, 0u32)
+            return
+        }
+        CloneNode.Null => {
+            write_pair(mut out, SCTAG_NULL, 0u32)
+            return
+        }
+        CloneNode.Boolean(b) => {
+            write_pair(mut out, SCTAG_BOOLEAN, if b { 1u32 } else { 0u32 })
+            return
+        }
+        CloneNode.Int32(v) => {
+            write_pair(mut out, SCTAG_INT32, v.to_u32())
+            return
+        }
+        CloneNode.Float64(f) => {
+            write_pair(mut out, SCTAG_FLOAT64, 0u32)
+            write_u64_le(mut out, std.f64.to_bits(f))
+            return
+        }
+        CloneNode.String(s) => {
+            write_string_payload(mut out, s)?
+            return
+        }
+        CloneNode.NonCloneable => {
+            fail CloneError.NotCloneable
+        }
+        _ => ()
+    }
+
+    // Container / reference object: emit BackRef if already assigned an obj_id.
+    if seen_objs.lookup(node_id) is .Some(existing_id) {
+        write_pair(mut out, SCTAG_BACKREF, existing_id)
+        return
+    }
+    let oid = next_obj_id
+    next_obj_id += 1u32
+    seen_objs.insert(node_id, oid)
+
+    match g.nodes[node_id] {
+        CloneNode.Date(ms) => {
+            write_pair(mut out, SCTAG_DATE, 0u32)
+            write_u64_le(mut out, std.f64.to_bits(ms))
+        }
+        CloneNode.RegExp(pat, flags) => {
+            write_pair(mut out, SCTAG_REGEXP, flags)
+            write_string_payload(mut out, pat)?
+        }
+        CloneNode.ArrayBuffer(bytes) => {
+            if bytes.len() > 0xFFFFFFFFu64 { fail CloneError.TooManyBytes }
+            write_pair(mut out, SCTAG_ARRAY_BUFFER, bytes.len().to_u32())
+            write_padded_bytes(mut out, bytes)?
+        }
+        CloneNode.TypedArray(kind, byte_off, byte_len, buf_id) => {
+            write_pair(mut out, SCTAG_TYPED_ARRAY, typed_array_kind_to_u32(kind))
+            write_u64_le(mut out, byte_off)
+            write_u64_le(mut out, byte_len)
+            write_node(g, buf_id, depth + 1, mut seen_objs, mut next_obj_id, mut out)?
+        }
+        CloneNode.Array(elems) => {
+            write_pair(mut out, SCTAG_ARRAY, elems.len().to_u32())
+            for i in 0..elems.len() {
+                write_node(g, elems[i], depth + 1, mut seen_objs, mut next_obj_id, mut out)?
+            }
+        }
+        CloneNode.Object(props) => {
+            write_pair(mut out, SCTAG_OBJECT, props.len().to_u32())
+            for i in 0..props.len() {
+                write_string_payload(mut out, props[i].key)?
+                write_node(g, props[i].val, depth + 1, mut seen_objs, mut next_obj_id, mut out)?
+            }
+        }
+        CloneNode.Map(entries) => {
+            write_pair(mut out, SCTAG_MAP, entries.len().to_u32())
+            for i in 0..entries.len() {
+                write_node(g, entries[i].key, depth + 1, mut seen_objs, mut next_obj_id, mut out)?
+                write_node(g, entries[i].val, depth + 1, mut seen_objs, mut next_obj_id, mut out)?
+            }
+        }
+        CloneNode.Set(items) => {
+            write_pair(mut out, SCTAG_SET, items.len().to_u32())
+            for i in 0..items.len() {
+                write_node(g, items[i], depth + 1, mut seen_objs, mut next_obj_id, mut out)?
+            }
+        }
+        CloneNode.Error(name, msg) => {
+            write_pair(mut out, SCTAG_ERROR, 0u32)
+            write_string_payload(mut out, name)?
+            write_string_payload(mut out, msg)?
+        }
+        _ => ()
+    }
+}
+
+/// Serialize a `CloneGraph` into 64-bit aligned Gecko `JSStructuredCloneData` bytes.
+pub fn serialize_clone_graph(g: CloneGraph) -> Vec<u8> fails { CloneError } {
+    let out: Vec<u8> = []
+    write_pair(mut out, SCTAG_HEADER, SC_VERSION)
+    let scope_code = match g.scope {
+        CloneScope.SameProcess => 1u32
+        CloneScope.DifferentProcess => 2u32
+    }
+    write_pair(mut out, 0x434C4E45u32, scope_code)
+    let seen = Map.new<u64, u32>()
+    let next_obj_id: u32 = 0u32
+    write_node(g, g.root, 0, mut seen, mut next_obj_id, mut out)?
+    out
+}
+
+priv fn read_node(
+    buf: [u8],
+    mut pos: u64,
+    depth: u64,
+    mut nodes: Vec<CloneNode>,
+    mut obj_table: Vec<u64>,
+) -> u64 fails { CloneError } {
+    if depth > SC_MAX_DEPTH {
+        fail CloneError.DepthExceeded
+    }
+    if nodes.len() >= SC_MAX_NODES {
+        fail CloneError.TooManyNodes
+    }
+    let (tag, data) = read_pair(buf, mut pos)?
+
+    if tag == SCTAG_UNDEFINED {
+        let id = nodes.len()
+        nodes.push(CloneNode.Undefined)
+        return id
+    }
+    if tag == SCTAG_NULL {
+        let id = nodes.len()
+        nodes.push(CloneNode.Null)
+        return id
+    }
+    if tag == SCTAG_BOOLEAN {
+        let id = nodes.len()
+        nodes.push(CloneNode.Boolean(data != 0u32))
+        return id
+    }
+    if tag == SCTAG_INT32 {
+        let id = nodes.len()
+        nodes.push(CloneNode.Int32(data.to_i32()))
+        return id
+    }
+    if tag == SCTAG_FLOAT64 {
+        let bits = read_u64_le(buf, pos)?
+        pos += 8
+        let id = nodes.len()
+        nodes.push(CloneNode.Float64(std.f64.from_bits(bits)))
+        return id
+    }
+    if tag == SCTAG_STRING {
+        let bytes = read_padded_bytes(buf, mut pos, data.to_u64())?
+        let s = std.text.from_utf8(bytes) catch { Malformed { .. } => fail CloneError.InvalidUtf8 }
+        let id = nodes.len()
+        nodes.push(CloneNode.String(s))
+        return id
+    }
+    if tag == SCTAG_BACKREF {
+        let idx = data.to_u64()
+        if idx >= obj_table.len() {
+            fail CloneError.InvalidBackref
+        }
+        return obj_table[idx]
+    }
+    if tag == SCTAG_NON_CLONEABLE {
+        fail CloneError.NotCloneable
+    }
+    if tag == SCTAG_DATE {
+        let bits = read_u64_le(buf, pos)?
+        pos += 8
+        let id = nodes.len()
+        nodes.push(CloneNode.Date(std.f64.from_bits(bits)))
+        obj_table.push(id)
+        return id
+    }
+    if tag == SCTAG_REGEXP {
+        let pat = read_string_payload(buf, mut pos)?
+        let id = nodes.len()
+        nodes.push(CloneNode.RegExp(pat, data))
+        obj_table.push(id)
+        return id
+    }
+    if tag == SCTAG_ARRAY_BUFFER {
+        let bytes = read_padded_bytes(buf, mut pos, data.to_u64())?
+        let id = nodes.len()
+        nodes.push(CloneNode.ArrayBuffer(bytes))
+        obj_table.push(id)
+        return id
+    }
+    if tag == SCTAG_TYPED_ARRAY {
+        let kind = u32_to_typed_array_kind(data)?
+        let byte_off = read_u64_le(buf, pos)?
+        pos += 8
+        let byte_len = read_u64_le(buf, pos)?
+        pos += 8
+        // Reserve node & obj_table slot BEFORE recursing so self-refs resolve accurately.
+        let id = nodes.len()
+        nodes.push(CloneNode.Null)
+        obj_table.push(id)
+        let buf_id = read_node(buf, mut pos, depth + 1, mut nodes, mut obj_table)?
+        nodes[id] = CloneNode.TypedArray(kind, byte_off, byte_len, buf_id)
+        return id
+    }
+    if tag == SCTAG_ARRAY {
+        let count = data.to_u64()
+        if count > SC_MAX_NODES { fail CloneError.TooManyNodes }
+        let id = nodes.len()
+        nodes.push(CloneNode.Null)
+        obj_table.push(id)
+        let elems: Vec<u64> = Vec.with_capacity(count)
+        for _ in 0..count {
+            elems.push(read_node(buf, mut pos, depth + 1, mut nodes, mut obj_table)?)
+        }
+        nodes[id] = CloneNode.Array(elems)
+        return id
+    }
+    if tag == SCTAG_OBJECT {
+        let count = data.to_u64()
+        if count > SC_MAX_NODES { fail CloneError.TooManyNodes }
+        let id = nodes.len()
+        nodes.push(CloneNode.Null)
+        obj_table.push(id)
+        let props: Vec<PropEntry> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let k = read_string_payload(buf, mut pos)?
+            let v = read_node(buf, mut pos, depth + 1, mut nodes, mut obj_table)?
+            props.push(PropEntry { key: k, val: v })
+        }
+        nodes[id] = CloneNode.Object(props)
+        return id
+    }
+    if tag == SCTAG_MAP {
+        let count = data.to_u64()
+        if count > SC_MAX_NODES { fail CloneError.TooManyNodes }
+        let id = nodes.len()
+        nodes.push(CloneNode.Null)
+        obj_table.push(id)
+        let entries: Vec<KvEntry> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let k = read_node(buf, mut pos, depth + 1, mut nodes, mut obj_table)?
+            let v = read_node(buf, mut pos, depth + 1, mut nodes, mut obj_table)?
+            entries.push(KvEntry { key: k, val: v })
+        }
+        nodes[id] = CloneNode.Map(entries)
+        return id
+    }
+    if tag == SCTAG_SET {
+        let count = data.to_u64()
+        if count > SC_MAX_NODES { fail CloneError.TooManyNodes }
+        let id = nodes.len()
+        nodes.push(CloneNode.Null)
+        obj_table.push(id)
+        let items: Vec<u64> = Vec.with_capacity(count)
+        for _ in 0..count {
+            items.push(read_node(buf, mut pos, depth + 1, mut nodes, mut obj_table)?)
+        }
+        nodes[id] = CloneNode.Set(items)
+        return id
+    }
+    if tag == SCTAG_ERROR {
+        let name = read_string_payload(buf, mut pos)?
+        let msg = read_string_payload(buf, mut pos)?
+        let id = nodes.len()
+        nodes.push(CloneNode.Error(name, msg))
+        obj_table.push(id)
+        return id
+    }
+    fail CloneError.UnknownTag
+}
+
+/// Deserialize a 64-bit aligned Gecko `JSStructuredCloneData` buffer back into a `CloneGraph`.
+pub fn deserialize_clone_graph(buf: [u8]) -> CloneGraph fails { CloneError } {
+    if buf.len() > SC_MAX_BYTES {
+        fail CloneError.TooManyBytes
+    }
+    if (buf.len() & 7) != 0 {
+        fail CloneError.NotAligned
+    }
+    if buf.len() < 16 {
+        fail CloneError.Truncated
+    }
+    let pos: u64 = 0
+    let (hdr_tag, hdr_ver) = read_pair(buf, mut pos)?
+    if hdr_tag != SCTAG_HEADER {
+        fail CloneError.BadHeader
+    }
+    if hdr_ver != SC_VERSION {
+        fail CloneError.UnsupportedVersion
+    }
+    let (magic, scope_code) = read_pair(buf, mut pos)?
+    if magic != 0x434C4E45u32 {
+        fail CloneError.BadHeader
+    }
+    let scope = if scope_code == 1u32 {
+        CloneScope.SameProcess
+    } else if scope_code == 2u32 {
+        CloneScope.DifferentProcess
+    } else {
+        fail CloneError.BadHeader
+    }
+
+    let nodes: Vec<CloneNode> = []
+    let obj_table: Vec<u64> = []
+    let root = read_node(buf, mut pos, 0, mut nodes, mut obj_table)?
+    if pos != buf.len() {
+        fail CloneError.TrailingBytes
+    }
+    CloneGraph { scope: scope, nodes: nodes, root: root }
+}
