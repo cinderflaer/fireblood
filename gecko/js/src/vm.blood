@@ -78,6 +78,13 @@ pub enum NativeFnKind {
     Float64ArrayCtor
     BigInt64ArrayCtor
     BigUint64ArrayCtor
+    WebAssemblyObj
+    WasmModuleCtor
+    WasmInstanceCtor
+    WasmMemoryCtor
+    WasmCompileErrorCtor
+    WasmLinkErrorCtor
+    WasmRuntimeErrorCtor
     IteratorCtor
     ArrayBufferCtor
     DataViewCtor
@@ -230,6 +237,11 @@ pub struct JsVm {
     pub session_storage_keys: Vec<str>
     pub perf_entries: Vec<u32>
     pub array_buffers: Vec<Vec<u8>>
+    pub wasm_modules: Vec<Vec<u8>>
+    pub wasm_instances: Vec<fireblood_gecko_wasm_interp.WasmInstance>
+    pub wasm_mem_buf_ids: Vec<u32>
+    pub wasm_mem_buf_oids: Vec<u32>
+    pub wasm_exports: Vec<WasmExportHandle>
     pub match_groups: Map<u32, u32>
     pub match_indices: Map<u32, u32>
     pub match_index: Map<u32, u64>
@@ -362,6 +374,11 @@ pub fn JsVm.new(cfg: JsEnvConfig) -> JsVm {
         session_storage_keys: [],
         perf_entries: [],
         array_buffers: [],
+        wasm_modules: [],
+        wasm_instances: [],
+        wasm_mem_buf_ids: [],
+        wasm_mem_buf_oids: [],
+        wasm_exports: [],
         match_groups: Map.new(),
         match_indices: Map.new(),
         match_index: Map.new(),
@@ -768,6 +785,7 @@ priv fn lookup_global(vm: JsVm, env_id: u32, name: str) -> JsVal {
         "Float64Array" => .NativeFn(.Float64ArrayCtor),
         "BigInt64Array" => .NativeFn(.BigInt64ArrayCtor),
         "BigUint64Array" => .NativeFn(.BigUint64ArrayCtor),
+        "WebAssembly" => .NativeFn(.WebAssemblyObj),
         "Iterator" => .NativeFn(.IteratorCtor),
         "ArrayBuffer" => .NativeFn(.ArrayBufferCtor),
         "DataView" => .NativeFn(.DataViewCtor),
@@ -1335,6 +1353,17 @@ priv fn get_prop_val(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, 
                 .Some(v) => .Str(v),
                 .None => .Undefined,
             })
+        }
+        .NativeFn(.WebAssemblyObj) => {
+            match prop {
+                "Module" => .Ok(.NativeFn(.WasmModuleCtor)),
+                "Instance" => .Ok(.NativeFn(.WasmInstanceCtor)),
+                "Memory" => .Ok(.NativeFn(.WasmMemoryCtor)),
+                "CompileError" => .Ok(.NativeFn(.WasmCompileErrorCtor)),
+                "LinkError" => .Ok(.NativeFn(.WasmLinkErrorCtor)),
+                "RuntimeError" => .Ok(.NativeFn(.WasmRuntimeErrorCtor)),
+                _ => .Ok(.Undefined),
+            }
         }
         .MediaQueryList { matches, media } => {
             match prop {
@@ -5325,6 +5354,17 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
         .NativeFn(.PerformanceObj) => {
             perf_call_method(mut vm, method, args)
         }
+        .NativeFn(.WebAssemblyObj) => {
+            match method {
+                "validate" => wasm_validate(vm, args),
+                "compile" => .Ok(wasm_compile_promise(mut vm, args)),
+                "instantiate" => .Ok(wasm_instantiate_promise(mut vm, args)),
+                _ => .Ok(.Undefined),
+            }
+        }
+        .NativeFn(.WasmModuleCtor) => {
+            wasm_module_static_method(mut vm, method, args)
+        }
         .NativeFn(.ArrayBufferCtor) => {
             if method == "isView" {
                 let hit = if args.len() > 0u64 && args[0u64] is .Obj(oid) {
@@ -5835,6 +5875,9 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
             if obj_get_own(vm, oid, "__is_dataview").is_some() {
                 return dataview_call_method(mut vm, oid, method, args)
             }
+            if obj_get_own(vm, oid, "__is_wasm_memory").is_some() {
+                return wasm_memory_call_method(mut vm, oid, method, args)
+            }
             if obj_get_own(vm, oid, "__is_comp_stream").is_some() {
                 return compression_stream_call_method(mut vm, oid, method, args)
             }
@@ -5972,6 +6015,8 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                 .Ok(vm_call_closure_sync_this(mut vm, mut doc, cid, args, .Obj(oid)))
             } else if prop_val is .BoundFunc(bid) {
                 .Ok(vm_call_bound_sync(mut vm, mut doc, bid, args))
+            } else if prop_val is .Obj(wfn_oid) && obj_get_own(vm, wfn_oid, "__is_wasm_fn").is_some() {
+                wasm_call_fn_obj(mut vm, wfn_oid, args)
             } else if prop_val is .NativeFn(nk) {
                 .Ok(call_native(mut vm, mut doc, nk, args))
             } else if prop_val is .IntlCollatorCompare(col_oid) {
@@ -6278,6 +6323,11 @@ priv fn vm_invoke_callee(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocume
             } else if obj_get_own(vm, poid, "__is_proxy_revoke").is_some() {
                 proxy_do_revoke(mut vm, poid)
                 vm.stack.push(.Undefined)
+            } else if obj_get_own(vm, poid, "__is_wasm_fn").is_some() {
+                match wasm_call_fn_obj(mut vm, poid, args) {
+                    .Ok(rv) => vm.stack.push(move rv)
+                    .Err(msg) => { let _ = vm_throw_val(mut vm, .Str(move msg)) }
+                }
             } else {
                 vm.stack.push(.Undefined)
             }
@@ -6954,6 +7004,36 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                             if !vm_throw_val(mut vm, .Str(move msg)) { return false }
                         }
                     }
+                } else if callee is .NativeFn(.WasmModuleCtor) {
+                    match wasm_module_construct(mut vm, args.view_of()) {
+                        .Ok(res) => vm.stack.push(move res)
+                        .Err(msg) => {
+                            if !vm_throw_val(mut vm, .Str(move msg)) { return false }
+                        }
+                    }
+                } else if callee is .NativeFn(.WasmInstanceCtor) {
+                    match wasm_instance_construct(mut vm, args.view_of()) {
+                        .Ok(res) => vm.stack.push(move res)
+                        .Err(msg) => {
+                            if !vm_throw_val(mut vm, .Str(move msg)) { return false }
+                        }
+                    }
+                } else if callee is .NativeFn(.WasmMemoryCtor) {
+                    match wasm_memory_construct(mut vm, args.view_of()) {
+                        .Ok(res) => vm.stack.push(move res)
+                        .Err(msg) => {
+                            if !vm_throw_val(mut vm, .Str(move msg)) { return false }
+                        }
+                    }
+                } else if callee is .NativeFn(.WasmCompileErrorCtor) {
+                    let msg = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+                    vm.stack.push(.Obj(wasm_make_err_obj(mut vm, "CompileError", msg)))
+                } else if callee is .NativeFn(.WasmLinkErrorCtor) {
+                    let msg = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+                    vm.stack.push(.Obj(wasm_make_err_obj(mut vm, "LinkError", msg)))
+                } else if callee is .NativeFn(.WasmRuntimeErrorCtor) {
+                    let msg = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+                    vm.stack.push(.Obj(wasm_make_err_obj(mut vm, "RuntimeError", msg)))
                 } else if callee is .NativeFn(.ProxyCtor) {
                     match proxy_construct(mut vm, args.view_of()) {
                         .Ok(poid) => vm.stack.push(.Obj(poid))
@@ -7069,6 +7149,36 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                             if !vm_throw_val(mut vm, .Str(move msg)) { return false }
                         }
                     }
+                } else if callee is .NativeFn(.WasmModuleCtor) {
+                    match wasm_module_construct(mut vm, args.view_of()) {
+                        .Ok(res) => vm.stack.push(move res)
+                        .Err(msg) => {
+                            if !vm_throw_val(mut vm, .Str(move msg)) { return false }
+                        }
+                    }
+                } else if callee is .NativeFn(.WasmInstanceCtor) {
+                    match wasm_instance_construct(mut vm, args.view_of()) {
+                        .Ok(res) => vm.stack.push(move res)
+                        .Err(msg) => {
+                            if !vm_throw_val(mut vm, .Str(move msg)) { return false }
+                        }
+                    }
+                } else if callee is .NativeFn(.WasmMemoryCtor) {
+                    match wasm_memory_construct(mut vm, args.view_of()) {
+                        .Ok(res) => vm.stack.push(move res)
+                        .Err(msg) => {
+                            if !vm_throw_val(mut vm, .Str(move msg)) { return false }
+                        }
+                    }
+                } else if callee is .NativeFn(.WasmCompileErrorCtor) {
+                    let msg = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+                    vm.stack.push(.Obj(wasm_make_err_obj(mut vm, "CompileError", msg)))
+                } else if callee is .NativeFn(.WasmLinkErrorCtor) {
+                    let msg = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+                    vm.stack.push(.Obj(wasm_make_err_obj(mut vm, "LinkError", msg)))
+                } else if callee is .NativeFn(.WasmRuntimeErrorCtor) {
+                    let msg = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+                    vm.stack.push(.Obj(wasm_make_err_obj(mut vm, "RuntimeError", msg)))
                 } else if callee is .NativeFn(.ProxyCtor) {
                     match proxy_construct(mut vm, args.view_of()) {
                         .Ok(poid) => vm.stack.push(.Obj(poid))
@@ -7186,7 +7296,7 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                                 "bigint"
                             } else if obj_get_own(vm, oid, "__is_proxy").is_some() && proxy_is_func_target(vm, oid) {
                                 "function"
-                            } else if obj_get_own(vm, oid, "__is_proxy_revoke").is_some() || obj_get_own(vm, oid, "__ctor").is_some() {
+                            } else if obj_get_own(vm, oid, "__is_proxy_revoke").is_some() || obj_get_own(vm, oid, "__ctor").is_some() || obj_get_own(vm, oid, "__is_wasm_fn").is_some() {
                                 "function"
                             } else {
                                 "object"

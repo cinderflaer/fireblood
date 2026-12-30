@@ -1,0 +1,499 @@
+namespace fireblood_gecko_js
+
+// Live pure-Blood WebAssembly JS API composing fireblood_gecko_wasm_interp + fireblood_gecko_wasmparser.
+// Supports validate, Module (exports/imports), Instance (functions + synced linear Memory + globals),
+// async compile/instantiate Promises, and CompileError / LinkError / RuntimeError. Zero unsafe.
+
+pub struct WasmExportHandle {
+    pub inst_id: u32
+    pub name: str
+}
+
+priv const MAX_WASM_EXEC_STEPS: u64 = 2_000_000u64
+
+priv fn wasm_trap_msg(e: fireblood_gecko_wasm_interp.TrapError) -> str {
+    match e {
+        .InvalidModule => "Invalid WebAssembly module",
+        .ExportNotFound => "Export not found",
+        .TypeMismatch => "Type mismatch",
+        .Unreachable => "unreachable",
+        .DivByZero => "divide by zero",
+        .IntOverflow => "integer overflow",
+        .OutOfBoundsMemory => "memory access out of bounds",
+        .UndefinedElement => "undefined element",
+        .IndirectCallTypeMismatch => "indirect call type mismatch",
+        .CallStackExhausted => "call stack exhausted",
+        .OutOfFuel => "execution step budget exceeded",
+        .StackUnderflow => "stack underflow",
+        .InvalidConversion => "invalid conversion to integer",
+        .UnsupportedFeature => "unsupported WebAssembly feature",
+        .ImportMissing => "missing import",
+        .ProcExit { code } => "process exited with code $code",
+    }
+}
+
+priv fn wasm_make_err_obj(mut vm: JsVm, err_name: str, msg: str) -> u32 {
+    let oid = alloc_obj(mut vm)
+    obj_set(mut vm, oid, "__is_error", .Bool(true))
+    obj_set(mut vm, oid, "name", .Str(err_name.clone()))
+    obj_set(mut vm, oid, "message", .Str(msg.clone()))
+    oid
+}
+
+priv fn wasm_bytes_from_js(vm: JsVm, val: JsVal) -> Result<Vec<u8>, str> {
+    match val {
+        .Arr(aid) => {
+            let ai = aid.to_u64()
+            if ai >= vm.arrs.len() {
+                return .Ok([])
+            }
+            let n = vm.arrs[ai].items.len()
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                out.push((js_val_to_num(vm.arrs[ai].items[i].clone()).to_i64() & 0xFFi64).to_u8())
+            }
+            .Ok(move out)
+        }
+        .Obj(oid) => {
+            if ta_get_meta(vm, oid) is .Some((tk, bi, byte_off, elem_len)) {
+                let nbytes = elem_len * ta_bpe(tk)
+                let total = vm.array_buffers[bi].len()
+                let end = if byte_off + nbytes <= total { byte_off + nbytes } else { total }
+                let out: Vec<u8> = Vec.with_capacity(if end > byte_off { end - byte_off } else { 0u64 })
+                if byte_off < end {
+                    for i in byte_off..end {
+                        out.push(vm.array_buffers[bi][i])
+                    }
+                }
+                return .Ok(move out)
+            }
+            if obj_get_own(vm, oid, "__is_dataview").is_some() {
+                if obj_get_own(vm, oid, "__dv_buf_id") is .Some(.Num(bf)) {
+                    let bi = bf.to_u64()
+                    let off = match obj_get_own(vm, oid, "byteOffset") { .Some(.Num(f)) => f.to_u64(), _ => 0u64 }
+                    let blen = match obj_get_own(vm, oid, "byteLength") { .Some(.Num(f)) => f.to_u64(), _ => 0u64 }
+                    if bi < vm.array_buffers.len() {
+                        let total = vm.array_buffers[bi].len()
+                        let end = if off + blen <= total { off + blen } else { total }
+                        let out: Vec<u8> = Vec.with_capacity(if end > off { end - off } else { 0u64 })
+                        if off < end {
+                            for i in off..end {
+                                out.push(vm.array_buffers[bi][i])
+                            }
+                        }
+                        return .Ok(move out)
+                    }
+                }
+            }
+            if obj_get_own(vm, oid, "__ab_id") is .Some(.Num(bf)) {
+                let bi = bf.to_u64()
+                if bi < vm.array_buffers.len() {
+                    let n = vm.array_buffers[bi].len()
+                    let out: Vec<u8> = Vec.with_capacity(n)
+                    for i in 0u64..n {
+                        out.push(vm.array_buffers[bi][i])
+                    }
+                    return .Ok(move out)
+                }
+            }
+            .Err("TypeError: WebAssembly source must be an ArrayBuffer or TypedArray")
+        }
+        _ => .Err("TypeError: WebAssembly source must be an ArrayBuffer or TypedArray"),
+    }
+}
+
+priv fn wasm_export_kind_str(kind: u8) -> str {
+    match kind {
+        0u8 => "function",
+        1u8 => "table",
+        2u8 => "memory",
+        3u8 => "global",
+        _ => "unknown",
+    }
+}
+
+priv fn wasm_val_to_js(mut vm: JsVm, v: fireblood_gecko_wasm_interp.Val) -> JsVal {
+    match v {
+        .I32 { v: x } => .Num(x.to_f64()),
+        .I64 { v: x } => .Obj(make_bigint_obj(mut vm, x)),
+        .F32 { v: x } => .Num(x.to_f64()),
+        .F64 { v: x } => .Num(x),
+    }
+}
+
+priv fn js_to_wasm_val(vm: JsVm, val: JsVal, wt: fireblood_gecko_wasm_interp.WasmValType) -> fireblood_gecko_wasm_interp.Val {
+    match wt {
+        .I32 => {
+            let nf = js_val_to_num(val)
+            let iv = if nf == nf { (nf.to_i64() & 0xFFFF_FFFFi64).to_i32() } else { 0i32 }
+            .I32 { v: iv }
+        }
+        .I64 => {
+            let iv = match bigint_get_i64(vm, val) {
+                .Some(b) => b,
+                .None => {
+                    let nf = js_val_to_num(val)
+                    if nf == nf { nf.to_i64() } else { 0i64 }
+                }
+            }
+            .I64 { v: iv }
+        }
+        .F32 => .F32 { v: js_val_to_num(val).to_f32() },
+        .F64 => .F64 { v: js_val_to_num(val) },
+    }
+}
+
+priv fn wasm_validate_raw(bytes: [u8]) -> bool {
+    if bytes.len() < 8u64 {
+        return false
+    }
+    let vr = try { fireblood_gecko_wasmparser.validate(bytes)? }
+    if vr.is_err() {
+        return false
+    }
+    let dr = try { fireblood_gecko_wasm_interp.decode_wasm_module(bytes)? }
+    dr.is_ok()
+}
+
+priv fn wasm_sync_mem_to_vm(mut vm: JsVm, inst_id: u32) {
+    let ii = inst_id.to_u64()
+    if ii >= vm.wasm_instances.len() {
+        return
+    }
+    let mem_len = vm.wasm_instances[ii].memory.len()
+    let ab_id = if ii < vm.wasm_mem_buf_ids.len() { vm.wasm_mem_buf_ids[ii] } else { return }
+    let abi = ab_id.to_u64()
+    if abi >= vm.array_buffers.len() {
+        return
+    }
+    let copy: Vec<u8> = Vec.with_capacity(mem_len)
+    for i in 0u64..mem_len {
+        copy.push(vm.wasm_instances[ii].memory[i])
+    }
+    vm.array_buffers[abi] = move copy
+    if ii < vm.wasm_mem_buf_oids.len() {
+        let boid = vm.wasm_mem_buf_oids[ii]
+        if boid != 0xFFFF_FFFFu32 {
+            obj_set(mut vm, boid, "byteLength", .Num(mem_len.to_f64()))
+        }
+    }
+}
+
+priv fn wasm_sync_vm_to_mem(mut vm: JsVm, inst_id: u32) {
+    let ii = inst_id.to_u64()
+    if ii >= vm.wasm_instances.len() || ii >= vm.wasm_mem_buf_ids.len() {
+        return
+    }
+    let abi = vm.wasm_mem_buf_ids[ii].to_u64()
+    if abi >= vm.array_buffers.len() {
+        return
+    }
+    let ab_len = vm.array_buffers[abi].len()
+    let mem_len = vm.wasm_instances[ii].memory.len()
+    let n = if ab_len < mem_len { ab_len } else { mem_len }
+    for i in 0u64..n {
+        vm.wasm_instances[ii].memory[i] = vm.array_buffers[abi][i]
+    }
+}
+
+pub fn wasm_validate(vm: JsVm, args: [JsVal]) -> Result<JsVal, str> {
+    if args.len() == 0u64 {
+        return .Ok(.Bool(false))
+    }
+    let bytes = wasm_bytes_from_js(vm, args[0u64].clone())?
+    .Ok(.Bool(wasm_validate_raw(bytes.view_of())))
+}
+
+pub fn wasm_module_construct(mut vm: JsVm, args: [JsVal]) -> Result<JsVal, str> {
+    if args.len() == 0u64 {
+        return .Err("CompileError: WebAssembly.Module requires a buffer argument")
+    }
+    let bytes = wasm_bytes_from_js(vm, args[0u64].clone())?
+    if !wasm_validate_raw(bytes.view_of()) {
+        return .Err("CompileError: WebAssembly.Module: invalid or corrupt WebAssembly binary")
+    }
+    let mid = vm.wasm_modules.len().to_u32()
+    vm.wasm_modules.push(move bytes)
+    let oid = alloc_obj(mut vm)
+    obj_set(mut vm, oid, "__is_wasm_module", .Bool(true))
+    obj_set(mut vm, oid, "__wasm_mod_id", .Num(mid.to_f64()))
+    .Ok(.Obj(oid))
+}
+
+pub fn wasm_module_static_method(mut vm: JsVm, method: str, args: [JsVal]) -> Result<JsVal, str> {
+    if args.len() == 0u64 {
+        return .Err("TypeError: WebAssembly.Module.$method requires a Module argument")
+    }
+    let .Obj(moid) = args[0u64] else {
+        return .Err("TypeError: Argument must be a WebAssembly.Module")
+    }
+    let .Some(.Num(mid_f)) = obj_get_own(vm, moid, "__wasm_mod_id") else {
+        return .Err("TypeError: Argument must be a WebAssembly.Module")
+    }
+    let mi = mid_f.to_u64()
+    if mi >= vm.wasm_modules.len() {
+        return .Err("TypeError: Invalid WebAssembly.Module")
+    }
+    let decoded = fireblood_gecko_wasm_interp.decode_wasm_module(vm.wasm_modules[mi].view_of()) catch {
+        e => return .Err("CompileError: ${wasm_trap_msg(e)}"),
+    }
+    if method == "exports" {
+        let items: Vec<JsVal> = []
+        for i in 0u64..decoded.exports.len() {
+            let entry = alloc_obj(mut vm)
+            obj_set(mut vm, entry, "name", .Str(decoded.exports[i].name.clone()))
+            obj_set(mut vm, entry, "kind", .Str(wasm_export_kind_str(decoded.exports[i].kind)))
+            items.push(.Obj(entry))
+        }
+        return .Ok(.Arr(alloc_arr(mut vm, move items)))
+    }
+    if method == "imports" {
+        let items: Vec<JsVal> = []
+        for i in 0u64..decoded.imports.len() {
+            let entry = alloc_obj(mut vm)
+            obj_set(mut vm, entry, "module", .Str(decoded.imports[i].module.clone()))
+            obj_set(mut vm, entry, "name", .Str(decoded.imports[i].name.clone()))
+            obj_set(mut vm, entry, "kind", .Str("function"))
+            items.push(.Obj(entry))
+        }
+        return .Ok(.Arr(alloc_arr(mut vm, move items)))
+    }
+    .Ok(.Undefined)
+}
+
+pub fn wasm_instance_construct(mut vm: JsVm, args: [JsVal]) -> Result<JsVal, str> {
+    if args.len() == 0u64 {
+        return .Err("TypeError: WebAssembly.Instance requires a Module argument")
+    }
+    let .Obj(moid) = args[0u64] else {
+        return .Err("TypeError: Argument must be a WebAssembly.Module")
+    }
+    let .Some(.Num(mid_f)) = obj_get_own(vm, moid, "__wasm_mod_id") else {
+        return .Err("TypeError: Argument must be a WebAssembly.Module")
+    }
+    let mi = mid_f.to_u64()
+    if mi >= vm.wasm_modules.len() {
+        return .Err("TypeError: Invalid WebAssembly.Module")
+    }
+    let inst = fireblood_gecko_wasm_interp.instantiate(vm.wasm_modules[mi].view_of()) catch {
+        e => return .Err("RuntimeError: ${wasm_trap_msg(e)}"),
+    }
+    let iid = vm.wasm_instances.len().to_u32()
+    let mem_copy: Vec<u8> = Vec.with_capacity(inst.memory.len())
+    for i in 0u64..inst.memory.len() {
+        mem_copy.push(inst.memory[i])
+    }
+    let (buf_oid, ab_id) = make_array_buffer_pair(mut vm, move mem_copy)
+    vm.wasm_mem_buf_ids.push(ab_id)
+    vm.wasm_mem_buf_oids.push(buf_oid)
+
+    let exports_oid = alloc_obj(mut vm)
+    let export_count = inst.module.exports.len()
+    for i in 0u64..export_count {
+        let ex_name = inst.module.exports[i].name.clone()
+        let ex_kind = inst.module.exports[i].kind
+        let ex_idx = inst.module.exports[i].index
+        if ex_kind == 0u8 {
+            let fn_id = vm.wasm_exports.len().to_u32()
+            vm.wasm_exports.push(WasmExportHandle { inst_id: iid, name: ex_name.clone() })
+            let fn_oid = alloc_obj(mut vm)
+            obj_set(mut vm, fn_oid, "__is_wasm_fn", .Bool(true))
+            obj_set(mut vm, fn_oid, "__wasm_fn_id", .Num(fn_id.to_f64()))
+            obj_set(mut vm, exports_oid, ex_name, .Obj(fn_oid))
+        } else if ex_kind == 2u8 {
+            let mem_oid = alloc_obj(mut vm)
+            obj_set(mut vm, mem_oid, "__is_wasm_memory", .Bool(true))
+            obj_set(mut vm, mem_oid, "__wasm_inst_id", .Num(iid.to_f64()))
+            obj_set(mut vm, mem_oid, "buffer", .Obj(buf_oid))
+            obj_set(mut vm, exports_oid, ex_name, .Obj(mem_oid))
+        } else if ex_kind == 3u8 {
+            let gi = ex_idx.to_u64()
+            if gi < inst.globals.len() {
+                let gv = wasm_val_to_js(mut vm, inst.globals[gi])
+                obj_set(mut vm, exports_oid, ex_name, move gv)
+            }
+        }
+    }
+    vm.wasm_instances.push(move inst)
+
+    let inst_oid = alloc_obj(mut vm)
+    obj_set(mut vm, inst_oid, "__is_wasm_instance", .Bool(true))
+    obj_set(mut vm, inst_oid, "__wasm_inst_id", .Num(iid.to_f64()))
+    obj_set(mut vm, inst_oid, "exports", .Obj(exports_oid))
+    .Ok(.Obj(inst_oid))
+}
+
+pub fn wasm_memory_construct(mut vm: JsVm, args: [JsVal]) -> Result<JsVal, str> {
+    let init_pages: u64 = if args.len() > 0u64 && args[0u64] is .Obj(opts) {
+        match obj_get_own(vm, opts, "initial") {
+            .Some(v) => {
+                let n = js_val_to_num(v)
+                if n != n || n < 0.0 || n > fireblood_gecko_wasm_interp.MAX_MEMORY_PAGES.to_f64() {
+                    return .Err("RangeError: Invalid WebAssembly.Memory initial size")
+                }
+                n.to_u64()
+            }
+            .None => 0u64,
+        }
+    } else {
+        0u64
+    }
+    let data: Vec<u8> = Vec.filled(init_pages * fireblood_gecko_wasm_interp.WASM_PAGE_SIZE, 0u8)
+    let buf_oid = make_array_buffer_obj(mut vm, move data)
+    let mem_oid = alloc_obj(mut vm)
+    obj_set(mut vm, mem_oid, "__is_wasm_memory", .Bool(true))
+    obj_set(mut vm, mem_oid, "buffer", .Obj(buf_oid))
+    .Ok(.Obj(mem_oid))
+}
+
+pub fn wasm_memory_call_method(mut vm: JsVm, oid: u32, method: str, args: [JsVal]) -> Result<JsVal, str> {
+    if method != "grow" {
+        return .Ok(.Undefined)
+    }
+    let delta_f = if args.len() > 0u64 { js_val_to_num(args[0u64].clone()) } else { 0.0 }
+    if delta_f != delta_f || delta_f < 0.0 {
+        return .Err("RangeError: Invalid memory.grow delta")
+    }
+    let delta = delta_f.to_u64()
+    let page_sz = fireblood_gecko_wasm_interp.WASM_PAGE_SIZE
+    if obj_get_own(vm, oid, "__wasm_inst_id") is .Some(.Num(iid_f)) {
+        let ii = iid_f.to_u64()
+        if ii >= vm.wasm_instances.len() {
+            return .Err("RangeError: Invalid WebAssembly.Memory instance")
+        }
+        wasm_sync_vm_to_mem(mut vm, iid_f.to_u32())
+        let old_pages = vm.wasm_instances[ii].memory.len() / page_sz
+        let max_pages = vm.wasm_instances[ii].mem_max_pages.to_u64()
+        if old_pages + delta > max_pages {
+            return .Err("RangeError: Maximum memory size exceeded")
+        }
+        let add_bytes = delta * page_sz
+        for _i in 0u64..add_bytes {
+            vm.wasm_instances[ii].memory.push(0u8)
+        }
+        wasm_sync_mem_to_vm(mut vm, iid_f.to_u32())
+        return .Ok(.Num(old_pages.to_f64()))
+    }
+    if obj_get_own(vm, oid, "buffer") is .Some(.Obj(bo)) {
+        if obj_get_own(vm, bo, "__ab_id") is .Some(.Num(bf)) {
+            let bi = bf.to_u64()
+            if bi < vm.array_buffers.len() {
+                let old_pages = vm.array_buffers[bi].len() / page_sz
+                let max_pages = fireblood_gecko_wasm_interp.MAX_MEMORY_PAGES.to_u64()
+                if old_pages + delta > max_pages {
+                    return .Err("RangeError: Maximum memory size exceeded")
+                }
+                let add_bytes = delta * page_sz
+                for _i in 0u64..add_bytes {
+                    vm.array_buffers[bi].push(0u8)
+                }
+                obj_set(mut vm, bo, "byteLength", .Num(vm.array_buffers[bi].len().to_f64()))
+                return .Ok(.Num(old_pages.to_f64()))
+            }
+        }
+    }
+    .Ok(.Undefined)
+}
+
+pub fn wasm_call_fn_obj(mut vm: JsVm, fn_oid: u32, args: [JsVal]) -> Result<JsVal, str> {
+    let .Some(.Num(fid_f)) = obj_get_own(vm, fn_oid, "__wasm_fn_id") else {
+        return .Err("TypeError: Invalid WebAssembly exported function")
+    }
+    let fi = fid_f.to_u64()
+    if fi >= vm.wasm_exports.len() {
+        return .Err("TypeError: Invalid WebAssembly exported function")
+    }
+    let inst_id = vm.wasm_exports[fi].inst_id
+    let export_name = vm.wasm_exports[fi].name.clone()
+    let ii = inst_id.to_u64()
+    if ii >= vm.wasm_instances.len() {
+        return .Err("RuntimeError: Invalid WebAssembly instance")
+    }
+    // Match export signature so JS numbers/BigInts convert to exact Wasm parameter types.
+    let call_args: Vec<fireblood_gecko_wasm_interp.Val> = []
+    let func_idx_opt: Option<u32> = .None
+    for i in 0u64..vm.wasm_instances[ii].module.exports.len() {
+        if vm.wasm_instances[ii].module.exports[i].kind == 0u8 && vm.wasm_instances[ii].module.exports[i].name == export_name {
+            func_idx_opt = .Some(vm.wasm_instances[ii].module.exports[i].index)
+            break
+        }
+    }
+    if func_idx_opt is .Some(fidx) {
+        let import_count = vm.wasm_instances[ii].module.imports.len()
+        let local_idx = fidx.to_u64() - import_count
+        if local_idx < vm.wasm_instances[ii].module.func_type_indices.len() {
+            let tidx = vm.wasm_instances[ii].module.func_type_indices[local_idx].to_u64()
+            if tidx < vm.wasm_instances[ii].module.types.len() {
+                let n_params = vm.wasm_instances[ii].module.types[tidx].params.len()
+                for pi in 0u64..n_params {
+                    let wt = vm.wasm_instances[ii].module.types[tidx].params[pi]
+                    let av: JsVal = if pi < args.len() { args[pi].clone() } else { .Num(0.0) }
+                    call_args.push(js_to_wasm_val(vm, av, wt))
+                }
+            }
+        }
+    }
+    wasm_sync_vm_to_mem(mut vm, inst_id)
+    let results = fireblood_gecko_wasm_interp.invoke(mut vm.wasm_instances[ii], export_name, call_args.view_of(), MAX_WASM_EXEC_STEPS) catch {
+        e => {
+            wasm_sync_mem_to_vm(mut vm, inst_id)
+            return .Err("RuntimeError: ${wasm_trap_msg(e)}")
+        }
+    }
+    wasm_sync_mem_to_vm(mut vm, inst_id)
+    if results.is_empty() {
+        return .Ok(.Undefined)
+    }
+    if results.len() == 1u64 {
+        return .Ok(wasm_val_to_js(mut vm, results[0u64]))
+    }
+    let out: Vec<JsVal> = []
+    for i in 0u64..results.len() {
+        out.push(wasm_val_to_js(mut vm, results[i]))
+    }
+    .Ok(.Arr(alloc_arr(mut vm, move out)))
+}
+
+pub fn wasm_compile_promise(mut vm: JsVm, args: [JsVal]) -> JsVal {
+    match wasm_module_construct(mut vm, args) {
+        .Ok(mod_v) => .Obj(make_promise_obj(mut vm, true, move mod_v)),
+        .Err(msg) => {
+            let err_oid = wasm_make_err_obj(mut vm, "CompileError", msg)
+            .Obj(make_promise_obj(mut vm, false, .Obj(err_oid)))
+        }
+    }
+}
+
+pub fn wasm_instantiate_promise(mut vm: JsVm, args: [JsVal]) -> JsVal {
+    if args.len() == 0u64 {
+        let err_oid = wasm_make_err_obj(mut vm, "TypeError", "WebAssembly.instantiate requires a buffer or Module")
+        return .Obj(make_promise_obj(mut vm, false, .Obj(err_oid)))
+    }
+    if args[0u64] is .Obj(oid) && obj_get_own(vm, oid, "__is_wasm_module").is_some() {
+        return match wasm_instance_construct(mut vm, args) {
+            .Ok(inst_v) => .Obj(make_promise_obj(mut vm, true, move inst_v)),
+            .Err(msg) => {
+                let err_oid = wasm_make_err_obj(mut vm, "RuntimeError", msg)
+                .Obj(make_promise_obj(mut vm, false, .Obj(err_oid)))
+            }
+        }
+    }
+    let mod_v = match wasm_module_construct(mut vm, args) {
+        .Ok(m) => m,
+        .Err(msg) => {
+            let err_oid = wasm_make_err_obj(mut vm, "CompileError", msg)
+            return .Obj(make_promise_obj(mut vm, false, .Obj(err_oid)))
+        }
+    }
+    let inst_v = match wasm_instance_construct(mut vm, [mod_v.clone()]) {
+        .Ok(iv) => iv,
+        .Err(msg) => {
+            let err_oid = wasm_make_err_obj(mut vm, "RuntimeError", msg)
+            return .Obj(make_promise_obj(mut vm, false, .Obj(err_oid)))
+        }
+    }
+    let pair = alloc_obj(mut vm)
+    obj_set(mut vm, pair, "module", move mod_v)
+    obj_set(mut vm, pair, "instance", move inst_v)
+    .Obj(make_promise_obj(mut vm, true, .Obj(pair)))
+}
