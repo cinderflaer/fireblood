@@ -1,0 +1,446 @@
+namespace fireblood_gecko_sqlite_format
+
+// Clean-room Pure-Blood SQLite3 binary format reader (DB header, B-tree
+// interior/leaf table & index walkers, overflow page chains, serial-type
+// record decoder, and WAL frame checksum verifier).
+
+pub const SQLITE_MAX_BTREE_DEPTH: u32 = 32u32
+pub const SQLITE_WAL_MAGIC_BE: u32 = 0x377F0682u32
+pub const SQLITE_WAL_MAGIC_LE: u32 = 0x377F0683u32
+
+/// Parse the 100-byte SQLite3 database header at offset 0.
+pub fn parse_db_header(db: [u8]) -> DbHeader fails { SqliteFormatError } {
+    if db.len() < 100 {
+        fail SqliteFormatError.Truncated
+    }
+    // Verify "SQLite format 3\0" (16 bytes).
+    let magic: [u8; 16] = [
+        0x53u8, 0x51u8, 0x4Cu8, 0x69u8, 0x74u8, 0x65u8, 0x20u8, 0x66u8,
+        0x6Fu8, 0x72u8, 0x6Du8, 0x61u8, 0x74u8, 0x20u8, 0x33u8, 0x00u8,
+    ]
+    for i in 0..16 {
+        if db[i] != magic[i] {
+            fail SqliteFormatError.InvalidMagic
+        }
+    }
+    let ps_raw = read_u16_be(db, 16)?.to_u32()
+    let page_size: u32 = if ps_raw == 1u32 { 65536u32 } else { ps_raw }
+    // Valid SQLite page sizes are powers of two in [512, 65536].
+    if page_size < 512u32 || page_size > 65536u32 || (page_size & (page_size - 1u32)) != 0u32 {
+        fail SqliteFormatError.InvalidPageSize
+    }
+    DbHeader {
+        page_size: page_size,
+        write_version: db[18],
+        read_version: db[19],
+        reserved_bytes: db[20],
+        max_payload_frac: db[21],
+        min_payload_frac: db[22],
+        leaf_payload_frac: db[23],
+        file_change_counter: read_u32_be(db, 24)?,
+        db_size_pages: read_u32_be(db, 28)?,
+        first_freelist_page: read_u32_be(db, 32)?,
+        freelist_pages: read_u32_be(db, 36)?,
+        schema_cookie: read_u32_be(db, 40)?,
+        schema_format: read_u32_be(db, 44)?,
+        text_encoding: read_u32_be(db, 56)?,
+        user_version: read_u32_be(db, 60)?,
+        application_id: read_u32_be(db, 68)?,
+        version_valid_for: read_u32_be(db, 92)?,
+        sqlite_version_number: read_u32_be(db, 96)?,
+    }
+}
+
+priv fn page_offset(hdr: DbHeader, page_num: u32) -> u64 fails { SqliteFormatError } {
+    if page_num == 0u32 {
+        fail SqliteFormatError.InvalidPageNumber
+    }
+    let off = (page_num - 1u32).to_u64() * hdr.page_size.to_u64()
+    off
+}
+
+/// Parse the B-tree page header for a 1-indexed SQLite page.
+pub fn parse_btree_page_header(db: [u8], hdr: DbHeader, page_num: u32) -> BtreePageHeader fails { SqliteFormatError } {
+    let base = page_offset(hdr, page_num)?
+    let ps = hdr.page_size.to_u64()
+    if base + ps > db.len() {
+        fail SqliteFormatError.Truncated
+    }
+    let h_off = if page_num == 1u32 { base + 100 } else { base }
+    let ptype = db[h_off]
+    let is_interior = ptype == 0x02u8 || ptype == 0x05u8
+    if !is_interior && ptype != 0x0Au8 && ptype != 0x0Du8 {
+        fail SqliteFormatError.InvalidPageType
+    }
+    let first_fb = read_u16_be(db, h_off + 1)?
+    let cell_count = read_u16_be(db, h_off + 3)?
+    let cca_raw = read_u16_be(db, h_off + 5)?.to_u32()
+    let cca = if cca_raw == 0u32 { 65536u32 } else { cca_raw }
+    let frag = db[h_off + 7]
+    let right_child: u32 = if is_interior { read_u32_be(db, h_off + 8)? } else { 0u32 }
+    let hsize: u64 = if is_interior { 12 } else { 8 }
+    BtreePageHeader {
+        page_type: ptype,
+        first_freeblock: first_fb,
+        cell_count: cell_count,
+        cell_content_area: cca,
+        fragmented_free_bytes: frag,
+        right_most_child: right_child,
+        header_size: hsize,
+    }
+}
+
+// Compute local payload size stored directly inside the B-tree cell per SQLite File Format §1.6.
+priv fn local_payload_len(payload_len: u64, usable_size: u64, is_table_leaf: bool) -> u64 {
+    let max_local = if is_table_leaf {
+        usable_size - 35
+    } else {
+        ((usable_size - 12) * 64 / 255) - 23
+    }
+    let min_local = ((usable_size - 12) * 32 / 255) - 23
+    if payload_len <= max_local {
+        return payload_len
+    }
+    let k = min_local + ((payload_len - min_local) % (usable_size - 4))
+    if k <= max_local {
+        k
+    } else {
+        min_local
+    }
+}
+
+priv fn read_cell_payload(
+    db: [u8],
+    hdr: DbHeader,
+    cell_data_off: u64,
+    payload_len: u64,
+    is_table_leaf: bool,
+) -> Vec<u8> fails { SqliteFormatError } {
+    let usable = hdr.page_size.to_u64() - hdr.reserved_bytes.to_u64()
+    if usable <= 35 {
+        fail SqliteFormatError.InvalidPageSize
+    }
+    let local = local_payload_len(payload_len, usable, is_table_leaf)
+    if cell_data_off + local > db.len() {
+        fail SqliteFormatError.Truncated
+    }
+    let out: Vec<u8> = Vec.with_capacity(payload_len)
+    for i in 0..local {
+        out.push(db[cell_data_off + i])
+    }
+    if local == payload_len {
+        return out
+    }
+    let next_pg = read_u32_be(db, cell_data_off + local)?
+    let remaining = payload_len - local
+    let hops: u64 = 0
+    let max_hops = (db.len() / hdr.page_size.to_u64()) + 1
+    while remaining > 0 {
+        if next_pg == 0u32 {
+            fail SqliteFormatError.CorruptOverflow
+        }
+        hops += 1
+        if hops > max_hops {
+            fail SqliteFormatError.CycleDetected
+        }
+        let off = page_offset(hdr, next_pg)?
+        if off + hdr.page_size.to_u64() > db.len() {
+            fail SqliteFormatError.CorruptOverflow
+        }
+        let following = read_u32_be(db, off)?
+        let chunk_cap = usable - 4
+        let take = if remaining < chunk_cap { remaining } else { chunk_cap }
+        for i in 0..take {
+            out.push(db[off + 4 + i])
+        }
+        remaining -= take
+        next_pg = following
+    }
+    out
+}
+
+/// Decode a SQLite3 record payload (header length + serial types + column values).
+pub fn decode_record(payload: [u8]) -> Vec<SqliteValue> fails { SqliteFormatError } {
+    let hlen_v = read_varint(payload, 0)?
+    let hdr_end = hlen_v.value
+    if hdr_end < hlen_v.bytes_read || hdr_end > payload.len() {
+        fail SqliteFormatError.InvalidRecord
+    }
+    let serials: Vec<u64> = []
+    let hpos = hlen_v.bytes_read
+    while hpos < hdr_end {
+        let st = read_varint(payload, hpos)?
+        serials.push(st.value)
+        hpos += st.bytes_read
+    }
+    let values: Vec<SqliteValue> = Vec.with_capacity(serials.len())
+    let dpos = hdr_end
+    for i in 0..serials.len() {
+        let st = serials[i]
+        if st == 0 {
+            values.push(SqliteValue.Null)
+        } else if st == 1 {
+            values.push(SqliteValue.Int(read_signed_be(payload, dpos, 1)?))
+            dpos += 1
+        } else if st == 2 {
+            values.push(SqliteValue.Int(read_signed_be(payload, dpos, 2)?))
+            dpos += 2
+        } else if st == 3 {
+            values.push(SqliteValue.Int(read_signed_be(payload, dpos, 3)?))
+            dpos += 3
+        } else if st == 4 {
+            values.push(SqliteValue.Int(read_signed_be(payload, dpos, 4)?))
+            dpos += 4
+        } else if st == 5 {
+            values.push(SqliteValue.Int(read_signed_be(payload, dpos, 6)?))
+            dpos += 6
+        } else if st == 6 {
+            values.push(SqliteValue.Int(read_signed_be(payload, dpos, 8)?))
+            dpos += 8
+        } else if st == 7 {
+            values.push(SqliteValue.FloatBits(read_u64_be(payload, dpos)?))
+            dpos += 8
+        } else if st == 8 {
+            values.push(SqliteValue.Int(0))
+        } else if st == 9 {
+            values.push(SqliteValue.Int(1))
+        } else if st >= 12 && (st & 1) == 0 {
+            let blen = (st - 12) / 2
+            if dpos + blen > payload.len() {
+                fail SqliteFormatError.InvalidRecord
+            }
+            let blob: Vec<u8> = Vec.with_capacity(blen)
+            for j in 0..blen { blob.push(payload[dpos + j]) }
+            values.push(SqliteValue.Blob(blob))
+            dpos += blen
+        } else if st >= 13 && (st & 1) == 1 {
+            let tlen = (st - 13) / 2
+            if dpos + tlen > payload.len() {
+                fail SqliteFormatError.InvalidRecord
+            }
+            let txt = std.text.from_utf8_slice(payload[dpos..dpos + tlen]) catch { _ => fail SqliteFormatError.InvalidRecord }
+            values.push(SqliteValue.Text(txt))
+            dpos += tlen
+        } else {
+            fail SqliteFormatError.InvalidRecord
+        }
+    }
+    values
+}
+
+/// Walk a SQLite3 table B-tree starting at `root_page`, returning all rows in rowid order.
+pub fn scan_table_btree(db: [u8], hdr: DbHeader, root_page: u32) -> Vec<TableRow> fails { SqliteFormatError } {
+    let rows: Vec<TableRow> = []
+    let visited: Vec<u8> = Vec.filled((db.len() / hdr.page_size.to_u64()) + 2, 0u8)
+    walk_table_page(db, hdr, root_page, 0u32, mut visited, mut rows)?
+    rows
+}
+
+priv fn walk_table_page(
+    db: [u8],
+    hdr: DbHeader,
+    page_num: u32,
+    depth: u32,
+    mut visited: Vec<u8>,
+    mut rows: Vec<TableRow>,
+) fails { SqliteFormatError } {
+    if depth > SQLITE_MAX_BTREE_DEPTH || page_num.to_u64() >= visited.len() {
+        fail SqliteFormatError.CycleDetected
+    }
+    if visited[page_num.to_u64()] != 0u8 {
+        fail SqliteFormatError.CycleDetected
+    }
+    visited[page_num.to_u64()] = 1u8
+    let base = page_offset(hdr, page_num)?
+    let ph = parse_btree_page_header(db, hdr, page_num)?
+    let ptr_base = (if page_num == 1u32 { base + 100 } else { base }) + ph.header_size
+
+    if ph.page_type == 0x05u8 {
+        // Interior table page.
+        for i in 0..ph.cell_count.to_u64() {
+            let cell_rel = read_u16_be(db, ptr_base + i * 2)?.to_u64()
+            let left_child = read_u32_be(db, base + cell_rel)?
+            walk_table_page(db, hdr, left_child, depth + 1u32, mut visited, mut rows)?
+        }
+        walk_table_page(db, hdr, ph.right_most_child, depth + 1u32, mut visited, mut rows)?
+        return
+    }
+    if ph.page_type == 0x0Du8 {
+        // Leaf table page.
+        for i in 0..ph.cell_count.to_u64() {
+            let cell_rel = read_u16_be(db, ptr_base + i * 2)?.to_u64()
+            let cpos = base + cell_rel
+            let plen_v = read_varint(db, cpos)?
+            let rowid_v = read_varint(db, cpos + plen_v.bytes_read)?
+            let data_off = cpos + plen_v.bytes_read + rowid_v.bytes_read
+            let payload = read_cell_payload(db, hdr, data_off, plen_v.value, true)?
+            let values = decode_record(payload)?
+            rows.push(TableRow { rowid: rowid_v.value.to_i64(), values: values })
+        }
+        return
+    }
+    fail SqliteFormatError.InvalidPageType
+}
+
+/// Walk a SQLite3 index B-tree starting at `root_page`, returning all key entries in sorted order.
+pub fn scan_index_btree(db: [u8], hdr: DbHeader, root_page: u32) -> Vec<IndexEntry> fails { SqliteFormatError } {
+    let entries: Vec<IndexEntry> = []
+    let visited: Vec<u8> = Vec.filled((db.len() / hdr.page_size.to_u64()) + 2, 0u8)
+    walk_index_page(db, hdr, root_page, 0u32, mut visited, mut entries)?
+    entries
+}
+
+priv fn walk_index_page(
+    db: [u8],
+    hdr: DbHeader,
+    page_num: u32,
+    depth: u32,
+    mut visited: Vec<u8>,
+    mut entries: Vec<IndexEntry>,
+) fails { SqliteFormatError } {
+    if depth > SQLITE_MAX_BTREE_DEPTH || page_num.to_u64() >= visited.len() {
+        fail SqliteFormatError.CycleDetected
+    }
+    if visited[page_num.to_u64()] != 0u8 {
+        fail SqliteFormatError.CycleDetected
+    }
+    visited[page_num.to_u64()] = 1u8
+    let base = page_offset(hdr, page_num)?
+    let ph = parse_btree_page_header(db, hdr, page_num)?
+    let ptr_base = (if page_num == 1u32 { base + 100 } else { base }) + ph.header_size
+
+    if ph.page_type == 0x02u8 {
+        // Interior index page: child, then key entry, ... then rightmost child.
+        for i in 0..ph.cell_count.to_u64() {
+            let cell_rel = read_u16_be(db, ptr_base + i * 2)?.to_u64()
+            let cpos = base + cell_rel
+            let left_child = read_u32_be(db, cpos)?
+            walk_index_page(db, hdr, left_child, depth + 1u32, mut visited, mut entries)?
+            let plen_v = read_varint(db, cpos + 4)?
+            let payload = read_cell_payload(db, hdr, cpos + 4 + plen_v.bytes_read, plen_v.value, false)?
+            let values = decode_record(payload)?
+            entries.push(IndexEntry { values: values })
+        }
+        walk_index_page(db, hdr, ph.right_most_child, depth + 1u32, mut visited, mut entries)?
+        return
+    }
+    if ph.page_type == 0x0Au8 {
+        // Leaf index page.
+        for i in 0..ph.cell_count.to_u64() {
+            let cell_rel = read_u16_be(db, ptr_base + i * 2)?.to_u64()
+            let cpos = base + cell_rel
+            let plen_v = read_varint(db, cpos)?
+            let payload = read_cell_payload(db, hdr, cpos + plen_v.bytes_read, plen_v.value, false)?
+            let values = decode_record(payload)?
+            entries.push(IndexEntry { values: values })
+        }
+        return
+    }
+    fail SqliteFormatError.InvalidPageType
+}
+
+// SQLite3 WAL cumulative checksum (File Format §4.3).
+@overflow(wrap)
+priv fn wal_checksum_step(
+    data: [u8],
+    off: u64,
+    len: u64,
+    big_endian: bool,
+    mut s0: u32,
+    mut s1: u32,
+) fails { SqliteFormatError } {
+    if (len & 7) != 0 || off + len > data.len() {
+        fail SqliteFormatError.InvalidWal
+    }
+    let i: u64 = 0
+    while i < len {
+        let w0 = if big_endian { read_u32_be(data, off + i)? } else { read_u32_le(data, off + i)? }
+        let w1 = if big_endian { read_u32_be(data, off + i + 4)? } else { read_u32_le(data, off + i + 4)? }
+        s0 = s0 + w0 + s1
+        s1 = s1 + w1 + s0
+        i += 8
+    }
+}
+
+/// Parse and checksum-verify a SQLite3 Write-Ahead Log (`.db-wal`) file.
+pub fn parse_wal(wal: [u8]) -> WalFile fails { SqliteFormatError } {
+    if wal.len() < 32 {
+        fail SqliteFormatError.Truncated
+    }
+    let magic = read_u32_be(wal, 0)?
+    let big_endian = if magic == SQLITE_WAL_MAGIC_BE {
+        false
+    } else if magic == SQLITE_WAL_MAGIC_LE {
+        true
+    } else {
+        fail SqliteFormatError.InvalidWal
+    }
+    let fmt = read_u32_be(wal, 4)?
+    if fmt != 3007000u32 {
+        fail SqliteFormatError.InvalidWal
+    }
+    let page_size = read_u32_be(wal, 8)?
+    if page_size < 512u32 || page_size > 65536u32 || (page_size & (page_size - 1u32)) != 0u32 {
+        fail SqliteFormatError.InvalidPageSize
+    }
+    let ckpt = read_u32_be(wal, 12)?
+    let salt1 = read_u32_be(wal, 16)?
+    let salt2 = read_u32_be(wal, 20)?
+    let cksum1 = read_u32_be(wal, 24)?
+    let cksum2 = read_u32_be(wal, 28)?
+
+    let s0: u32 = 0u32
+    let s1: u32 = 0u32
+    wal_checksum_step(wal, 0, 24, big_endian, mut s0, mut s1)?
+    if s0 != cksum1 || s1 != cksum2 {
+        fail SqliteFormatError.BadChecksum
+    }
+
+    let hdr = WalHeader {
+        magic: magic,
+        format_version: fmt,
+        page_size: page_size,
+        checkpoint_seq: ckpt,
+        salt1: salt1,
+        salt2: salt2,
+        checksum1: cksum1,
+        checksum2: cksum2,
+        big_endian_cksum: big_endian,
+    }
+
+    let ps = page_size.to_u64()
+    let frame_size = 24 + ps
+    let frames: Vec<WalFrame> = []
+    let pos: u64 = 32
+    while pos + frame_size <= wal.len() {
+        let pnum = read_u32_be(wal, pos)?
+        let db_sz = read_u32_be(wal, pos + 4)?
+        let fs1 = read_u32_be(wal, pos + 8)?
+        let fs2 = read_u32_be(wal, pos + 12)?
+        let fc1 = read_u32_be(wal, pos + 16)?
+        let fc2 = read_u32_be(wal, pos + 20)?
+        // Stop cleanly at stale salt from an earlier WAL cycle.
+        if fs1 != salt1 || fs2 != salt2 {
+            break
+        }
+        wal_checksum_step(wal, pos, 8, big_endian, mut s0, mut s1)?
+        wal_checksum_step(wal, pos + 24, ps, big_endian, mut s0, mut s1)?
+        if s0 != fc1 || s1 != fc2 {
+            fail SqliteFormatError.BadChecksum
+        }
+        let pdata: Vec<u8> = Vec.with_capacity(ps)
+        for i in 0..ps {
+            pdata.push(wal[pos + 24 + i])
+        }
+        frames.push(WalFrame {
+            page_number: pnum,
+            db_size_after_commit: db_sz,
+            salt1: fs1,
+            salt2: fs2,
+            page_data: pdata,
+        })
+        pos += frame_size
+    }
+
+    WalFile { header: hdr, frames: frames }
+}
