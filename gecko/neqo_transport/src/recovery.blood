@@ -1,0 +1,306 @@
+namespace fireblood_gecko_neqo_transport
+
+// RFC 9002 RTT estimator, ACK range tracker, CUBIC/NewReno congestion control, and Pacer.
+
+pub const DEFAULT_INITIAL_RTT_US: u64 = 100000u64
+pub const GRANULARITY_US: u64 = 1000u64
+pub const DEFAULT_MAX_ACK_DELAY_US: u64 = 25000u64
+pub const CUBIC_C: f64 = 0.4
+pub const CUBIC_BETA: f64 = 0.7
+pub const CUBIC_BETA_ECN: f64 = 0.85
+pub const CUBIC_FAST_CONVERGENCE: f64 = 0.85
+pub const CUBIC_ALPHA: f64 = 3.0 * (1.0 - 0.7) / (1.0 + 0.7)
+
+/// RFC 9002 §5 RTT estimator (all durations in microseconds).
+@derive(Copy)
+pub struct RttEstimator {
+    pub latest_rtt_us: u64
+    pub smoothed_rtt_us: u64
+    pub rttvar_us: u64
+    pub min_rtt_us: u64
+    pub has_sample: bool
+}
+
+pub fn RttEstimator.new(initial_rtt_us: u64) -> RttEstimator {
+    RttEstimator {
+        latest_rtt_us: initial_rtt_us,
+        smoothed_rtt_us: initial_rtt_us,
+        rttvar_us: initial_rtt_us / 2u64,
+        min_rtt_us: initial_rtt_us,
+        has_sample: false,
+    }
+}
+
+pub fn RttEstimator.update(
+    mut val: RttEstimator,
+    latest_rtt_us: u64,
+    ack_delay_us: u64,
+    max_ack_delay_us: u64,
+    handshake_confirmed: bool,
+) {
+    val.latest_rtt_us = latest_rtt_us
+    if !val.has_sample {
+        val.min_rtt_us = latest_rtt_us
+        val.smoothed_rtt_us = latest_rtt_us
+        val.rttvar_us = latest_rtt_us / 2u64
+        val.has_sample = true
+        return
+    }
+    if latest_rtt_us < val.min_rtt_us {
+        val.min_rtt_us = latest_rtt_us
+    }
+    let clamped_delay = if handshake_confirmed && ack_delay_us > max_ack_delay_us {
+        max_ack_delay_us
+    } else {
+        ack_delay_us
+    }
+    let adjusted = if latest_rtt_us >= val.min_rtt_us + clamped_delay {
+        latest_rtt_us - clamped_delay
+    } else {
+        latest_rtt_us
+    }
+    let diff = if val.smoothed_rtt_us >= adjusted {
+        val.smoothed_rtt_us - adjusted
+    } else {
+        adjusted - val.smoothed_rtt_us
+    }
+    val.rttvar_us = (3u64 * val.rttvar_us + diff) / 4u64
+    val.smoothed_rtt_us = (7u64 * val.smoothed_rtt_us + adjusted) / 8u64
+}
+
+pub fn RttEstimator.pto_us(val: RttEstimator, max_ack_delay_us: u64, include_max_ack_delay: bool) -> u64 {
+    let var_term = if 4u64 * val.rttvar_us > GRANULARITY_US { 4u64 * val.rttvar_us } else { GRANULARITY_US }
+    val.smoothed_rtt_us + var_term + (if include_max_ack_delay { max_ack_delay_us } else { 0u64 })
+}
+
+/// Inclusive packet-number interval `[smallest, largest]`.
+@derive(Copy, Eq)
+pub struct PnRange {
+    pub smallest: u64
+    pub largest: u64
+}
+
+/// Coalescing descending-order received packet-number range tracker (RFC 9000 §19.3).
+pub struct AckRanges {
+    pub ranges: Vec<PnRange>
+    pub max_ranges: u64
+}
+
+pub fn AckRanges.new(max_ranges: u64) -> AckRanges {
+    AckRanges { ranges: Vec.new(), max_ranges }
+}
+
+pub fn AckRanges.largest(val: AckRanges) -> Option<u64> {
+    if val.ranges.is_empty() { .None } else { .Some(val.ranges[0u64].largest) }
+}
+
+pub fn AckRanges.contains(val: AckRanges, pn: u64) -> bool {
+    for i in 0..val.ranges.len() {
+        let r = val.ranges[i]
+        if pn >= r.smallest && pn <= r.largest {
+            return true
+        }
+        if pn > r.largest {
+            return false
+        }
+    }
+    false
+}
+
+/// Records `pn`, returning `true` if newly received (false if duplicate).
+pub fn AckRanges.insert(mut val: AckRanges, pn: u64) -> bool {
+    if val.contains(pn) {
+        return false
+    }
+    let idx: u64 = 0u64
+    while idx < val.ranges.len() {
+        let r = val.ranges[idx]
+        if pn > r.largest + 1u64 {
+            break
+        }
+        if pn == r.largest + 1u64 {
+            val.ranges[idx] = PnRange { smallest: r.smallest, largest: pn }
+            // Merge with previous if adjacent
+            if idx > 0u64 && val.ranges[idx - 1u64].smallest <= pn + 1u64 {
+                val.ranges[idx - 1u64] = PnRange { smallest: r.smallest, largest: val.ranges[idx - 1u64].largest }
+                let _ = val.ranges.remove(idx) catch { NotFound { .. } => PnRange { smallest: 0u64, largest: 0u64 } }
+            }
+            return true
+        }
+        if pn + 1u64 == r.smallest {
+            val.ranges[idx] = PnRange { smallest: pn, largest: r.largest }
+            // Merge with next if adjacent
+            if idx + 1u64 < val.ranges.len() && val.ranges[idx + 1u64].largest + 1u64 >= pn {
+                val.ranges[idx] = PnRange { smallest: val.ranges[idx + 1u64].smallest, largest: r.largest }
+                let _ = val.ranges.remove(idx + 1u64) catch { NotFound { .. } => PnRange { smallest: 0u64, largest: 0u64 } }
+            }
+            return true
+        }
+        idx += 1u64
+    }
+    // Insert new singleton at idx by shifting tail right.
+    let new_r = PnRange { smallest: pn, largest: pn }
+    val.ranges.push(new_r)
+    let j = val.ranges.len() - 1u64
+    while j > idx {
+        val.ranges[j] = val.ranges[j - 1u64]
+        j -= 1u64
+    }
+    val.ranges[idx] = new_r
+    while val.ranges.len() > val.max_ranges {
+        let _ = val.ranges.pop() catch { NotFound { .. } => PnRange { smallest: 0u64, largest: 0u64 } }
+    }
+    true
+}
+
+/// Converts tracked ranges into an RFC 9000 `ACK` frame.
+pub fn AckRanges.to_ack_frame(val: AckRanges, ack_delay: u64, ecn: Option<(u64, u64, u64)>) -> Option<Frame> {
+    if val.ranges.is_empty() {
+        return .None
+    }
+    let first = val.ranges[0u64]
+    let first_range = first.largest - first.smallest
+    let gaps: Vec<AckRangeGap> = Vec.with_capacity(val.ranges.len() - 1u64)
+    let prev_smallest = first.smallest
+    for i in 1u64..val.ranges.len() {
+        let cur = val.ranges[i]
+        if prev_smallest >= cur.largest + 2u64 {
+            let gap = prev_smallest - cur.largest - 2u64
+            let rlen = cur.largest - cur.smallest
+            gaps.push(AckRangeGap { gap, range_len: rlen })
+            prev_smallest = cur.smallest
+        }
+    }
+    .Some(.Ack { largest: first.largest, ack_delay, first_range, ranges: gaps, ecn })
+}
+
+/// RFC 9002 NewReno congestion controller.
+@derive(Copy)
+pub struct NewReno {
+    pub cwnd: u64
+    pub ssthresh: u64
+    pub mtu: u64
+    pub min_cwnd: u64
+    pub recovery_end_pn: Option<u64>
+}
+
+pub fn NewReno.new(mtu: u64) -> NewReno {
+    let init = if 10u64 * mtu < 14720u64 { 10u64 * mtu } else { 14720u64 }
+    let floor = 2u64 * mtu
+    NewReno {
+        cwnd: if init > floor { init } else { floor },
+        ssthresh: std.u64.MAX,
+        mtu,
+        min_cwnd: floor,
+        recovery_end_pn: .None,
+    }
+}
+
+pub fn NewReno.on_packet_acked(mut val: NewReno, pn: u64, acked_bytes: u64) {
+    if val.recovery_end_pn is .Some(end_pn) && pn <= end_pn {
+        return
+    }
+    if val.cwnd < val.ssthresh {
+        val.cwnd += acked_bytes
+    } else {
+        let inc = (val.mtu * acked_bytes) / val.cwnd
+        val.cwnd += if inc > 0u64 { inc } else { 1u64 }
+    }
+}
+
+pub fn NewReno.on_congestion_event(mut val: NewReno, largest_lost_pn: u64, sent_pn: u64) {
+    if val.recovery_end_pn is .Some(end_pn) && largest_lost_pn <= end_pn {
+        return
+    }
+    val.recovery_end_pn = .Some(sent_pn)
+    let reduced = val.cwnd / 2u64
+    val.ssthresh = if reduced > val.min_cwnd { reduced } else { val.min_cwnd }
+    val.cwnd = val.ssthresh
+}
+
+/// RFC 9438 / Mozilla `neqo-transport` CUBIC congestion controller (`C=0.4`, `BETA=0.7`).
+pub struct Cubic {
+    pub cwnd: u64
+    pub ssthresh: u64
+    pub mtu: u64
+    pub min_cwnd: u64
+    pub w_max: f64
+    pub last_w_max: f64
+    pub t_epoch_us: Option<u64>
+    pub recovery_end_pn: Option<u64>
+}
+
+pub fn Cubic.new(mtu: u64) -> Cubic {
+    let init = if 10u64 * mtu < 14720u64 { 10u64 * mtu } else { 14720u64 }
+    let floor = 2u64 * mtu
+    let cwnd = if init > floor { init } else { floor }
+    Cubic {
+        cwnd,
+        ssthresh: std.u64.MAX,
+        mtu,
+        min_cwnd: floor,
+        w_max: 0.0,
+        last_w_max: 0.0,
+        t_epoch_us: .None,
+        recovery_end_pn: .None,
+    }
+}
+
+pub fn Cubic.on_congestion_event(mut val: Cubic, largest_lost_pn: u64, sent_pn: u64, now_us: u64, is_ecn: bool) {
+    if val.recovery_end_pn is .Some(end_pn) && largest_lost_pn <= end_pn {
+        return
+    }
+    val.recovery_end_pn = .Some(sent_pn)
+    val.t_epoch_us = .Some(now_us)
+    let cur_w = val.cwnd.to_f64() / val.mtu.to_f64()
+    if cur_w < val.last_w_max {
+        val.w_max = cur_w * CUBIC_FAST_CONVERGENCE
+    } else {
+        val.w_max = cur_w
+    }
+    val.last_w_max = cur_w
+    let beta = if is_ecn { CUBIC_BETA_ECN } else { CUBIC_BETA }
+    let reduced = (val.cwnd.to_f64() * beta).to_u64()
+    val.ssthresh = if reduced > val.min_cwnd { reduced } else { val.min_cwnd }
+    val.cwnd = val.ssthresh
+}
+
+pub fn Cubic.on_packet_acked(mut val: Cubic, pn: u64, acked_bytes: u64, rtt_us: u64, now_us: u64) {
+    if val.recovery_end_pn is .Some(end_pn) && pn <= end_pn {
+        return
+    }
+    if val.cwnd < val.ssthresh {
+        val.cwnd += acked_bytes
+        return
+    }
+    let epoch = match val.t_epoch_us {
+        .Some(e) => e
+        .None => {
+            val.t_epoch_us = .Some(now_us)
+            now_us
+        }
+    }
+    let t_sec = if now_us >= epoch { (now_us - epoch).to_f64() / 1000000.0 } else { 0.0 }
+    let k = std.f64.pow((val.w_max * (1.0 - CUBIC_BETA)) / CUBIC_C, 1.0 / 3.0)
+    let d = t_sec - k
+    let w_cubic = CUBIC_C * d * d * d + val.w_max
+    let target_bytes = (w_cubic * val.mtu.to_f64()).to_u64()
+    let rtt_s = if rtt_us > 0u64 { rtt_us.to_f64() / 1000000.0 } else { 0.001 }
+    let w_est = val.w_max * CUBIC_BETA + CUBIC_ALPHA * (t_sec / rtt_s)
+    let est_bytes = (w_est * val.mtu.to_f64()).to_u64()
+    let best = if target_bytes > est_bytes { target_bytes } else { est_bytes }
+    if best > val.cwnd {
+        val.cwnd = best
+    }
+}
+
+/// Token-bucket pacer computing inter-packet pacing delay in microseconds.
+pub fn pacing_interval_us(cwnd: u64, rtt_us: u64, packet_bytes: u64) -> u64 {
+    if cwnd == 0u64 || rtt_us == 0u64 {
+        return 0u64
+    }
+    // 1.25× pacing gain per RFC 9002 §7.7
+    let num = packet_bytes * rtt_us * 4u64
+    let den = cwnd * 5u64
+    num / den
+}

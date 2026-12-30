@@ -1,0 +1,312 @@
+namespace fireblood_gecko_neqo_transport
+
+// RFC 9000 §17 packet header codec (Initial, 0-RTT, Handshake, Retry, VersionNegotiation, 1-RTT)
+// and Appendix A.2 / A.3 packet-number encoding & reconstruction.
+
+pub const RETRY_TAG_LEN: u64 = 16u64
+pub const STATELESS_RESET_TOKEN_LEN: u64 = 16u64
+
+@derive(Copy, Eq, std.Show)
+pub enum PacketType {
+    Initial,
+    ZeroRtt,
+    Handshake,
+    Retry,
+    VersionNegotiation,
+    Short,
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum EcnCodepoint {
+    NotEct,
+    Ect1,
+    Ect0,
+    Ce,
+}
+
+pub fn EcnCodepoint.from_bits(b: u8) -> EcnCodepoint {
+    match b & 0x03u8 {
+        0u8 => .NotEct
+        1u8 => .Ect1
+        2u8 => .Ect0
+        _ => .Ce
+    }
+}
+
+/// Decoded QUIC packet header (payload range is `[payload_offset..payload_offset + payload_len]`).
+pub struct PacketHeader {
+    pub ptype: PacketType
+    pub version: u32
+    pub dcid: ConnectionId
+    pub scid: ConnectionId
+    pub token: Vec<u8>
+    pub pn_len: u64
+    pub spin: bool
+    pub key_phase: bool
+    pub payload_offset: u64
+    pub payload_len: u64
+}
+
+priv fn long_type_bits(ptype: PacketType, ver: u32) -> u8 {
+    let is_v2 = ver == WIRE_VERSION_2
+    match ptype {
+        .Initial => if is_v2 { 0x10u8 } else { 0x00u8 }
+        .ZeroRtt => if is_v2 { 0x20u8 } else { 0x10u8 }
+        .Handshake => if is_v2 { 0x30u8 } else { 0x20u8 }
+        .Retry => if is_v2 { 0x00u8 } else { 0x30u8 }
+        _ => 0x00u8
+    }
+}
+
+priv fn decode_long_type(first: u8, ver: u32) -> PacketType {
+    let bits = (first >> 4) & 0x03u8
+    if ver == WIRE_VERSION_2 {
+        match bits {
+            0u8 => .Retry
+            1u8 => .Initial
+            2u8 => .ZeroRtt
+            _ => .Handshake
+        }
+    } else {
+        match bits {
+            0u8 => .Initial
+            1u8 => .ZeroRtt
+            2u8 => .Handshake
+            _ => .Retry
+        }
+    }
+}
+
+/// Minimum RFC 9000 Appendix A.2 packet-number byte length (1..=4).
+pub fn packet_number_len(pn: u64, largest_acked: Option<u64>) -> u64 {
+    let num_unacked = match largest_acked {
+        .Some(la) => std.u64.wrapping_sub(pn, la)
+        .None => pn + 1u64
+    }
+    let min_bits = 64u64 - leading_zeros_u64(num_unacked)
+    let bytes = (min_bits + 1u64 + 7u64) / 8u64
+    if bytes < 1u64 { 1u64 } else if bytes > 4u64 { 4u64 } else { bytes }
+}
+
+priv fn leading_zeros_u64(v: u64) -> u64 {
+    if v == 0u64 {
+        return 64u64
+    }
+    let count: u64 = 0u64
+    let cur = v
+    while (cur & 0x8000000000000000u64) == 0u64 {
+        count += 1u64
+        cur = cur << 1
+    }
+    count
+}
+
+/// Appends the truncated `pn_len`-byte big-endian packet number (RFC 9000 Appendix A.2).
+pub fn encode_pn(mut out: std.bytes.Bytes, pn: u64, pn_len: u64) {
+    let i = pn_len
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(((pn >> (i * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+/// Reconstructs the full 62-bit packet number from `largest_pn`, `truncated_pn`, and `pn_nbits` (RFC 9000 Appendix A.3).
+pub fn decode_pn(largest_pn: u64, truncated_pn: u64, pn_nbits: u64) -> u64 {
+    let expected_pn = largest_pn + 1u64
+    let pn_win = 1u64 << pn_nbits
+    let pn_hwin = pn_win / 2u64
+    let pn_mask = pn_win - 1u64
+    let candidate_pn = (expected_pn & (0xFFFFFFFFFFFFFFFFu64 - pn_mask)) | truncated_pn
+    if candidate_pn + pn_hwin <= expected_pn && candidate_pn < (1u64 << 62) - pn_win {
+        candidate_pn + pn_win
+    } else if candidate_pn > expected_pn + pn_hwin && candidate_pn >= pn_win {
+        candidate_pn - pn_win
+    } else {
+        candidate_pn
+    }
+}
+
+/// Encodes a Long Header packet (`Initial`, `ZeroRtt`, `Handshake`, `Retry`) into `out`.
+pub fn encode_long_header(
+    mut out: std.bytes.Bytes,
+    ptype: PacketType,
+    version: u32,
+    dcid: ConnectionId,
+    scid: ConnectionId,
+    token: [u8],
+    pn: u64,
+    pn_len: u64,
+    payload: [u8],
+) -> Result<(), TransportError> {
+    if pn_len < 1u64 || pn_len > 4u64 {
+        return .Err(.InvalidPacketHeader)
+    }
+    let first = 0xC0u8 | long_type_bits(ptype, version) | (pn_len - 1u64).to_u8()
+    out.push_byte(first)
+    push_u32_be(mut out, version)
+    out.push_byte(dcid.bytes.len().to_u8())
+    out.push_bytes(dcid.bytes.view_of())
+    out.push_byte(scid.bytes.len().to_u8())
+    out.push_bytes(scid.bytes.view_of())
+    if ptype == .Retry {
+        out.push_bytes(token)
+        out.push_bytes(payload)
+        return .Ok(())
+    }
+    if ptype == .Initial {
+        encode_varint(mut out, token.len())?
+        out.push_bytes(token)
+    }
+    encode_varint(mut out, pn_len + payload.len())?
+    encode_pn(mut out, pn, pn_len)
+    out.push_bytes(payload)
+    .Ok(())
+}
+
+/// Header flag bits for a 1-RTT Short Header packet.
+@derive(Copy, Eq)
+pub struct ShortHeaderFlags {
+    pub spin: bool
+    pub key_phase: bool
+}
+
+/// Encodes a 1-RTT Short Header packet into `out`.
+pub fn encode_short_header(
+    mut out: std.bytes.Bytes,
+    dcid: ConnectionId,
+    flags: ShortHeaderFlags,
+    pn: u64,
+    pn_len: u64,
+    payload: [u8],
+) -> Result<(), TransportError> {
+    if pn_len < 1u64 || pn_len > 4u64 {
+        return .Err(.InvalidPacketHeader)
+    }
+    let first = 0x40u8
+        | (if flags.spin { 0x20u8 } else { 0x00u8 })
+        | (if flags.key_phase { 0x04u8 } else { 0x00u8 })
+        | (pn_len - 1u64).to_u8()
+    out.push_byte(first)
+    out.push_bytes(dcid.bytes.view_of())
+    encode_pn(mut out, pn, pn_len)
+    out.push_bytes(payload)
+    .Ok(())
+}
+
+/// Decodes a QUIC packet header (Long or Short; `short_dcid_len` is used for 1-RTT packets).
+pub fn decode_packet_header(src: [u8], short_dcid_len: u64) -> Result<PacketHeader, TransportError> {
+    let n = src.len()
+    if n == 0u64 {
+        return .Err(.Truncated)
+    }
+    let first = src[0]
+    let is_long = (first & 0x80u8) != 0u8
+    if !is_long {
+        if (first & 0x40u8) == 0u8 {
+            return .Err(.InvalidPacketHeader)
+        }
+        if 1u64 + short_dcid_len > n {
+            return .Err(.Truncated)
+        }
+        let dcid = ConnectionId.from_slice(src[1u64..1u64 + short_dcid_len])?
+        let pn_len = ((first & 0x03u8) + 1u8).to_u64()
+        let off = 1u64 + short_dcid_len
+        if off + pn_len > n {
+            return .Err(.Truncated)
+        }
+        return .Ok(PacketHeader {
+            ptype: .Short,
+            version: 0u32,
+            dcid,
+            scid: ConnectionId.empty(),
+            token: Vec.new(),
+            pn_len,
+            spin: (first & 0x20u8) != 0u8,
+            key_phase: (first & 0x04u8) != 0u8,
+            payload_offset: off,
+            payload_len: n - off,
+        })
+    }
+    let version = read_u32_be(src, 1u64)?
+    if n < 6u64 {
+        return .Err(.Truncated)
+    }
+    let dcid_len = src[5u64].to_u64()
+    if dcid_len > MAX_CID_LEN || 6u64 + dcid_len >= n {
+        return .Err(.InvalidCidLength)
+    }
+    let dcid = ConnectionId.from_slice(src[6u64..6u64 + dcid_len])?
+    let p = 6u64 + dcid_len
+    let scid_len = src[p].to_u64()
+    p += 1u64
+    if scid_len > MAX_CID_LEN || p + scid_len > n {
+        return .Err(.InvalidCidLength)
+    }
+    let scid = ConnectionId.from_slice(src[p..p + scid_len])?
+    p += scid_len
+    if version == 0u32 {
+        return .Ok(PacketHeader {
+            ptype: .VersionNegotiation,
+            version: 0u32,
+            dcid,
+            scid,
+            token: Vec.new(),
+            pn_len: 0u64,
+            spin: false,
+            key_phase: false,
+            payload_offset: p,
+            payload_len: n - p,
+        })
+    }
+    if (first & 0x40u8) == 0u8 {
+        return .Err(.InvalidPacketHeader)
+    }
+    let ptype = decode_long_type(first, version)
+    if ptype == .Retry {
+        if n < p + RETRY_TAG_LEN {
+            return .Err(.Truncated)
+        }
+        let tok_len = n - p - RETRY_TAG_LEN
+        return .Ok(PacketHeader {
+            ptype: .Retry,
+            version,
+            dcid,
+            scid,
+            token: src[p..p + tok_len].to_vec(),
+            pn_len: 0u64,
+            spin: false,
+            key_phase: false,
+            payload_offset: p + tok_len,
+            payload_len: RETRY_TAG_LEN,
+        })
+    }
+    let token: Vec<u8> = Vec.new()
+    if ptype == .Initial {
+        let (tlen, after_tlen) = decode_varint(src, p)?
+        if after_tlen + tlen > n {
+            return .Err(.Truncated)
+        }
+        token = src[after_tlen..after_tlen + tlen].to_vec()
+        p = after_tlen + tlen
+    }
+    let (plen, after_plen) = decode_varint(src, p)?
+    if after_plen + plen > n {
+        return .Err(.Truncated)
+    }
+    let pn_len = ((first & 0x03u8) + 1u8).to_u64()
+    if pn_len > plen {
+        return .Err(.InvalidPacketHeader)
+    }
+    .Ok(PacketHeader {
+        ptype,
+        version,
+        dcid,
+        scid,
+        token,
+        pn_len,
+        spin: false,
+        key_phase: false,
+        payload_offset: after_plen,
+        payload_len: plen,
+    })
+}
