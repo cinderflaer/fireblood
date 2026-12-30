@@ -1,0 +1,450 @@
+namespace fireblood_gecko_jexl_eval
+
+// Pure-Blood port of Mozilla's `jexl-eval` (Normandy/Nimbus JEXL evaluator)
+// composing `fireblood_gecko_jexl_parser`. Zero unsafe.
+
+pub const MAX_EVAL_DEPTH: u64 = 64u64
+pub const JEXL_EPSILON: f64 = 0.000001f64
+
+pub enum EvalError {
+    ParseError(fireblood_gecko_jexl_parser.JexlError),
+    UndefinedIdentifier(str),
+    UnknownTransform(str),
+    DuplicateObjectKey(str),
+    InvalidIndexType,
+    InvalidBinaryOperands,
+    DivisionByZero,
+    InvalidContext,
+    MaxDepthExceeded,
+}
+
+pub enum JexlValue {
+    Null,
+    Bool(bool),
+    Number(f64),
+    Str(str),
+    Array(Vec<JexlValue>),
+    Object(Vec<(str, JexlValue)>),
+}
+
+pub fn clone_val(v: JexlValue) -> JexlValue {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Number(n) => .Number(n),
+        .Str(s) => .Str(s.clone()),
+        .Array(items) => {
+            let out: Vec<JexlValue> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() { out.push(clone_val(items[i])) }
+            .Array(out)
+        }
+        .Object(fields) => {
+            let out: Vec<(str, JexlValue)> = Vec.with_capacity(fields.len())
+            for i in 0u64..fields.len() {
+                out.push((fields[i].0.clone(), clone_val(fields[i].1)))
+            }
+            .Object(out)
+        }
+    }
+}
+
+pub fn is_truthy(v: JexlValue) -> bool {
+    match v {
+        .Bool(b) => b,
+        .Null => false,
+        .Number(n) => n != 0.0f64,
+        .Str(s) => !s.is_empty(),
+        .Array(_) | .Object(_) => true,
+    }
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0f64 { -x } else { x }
+}
+
+priv fn floor_f64(x: f64) -> f64 {
+    let t = x.to_i64().to_f64()
+    if x < t { t - 1.0f64 } else { t }
+}
+
+priv fn pow_f64(base: f64, exp: f64) -> f64 {
+    if exp == 0.0f64 { return 1.0f64 }
+    let ei = exp.to_i64()
+    if ei.to_f64() == exp {
+        let neg = ei < 0i64
+        let n = if neg { (-ei).to_u64() } else { ei.to_u64() }
+        let res = 1.0f64
+        let b = base
+        let k = n
+        while k > 0u64 {
+            if (k & 1u64) != 0u64 { res = res * b }
+            b = b * b
+            k = k >> 1u64
+        }
+        return if neg { 1.0f64 / res } else { res }
+    }
+    std.f64.exp(exp * std.f64.ln(base))
+}
+
+priv fn vals_equal(a: JexlValue, b: JexlValue) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Number(x), .Number(y)) => abs_f64(x - y) < JEXL_EPSILON,
+        (.Str(x), .Str(y)) => x == y,
+        (.Array(xs), .Array(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0u64..xs.len() {
+                if !vals_equal(xs[i], ys[i]) { return false }
+            }
+            true
+        }
+        (.Object(xo), .Object(yo)) => {
+            if xo.len() != yo.len() { return false }
+            for i in 0u64..xo.len() {
+                let k = xo[i].0
+                let found = for j in 0u64..yo.len() {
+                    if yo[j].0 == k { break vals_equal(xo[i].1, yo[j].1) }
+                } else {
+                    false
+                }
+                if !found { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn obj_get(fields: [(str, JexlValue)], key: str) -> Option<JexlValue> {
+    for i in 0u64..fields.len() {
+        if fields[i].0 == key {
+            return .Some(clone_val(fields[i].1))
+        }
+    }
+    .None
+}
+
+priv fn obj_has_key(fields: [(str, JexlValue)], key: str) -> bool {
+    for i in 0u64..fields.len() {
+        if fields[i].0 == key { return true }
+    }
+    false
+}
+
+priv fn str_contains(hay: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(hay)
+    let nb = std.bytes.of_str(needle)
+    if nb.is_empty() { return true }
+    if nb.len() > hb.len() { return false }
+    let limit = hb.len() - nb.len() + 1u64
+    for i in 0u64..limit {
+        let ok = for j in 0u64..nb.len() {
+            if hb[i + j] != nb[j] { break false }
+        } else {
+            true
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(bs.len())
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        out.push(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(bs.len())
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        out.push(if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b })
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+priv fn parse_ver_seg(seg: str) -> i64 {
+    let bs = std.bytes.of_str(seg)
+    let v: i64 = 0i64
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b >= 48u8 && b <= 57u8 {
+            v = v * 10i64 + (b - 48u8).to_i64()
+        } else {
+            break
+        }
+    }
+    v
+}
+
+// Numeric-dotted Firefox versionCompare (e.g. "128.0.1" vs "130.0").
+priv fn version_compare(a: str, b: str) -> i64 {
+    let ap = a.split(".")
+    let bp = b.split(".")
+    let max_n = if ap.len() > bp.len() { ap.len() } else { bp.len() }
+    for i in 0u64..max_n {
+        let av = if i < ap.len() { parse_ver_seg(ap[i]) } else { 0i64 }
+        let bv = if i < bp.len() { parse_ver_seg(bp[i]) } else { 0i64 }
+        if av < bv { return -1i64 }
+        if av > bv { return 1i64 }
+    }
+    0i64
+}
+
+priv fn apply_transform(name: str, args: [JexlValue]) -> Result<JexlValue, EvalError> {
+    if args.is_empty() { return .Err(.UnknownTransform(name.clone())) }
+    if name == "length" {
+        return match args[0u64] {
+            .Str(s) => .Ok(.Number(std.bytes.of_str(s).len().to_f64())),
+            .Array(xs) => .Ok(.Number(xs.len().to_f64())),
+            .Object(fs) => .Ok(.Number(fs.len().to_f64())),
+            _ => .Ok(.Number(0.0f64)),
+        }
+    }
+    if name == "lower" {
+        if args[0u64] is .Str(s) { return .Ok(.Str(ascii_lower_str(s))) }
+        return .Err(.InvalidBinaryOperands)
+    }
+    if name == "upper" {
+        if args[0u64] is .Str(s) { return .Ok(.Str(ascii_upper_str(s))) }
+        return .Err(.InvalidBinaryOperands)
+    }
+    if name == "trim" {
+        if args[0u64] is .Str(s) { return .Ok(.Str(s.trim().clone())) }
+        return .Err(.InvalidBinaryOperands)
+    }
+    if name == "keys" {
+        if args[0u64] is .Object(fs) {
+            let ks: Vec<JexlValue> = Vec.with_capacity(fs.len())
+            for i in 0u64..fs.len() { ks.push(.Str(fs[i].0.clone())) }
+            return .Ok(.Array(ks))
+        }
+        return .Ok(.Array([]))
+    }
+    if name == "type" {
+        let tname: str = match args[0u64] {
+            .Null => "null",
+            .Bool(_) => "boolean",
+            .Number(_) => "number",
+            .Str(_) => "string",
+            .Array(_) => "array",
+            .Object(_) => "object",
+        }
+        return .Ok(.Str(tname))
+    }
+    if name == "versionCompare" {
+        if args.len() >= 2u64 {
+            if args[0u64] is .Str(sa) && args[1u64] is .Str(sb) {
+                return .Ok(.Number(version_compare(sa, sb).to_f64()))
+            }
+        }
+        return .Err(.InvalidBinaryOperands)
+    }
+    .Err(.UnknownTransform(name.clone()))
+}
+
+priv fn apply_binary_op(
+    op: fireblood_gecko_jexl_parser.OpCode,
+    left: JexlValue,
+    right: JexlValue
+) -> Result<JexlValue, EvalError> {
+    if op == .Equal { return .Ok(.Bool(vals_equal(left, right))) }
+    if op == .NotEqual { return .Ok(.Bool(!vals_equal(left, right))) }
+    if op == .In {
+        return match right {
+            .Str(hay) => {
+                if left is .Str(needle) {
+                    .Ok(.Bool(str_contains(hay, needle)))
+                } else {
+                    .Ok(.Bool(false))
+                }
+            }
+            .Array(items) => {
+                let found = for i in 0u64..items.len() {
+                    if vals_equal(left, items[i]) { break true }
+                } else {
+                    false
+                }
+                .Ok(.Bool(found))
+            }
+            .Object(fs) => {
+                if left is .Str(k) {
+                    .Ok(.Bool(obj_has_key(fs.view_of(), k)))
+                } else {
+                    .Ok(.Bool(false))
+                }
+            }
+            _ => .Ok(.Bool(false)),
+        }
+    }
+
+    // String operations
+    if left is .Str(ls) && right is .Str(rs) {
+        return match op {
+            .Add => .Ok(.Str("${ls}${rs}")),
+            .Less => .Ok(.Bool(ls < rs)),
+            .LessEqual => .Ok(.Bool(ls <= rs)),
+            .Greater => .Ok(.Bool(ls > rs)),
+            .GreaterEqual => .Ok(.Bool(ls >= rs)),
+            _ => .Err(.InvalidBinaryOperands),
+        }
+    }
+
+    // Numeric operations
+    if left is .Number(ln) && right is .Number(rn) {
+        return match op {
+            .Add => .Ok(.Number(ln + rn)),
+            .Subtract => .Ok(.Number(ln - rn)),
+            .Multiply => .Ok(.Number(ln * rn)),
+            .Divide => {
+                if rn == 0.0f64 { return .Err(.DivisionByZero) }
+                .Ok(.Number(ln / rn))
+            }
+            .FloorDivide => {
+                if rn == 0.0f64 { return .Err(.DivisionByZero) }
+                .Ok(.Number(floor_f64(ln / rn)))
+            }
+            .Modulus => {
+                if rn == 0.0f64 { return .Err(.DivisionByZero) }
+                let q = floor_f64(ln / rn)
+                .Ok(.Number(ln - q * rn))
+            }
+            .Exponent => .Ok(.Number(pow_f64(ln, rn))),
+            .Less => .Ok(.Bool(ln < rn)),
+            .LessEqual => .Ok(.Bool(ln <= rn)),
+            .Greater => .Ok(.Bool(ln > rn)),
+            .GreaterEqual => .Ok(.Bool(ln >= rn)),
+            _ => .Err(.InvalidBinaryOperands),
+        }
+    }
+
+    .Err(.InvalidBinaryOperands)
+}
+
+priv fn eval_expr(
+    expr: fireblood_gecko_jexl_parser.JexlExpr,
+    ctx: [(str, JexlValue)],
+    depth: u64
+) -> Result<JexlValue, EvalError> {
+    if depth >= MAX_EVAL_DEPTH {
+        return .Err(.MaxDepthExceeded)
+    }
+    let next_d = depth + 1u64
+    match expr {
+        .Number(n) => .Ok(.Number(n)),
+        .Bool(b) => .Ok(.Bool(b)),
+        .Str(s) => .Ok(.Str(s.clone())),
+        .Null => .Ok(.Null),
+        .Ident(name) => {
+            if obj_get(ctx, name) is .Some(v) {
+                .Ok(v)
+            } else {
+                .Err(.UndefinedIdentifier(name.clone()))
+            }
+        }
+        .Array(items) => {
+            let out: Vec<JexlValue> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                out.push(eval_expr(std.Box.get(items[i]), ctx, next_d)?)
+            }
+            .Ok(.Array(out))
+        }
+        .Object(fields) => {
+            let out: Vec<(str, JexlValue)> = Vec.with_capacity(fields.len())
+            for i in 0u64..fields.len() {
+                let k = fields[i].key
+                if obj_has_key(out.view_of(), k) {
+                    return .Err(.DuplicateObjectKey(k.clone()))
+                }
+                let v = eval_expr(std.Box.get(fields[i].value), ctx, next_d)?
+                out.push((k.clone(), v))
+            }
+            .Ok(.Object(out))
+        }
+        .Binary { op, left, right } => {
+            // Short-circuiting && and || matching Mozilla jexl-eval semantics.
+            if op == .And {
+                let lv = eval_expr(std.Box.get(left), ctx, next_d)?
+                if !is_truthy(lv) { return .Ok(lv) }
+                return eval_expr(std.Box.get(right), ctx, next_d)
+            }
+            if op == .Or {
+                let lv = eval_expr(std.Box.get(left), ctx, next_d)?
+                if is_truthy(lv) { return .Ok(lv) }
+                return eval_expr(std.Box.get(right), ctx, next_d)
+            }
+            let lv = eval_expr(std.Box.get(left), ctx, next_d)?
+            let rv = eval_expr(std.Box.get(right), ctx, next_d)?
+            apply_binary_op(op, lv, rv)
+        }
+        .Transform { name, subject, has_args, args } => {
+            let argv: Vec<JexlValue> = []
+            argv.push(eval_expr(std.Box.get(subject), ctx, next_d)?)
+            if has_args {
+                for i in 0u64..args.len() {
+                    argv.push(eval_expr(std.Box.get(args[i]), ctx, next_d)?)
+                }
+            }
+            apply_transform(name, argv.view_of())
+        }
+        .Dot { subject, ident } => {
+            let sv = eval_expr(std.Box.get(subject), ctx, next_d)?
+            if sv is .Object(fs) {
+                .Ok(obj_get(fs.view_of(), ident) ?? .Null)
+            } else {
+                .Ok(.Null)
+            }
+        }
+        .Index { subject, index } => {
+            let sv = eval_expr(std.Box.get(subject), ctx, next_d)?
+            let iv = eval_expr(std.Box.get(index), ctx, next_d)?
+            match iv {
+                .Str(k) => {
+                    if sv is .Object(fs) {
+                        .Ok(obj_get(fs.view_of(), k) ?? .Null)
+                    } else {
+                        .Ok(.Null)
+                    }
+                }
+                .Number(n) => {
+                    if n < 0.0f64 { return .Ok(.Null) }
+                    let idx = floor_f64(n).to_u64()
+                    if sv is .Array(items) && idx < items.len() {
+                        .Ok(clone_val(items[idx]))
+                    } else {
+                        .Ok(.Null)
+                    }
+                }
+                _ => .Err(.InvalidIndexType),
+            }
+        }
+        .Conditional { cond, truthy, falsy } => {
+            let cv = eval_expr(std.Box.get(cond), ctx, next_d)?
+            if is_truthy(cv) {
+                eval_expr(std.Box.get(truthy), ctx, next_d)
+            } else {
+                eval_expr(std.Box.get(falsy), ctx, next_d)
+            }
+        }
+    }
+}
+
+pub fn eval_in_context(input: str, ctx: JexlValue) -> Result<JexlValue, EvalError> {
+    let .Object(fields) = ctx else { return .Err(.InvalidContext) }
+    let ast = try {
+        fireblood_gecko_jexl_parser.parse(input)?
+    } catch {
+        e => return .Err(.ParseError(e)),
+    }
+    eval_expr(std.Box.get(ast), fields.view_of(), 0u64)
+}
+
+pub fn eval(input: str) -> Result<JexlValue, EvalError> {
+    eval_in_context(input, .Object([]))
+}
