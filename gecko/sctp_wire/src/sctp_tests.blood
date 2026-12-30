@@ -1,0 +1,133 @@
+namespace fireblood_gecko_sctp_wire
+
+test "SCTP CRC-32C Castagnoli RFC 9260 Appendix B vector" {
+    let check_input = std.bytes.of_str("123456789")
+    assert(crc32c(check_input) == 0xE3069283u32)
+    // Empty buffer CRC-32C == 0
+    let empty: Vec<u8> = []
+    assert(crc32c(empty) == 0u32)
+}
+
+test "SCTP packet roundtrip with INIT SACK FORWARD-TSN DATA and DCEP" {
+    let tbl = build_crc32c_table()
+
+    // Build DCEP DATA_CHANNEL_OPEN inside an SCTP DATA chunk (PPID=50)
+    let dcep_bytes = encode_dcep_open(DcepOpen {
+        channel_type: DC_TYPE_PARTIAL_RELIABLE_REXMIT_UNORDERED,
+        priority: 256u16,
+        reliability_param: 3u32,
+        label: "chat-events",
+        protocol: "json",
+    })
+    let data_ch = encode_data_chunk(SctpDataChunk {
+        flags: 0x07u8, // U | B | E
+        tsn: 0x10203040u32,
+        stream_id: 1u16,
+        stream_seq: 0u16,
+        ppid: PPID_WEBRTC_DCEP,
+        user_data: dcep_bytes,
+    })
+    let sack_ch = encode_sack_chunk(SctpSackChunk {
+        cumulative_tsn_ack: 100u32,
+        a_rwnd: 131072u32,
+        gap_acks: [GapAckBlock { start: 2u16, end: 5u16 }, GapAckBlock { start: 7u16, end: 9u16 }],
+        duplicate_tsns: [102u32],
+    })
+    let ftsn_ch = encode_forward_tsn_chunk(SctpForwardTsnChunk {
+        new_cumulative_tsn: 110u32,
+        streams: [ForwardTsnStream { stream_id: 1u16, stream_seq: 4u16 }],
+    })
+    let init_ch = encode_init_chunk(CHUNK_INIT, SctpInitChunk {
+        initiate_tag: 0xDEADBEEFu32,
+        a_rwnd: 262144u32,
+        num_outbound_streams: 1024u16,
+        num_inbound_streams: 1024u16,
+        initial_tsn: 0x01020304u32,
+        params_raw: [],
+    })
+
+    let wire = encode_sctp_packet(tbl, 5000u16, 5000u16, 0xCAFEBABEu32, [data_ch, sack_ch, ftsn_ch, init_ch])?
+    let pkt = parse_sctp_packet(tbl, wire)?
+    assert(pkt.header.src_port == 5000u16 && pkt.header.dst_port == 5000u16)
+    assert(pkt.header.verification_tag == 0xCAFEBABEu32)
+    assert(pkt.chunks.len() == 4)
+
+    let pd = parse_data_chunk(pkt.chunks[0])?
+    assert(pd.flags == 0x07u8 && pd.tsn == 0x10203040u32 && pd.ppid == PPID_WEBRTC_DCEP)
+    let dm = parse_dcep(pd.user_data)?
+    let open_ok = match dm {
+        DcepMessage.Open(o) => o.label == "chat-events" && o.protocol == "json" && o.priority == 256u16 && o.reliability_param == 3u32 && o.channel_type == DC_TYPE_PARTIAL_RELIABLE_REXMIT_UNORDERED
+        _ => false
+    }
+    assert(open_ok)
+
+    let ps = parse_sack_chunk(pkt.chunks[1])?
+    assert(ps.cumulative_tsn_ack == 100u32 && ps.gap_acks.len() == 2 && ps.duplicate_tsns.len() == 1 && ps.duplicate_tsns[0] == 102u32)
+
+    let pf = parse_forward_tsn_chunk(pkt.chunks[2])?
+    assert(pf.new_cumulative_tsn == 110u32 && pf.streams.len() == 1 && pf.streams[0].stream_id == 1u16 && pf.streams[0].stream_seq == 4u16)
+
+    let pi = parse_init_chunk(pkt.chunks[3])?
+    assert(pi.initiate_tag == 0xDEADBEEFu32 && pi.num_outbound_streams == 1024u16)
+
+    // DCEP ACK roundtrip
+    let ack = parse_dcep(encode_dcep_ack())?
+    let ack_ok = match ack { DcepMessage.Ack => true, _ => false }
+    assert(ack_ok)
+}
+
+test "SCTP rejects bad CRC truncated header and zero-length chunk" {
+    let tbl = build_crc32c_table()
+    let good = encode_sctp_packet(tbl, 5000u16, 5000u16, 1u32, [SctpRawChunk { chunk_type: CHUNK_COOKIE_ACK, flags: 0u8, value: [] }])?
+    // Flip a byte in header verification tag -> BadChecksum (2)
+    let bad_crc = good.clone()
+    bad_crc[5] = bad_crc[5] ^ 0xFFu8
+    let r0: i32 = 0
+    let _ = parse_sctp_packet(tbl, bad_crc) catch { e => { r0 = sctp_error_code(e); SctpPacket { header: SctpHeader { src_port: 0u16, dst_port: 0u16, verification_tag: 0u32, checksum: 0u32 }, chunks: [] } } }
+    assert(r0 == 2)
+    // Truncated (<12 bytes) -> Truncated (1)
+    let r1: i32 = 0
+    let _ = parse_sctp_packet(tbl, [0u8, 1u8, 2u8]) catch { e => { r1 = sctp_error_code(e); SctpPacket { header: SctpHeader { src_port: 0u16, dst_port: 0u16, verification_tag: 0u32, checksum: 0u32 }, chunks: [] } } }
+    assert(r1 == 1)
+    // Zero-length chunk with valid CRC -> InvalidChunkLength (3)
+    let bad_len: Vec<u8> = [0x13u8, 0x88u8, 0x13u8, 0x88u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0x0Bu8, 0u8, 0u8, 0u8]
+    let crc = sctp_packet_crc32c(tbl, bad_len)?
+    bad_len[8] = (crc & 0xFFu32).to_u8()
+    bad_len[9] = ((crc >> 8u32) & 0xFFu32).to_u8()
+    bad_len[10] = ((crc >> 16u32) & 0xFFu32).to_u8()
+    bad_len[11] = ((crc >> 24u32) & 0xFFu32).to_u8()
+    let r2: i32 = 0
+    let _ = parse_sctp_packet(tbl, bad_len) catch { e => { r2 = sctp_error_code(e); SctpPacket { header: SctpHeader { src_port: 0u16, dst_port: 0u16, verification_tag: 0u32, checksum: 0u32 }, chunks: [] } } }
+    assert(r2 == 3)
+}
+
+test "SCTP release throughput bench" {
+    let tbl = build_crc32c_table()
+    let payload: Vec<u8> = Vec.filled(1200, 0xA5u8)
+    let ch = encode_data_chunk(SctpDataChunk {
+        flags: 0x03u8,
+        tsn: 42u32,
+        stream_id: 0u16,
+        stream_seq: 1u16,
+        ppid: PPID_WEBRTC_BINARY,
+        user_data: payload.clone(),
+    })
+    let pkt_a = encode_sctp_packet(tbl, 5000u16, 5000u16, 99u32, [ch])?
+    let pkt_b = encode_sctp_packet(tbl, 5001u16, 5002u16, 100u32, [encode_data_chunk(SctpDataChunk { flags: 0x07u8, tsn: 43u32, stream_id: 2u16, stream_seq: 9u16, ppid: PPID_WEBRTC_STRING, user_data: payload })])?
+    let iters: u64 = 5000
+    let sink: u64 = 0
+    provide { std.sys.Host } {
+        let t0 = std.sys.Clock.now()
+        for i in 0..iters {
+            let src = if (i & 1) == 0 { pkt_a.view_of() } else { pkt_b.view_of() }
+            let p = parse_sctp_packet(tbl, src)?
+            let d = parse_data_chunk(p.chunks[0])?
+            sink += d.tsn.to_u64() + d.user_data.len()
+        }
+        let t1 = std.sys.Clock.now()
+        let dt_ns = if t1 > t0 { t1 - t0 } else { 1 }
+        let total_bytes = pkt_a.len() * iters
+        let mb_s_x10 = (total_bytes * 10000) / dt_ns
+        let _ = std.sys.Stdio.write_out("BENCH sctp_crc32c_parse_1228b bytes=$total_bytes dt_ns=$dt_ns mbs=${mb_s_x10 / 10}.${mb_s_x10 % 10} sink=$sink\n")?
+    }
+}
