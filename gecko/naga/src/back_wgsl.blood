@@ -1,0 +1,311 @@
+namespace fireblood_gecko_naga
+
+// WGSL backend writer emitting canonical, re-parseable WGSL from Naga IR `Module`.
+
+priv fn wgsl_builtin_name(b: BuiltIn) -> str {
+    match b {
+        .Position => "position"
+        .VertexIndex => "vertex_index"
+        .InstanceIndex => "instance_index"
+        .FrontFacing => "front_facing"
+        .FragDepth => "frag_depth"
+        .SampleIndex => "sample_index"
+        .GlobalInvocationId => "global_invocation_id"
+        .LocalInvocationId => "local_invocation_id"
+        .LocalInvocationIndex => "local_invocation_index"
+        .WorkGroupId => "workgroup_id"
+        .NumWorkGroups => "num_workgroups"
+    }
+}
+
+priv fn wgsl_scalar_name(s: Scalar) -> str {
+    match s.kind {
+        .Float => if s.width == 2u8 { "f16" } else { "f32" }
+        .Sint => "i32"
+        .Uint => "u32"
+        .Bool => "bool"
+    }
+}
+
+priv fn wgsl_type_str(m: Module, ty_idx: u64) -> str {
+    if ty_idx >= m.types.len() { return "f32" }
+    match m.types[ty_idx].inner {
+        .Void => "void"
+        .Scalar { scalar } => wgsl_scalar_name(scalar)
+        .Vector { size, scalar } => "vec${size}<${wgsl_scalar_name(scalar)}>"
+        .Matrix { cols, rows, scalar } => "mat${cols}x${rows}<${wgsl_scalar_name(scalar)}>"
+        .Array { elem, size } => match size {
+            .Some(sz) => "array<${wgsl_type_str(m, elem)}, ${sz}>"
+            .None => "array<${wgsl_type_str(m, elem)}>"
+        }
+        .Struct { name } => name.clone()
+        .Named { name } => name.clone()
+    }
+}
+
+priv fn wgsl_binop(op: BinaryOp) -> str {
+    match op {
+        .Add => "+"
+        .Sub => "-"
+        .Mul => "*"
+        .Div => "/"
+        .Rem => "%"
+        .Eq => "=="
+        .Ne => "!="
+        .Lt => "<"
+        .Le => "<="
+        .Gt => ">"
+        .Ge => ">="
+        .And => "&&"
+        .Or => "||"
+        .BitAnd => "&"
+        .BitOr => "|"
+        .BitXor => "^"
+        .Shl => "<<"
+        .Shr => ">>"
+    }
+}
+
+priv fn wgsl_binding_attr(b: Binding) -> str {
+    match b {
+        .BuiltIn { builtin } => "@builtin(${wgsl_builtin_name(builtin)}) "
+        .Location { location } => "@location(${location}) "
+    }
+}
+
+priv fn write_wgsl_expr(m: Module, idx: u64, mut out: std.bytes.Bytes) {
+    if idx >= m.exprs.len() { return }
+    match m.exprs[idx] {
+        .LiteralFloat { value, .. } => {
+            let s = "${value}"
+            out.push_str(s)
+            if !s.contains(".") && !s.contains("e") { out.push_str(".0") }
+        }
+        .LiteralInt { value } => out.push_i64(value)
+        .LiteralUint { value } => {
+            out.push_u64(value)
+            out.push_byte('u')
+        }
+        .LiteralBool { value } => out.push_str(if value { "true" } else { "false" })
+        .Ident { name } => out.push_str(name)
+        .Binary { op, left, right } => {
+            out.push_byte('(')
+            write_wgsl_expr(m, left, mut out)
+            out.push_str(" ${wgsl_binop(op)} ")
+            write_wgsl_expr(m, right, mut out)
+            out.push_byte(')')
+        }
+        .Unary { op, expr } => {
+            out.push_str(if op == .Neg { "-" } else { "!" })
+            write_wgsl_expr(m, expr, mut out)
+        }
+        .Access { base, index } => {
+            write_wgsl_expr(m, base, mut out)
+            out.push_byte('[')
+            write_wgsl_expr(m, index, mut out)
+            out.push_byte(']')
+        }
+        .Member { base, field } => {
+            write_wgsl_expr(m, base, mut out)
+            out.push_byte('.')
+            out.push_str(field)
+        }
+        .Call { callee, args } => {
+            out.push_str(callee)
+            out.push_byte('(')
+            for i in 0..args.len() {
+                if i > 0u64 { out.push_str(", ") }
+                write_wgsl_expr(m, args[i], mut out)
+            }
+            out.push_byte(')')
+        }
+        .Construct { ty_name, elem_ty, args } => {
+            out.push_str(ty_name)
+            if elem_ty is .Some(et) {
+                out.push_str("<${et}>")
+            }
+            out.push_byte('(')
+            for i in 0..args.len() {
+                if i > 0u64 { out.push_str(", ") }
+                write_wgsl_expr(m, args[i], mut out)
+            }
+            out.push_byte(')')
+        }
+    }
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, depth: u64) {
+    for _ in 0..depth { out.push_str("    ") }
+}
+
+priv fn write_wgsl_stmts(m: Module, body: [u64], depth: u64, mut out: std.bytes.Bytes) {
+    for i in 0..body.len() {
+        let si = body[i]
+        if si >= m.stmts.len() { continue }
+        push_indent(mut out, depth)
+        match m.stmts[si] {
+            .LetDecl { name, ty, init } => {
+                out.push_str("let ${name}")
+                if ty is .Some(ti) { out.push_str(": ${wgsl_type_str(m, ti)}") }
+                out.push_str(" = ")
+                write_wgsl_expr(m, init, mut out)
+                out.push_str(";\n")
+            }
+            .VarDecl { name, ty, init } => {
+                out.push_str("var ${name}")
+                if ty is .Some(ti) { out.push_str(": ${wgsl_type_str(m, ti)}") }
+                if init is .Some(ei) {
+                    out.push_str(" = ")
+                    write_wgsl_expr(m, ei, mut out)
+                }
+                out.push_str(";\n")
+            }
+            .Assign { target, value } => {
+                write_wgsl_expr(m, target, mut out)
+                out.push_str(" = ")
+                write_wgsl_expr(m, value, mut out)
+                out.push_str(";\n")
+            }
+            .CompoundAssign { op, target, value } => {
+                write_wgsl_expr(m, target, mut out)
+                out.push_str(" ${wgsl_binop(op)}= ")
+                write_wgsl_expr(m, value, mut out)
+                out.push_str(";\n")
+            }
+            .Return { value } => {
+                out.push_str("return")
+                if value is .Some(ei) {
+                    out.push_byte(' ')
+                    write_wgsl_expr(m, ei, mut out)
+                }
+                out.push_str(";\n")
+            }
+            .If { cond, then_body, else_body } => {
+                out.push_str("if ")
+                write_wgsl_expr(m, cond, mut out)
+                out.push_str(" {\n")
+                write_wgsl_stmts(m, then_body.view_of(), depth + 1u64, mut out)
+                push_indent(mut out, depth)
+                if else_body.is_empty() {
+                    out.push_str("}\n")
+                } else {
+                    out.push_str("} else {\n")
+                    write_wgsl_stmts(m, else_body.view_of(), depth + 1u64, mut out)
+                    push_indent(mut out, depth)
+                    out.push_str("}\n")
+                }
+            }
+            .While { cond, body: wb } => {
+                out.push_str("while ")
+                write_wgsl_expr(m, cond, mut out)
+                out.push_str(" {\n")
+                write_wgsl_stmts(m, wb.view_of(), depth + 1u64, mut out)
+                push_indent(mut out, depth)
+                out.push_str("}\n")
+            }
+            .For { init, cond, update, body: fb } => {
+                out.push_str("for (")
+                if init is .Some(is_) {
+                    let tmp = std.bytes.Bytes.new()
+                    write_wgsl_stmts(m, [is_], 0u64, mut tmp)
+                    let ts = tmp.to_str() catch { std.Malformed { .. } => ";" }
+                    out.push_str(ts.trim())
+                    out.push_byte(' ')
+                } else {
+                    out.push_str("; ")
+                }
+                if cond is .Some(ce) { write_wgsl_expr(m, ce, mut out) }
+                out.push_str("; ")
+                if update is .Some(us) {
+                    let tmp = std.bytes.Bytes.new()
+                    write_wgsl_stmts(m, [us], 0u64, mut tmp)
+                    let ts = (tmp.to_str() catch { std.Malformed { .. } => "\u{FFFD}" }).trim()
+                    if ts.ends_with(";") {
+                        out.push_str(ts[0..ts.len() - 1u64])
+                    } else {
+                        out.push_str(ts)
+                    }
+                }
+                out.push_str(") {\n")
+                write_wgsl_stmts(m, fb.view_of(), depth + 1u64, mut out)
+                push_indent(mut out, depth)
+                out.push_str("}\n")
+            }
+            .Break => out.push_str("break;\n")
+            .Continue => out.push_str("continue;\n")
+            .CallStmt { expr } => {
+                write_wgsl_expr(m, expr, mut out)
+                out.push_str(";\n")
+            }
+        }
+    }
+}
+
+/// Emits canonical WGSL source text from a Naga IR `Module`.
+pub fn write_wgsl(m: Module) -> str {
+    let out = std.bytes.Bytes.new()
+    for ti in 0..m.types.len() {
+        let t = m.types[ti]
+        if t.inner is .Struct { name } {
+            out.push_str("struct ${name} {\n")
+            for mi in 0..t.members.len() {
+                let mem = t.members[mi]
+                out.push_str("    ")
+                if mem.binding is .Some(b) { out.push_str(wgsl_binding_attr(b)) }
+                out.push_str("${mem.name}: ${wgsl_type_str(m, mem.ty)},\n")
+            }
+            out.push_str("}\n\n")
+        }
+    }
+    for gi in 0..m.globals.len() {
+        let g = m.globals[gi]
+        if g.binding is .Some(rb) {
+            out.push_str("@group(${rb.group}) @binding(${rb.binding}) ")
+        }
+        let sp = match g.space {
+            .Uniform => "uniform"
+            .Storage => if g.read_write { "storage, read_write" } else { "storage" }
+            .WorkGroup => "workgroup"
+            .Private => "private"
+            .Function => "function"
+        }
+        out.push_str("var<${sp}> ${g.name}: ${wgsl_type_str(m, g.ty)};\n")
+    }
+    if !m.globals.is_empty() { out.push_byte('\n') }
+
+    for fi in 0..m.functions.len() {
+        let f = m.functions[fi]
+        for ei in 0..m.entry_points.len() {
+            let ep = m.entry_points[ei]
+            if ep.function == fi {
+                match ep.stage {
+                    .Vertex => out.push_str("@vertex\n")
+                    .Fragment => out.push_str("@fragment\n")
+                    .Compute => {
+                        let wx = if ep.workgroup_size.len() > 0u64 { ep.workgroup_size[0u64] } else { 1u32 }
+                        let wy = if ep.workgroup_size.len() > 1u64 { ep.workgroup_size[1u64] } else { 1u32 }
+                        let wz = if ep.workgroup_size.len() > 2u64 { ep.workgroup_size[2u64] } else { 1u32 }
+                        out.push_str("@compute @workgroup_size(${wx}, ${wy}, ${wz})\n")
+                    }
+                }
+            }
+        }
+        out.push_str("fn ${f.name}(")
+        for ai in 0..f.args.len() {
+            if ai > 0u64 { out.push_str(", ") }
+            let arg = f.args[ai]
+            if arg.binding is .Some(b) { out.push_str(wgsl_binding_attr(b)) }
+            out.push_str("${arg.name}: ${wgsl_type_str(m, arg.ty)}")
+        }
+        out.push_byte(')')
+        if f.ret_ty is .Some(rt) {
+            out.push_str(" -> ")
+            if f.ret_binding is .Some(rb) { out.push_str(wgsl_binding_attr(rb)) }
+            out.push_str(wgsl_type_str(m, rt))
+        }
+        out.push_str(" {\n")
+        write_wgsl_stmts(m, f.body.view_of(), 1u64, mut out)
+        out.push_str("}\n")
+    }
+    out.to_str() catch { std.Malformed { .. } => "\u{FFFD}" }
+}

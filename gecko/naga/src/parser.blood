@@ -1,0 +1,623 @@
+namespace fireblood_gecko_naga
+
+// Recursive-descent WGSL parser building Naga IR `Module`.
+
+priv struct Parser {
+    toks: Vec<Token>
+    pos: u64
+    module: Module
+}
+
+priv fn Parser.peek_kind(val: Parser) -> TokKind {
+    if val.pos < val.toks.len() { val.toks[val.pos].kind } else { .Eof }
+}
+
+priv fn Parser.peek_text(val: Parser) -> str {
+    if val.pos < val.toks.len() { val.toks[val.pos].text.clone() } else { "" }
+}
+
+priv fn Parser.peek_off(val: Parser) -> u64 {
+    if val.pos < val.toks.len() { val.toks[val.pos].offset } else { 0u64 }
+}
+
+priv fn Parser.advance(mut val: Parser) -> Token {
+    let t = Token { kind: val.peek_kind(), text: val.peek_text(), offset: val.peek_off() }
+    if val.pos < val.toks.len() { val.pos += 1u64 }
+    t
+}
+
+priv fn Parser.expect(mut val: Parser, kind: TokKind, msg: str) -> Result<Token, NagaError> {
+    if val.peek_kind() == kind {
+        .Ok(val.advance())
+    } else {
+        .Err(NagaError.new(msg, val.peek_off()))
+    }
+}
+
+priv fn Parser.expect_kw(mut val: Parser, kw: str) -> Result<(), NagaError> {
+    if val.peek_kind() == .Ident && val.peek_text() == kw {
+        let _ = val.advance()
+        .Ok(())
+    } else {
+        .Err(NagaError.new("expected keyword '${kw}'", val.peek_off()))
+    }
+}
+
+priv fn parse_u32_tok(text: str, off: u64) -> Result<u32, NagaError> {
+    let clean = if text.ends_with("u") || text.ends_with("i") { text[0..text.len() - 1u64].clone() } else { text.clone() }
+    if clean.starts_with("0x") || clean.starts_with("0X") {
+        let v: u32 = 0u32
+        for i in 2u64..clean.len() {
+            let b = clean.byte(i)
+            let d: u32 = if b >= '0' && b <= '9' {
+                (b - '0').to_u32()
+            } else if b >= 'a' && b <= 'f' {
+                (b - 'a' + 10u8).to_u32()
+            } else if b >= 'A' && b <= 'F' {
+                (b - 'A' + 10u8).to_u32()
+            } else {
+                return .Err(NagaError.new("invalid hex integer", off))
+            }
+            v = (v << 4) | d
+        }
+        return .Ok(v)
+    }
+    try {
+        let v = std.num.parse_u64(clean)?
+        .Ok(v.to_u32())
+    } catch {
+        std.Overflow { .. } => .Err(NagaError.new("invalid integer literal '${text}'", off))
+        std.Malformed { .. } => .Err(NagaError.new("invalid integer literal '${text}'", off))
+    }
+}
+
+priv fn parse_builtin(name: str, off: u64) -> Result<BuiltIn, NagaError> {
+    match name {
+        "position" => .Ok(.Position)
+        "vertex_index" => .Ok(.VertexIndex)
+        "instance_index" => .Ok(.InstanceIndex)
+        "front_facing" => .Ok(.FrontFacing)
+        "frag_depth" => .Ok(.FragDepth)
+        "sample_index" => .Ok(.SampleIndex)
+        "global_invocation_id" => .Ok(.GlobalInvocationId)
+        "local_invocation_id" => .Ok(.LocalInvocationId)
+        "local_invocation_index" => .Ok(.LocalInvocationIndex)
+        "workgroup_id" => .Ok(.WorkGroupId)
+        "num_workgroups" => .Ok(.NumWorkGroups)
+        _ => .Err(NagaError.new("unknown @builtin '${name}'", off))
+    }
+}
+
+priv fn scalar_from_name(name: str) -> Option<Scalar> {
+    match name {
+        "f32" => .Some(Scalar { kind: .Float, width: 4u8 })
+        "f16" => .Some(Scalar { kind: .Float, width: 2u8 })
+        "i32" => .Some(Scalar { kind: .Sint, width: 4u8 })
+        "u32" => .Some(Scalar { kind: .Uint, width: 4u8 })
+        "bool" => .Some(Scalar { kind: .Bool, width: 1u8 })
+        _ => .None
+    }
+}
+
+priv fn parse_type(mut p: Parser) -> Result<u64, NagaError> {
+    let t = p.expect(.Ident, "expected type name")?
+    let name = t.text
+    if scalar_from_name(name) is .Some(sc) {
+        return .Ok(p.module.add_type(IrType { name: name.clone(), inner: .Scalar { scalar: sc }, members: Vec.new() }))
+    }
+    if name == "vec2f" || name == "vec3f" || name == "vec4f"
+        || name == "vec2u" || name == "vec3u" || name == "vec4u"
+        || name == "vec2i" || name == "vec3i" || name == "vec4i"
+    {
+        let sz = name.byte(3u64) - '0'
+        let suf = name.byte(4u64)
+        let kind: ScalarKind = if suf == 'f' { .Float } else if suf == 'u' { .Uint } else { .Sint }
+        return .Ok(p.module.add_type(IrType { name, inner: .Vector { size: sz, scalar: Scalar { kind, width: 4u8 } }, members: Vec.new() }))
+    }
+    if name == "vec2" || name == "vec3" || name == "vec4" {
+        let sz = name.byte(3u64) - '0'
+        let _ = p.expect(.LAngle, "expected '<' in vector type")?
+        let et = p.expect(.Ident, "expected scalar type in vector")?
+        let sc = scalar_from_name(et.text) ?? return .Err(NagaError.new("invalid vector scalar", et.offset))
+        let _ = p.expect(.RAngle, "expected '>' in vector type")?
+        return .Ok(p.module.add_type(IrType { name, inner: .Vector { size: sz, scalar: sc }, members: Vec.new() }))
+    }
+    if name.starts_with("mat") && name.len() == 6u64 && name.byte(4u64) == 'x' {
+        let cols = name.byte(3u64) - '0'
+        let rows = name.byte(5u64) - '0'
+        let _ = p.expect(.LAngle, "expected '<' in matrix type")?
+        let et = p.expect(.Ident, "expected scalar type in matrix")?
+        let sc = scalar_from_name(et.text) ?? return .Err(NagaError.new("invalid matrix scalar", et.offset))
+        let _ = p.expect(.RAngle, "expected '>' in matrix type")?
+        return .Ok(p.module.add_type(IrType { name, inner: .Matrix { cols, rows, scalar: sc }, members: Vec.new() }))
+    }
+    if name == "array" {
+        let _ = p.expect(.LAngle, "expected '<' in array type")?
+        let elem = parse_type(mut p)?
+        let sz: Option<u32> = .None
+        if p.peek_kind() == .Comma {
+            let _ = p.advance()
+            let st = p.expect(.Number, "expected array length")?
+            sz = .Some(parse_u32_tok(st.text, st.offset)?)
+        }
+        let _ = p.expect(.RAngle, "expected '>' in array type")?
+        return .Ok(p.module.add_type(IrType { name: "array", inner: .Array { elem, size: sz }, members: Vec.new() }))
+    }
+    .Ok(p.module.add_type(IrType { name: name.clone(), inner: .Named { name }, members: Vec.new() }))
+}
+
+priv struct ParsedAttrs {
+    stage: Option<ShaderStage>
+    workgroup: Vec<u32>
+    binding: Option<Binding>
+    group: Option<u32>
+    res_binding: Option<u32>
+}
+
+priv fn parse_attrs(mut p: Parser) -> Result<ParsedAttrs, NagaError> {
+    let attrs = ParsedAttrs { stage: .None, workgroup: Vec.new(), binding: .None, group: .None, res_binding: .None }
+    while p.peek_kind() == .At {
+        let _ = p.advance()
+        let name_tok = p.expect(.Ident, "expected attribute name")?
+        let name = name_tok.text
+        if name == "vertex" {
+            attrs.stage = .Some(.Vertex)
+        } else if name == "fragment" {
+            attrs.stage = .Some(.Fragment)
+        } else if name == "compute" {
+            attrs.stage = .Some(.Compute)
+        } else if name == "workgroup_size" {
+            let _ = p.expect(.LParen, "expected '(' after @workgroup_size")?
+            let wgs: Vec<u32> = Vec.new()
+            while p.peek_kind() != .RParen && p.peek_kind() != .Eof {
+                let nt = p.expect(.Number, "expected workgroup size integer")?
+                wgs.push(parse_u32_tok(nt.text, nt.offset)?)
+                if p.peek_kind() == .Comma { let _ = p.advance() } else { break }
+            }
+            let _ = p.expect(.RParen, "expected ')' after @workgroup_size")?
+            attrs.workgroup = wgs
+        } else if name == "builtin" {
+            let _ = p.expect(.LParen, "expected '(' after @builtin")?
+            let bt = p.expect(.Ident, "expected builtin name")?
+            let bi = parse_builtin(bt.text, bt.offset)?
+            let _ = p.expect(.RParen, "expected ')' after @builtin")?
+            attrs.binding = .Some(.BuiltIn { builtin: bi })
+        } else if name == "location" {
+            let _ = p.expect(.LParen, "expected '(' after @location")?
+            let lt = p.expect(.Number, "expected location index")?
+            let loc = parse_u32_tok(lt.text, lt.offset)?
+            let _ = p.expect(.RParen, "expected ')' after @location")?
+            attrs.binding = .Some(.Location { location: loc })
+        } else if name == "group" {
+            let _ = p.expect(.LParen, "expected '(' after @group")?
+            let gt = p.expect(.Number, "expected group index")?
+            attrs.group = .Some(parse_u32_tok(gt.text, gt.offset)?)
+            let _ = p.expect(.RParen, "expected ')' after @group")?
+        } else if name == "binding" {
+            let _ = p.expect(.LParen, "expected '(' after @binding")?
+            let bt = p.expect(.Number, "expected binding index")?
+            attrs.res_binding = .Some(parse_u32_tok(bt.text, bt.offset)?)
+            let _ = p.expect(.RParen, "expected ')' after @binding")?
+        } else if p.peek_kind() == .LParen {
+            // Skip unknown attribute argument list cleanly.
+            let _ = p.advance()
+            let depth: u64 = 1u64
+            while depth > 0u64 && p.peek_kind() != .Eof {
+                let k = p.advance().kind
+                if k == .LParen { depth += 1u64 } else if k == .RParen { depth -= 1u64 }
+            }
+        }
+    }
+    .Ok(attrs)
+}
+
+priv fn parse_primary(mut p: Parser) -> Result<u64, NagaError> {
+    let k = p.peek_kind()
+    if k == .LParen {
+        let _ = p.advance()
+        let inner = parse_expr(mut p)?
+        let _ = p.expect(.RParen, "expected ')'")?
+        return .Ok(inner)
+    }
+    if k == .Number {
+        let t = p.advance()
+        let s = t.text
+        if s.ends_with("u") {
+            let v = parse_u32_tok(s, t.offset)?
+            return .Ok(p.module.add_expr(.LiteralUint { value: v.to_u64() }))
+        }
+        if s.ends_with("i") {
+            let body = s[0..s.len() - 1u64]
+            let v = std.num.parse_i64(body) catch { _ => return .Err(NagaError.new("invalid int", t.offset)) }
+            return .Ok(p.module.add_expr(.LiteralInt { value: v }))
+        }
+        if s.contains(".") || s.contains("e") || s.contains("E") || s.ends_with("f") || s.ends_with("h") {
+            let body = if s.ends_with("f") || s.ends_with("h") { s[0..s.len() - 1u64] } else { s[0..s.len()] }
+            let fv = std.num.parse_f64(body) catch { _ => return .Err(NagaError.new("invalid float", t.offset)) }
+            return .Ok(p.module.add_expr(.LiteralFloat { value: fv, width: 4u8 }))
+        }
+        let iv = std.num.parse_i64(s) catch { _ => return .Err(NagaError.new("invalid number", t.offset)) }
+        return .Ok(p.module.add_expr(.LiteralInt { value: iv }))
+    }
+    if k == .Ident {
+        let t = p.advance()
+        if t.text == "true" { return .Ok(p.module.add_expr(.LiteralBool { value: true })) }
+        if t.text == "false" { return .Ok(p.module.add_expr(.LiteralBool { value: false })) }
+        // Type constructor with `<T>` e.g. `vec4<f32>(...)`
+        if p.peek_kind() == .LAngle && (t.text.starts_with("vec") || t.text.starts_with("mat")) {
+            let _ = p.advance()
+            let et = p.expect(.Ident, "expected scalar type in constructor")?
+            let _ = p.expect(.RAngle, "expected '>' in constructor")?
+            let _ = p.expect(.LParen, "expected '(' in constructor")?
+            let args: Vec<u64> = Vec.new()
+            while p.peek_kind() != .RParen && p.peek_kind() != .Eof {
+                args.push(parse_expr(mut p)?)
+                if p.peek_kind() == .Comma { let _ = p.advance() } else { break }
+            }
+            let _ = p.expect(.RParen, "expected ')' in constructor")?
+            return .Ok(p.module.add_expr(.Construct { ty_name: t.text, elem_ty: .Some(et.text), args }))
+        }
+        if p.peek_kind() == .LParen {
+            let _ = p.advance()
+            let args: Vec<u64> = Vec.new()
+            while p.peek_kind() != .RParen && p.peek_kind() != .Eof {
+                args.push(parse_expr(mut p)?)
+                if p.peek_kind() == .Comma { let _ = p.advance() } else { break }
+            }
+            let _ = p.expect(.RParen, "expected ')' in call")?
+            let is_ctor = t.text == "vec2f" || t.text == "vec3f" || t.text == "vec4f"
+                || t.text == "vec2u" || t.text == "vec3u" || t.text == "vec4u"
+                || t.text == "vec2i" || t.text == "vec3i" || t.text == "vec4i"
+                || t.text == "f32" || t.text == "i32" || t.text == "u32" || t.text == "bool"
+                || (p.module.find_struct(t.text) is .Some(_))
+            if is_ctor {
+                return .Ok(p.module.add_expr(.Construct { ty_name: t.text, elem_ty: .None, args }))
+            }
+            return .Ok(p.module.add_expr(.Call { callee: t.text, args }))
+        }
+        return .Ok(p.module.add_expr(.Ident { name: t.text }))
+    }
+    .Err(NagaError.new("expected expression", p.peek_off()))
+}
+
+priv fn parse_postfix(mut p: Parser) -> Result<u64, NagaError> {
+    let expr = parse_primary(mut p)?
+    while true {
+        if p.peek_kind() == .Dot {
+            let _ = p.advance()
+            let f = p.expect(.Ident, "expected field name after '.'")?
+            expr = p.module.add_expr(.Member { base: expr, field: f.text })
+        } else if p.peek_kind() == .LBracket {
+            let _ = p.advance()
+            let idx = parse_expr(mut p)?
+            let _ = p.expect(.RBracket, "expected ']'")?
+            expr = p.module.add_expr(.Access { base: expr, index: idx })
+        } else {
+            break
+        }
+    }
+    .Ok(expr)
+}
+
+priv fn parse_unary(mut p: Parser) -> Result<u64, NagaError> {
+    if p.peek_kind() == .Minus {
+        let _ = p.advance()
+        let inner = parse_unary(mut p)?
+        return .Ok(p.module.add_expr(.Unary { op: .Neg, expr: inner }))
+    }
+    if p.peek_kind() == .Bang {
+        let _ = p.advance()
+        let inner = parse_unary(mut p)?
+        return .Ok(p.module.add_expr(.Unary { op: .Not, expr: inner }))
+    }
+    parse_postfix(mut p)
+}
+
+priv fn bin_prec(kind: TokKind) -> i32 {
+    match kind {
+        .PipePipe => 1i32
+        .AmpAmp => 2i32
+        .Pipe => 3i32
+        .Caret => 4i32
+        .Amp => 5i32
+        .EqEq => 6i32
+        .Ne => 6i32
+        .LAngle => 7i32
+        .RAngle => 7i32
+        .Le => 7i32
+        .Ge => 7i32
+        .Shl => 8i32
+        .Shr => 8i32
+        .Plus => 9i32
+        .Minus => 9i32
+        .Star => 10i32
+        .Slash => 10i32
+        .Percent => 10i32
+        _ => -1i32
+    }
+}
+
+priv fn tok_to_binop(kind: TokKind) -> BinaryOp {
+    match kind {
+        .Plus => .Add
+        .Minus => .Sub
+        .Star => .Mul
+        .Slash => .Div
+        .Percent => .Rem
+        .EqEq => .Eq
+        .Ne => .Ne
+        .LAngle => .Lt
+        .Le => .Le
+        .RAngle => .Gt
+        .Ge => .Ge
+        .AmpAmp => .And
+        .PipePipe => .Or
+        .Amp => .BitAnd
+        .Pipe => .BitOr
+        .Caret => .BitXor
+        .Shl => .Shl
+        _ => .Shr
+    }
+}
+
+priv fn parse_expr_prec(mut p: Parser, min_prec: i32) -> Result<u64, NagaError> {
+    let lhs = parse_unary(mut p)?
+    while true {
+        let k = p.peek_kind()
+        let prec = bin_prec(k)
+        if prec < min_prec {
+            break
+        }
+        let _ = p.advance()
+        let rhs = parse_expr_prec(mut p, prec + 1i32)?
+        lhs = p.module.add_expr(.Binary { op: tok_to_binop(k), left: lhs, right: rhs })
+    }
+    .Ok(lhs)
+}
+
+priv fn parse_expr(mut p: Parser) -> Result<u64, NagaError> {
+    parse_expr_prec(mut p, 1i32)
+}
+
+priv fn parse_stmt(mut p: Parser) -> Result<u64, NagaError> {
+    if p.peek_kind() == .Ident {
+        let kw = p.peek_text()
+        if kw == "let" || kw == "const" {
+            let _ = p.advance()
+            let nm = p.expect(.Ident, "expected binding name")?
+            let ty: Option<u64> = .None
+            if p.peek_kind() == .Colon {
+                let _ = p.advance()
+                ty = .Some(parse_type(mut p)?)
+            }
+            let _ = p.expect(.Eq, "expected '=' in let/const")?
+            let init = parse_expr(mut p)?
+            let _ = p.expect(.Semicolon, "expected ';'")?
+            return .Ok(p.module.add_stmt(.LetDecl { name: nm.text, ty, init }))
+        }
+        if kw == "var" {
+            let _ = p.advance()
+            let nm = p.expect(.Ident, "expected var name")?
+            let ty: Option<u64> = .None
+            if p.peek_kind() == .Colon {
+                let _ = p.advance()
+                ty = .Some(parse_type(mut p)?)
+            }
+            let init: Option<u64> = .None
+            if p.peek_kind() == .Eq {
+                let _ = p.advance()
+                init = .Some(parse_expr(mut p)?)
+            }
+            let _ = p.expect(.Semicolon, "expected ';'")?
+            return .Ok(p.module.add_stmt(.VarDecl { name: nm.text, ty, init }))
+        }
+        if kw == "return" {
+            let _ = p.advance()
+            let val: Option<u64> = if p.peek_kind() == .Semicolon {
+                .None
+            } else {
+                .Some(parse_expr(mut p)?)
+            }
+            let _ = p.expect(.Semicolon, "expected ';' after return")?
+            return .Ok(p.module.add_stmt(.Return { value: val }))
+        }
+        if kw == "if" {
+            let _ = p.advance()
+            let cond = parse_expr(mut p)?
+            let then_body = parse_block(mut p)?
+            let else_body: Vec<u64> = Vec.new()
+            if p.peek_kind() == .Ident && p.peek_text() == "else" {
+                let _ = p.advance()
+                if p.peek_kind() == .Ident && p.peek_text() == "if" {
+                    else_body.push(parse_stmt(mut p)?)
+                } else {
+                    else_body = parse_block(mut p)?
+                }
+            }
+            return .Ok(p.module.add_stmt(.If { cond, then_body, else_body }))
+        }
+        if kw == "while" {
+            let _ = p.advance()
+            let cond = parse_expr(mut p)?
+            let body = parse_block(mut p)?
+            return .Ok(p.module.add_stmt(.While { cond, body }))
+        }
+        if kw == "for" {
+            let _ = p.advance()
+            let _ = p.expect(.LParen, "expected '(' after for")?
+            let init: Option<u64> = .None
+            if p.peek_kind() != .Semicolon {
+                init = .Some(parse_stmt(mut p)?)
+            } else {
+                let _ = p.advance()
+            }
+            let cond: Option<u64> = if p.peek_kind() != .Semicolon { .Some(parse_expr(mut p)?) } else { .None }
+            let _ = p.expect(.Semicolon, "expected ';' in for")?
+            let upd: Option<u64> = .None
+            if p.peek_kind() != .RParen {
+                let lhs = parse_postfix(mut p)?
+                let uk = p.peek_kind()
+                if uk == .Eq {
+                    let _ = p.advance()
+                    let rhs = parse_expr(mut p)?
+                    upd = .Some(p.module.add_stmt(.Assign { target: lhs, value: rhs }))
+                } else if uk == .PlusEq || uk == .MinusEq || uk == .StarEq || uk == .SlashEq || uk == .PercentEq {
+                    let _ = p.advance()
+                    let rhs = parse_expr(mut p)?
+                    let bop: BinaryOp = if uk == .PlusEq { .Add } else if uk == .MinusEq { .Sub } else if uk == .StarEq { .Mul } else if uk == .SlashEq { .Div } else { .Rem }
+                    upd = .Some(p.module.add_stmt(.CompoundAssign { op: bop, target: lhs, value: rhs }))
+                } else if uk == .Plus && p.pos + 1u64 < p.toks.len() && p.toks[p.pos + 1u64].kind == .Plus {
+                    let _ = p.advance()
+                    let _ = p.advance()
+                    let one = p.module.add_expr(.LiteralUint { value: 1u64 })
+                    upd = .Some(p.module.add_stmt(.CompoundAssign { op: .Add, target: lhs, value: one }))
+                }
+            }
+            let _ = p.expect(.RParen, "expected ')' in for")?
+            let body = parse_block(mut p)?
+            return .Ok(p.module.add_stmt(.For { init, cond, update: upd, body }))
+        }
+        if kw == "break" {
+            let _ = p.advance()
+            let _ = p.expect(.Semicolon, "expected ';'")?
+            return .Ok(p.module.add_stmt(.Break))
+        }
+        if kw == "continue" {
+            let _ = p.advance()
+            let _ = p.expect(.Semicolon, "expected ';'")?
+            return .Ok(p.module.add_stmt(.Continue))
+        }
+    }
+    let lhs = parse_postfix(mut p)?
+    let k = p.peek_kind()
+    if k == .Eq {
+        let _ = p.advance()
+        let rhs = parse_expr(mut p)?
+        let _ = p.expect(.Semicolon, "expected ';'")?
+        return .Ok(p.module.add_stmt(.Assign { target: lhs, value: rhs }))
+    }
+    if k == .PlusEq || k == .MinusEq || k == .StarEq || k == .SlashEq || k == .PercentEq {
+        let _ = p.advance()
+        let rhs = parse_expr(mut p)?
+        let _ = p.expect(.Semicolon, "expected ';'")?
+        let bop: BinaryOp = if k == .PlusEq { .Add } else if k == .MinusEq { .Sub } else if k == .StarEq { .Mul } else if k == .SlashEq { .Div } else { .Rem }
+        return .Ok(p.module.add_stmt(.CompoundAssign { op: bop, target: lhs, value: rhs }))
+    }
+    let _ = p.expect(.Semicolon, "expected ';'")?
+    .Ok(p.module.add_stmt(.CallStmt { expr: lhs }))
+}
+
+priv fn parse_block(mut p: Parser) -> Result<Vec<u64>, NagaError> {
+    let _ = p.expect(.LBrace, "expected '{'")?
+    let stmts: Vec<u64> = Vec.new()
+    while p.peek_kind() != .RBrace && p.peek_kind() != .Eof {
+        stmts.push(parse_stmt(mut p)?)
+    }
+    let _ = p.expect(.RBrace, "expected '}'")?
+    .Ok(stmts)
+}
+
+/// Parses a complete WGSL shader source string into a Naga IR `Module`.
+pub fn parse_wgsl(src: str) -> Result<Module, NagaError> {
+    let toks = tokenize_wgsl(src)?
+    let p = Parser { toks, pos: 0u64, module: Module.new() }
+    while p.peek_kind() != .Eof {
+        let attrs = parse_attrs(mut p)?
+        let kw_tok = p.expect(.Ident, "expected top-level declaration")?
+        let kw = kw_tok.text
+        if kw == "struct" {
+            let nm = p.expect(.Ident, "expected struct name")?
+            let _ = p.expect(.LBrace, "expected '{' in struct")?
+            let members: Vec<StructMember> = Vec.new()
+            while p.peek_kind() != .RBrace && p.peek_kind() != .Eof {
+                let ma = parse_attrs(mut p)?
+                let fn_tok = p.expect(.Ident, "expected struct field name")?
+                let _ = p.expect(.Colon, "expected ':' in struct field")?
+                let fty = parse_type(mut p)?
+                members.push(StructMember { name: fn_tok.text, ty: fty, binding: ma.binding })
+                if p.peek_kind() == .Comma { let _ = p.advance() } else { break }
+            }
+            let _ = p.expect(.RBrace, "expected '}' in struct")?
+            let _ = p.module.add_type(IrType { name: nm.text.clone(), inner: .Struct { name: nm.text }, members })
+        } else if kw == "var" {
+            let space: AddressSpace = .Private
+            let rw = false
+            if p.peek_kind() == .LAngle {
+                let _ = p.advance()
+                let sp = p.expect(.Ident, "expected address space")?
+                space = match sp.text {
+                    "uniform" => .Uniform
+                    "storage" => .Storage
+                    "workgroup" => .WorkGroup
+                    "function" => .Function
+                    _ => .Private
+                }
+                if p.peek_kind() == .Comma {
+                    let _ = p.advance()
+                    let mode = p.expect(.Ident, "expected access mode")?
+                    rw = mode.text == "read_write"
+                }
+                let _ = p.expect(.RAngle, "expected '>' after address space")?
+            }
+            let nm = p.expect(.Ident, "expected global var name")?
+            let _ = p.expect(.Colon, "expected ':' in global var")?
+            let ty = parse_type(mut p)?
+            let _ = p.expect(.Semicolon, "expected ';' after global var")?
+            let rb: Option<ResourceBinding> = if attrs.group is .Some(g) && attrs.res_binding is .Some(b) {
+                .Some(ResourceBinding { group: g, binding: b })
+            } else {
+                .None
+            }
+            p.module.globals.push(GlobalVar { name: nm.text, space, ty, read_write: rw, binding: rb })
+        } else if kw == "const" {
+            let nm = p.expect(.Ident, "expected const name")?
+            let ty: Option<u64> = .None
+            if p.peek_kind() == .Colon {
+                let _ = p.advance()
+                ty = .Some(parse_type(mut p)?)
+            }
+            let _ = p.expect(.Eq, "expected '=' in const")?
+            let val = parse_expr(mut p)?
+            let _ = p.expect(.Semicolon, "expected ';'")?
+            p.module.consts.push(ConstDecl { name: nm.text, ty, value: val })
+        } else if kw == "fn" {
+            let nm = p.expect(.Ident, "expected function name")?
+            let _ = p.expect(.LParen, "expected '(' in fn")?
+            let args: Vec<FuncArg> = Vec.new()
+            while p.peek_kind() != .RParen && p.peek_kind() != .Eof {
+                let aa = parse_attrs(mut p)?
+                let anm = p.expect(.Ident, "expected argument name")?
+                let _ = p.expect(.Colon, "expected ':' in argument")?
+                let aty = parse_type(mut p)?
+                args.push(FuncArg { name: anm.text, ty: aty, binding: aa.binding })
+                if p.peek_kind() == .Comma { let _ = p.advance() } else { break }
+            }
+            let _ = p.expect(.RParen, "expected ')' in fn")?
+            let ret_ty: Option<u64> = .None
+            let ret_binding: Option<Binding> = .None
+            if p.peek_kind() == .Arrow {
+                let _ = p.advance()
+                let ra = parse_attrs(mut p)?
+                ret_binding = ra.binding
+                ret_ty = .Some(parse_type(mut p)?)
+            }
+            let body = parse_block(mut p)?
+            let fn_idx = p.module.functions.len()
+            p.module.functions.push(IrFunction { name: nm.text.clone(), args, ret_ty, ret_binding, body })
+            if attrs.stage is .Some(stage) {
+                let wg: Vec<u32> = if attrs.workgroup.is_empty() {
+                    if stage == .Compute { Vec.new() } else { [1u32, 1u32, 1u32] }
+                } else {
+                    let x = attrs.workgroup[0u64]
+                    let y = if attrs.workgroup.len() > 1u64 { attrs.workgroup[1u64] } else { 1u32 }
+                    let z = if attrs.workgroup.len() > 2u64 { attrs.workgroup[2u64] } else { 1u32 }
+                    [x, y, z]
+                }
+                p.module.entry_points.push(EntryPoint { name: nm.text, stage, workgroup_size: wg, function: fn_idx })
+            }
+        } else {
+            return .Err(NagaError.new("unexpected top-level token '${kw}'", kw_tok.offset))
+        }
+    }
+    .Ok(p.module)
+}
