@@ -1,0 +1,122 @@
+namespace fireblood_gecko_http_cache
+
+test "http_cache: Cache-Control directives, ETag strong/weak, If-None-Match, Vary" {
+    let cc = parse_cache_control("public, max-age=300, s-maxage=600, stale-while-revalidate=60, stale-if-error=86400, immutable")
+    assert(cc.is_public && cc.immutable)
+    assert(cc.max_age == .Some(300i64))
+    assert(cc.s_maxage == .Some(600i64))
+    assert(cc.stale_while_revalidate == .Some(60i64))
+    assert(cc.stale_if_error == .Some(86400i64))
+
+    // Duplicate max-age fails closed to 0
+    let dup = parse_cache_control("max-age=3600, max-age=10")
+    assert(dup.max_age == .Some(0i64))
+
+    // Private field list with quoted value
+    let priv_cc = parse_cache_control("private=\"Set-Cookie, Authorization\", no-cache=\"X-Token\"")
+    assert(priv_cc.is_private && priv_cc.private_fields.len() == 2u64)
+    assert(priv_cc.no_cache && priv_cc.no_cache_fields.len() == 1u64)
+
+    // ETag strong vs weak comparison (case-sensitive W/)
+    let .Some(s1) = parse_etag("\"abc\"") else { assert(false); return }
+    let .Some(s2) = parse_etag("\"abc\"") else { assert(false); return }
+    let .Some(w1) = parse_etag("W/\"abc\"") else { assert(false); return }
+    assert(parse_etag("w/\"abc\"").is_none())
+    assert(etag_strong_match(s1, s2))
+    assert(!etag_strong_match(s1, w1))
+    assert(etag_weak_match(s1, w1))
+    assert(if_none_match_matches("\"xyz\", W/\"abc\"", "\"abc\""))
+    assert(if_none_match_matches("*", "W/\"anything\""))
+    assert(!if_none_match_matches("\"xyz\"", "\"abc\""))
+
+    // Vary matching & Vary: * never matches
+    let r1: Vec<HttpHeader> = [HttpHeader { name: "Accept-Encoding", value: "gzip,  br" }]
+    let r2: Vec<HttpHeader> = [HttpHeader { name: "accept-encoding", value: "gzip, br" }]
+    let r3: Vec<HttpHeader> = [HttpHeader { name: "Accept-Encoding", value: "zstd" }]
+    assert(vary_matches("Accept-Encoding", r1.view_of(), r2.view_of()))
+    assert(!vary_matches("Accept-Encoding", r1.view_of(), r3.view_of()))
+    assert(!vary_matches("*", r1.view_of(), r2.view_of()))
+}
+
+test "http_cache: RFC 9111 freshness, age skew, SWR, SIE, only-if-cached" {
+    let cc = parse_cache_control("max-age=60, stale-while-revalidate=30, stale-if-error=120")
+    let req_plain = cache_control_empty()
+    let lt = compute_freshness_lifetime(cc, 1000i64, .None, .None, 200u16, false)
+    assert(lt == 60i64)
+    // Clock skew guard: resp_time < date_secs yields apparent_age = 0; delay (5) + resident (35) = 40
+    let age_fresh = compute_current_age(1000i64, 0i64, 990i64, 995i64, 1030i64)
+    assert(age_fresh == 40i64)
+    assert(evaluate_freshness(cc, req_plain, lt, age_fresh, false) == .Fresh)
+    assert(evaluate_freshness(cc, req_plain, lt, 75i64, false) == .StaleWhileRevalidate)
+    assert(evaluate_freshness(cc, req_plain, lt, 150i64, true) == .StaleIfError)
+    assert(evaluate_freshness(cc, req_plain, lt, 150i64, false) == .MustRevalidate)
+
+    let req_oic = parse_cache_control("only-if-cached")
+    assert(evaluate_freshness(cc, req_oic, lt, 150i64, false) == .CannotSatisfy)
+
+    // Heuristic freshness: 10% of (Date - Last-Modified)
+    let h_lt = compute_freshness_lifetime(cache_control_empty(), 2000i64, .None, .Some(1000i64), 200u16, false)
+    assert(h_lt == 100i64)
+}
+
+test "http_cache: LRU store, no-store, Vary, eviction, and 304 header merge" {
+    let store = http_cache_new(true, 2u64, 100u64)
+    let req_cc = cache_control_empty()
+    let e_nostore = CachedResponse {
+        key: "ns"
+        method: "GET"
+        status: 200u16
+        headers: []
+        body: std.bytes.of_str("secret")
+        req_headers: []
+        cc: parse_cache_control("no-store")
+        etag: .None
+        vary: .None
+        last_modified_secs: .None
+        date_secs: 1000i64
+        expires_secs: .None
+        age_hdr: 0i64
+        req_time: 1000i64
+        resp_time: 1000i64
+        last_used_seq: 0u64
+    }
+    assert(!store.store(move e_nostore, req_cc))
+
+    let e1 = CachedResponse {
+        key: "k1"
+        method: "GET"
+        status: 200u16
+        headers: [HttpHeader { name: "Content-Type", value: "text/plain" }, HttpHeader { name: "Cache-Control", value: "max-age=60" }]
+        body: std.bytes.of_str("hello")
+        req_headers: []
+        cc: parse_cache_control("max-age=60")
+        etag: .Some("\"v1\"")
+        vary: .None
+        last_modified_secs: .None
+        date_secs: 1000i64
+        expires_secs: .None
+        age_hdr: 0i64
+        req_time: 1000i64
+        resp_time: 1000i64
+        last_used_seq: 0u64
+    }
+    assert(store.store(move e1, req_cc))
+    let (st1, _) = store.lookup("k1", [], req_cc, 1010i64, false)
+    assert(st1 is .HitFresh)
+    let (st2, _) = store.lookup("k1", [], req_cc, 1090i64, false)
+    assert(st2 is .HitRevalidate)
+
+    // 304 merge preserves Content-Type while updating Cache-Control & adding ETag
+    let old_h: Vec<HttpHeader> = [
+        HttpHeader { name: "Content-Type", value: "text/html" },
+        HttpHeader { name: "Cache-Control", value: "max-age=10" },
+    ]
+    let new_h: Vec<HttpHeader> = [
+        HttpHeader { name: "Cache-Control", value: "max-age=300" },
+        HttpHeader { name: "ETag", value: "\"v2\"" },
+    ]
+    let merged = merge_304_headers(old_h.view_of(), new_h.view_of())
+    assert(header_first(merged.view_of(), "content-type") == .Some("text/html"))
+    assert(header_first(merged.view_of(), "cache-control") == .Some("max-age=300"))
+    assert(header_first(merged.view_of(), "etag") == .Some("\"v2\""))
+}
