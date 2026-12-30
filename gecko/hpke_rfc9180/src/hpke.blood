@@ -1,0 +1,396 @@
+namespace fireblood_gecko_hpke_rfc9180
+
+// RFC 9180 Hybrid Public Key Encryption (HPKE) in Pure Blood v0.0.26 (zero unsafe).
+// Modeled after Gecko security/nss/lib/pk11wrap/pk11hpke.c (TLS 1.3 ECH & OHTTP).
+// Supports DHKEM(X25519, HKDF-SHA256) [0x0020], HKDF-SHA256 [0x0001], and
+// AES-128-GCM [0x0001], AES-256-GCM [0x0002], ChaCha20Poly1305 [0x0003]
+// across Base, PSK, Auth, and AuthPSK modes.
+
+pub const KEM_X25519_SHA256: u16 = 0x0020u16
+pub const KDF_HKDF_SHA256: u16 = 0x0001u16
+pub const AEAD_AES_128_GCM: u16 = 0x0001u16
+pub const AEAD_AES_256_GCM: u16 = 0x0002u16
+pub const AEAD_CHACHA20_POLY1305: u16 = 0x0003u16
+
+pub const MODE_BASE: u8 = 0u8
+pub const MODE_PSK: u8 = 1u8
+pub const MODE_AUTH: u8 = 2u8
+pub const MODE_AUTH_PSK: u8 = 3u8
+
+pub const N_ENC: u64 = 32u64
+pub const N_SECRET: u64 = 32u64
+pub const N_NONCE: u64 = 12u64
+pub const N_TAG: u64 = 16u64
+
+@derive(Copy, Eq)
+pub enum HpkeAead {
+    Aes128Gcm
+    Aes256Gcm
+    ChaCha20Poly1305
+}
+
+@derive(Copy, Eq)
+pub enum HpkeError {
+    KeyError
+    InvalidLength
+    InconsistentPsk
+    SeqOverflow
+    CipherError
+    AuthFailed
+    ExportTooLong
+}
+
+pub fn aead_id(aead: HpkeAead) -> u16 {
+    match aead {
+        .Aes128Gcm => AEAD_AES_128_GCM,
+        .Aes256Gcm => AEAD_AES_256_GCM,
+        .ChaCha20Poly1305 => AEAD_CHACHA20_POLY1305,
+    }
+}
+
+pub fn aead_key_len(aead: HpkeAead) -> u64 {
+    match aead {
+        .Aes128Gcm => 16u64,
+        .Aes256Gcm => 32u64,
+        .ChaCha20Poly1305 => 32u64,
+    }
+}
+
+priv fn push_slice(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() { dst.push(src[i]) }
+}
+
+priv fn push_u16_be(mut dst: Vec<u8>, v: u16) {
+    dst.push(((v >> 8u16) & 0xffu16).to_u8())
+    dst.push((v & 0xffu16).to_u8())
+}
+
+priv fn zero32() -> [u8; 32] {
+    [
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+        0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    ]
+}
+
+priv fn copy32(src: [u8]) -> [u8; 32] {
+    let out = zero32()
+    let lim = if src.len() < 32u64 { src.len() } else { 32u64 }
+    for i in 0u64..lim { out[i] = src[i] }
+    out
+}
+
+priv fn copy12(src: [u8]) -> [u8; 12] {
+    let out = [0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8]
+    let lim = if src.len() < 12u64 { src.len() } else { 12u64 }
+    for i in 0u64..lim { out[i] = src[i] }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// RFC 9180 §4 Labeled HKDF-SHA256
+// ---------------------------------------------------------------------------
+
+priv fn hkdf_extract(salt: [u8], ikm: [u8]) -> [u8; 32] {
+    if salt.is_empty() {
+        let zs = zero32()
+        std.crypto.hmac_sha256(zs, ikm)
+    } else {
+        std.crypto.hmac_sha256(salt, ikm)
+    }
+}
+
+priv fn hkdf_expand(prk: [u8; 32], info: [u8], length: u64) -> Vec<u8> fails { HpkeError } {
+    if length > 255u64 * 32u64 { fail .ExportTooLong }
+    let out: Vec<u8> = Vec.with_capacity<u8>(length)
+    let prev: Vec<u8> = []
+    let counter: u8 = 1u8
+    while out.len() < length {
+        let msg: Vec<u8> = Vec.with_capacity<u8>(prev.len() + info.len() + 1u64)
+        push_slice(mut msg, prev.view_of())
+        push_slice(mut msg, info)
+        msg.push(counter)
+        let block = std.crypto.hmac_sha256(prk, msg.view_of())
+        prev.clear()
+        push_slice(mut prev, block)
+        let need = length - out.len()
+        let take = if need < 32u64 { need } else { 32u64 }
+        for i in 0u64..take { out.push(block[i]) }
+        counter += 1u8
+    }
+    out
+}
+
+priv fn kem_suite_id() -> Vec<u8> {
+    let id: Vec<u8> = []
+    push_slice(mut id, std.bytes.of_str("KEM").view_of())
+    push_u16_be(mut id, KEM_X25519_SHA256)
+    id
+}
+
+priv fn hpke_suite_id(aead: HpkeAead) -> Vec<u8> {
+    let id: Vec<u8> = []
+    push_slice(mut id, std.bytes.of_str("HPKE").view_of())
+    push_u16_be(mut id, KEM_X25519_SHA256)
+    push_u16_be(mut id, KDF_HKDF_SHA256)
+    push_u16_be(mut id, aead_id(aead))
+    id
+}
+
+priv fn labeled_extract(suite_id: [u8], salt: [u8], label: str, ikm: [u8]) -> [u8; 32] {
+    let buf: Vec<u8> = []
+    push_slice(mut buf, std.bytes.of_str("HPKE-v1").view_of())
+    push_slice(mut buf, suite_id)
+    push_slice(mut buf, std.bytes.of_str(label).view_of())
+    push_slice(mut buf, ikm)
+    hkdf_extract(salt, buf.view_of())
+}
+
+priv fn labeled_expand(suite_id: [u8], prk: [u8; 32], label: str, info: [u8], length: u64) -> Vec<u8> fails { HpkeError } {
+    let buf: Vec<u8> = []
+    push_u16_be(mut buf, length.to_u16())
+    push_slice(mut buf, std.bytes.of_str("HPKE-v1").view_of())
+    push_slice(mut buf, suite_id)
+    push_slice(mut buf, std.bytes.of_str(label).view_of())
+    push_slice(mut buf, info)
+    hkdf_expand(prk, buf.view_of(), length)?
+}
+
+// ---------------------------------------------------------------------------
+// RFC 9180 §7.1 DHKEM(X25519, HKDF-SHA256)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct HpkeKeypair {
+    pub sk: [u8; 32]
+    pub pk: [u8; 32]
+}
+
+@derive(Copy)
+pub struct EncapResult {
+    pub shared_secret: [u8; 32]
+    pub enc: [u8; 32]
+}
+
+pub fn derive_key_pair_x25519(ikm: [u8]) -> HpkeKeypair fails { HpkeError } {
+    let sid = kem_suite_id()
+    let empty: Vec<u8> = []
+    let dkp_prk = labeled_extract(sid.view_of(), empty.view_of(), "dkp_prk", ikm)
+    let sk_vec = labeled_expand(sid.view_of(), dkp_prk, "sk", empty.view_of(), 32u64)?
+    let sk = copy32(sk_vec.view_of())
+    let pk = fireblood_gecko_ed25519_x25519.x25519_base(sk) catch { _ => { fail .KeyError } }
+    HpkeKeypair { sk: sk, pk: pk }
+}
+
+priv fn extract_and_expand(dh: [u8], kem_context: [u8]) -> [u8; 32] fails { HpkeError } {
+    let sid = kem_suite_id()
+    let empty: Vec<u8> = []
+    let eae_prk = labeled_extract(sid.view_of(), empty.view_of(), "eae_prk", dh)
+    let ss_vec = labeled_expand(sid.view_of(), eae_prk, "shared_secret", kem_context, N_SECRET)?
+    copy32(ss_vec.view_of())
+}
+
+pub fn encap_x25519(pk_r: [u8; 32], ikm_e: [u8]) -> EncapResult fails { HpkeError } {
+    let eph = derive_key_pair_x25519(ikm_e)?
+    let dh = fireblood_gecko_ed25519_x25519.x25519(eph.sk, pk_r) catch { _ => { fail .KeyError } }
+    let kem_ctx: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    push_slice(mut kem_ctx, eph.pk)
+    push_slice(mut kem_ctx, pk_r)
+    let ss = extract_and_expand(dh, kem_ctx.view_of())?
+    EncapResult { shared_secret: ss, enc: eph.pk }
+}
+
+pub fn decap_x25519(enc: [u8; 32], kp_r: HpkeKeypair) -> [u8; 32] fails { HpkeError } {
+    let dh = fireblood_gecko_ed25519_x25519.x25519(kp_r.sk, enc) catch { _ => { fail .KeyError } }
+    let kem_ctx: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    push_slice(mut kem_ctx, enc)
+    push_slice(mut kem_ctx, kp_r.pk)
+    extract_and_expand(dh, kem_ctx.view_of())?
+}
+
+pub fn auth_encap_x25519(pk_r: [u8; 32], kp_s: HpkeKeypair, ikm_e: [u8]) -> EncapResult fails { HpkeError } {
+    let eph = derive_key_pair_x25519(ikm_e)?
+    let dh1 = fireblood_gecko_ed25519_x25519.x25519(eph.sk, pk_r) catch { _ => { fail .KeyError } }
+    let dh2 = fireblood_gecko_ed25519_x25519.x25519(kp_s.sk, pk_r) catch { _ => { fail .KeyError } }
+    let dh: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    push_slice(mut dh, dh1)
+    push_slice(mut dh, dh2)
+    let kem_ctx: Vec<u8> = Vec.with_capacity<u8>(96u64)
+    push_slice(mut kem_ctx, eph.pk)
+    push_slice(mut kem_ctx, pk_r)
+    push_slice(mut kem_ctx, kp_s.pk)
+    let ss = extract_and_expand(dh.view_of(), kem_ctx.view_of())?
+    EncapResult { shared_secret: ss, enc: eph.pk }
+}
+
+pub fn auth_decap_x25519(enc: [u8; 32], kp_r: HpkeKeypair, pk_s: [u8; 32]) -> [u8; 32] fails { HpkeError } {
+    let dh1 = fireblood_gecko_ed25519_x25519.x25519(kp_r.sk, enc) catch { _ => { fail .KeyError } }
+    let dh2 = fireblood_gecko_ed25519_x25519.x25519(kp_r.sk, pk_s) catch { _ => { fail .KeyError } }
+    let dh: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    push_slice(mut dh, dh1)
+    push_slice(mut dh, dh2)
+    let kem_ctx: Vec<u8> = Vec.with_capacity<u8>(96u64)
+    push_slice(mut kem_ctx, enc)
+    push_slice(mut kem_ctx, kp_r.pk)
+    push_slice(mut kem_ctx, pk_s)
+    extract_and_expand(dh.view_of(), kem_ctx.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// RFC 9180 §5.1–5.2 Key Schedule & Encryption Context
+// ---------------------------------------------------------------------------
+
+pub struct HpkeContext {
+    pub aead: HpkeAead
+    pub key: Vec<u8>
+    pub base_nonce: [u8; 12]
+    pub exporter_secret: [u8; 32]
+    pub key_schedule_context: Vec<u8>
+    pub secret: [u8; 32]
+    pub seq: u64
+}
+
+priv fn compute_nonce(base_nonce: [u8; 12], seq: u64) -> [u8; 12] {
+    let out = base_nonce
+    // XOR 8-byte big-endian sequence number into the trailing 8 bytes of base_nonce.
+    out[4u64] = out[4u64] ^ ((seq >> 56u64) & 0xffu64).to_u8()
+    out[5u64] = out[5u64] ^ ((seq >> 48u64) & 0xffu64).to_u8()
+    out[6u64] = out[6u64] ^ ((seq >> 40u64) & 0xffu64).to_u8()
+    out[7u64] = out[7u64] ^ ((seq >> 32u64) & 0xffu64).to_u8()
+    out[8u64] = out[8u64] ^ ((seq >> 24u64) & 0xffu64).to_u8()
+    out[9u64] = out[9u64] ^ ((seq >> 16u64) & 0xffu64).to_u8()
+    out[10u64] = out[10u64] ^ ((seq >> 8u64) & 0xffu64).to_u8()
+    out[11u64] = out[11u64] ^ (seq & 0xffu64).to_u8()
+    out
+}
+
+priv fn key_schedule(
+    aead: HpkeAead,
+    mode: u8,
+    shared_secret: [u8; 32],
+    info: [u8],
+    psk: [u8],
+    psk_id: [u8]
+) -> HpkeContext fails { HpkeError } {
+    if mode == MODE_PSK || mode == MODE_AUTH_PSK {
+        if psk.is_empty() || psk_id.is_empty() { fail .InconsistentPsk }
+    } else {
+        if !psk.is_empty() || !psk_id.is_empty() { fail .InconsistentPsk }
+    }
+    let sid = hpke_suite_id(aead)
+    let empty: Vec<u8> = []
+    let psk_id_hash = labeled_extract(sid.view_of(), empty.view_of(), "psk_id_hash", psk_id)
+    let info_hash = labeled_extract(sid.view_of(), empty.view_of(), "info_hash", info)
+
+    let ksc: Vec<u8> = Vec.with_capacity<u8>(65u64)
+    ksc.push(mode)
+    push_slice(mut ksc, psk_id_hash)
+    push_slice(mut ksc, info_hash)
+
+    let secret = labeled_extract(sid.view_of(), shared_secret, "secret", psk)
+    let key = labeled_expand(sid.view_of(), secret, "key", ksc.view_of(), aead_key_len(aead))?
+    let bn_vec = labeled_expand(sid.view_of(), secret, "base_nonce", ksc.view_of(), N_NONCE)?
+    let exp_vec = labeled_expand(sid.view_of(), secret, "exp", ksc.view_of(), N_SECRET)?
+
+    HpkeContext {
+        aead: aead,
+        key: key,
+        base_nonce: copy12(bn_vec.view_of()),
+        exporter_secret: copy32(exp_vec.view_of()),
+        key_schedule_context: ksc,
+        secret: secret,
+        seq: 0u64,
+    }
+}
+
+pub fn setup_base_s(aead: HpkeAead, pk_r: [u8; 32], info: [u8], ikm_e: [u8]) -> ([u8; 32], HpkeContext) fails { HpkeError } {
+    let er = encap_x25519(pk_r, ikm_e)?
+    let ctx = key_schedule(aead, MODE_BASE, er.shared_secret, info, [], [])?
+    (er.enc, ctx)
+}
+
+pub fn setup_base_r(aead: HpkeAead, enc: [u8; 32], kp_r: HpkeKeypair, info: [u8]) -> HpkeContext fails { HpkeError } {
+    let ss = decap_x25519(enc, kp_r)?
+    key_schedule(aead, MODE_BASE, ss, info, [], [])?
+}
+
+pub fn setup_psk_s(aead: HpkeAead, pk_r: [u8; 32], info: [u8], psk: [u8], psk_id: [u8], ikm_e: [u8]) -> ([u8; 32], HpkeContext) fails { HpkeError } {
+    let er = encap_x25519(pk_r, ikm_e)?
+    let ctx = key_schedule(aead, MODE_PSK, er.shared_secret, info, psk, psk_id)?
+    (er.enc, ctx)
+}
+
+pub fn setup_psk_r(aead: HpkeAead, enc: [u8; 32], kp_r: HpkeKeypair, info: [u8], psk: [u8], psk_id: [u8]) -> HpkeContext fails { HpkeError } {
+    let ss = decap_x25519(enc, kp_r)?
+    key_schedule(aead, MODE_PSK, ss, info, psk, psk_id)?
+}
+
+pub fn setup_auth_s(aead: HpkeAead, pk_r: [u8; 32], info: [u8], kp_s: HpkeKeypair, ikm_e: [u8]) -> ([u8; 32], HpkeContext) fails { HpkeError } {
+    let er = auth_encap_x25519(pk_r, kp_s, ikm_e)?
+    let ctx = key_schedule(aead, MODE_AUTH, er.shared_secret, info, [], [])?
+    (er.enc, ctx)
+}
+
+pub fn setup_auth_r(aead: HpkeAead, enc: [u8; 32], kp_r: HpkeKeypair, info: [u8], pk_s: [u8; 32]) -> HpkeContext fails { HpkeError } {
+    let ss = auth_decap_x25519(enc, kp_r, pk_s)?
+    key_schedule(aead, MODE_AUTH, ss, info, [], [])?
+}
+
+pub fn context_seal(mut ctx: HpkeContext, aad: [u8], plain: [u8]) -> Vec<u8> fails { HpkeError } {
+    if ctx.seq == std.u64.MAX { fail .SeqOverflow }
+    let nonce = compute_nonce(ctx.base_nonce, ctx.seq)
+    let out = std.bytes.Bytes.with_capacity(plain.len() + N_TAG)
+    match ctx.aead {
+        .Aes128Gcm => {
+            std.crypto.aes_gcm_seal(ctx.key.view_of(), nonce, aad, plain, mut out) catch { _ => { fail .CipherError } }
+        },
+        .Aes256Gcm => {
+            std.crypto.aes_gcm_seal(ctx.key.view_of(), nonce, aad, plain, mut out) catch { _ => { fail .CipherError } }
+        },
+        .ChaCha20Poly1305 => {
+            let k32 = copy32(ctx.key.view_of())
+            std.crypto.chacha20_poly1305_seal(k32, nonce, aad, plain, mut out) catch { _ => { fail .CipherError } }
+        },
+    }
+    ctx.seq += 1u64
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn context_open(mut ctx: HpkeContext, aad: [u8], ct: [u8]) -> Vec<u8> fails { HpkeError } {
+    if ctx.seq == std.u64.MAX { fail .SeqOverflow }
+    if ct.len() < N_TAG { fail .InvalidLength }
+    let nonce = compute_nonce(ctx.base_nonce, ctx.seq)
+    let out = std.bytes.Bytes.with_capacity(ct.len() - N_TAG)
+    match ctx.aead {
+        .Aes128Gcm => {
+            std.crypto.aes_gcm_open(ctx.key.view_of(), nonce, aad, ct, mut out) catch { _ => { fail .AuthFailed } }
+        },
+        .Aes256Gcm => {
+            std.crypto.aes_gcm_open(ctx.key.view_of(), nonce, aad, ct, mut out) catch { _ => { fail .AuthFailed } }
+        },
+        .ChaCha20Poly1305 => {
+            let k32 = copy32(ctx.key.view_of())
+            std.crypto.chacha20_poly1305_open(k32, nonce, aad, ct, mut out) catch { _ => { fail .AuthFailed } }
+        },
+    }
+    ctx.seq += 1u64
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn context_export(ctx: HpkeContext, exporter_context: [u8], length: u64) -> Vec<u8> fails { HpkeError } {
+    let sid = hpke_suite_id(ctx.aead)
+    labeled_expand(sid.view_of(), ctx.exporter_secret, "sec", exporter_context, length)?
+}
+
+// Single-shot Base mode helpers (RFC 9180 §6.1).
+pub fn seal_base(aead: HpkeAead, pk_r: [u8; 32], info: [u8], aad: [u8], plain: [u8], ikm_e: [u8]) -> ([u8; 32], Vec<u8>) fails { HpkeError } {
+    let (enc, ctx) = setup_base_s(aead, pk_r, info, ikm_e)?
+    let ct = context_seal(mut ctx, aad, plain)?
+    (enc, ct)
+}
+
+pub fn open_base(aead: HpkeAead, enc: [u8; 32], kp_r: HpkeKeypair, info: [u8], aad: [u8], ct: [u8]) -> Vec<u8> fails { HpkeError } {
+    let ctx = setup_base_r(aead, enc, kp_r, info)?
+    context_open(mut ctx, aad, ct)?
+}
