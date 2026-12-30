@@ -1,0 +1,319 @@
+namespace fireblood_gecko_media_vorbis_hdr
+
+// Pure-Blood Xiph Vorbis I §4.2 header codec (ident, comment, setup) + Ogg extractor.
+// Clean-room zero-unsafe replacement for GARGO engine/dom/media/ogg/OggCodecState.cpp.
+
+pub const VORBIS_PACKET_IDENT: u8 = 0x01u8
+pub const VORBIS_PACKET_COMMENT: u8 = 0x03u8
+pub const VORBIS_PACKET_SETUP: u8 = 0x05u8
+pub const VORBIS_CODEBOOK_SYNC: u32 = 0x564342u32 // "BCV" little-endian 24-bit
+
+pub const MAX_COMMENT_COUNT: u64 = 1024u64
+pub const MAX_COMMENT_BYTES: u64 = 65536u64
+pub const MAX_VENDOR_BYTES: u64 = 4096u64
+pub const MAX_PACKET_BYTES: u64 = 1048576u64
+pub const MAX_OGG_STREAMS: u64 = 16u64
+
+@derive(Copy)
+pub enum VorbisError {
+    Truncated
+    BadPacketType
+    BadMagic
+    UnsupportedVersion
+    InvalidChannels
+    InvalidSampleRate
+    InvalidBlocksize
+    BadFramingBit
+    InvalidUtf8
+    BadCommentCount
+    BadCodebookSync
+    NoVorbisStream
+    MissingHeader
+    LimitExceeded
+}
+
+@derive(Copy)
+pub struct VorbisIdent {
+    pub version: u32
+    pub channels: u8
+    pub sample_rate: u32
+    pub bitrate_max: i32
+    pub bitrate_nominal: i32
+    pub bitrate_min: i32
+    pub blocksize_0: u16
+    pub blocksize_1: u16
+    pub framing_bit: u8
+}
+
+pub struct VorbisComment {
+    pub key: str
+    pub value: str
+    pub raw: str
+}
+
+pub struct VorbisComments {
+    pub vendor: str
+    pub comments: Vec<VorbisComment>
+}
+
+@derive(Copy)
+pub struct VorbisSetup {
+    pub codebook_count: u16
+    pub first_codebook_sync: u32
+    pub raw_len: u64
+}
+
+pub struct VorbisHeaders {
+    pub serialno: u32
+    pub ident: VorbisIdent
+    pub comments: VorbisComments
+    pub setup: VorbisSetup
+}
+
+priv fn read_u32_le(b: [u8], pos: u64) -> u32 fails { VorbisError } {
+    if pos + 4u64 > b.len() { fail .Truncated }
+    b[pos].to_u32()
+        | (b[pos + 1u64].to_u32() << 8u32)
+        | (b[pos + 2u64].to_u32() << 16u32)
+        | (b[pos + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_i32_le(b: [u8], pos: u64) -> i32 fails { VorbisError } {
+    read_u32_le(b, pos)?.to_i32()
+}
+
+priv fn check_vorbis_magic(pkt: [u8], expected_type: u8) fails { VorbisError } {
+    if pkt.len() < 7u64 { fail .Truncated }
+    if pkt[0u64] != expected_type { fail .BadPacketType }
+    if pkt[1u64] != 118u8 // 'v'
+        || pkt[2u64] != 111u8 // 'o'
+        || pkt[3u64] != 114u8 // 'r'
+        || pkt[4u64] != 98u8 // 'b'
+        || pkt[5u64] != 105u8 // 'i'
+        || pkt[6u64] != 115u8 // 's'
+    {
+        fail .BadMagic
+    }
+}
+
+pub fn parse_vorbis_ident(pkt: [u8]) -> VorbisIdent fails { VorbisError } {
+    if pkt.len() < 30u64 { fail .Truncated }
+    check_vorbis_magic(pkt, VORBIS_PACKET_IDENT)?
+    let version = read_u32_le(pkt, 7u64)?
+    if version != 0u32 { fail .UnsupportedVersion }
+    let channels = pkt[11u64]
+    if channels == 0u8 { fail .InvalidChannels }
+    let sample_rate = read_u32_le(pkt, 12u64)?
+    if sample_rate == 0u32 { fail .InvalidSampleRate }
+    let bitrate_max = read_i32_le(pkt, 16u64)?
+    let bitrate_nominal = read_i32_le(pkt, 20u64)?
+    let bitrate_min = read_i32_le(pkt, 24u64)?
+    let bs_byte = pkt[28u64]
+    let exp0 = bs_byte & 0x0Fu8
+    let exp1 = (bs_byte >> 4u8) & 0x0Fu8
+    if exp0 < 6u8 || exp0 > 13u8 || exp1 < 6u8 || exp1 > 13u8 || exp0 > exp1 {
+        fail .InvalidBlocksize
+    }
+    let framing_bit = pkt[29u64] & 1u8
+    if framing_bit != 1u8 { fail .BadFramingBit }
+    VorbisIdent {
+        version: version,
+        channels: channels,
+        sample_rate: sample_rate,
+        bitrate_max: bitrate_max,
+        bitrate_nominal: bitrate_nominal,
+        bitrate_min: bitrate_min,
+        blocksize_0: 1u16 << exp0.to_u16(),
+        blocksize_1: 1u16 << exp1.to_u16(),
+        framing_bit: framing_bit,
+    }
+}
+
+priv fn split_comment_kv(raw: str) -> (str, str) {
+    let rb = std.bytes.of_str(raw)
+    let eq_pos: Option<u64> = .None
+    for i in 0u64..rb.len() {
+        if rb[i] == 61u8 { // '='
+            eq_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = eq_pos else { return ("", raw.clone()) }
+    (raw[0u64..idx].clone(), raw[idx + 1u64..raw.len()].clone())
+}
+
+pub fn parse_vorbis_comments(pkt: [u8]) -> VorbisComments fails { VorbisError } {
+    check_vorbis_magic(pkt, VORBIS_PACKET_COMMENT)?
+    let pos: u64 = 7u64
+    let vlen = read_u32_le(pkt, pos)?.to_u64()
+    pos += 4u64
+    if vlen > MAX_VENDOR_BYTES { fail .LimitExceeded }
+    if pos + vlen > pkt.len() { fail .Truncated }
+    let vendor = std.text.from_utf8_slice(pkt[pos..pos + vlen]) catch {
+        std.Malformed { .. } => { fail .InvalidUtf8 }
+    }
+    pos += vlen
+
+    let count = read_u32_le(pkt, pos)?.to_u64()
+    pos += 4u64
+    if count > MAX_COMMENT_COUNT { fail .BadCommentCount }
+    let comments: Vec<VorbisComment> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let clen = read_u32_le(pkt, pos)?.to_u64()
+        pos += 4u64
+        if clen > MAX_COMMENT_BYTES { fail .LimitExceeded }
+        if pos + clen > pkt.len() { fail .Truncated }
+        let raw = std.text.from_utf8_slice(pkt[pos..pos + clen]) catch {
+            std.Malformed { .. } => { fail .InvalidUtf8 }
+        }
+        pos += clen
+        let (k, v) = split_comment_kv(raw)
+        comments.push(VorbisComment { key: k, value: v, raw: raw })
+    }
+    if pos >= pkt.len() { fail .Truncated }
+    if (pkt[pos] & 1u8) != 1u8 { fail .BadFramingBit }
+    VorbisComments { vendor: vendor, comments: comments }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ab.len() != bb.len() { return false }
+    for i in 0u64..ab.len() {
+        if ascii_lower_byte(ab[i]) != ascii_lower_byte(bb[i]) { return false }
+    }
+    true
+}
+
+pub fn lookup_comment(vc: VorbisComments, key: str) -> Option<str> {
+    for i in 0u64..vc.comments.len() {
+        if eq_ascii_ci(vc.comments[i].key, key) {
+            return .Some(vc.comments[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn parse_vorbis_setup(pkt: [u8]) -> VorbisSetup fails { VorbisError } {
+    if pkt.len() < 11u64 { fail .Truncated }
+    check_vorbis_magic(pkt, VORBIS_PACKET_SETUP)?
+    let codebook_count = pkt[7u64].to_u16() + 1u16
+    let sync = pkt[8u64].to_u32()
+        | (pkt[9u64].to_u32() << 8u32)
+        | (pkt[10u64].to_u32() << 16u32)
+    if sync != VORBIS_CODEBOOK_SYNC { fail .BadCodebookSync }
+    VorbisSetup {
+        codebook_count: codebook_count,
+        first_codebook_sync: sync,
+        raw_len: pkt.len(),
+    }
+}
+
+priv struct OggStreamAcc {
+    serialno: u32
+    cur: Vec<u8>
+    packets: Vec<Vec<u8>>
+    is_vorbis: bool
+}
+
+priv fn is_vorbis_ident_prefix(pkt: [u8]) -> bool {
+    pkt.len() >= 7u64
+        && pkt[0u64] == VORBIS_PACKET_IDENT
+        && pkt[1u64] == 118u8
+        && pkt[2u64] == 111u8
+        && pkt[3u64] == 114u8
+        && pkt[4u64] == 98u8
+        && pkt[5u64] == 105u8
+        && pkt[6u64] == 115u8
+}
+
+priv fn find_stream_idx(streams: [OggStreamAcc], serialno: u32) -> Option<u64> {
+    for i in 0u64..streams.len() {
+        if streams[i].serialno == serialno { return .Some(i) }
+    }
+    .None
+}
+
+pub fn extract_vorbis_headers_from_ogg(data: [u8]) -> VorbisHeaders fails { VorbisError } {
+    let streams: Vec<OggStreamAcc> = []
+    let pos: u64 = 0u64
+    while pos + 27u64 <= data.len() {
+        // Check "OggS" capture pattern
+        if data[pos] != 79u8 || data[pos + 1u64] != 103u8
+            || data[pos + 2u64] != 103u8 || data[pos + 3u64] != 83u8
+        {
+            break
+        }
+        let serialno = read_u32_le(data, pos + 14u64)?
+        let nseg = data[pos + 26u64].to_u64()
+        let seg_off = pos + 27u64
+        if seg_off + nseg > data.len() { fail .Truncated }
+        let body_len: u64 = 0u64
+        for i in 0u64..nseg {
+            body_len += data[seg_off + i].to_u64()
+        }
+        let body_off = seg_off + nseg
+        if body_off + body_len > data.len() { fail .Truncated }
+
+        let idx: u64 = match find_stream_idx(streams.view_of(), serialno) {
+            .Some(k) => k
+            .None => {
+                if streams.len() >= MAX_OGG_STREAMS { fail .LimitExceeded }
+                let new_idx = streams.len()
+                streams.push(OggStreamAcc {
+                    serialno: serialno,
+                    cur: [],
+                    packets: [],
+                    is_vorbis: false,
+                })
+                new_idx
+            }
+        }
+
+        let off = body_off
+        for i in 0u64..nseg {
+            let slen = data[seg_off + i].to_u64()
+            if streams[idx].packets.len() < 3u64 {
+                if streams[idx].cur.len() + slen > MAX_PACKET_BYTES { fail .LimitExceeded }
+                let acc = streams[idx].clone()
+                for j in 0u64..slen {
+                    acc.cur.push(data[off + j])
+                }
+                if slen < 255u64 {
+                    let pkt = std.mem.take(mut acc.cur)
+                    if acc.packets.is_empty() && is_vorbis_ident_prefix(pkt.view_of()) {
+                        acc.is_vorbis = true
+                    }
+                    acc.packets.push(pkt)
+                }
+                streams[idx] = acc
+            }
+            off += slen
+        }
+
+        if streams[idx].is_vorbis && streams[idx].packets.len() >= 3u64 {
+            let st = streams[idx].clone()
+            let ident = parse_vorbis_ident(st.packets[0u64].view_of())?
+            let comments = parse_vorbis_comments(st.packets[1u64].view_of())?
+            let setup = parse_vorbis_setup(st.packets[2u64].view_of())?
+            return VorbisHeaders {
+                serialno: st.serialno,
+                ident: ident,
+                comments: comments,
+                setup: setup,
+            }
+        }
+
+        pos = body_off + body_len
+    }
+
+    // Check if we saw a Vorbis stream that was missing comment/setup headers.
+    for i in 0u64..streams.len() {
+        if streams[i].is_vorbis { fail .MissingHeader }
+    }
+    fail .NoVorbisStream
+}
