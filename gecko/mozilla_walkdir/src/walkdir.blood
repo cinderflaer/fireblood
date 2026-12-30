@@ -1,0 +1,380 @@
+namespace fireblood_gecko_mozilla_walkdir
+
+// Pure-Blood port of `walkdir` (explicit-stack iterative DFS over an in-memory
+// virtual DirTree with depth bounds, contents_first post-order, skip_current_dir
+// pruning, deterministic name sorting, and exact ancestor-inode symlink loop detection).
+// Zero host FS side effects. Zero unsafe.
+
+/// Traversal configuration mirroring `walkdir::WalkDir`.
+@derive(Copy, Eq)
+pub struct WalkConfig {
+    pub min_depth: u64,
+    pub max_depth: u64,
+    pub contents_first: bool,
+    pub follow_links: bool,
+    pub sort_by_name: bool,
+}
+
+pub fn walk_config_default() -> WalkConfig {
+    WalkConfig {
+        min_depth: 0,
+        max_depth: std.u64.MAX,
+        contents_first: false,
+        follow_links: false,
+        sort_by_name: false,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum EntryKind {
+    File,
+    Dir,
+    Symlink(u64),
+}
+
+@derive(Copy, Eq)
+pub enum WalkErr {
+    InvalidNode { id: u64 },
+    Loop { ancestor: u64, child: u64 },
+}
+
+pub struct WalkEntry {
+    pub node_id: u64,
+    pub inode: u64,
+    pub depth: u64,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub path: str,
+}
+
+priv struct TreeNode {
+    inode: u64,
+    name: str,
+    kind: EntryKind,
+    children: Vec<u64>,
+}
+
+/// In-memory virtual filesystem graph used for deterministic traversal & cycle detection.
+pub struct DirTree {
+    nodes: Vec<TreeNode>,
+}
+
+pub fn tree_new() -> DirTree {
+    DirTree { nodes: Vec.new<TreeNode>() }
+}
+
+pub fn tree_add_node(mut tree: DirTree, inode: u64, name: str, kind: EntryKind) -> u64 {
+    let id = tree.nodes.len()
+    tree.nodes.push(TreeNode {
+        inode: inode,
+        name: name.clone(),
+        kind: kind,
+        children: Vec.new<u64>(),
+    })
+    id
+}
+
+pub fn tree_add_child(mut tree: DirTree, parent: u64, child: u64) {
+    if parent < tree.nodes.len() && child < tree.nodes.len() {
+        tree.nodes[parent].children.push(child)
+    }
+}
+
+pub fn tree_node_count(tree: DirTree) -> u64 {
+    tree.nodes.len()
+}
+
+pub fn join_path(parent: str, child: str) -> str {
+    if parent.len() == 0 {
+        child.clone()
+    } else if parent == "/" {
+        "/${child}"
+    } else {
+        "${parent}/${child}"
+    }
+}
+
+priv fn str_lt(a: str, b: str) -> bool {
+    let al = a.len()
+    let bl = b.len()
+    let lim = if al < bl { al } else { bl }
+    for i in 0u64..lim {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb {
+            return ab < bb
+        }
+    }
+    al < bl
+}
+
+priv fn sorted_children(tree: DirTree, node_id: u64, sort_by_name: bool) -> Vec<u64> {
+    let src = tree.nodes[node_id].children.clone()
+    if !sort_by_name || src.len() < 2 {
+        return src
+    }
+    // Insertion sort ascending by name.
+    let i: u64 = 1
+    while i < src.len() {
+        let key_id = src[i]
+        let key_name = tree.nodes[key_id].name.clone()
+        let j = i
+        while j > 0 && str_lt(key_name, tree.nodes[src[j - 1]].name) {
+            src[j] = src[j - 1]
+            j -= 1
+        }
+        src[j] = key_id
+        i += 1
+    }
+    src
+}
+
+@derive(Copy)
+priv enum FrameKind {
+    Visit,
+    PostEmit,
+    ExitDir,
+}
+
+priv struct WalkFrame {
+    frame_kind: FrameKind,
+    node_id: u64,
+    inode: u64,
+    depth: u64,
+    path: str,
+    is_symlink: bool,
+}
+
+/// Explicit-stack iterative DFS directory walker.
+pub struct WalkIter {
+    cfg: WalkConfig,
+    stack: Vec<WalkFrame>,
+    active_inodes: Vec<u64>,
+    active_node_ids: Vec<u64>,
+    pending_dir_id: u64,
+    pending_dir_depth: u64,
+    pending_dir_path: str,
+    pending_dir_inode: u64,
+    has_pending_dir: bool,
+}
+
+pub fn walk_new(tree: DirTree, root_id: u64, cfg: WalkConfig) -> WalkIter {
+    let stack: Vec<WalkFrame> = Vec.new<WalkFrame>()
+    if root_id < tree.nodes.len() {
+        let rn = tree.nodes[root_id].name.clone()
+        let rin = tree.nodes[root_id].inode
+        stack.push(WalkFrame {
+            frame_kind: .Visit,
+            node_id: root_id,
+            inode: rin,
+            depth: 0,
+            path: rn,
+            is_symlink: false,
+        })
+    }
+    WalkIter {
+        cfg: cfg,
+        stack: stack,
+        active_inodes: Vec.new<u64>(),
+        active_node_ids: Vec.new<u64>(),
+        pending_dir_id: 0,
+        pending_dir_depth: 0,
+        pending_dir_path: "",
+        pending_dir_inode: 0,
+        has_pending_dir: false,
+    }
+}
+
+/// Skip descending into the directory most recently returned by `walk_next`.
+/// Only has effect in pre-order mode (`contents_first == false`).
+pub fn walk_skip_current_dir(mut it: WalkIter) {
+    it.has_pending_dir = false
+}
+
+priv fn push_dir_children(mut it: WalkIter, tree: DirTree, dir_id: u64, depth: u64, dir_path: str, dir_inode: u64) {
+    if depth >= it.cfg.max_depth {
+        return
+    }
+    it.stack.push(WalkFrame {
+        frame_kind: .ExitDir,
+        node_id: dir_id,
+        inode: dir_inode,
+        depth: depth,
+        path: "",
+        is_symlink: false,
+    })
+    it.active_inodes.push(dir_inode)
+    it.active_node_ids.push(dir_id)
+
+    let kids = sorted_children(tree, dir_id, it.cfg.sort_by_name)
+    let k = kids.len()
+    while k > 0 {
+        k -= 1
+        let cid = kids[k]
+        let cn = tree.nodes[cid].name.clone()
+        let cin = tree.nodes[cid].inode
+        let is_sym = tree.nodes[cid].kind is .Symlink(_)
+        it.stack.push(WalkFrame {
+            frame_kind: .Visit,
+            node_id: cid,
+            inode: cin,
+            depth: depth + 1,
+            path: join_path(dir_path, cn),
+            is_symlink: is_sym,
+        })
+    }
+}
+
+priv fn flush_pending_dir(mut it: WalkIter, tree: DirTree) {
+    if it.has_pending_dir {
+        it.has_pending_dir = false
+        let pid = it.pending_dir_id
+        let pd = it.pending_dir_depth
+        let pp = it.pending_dir_path.clone()
+        let pin = it.pending_dir_inode
+        push_dir_children(mut it, tree, pid, pd, pp, pin)
+    }
+}
+
+priv fn find_ancestor_loop(it: WalkIter, target_inode: u64) -> Option<u64> {
+    for i in 0u64..it.active_inodes.len() {
+        if it.active_inodes[i] == target_inode {
+            return .Some(it.active_node_ids[i])
+        }
+    }
+    .None
+}
+
+/// Advance the iterator and return the next `WalkEntry`, a `WalkErr`, or `None` when done.
+pub fn walk_next(mut it: WalkIter, tree: DirTree) -> Option<Result<WalkEntry, WalkErr>> {
+    flush_pending_dir(mut it, tree)
+    while it.stack.len() > 0 {
+        let .Some(frame) = (try { it.stack.pop()? }).ok() else { return .None }
+        if frame.frame_kind is .ExitDir {
+            if it.active_inodes.len() > 0 {
+                let _ = (try { it.active_inodes.pop()? }).ok()
+                let _ = (try { it.active_node_ids.pop()? }).ok()
+            }
+            continue
+        }
+        if frame.node_id >= tree.nodes.len() {
+            return .Some(.Err(.InvalidNode { id: frame.node_id }))
+        }
+        let kind = tree.nodes[frame.node_id].kind
+        let resolved_id = frame.node_id
+        let resolved_inode = frame.inode
+        let is_sym = frame.is_symlink
+
+        if kind is .Symlink(target_id) {
+            if it.cfg.follow_links {
+                if target_id >= tree.nodes.len() {
+                    return .Some(.Err(.InvalidNode { id: target_id }))
+                }
+                let tinode = tree.nodes[target_id].inode
+                if find_ancestor_loop(it, tinode) is .Some(anc) {
+                    return .Some(.Err(.Loop { ancestor: anc, child: frame.node_id }))
+                }
+                resolved_id = target_id
+                resolved_inode = tinode
+                kind = tree.nodes[target_id].kind
+            }
+        }
+
+        let is_dir = kind is .Dir
+        if !it.cfg.contents_first {
+            if is_dir && frame.depth < it.cfg.max_depth {
+                if frame.depth >= it.cfg.min_depth {
+                    it.has_pending_dir = true
+                    it.pending_dir_id = resolved_id
+                    it.pending_dir_depth = frame.depth
+                    it.pending_dir_path = frame.path.clone()
+                    it.pending_dir_inode = resolved_inode
+                } else {
+                    push_dir_children(mut it, tree, resolved_id, frame.depth, frame.path, resolved_inode)
+                }
+            }
+            if frame.depth >= it.cfg.min_depth && frame.depth <= it.cfg.max_depth {
+                return .Some(.Ok(WalkEntry {
+                    node_id: frame.node_id,
+                    inode: resolved_inode,
+                    depth: frame.depth,
+                    is_dir: is_dir,
+                    is_symlink: is_sym,
+                    path: frame.path,
+                }))
+            }
+        } else {
+            // Post-order (`contents_first`): emit after children finish.
+            if frame.frame_kind is .PostEmit {
+                if it.active_inodes.len() > 0 {
+                    let _ = (try { it.active_inodes.pop()? }).ok()
+                    let _ = (try { it.active_node_ids.pop()? }).ok()
+                }
+                if frame.depth >= it.cfg.min_depth && frame.depth <= it.cfg.max_depth {
+                    return .Some(.Ok(WalkEntry {
+                        node_id: frame.node_id,
+                        inode: resolved_inode,
+                        depth: frame.depth,
+                        is_dir: true,
+                        is_symlink: is_sym,
+                        path: frame.path,
+                    }))
+                }
+                continue
+            }
+            if is_dir && frame.depth < it.cfg.max_depth {
+                it.stack.push(WalkFrame {
+                    frame_kind: .PostEmit,
+                    node_id: frame.node_id,
+                    inode: resolved_inode,
+                    depth: frame.depth,
+                    path: frame.path.clone(),
+                    is_symlink: is_sym,
+                })
+                it.active_inodes.push(resolved_inode)
+                it.active_node_ids.push(resolved_id)
+                let kids = sorted_children(tree, resolved_id, it.cfg.sort_by_name)
+                let k = kids.len()
+                while k > 0 {
+                    k -= 1
+                    let cid = kids[k]
+                    let cn = tree.nodes[cid].name.clone()
+                    let cin = tree.nodes[cid].inode
+                    let csym = tree.nodes[cid].kind is .Symlink(_)
+                    it.stack.push(WalkFrame {
+                        frame_kind: .Visit,
+                        node_id: cid,
+                        inode: cin,
+                        depth: frame.depth + 1,
+                        path: join_path(frame.path, cn),
+                        is_symlink: csym,
+                    })
+                }
+            } else if frame.depth >= it.cfg.min_depth && frame.depth <= it.cfg.max_depth {
+                return .Some(.Ok(WalkEntry {
+                    node_id: frame.node_id,
+                    inode: resolved_inode,
+                    depth: frame.depth,
+                    is_dir: is_dir,
+                    is_symlink: is_sym,
+                    path: frame.path,
+                }))
+            }
+        }
+    }
+    .None
+}
+
+/// Collect all traversed entries into a `Vec<WalkEntry>` (supports both pre-order & `contents_first` post-order).
+pub fn walk_collect(tree: DirTree, root_id: u64, cfg: WalkConfig) -> Result<Vec<WalkEntry>, WalkErr> {
+    let it = walk_new(tree, root_id, cfg)
+    let out: Vec<WalkEntry> = Vec.new<WalkEntry>()
+    while true {
+        match walk_next(mut it, tree) {
+            .Some(.Ok(e)) => out.push(e),
+            .Some(.Err(err)) => return .Err(err),
+            .None => break,
+        }
+    }
+    .Ok(out)
+}
