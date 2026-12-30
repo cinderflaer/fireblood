@@ -1,0 +1,430 @@
+namespace fireblood_gecko_zstd
+
+/// Reverse sentinel-terminated bitstream reader (RFC 8878 §4.2.1).
+@derive(Copy)
+pub struct RevBitReader {
+    start: u64
+    end: u64
+    /// Total valid bits excluding the trailing sentinel `1` bit.
+    total_bits: u64
+    /// Number of bits already consumed from the top (highest-index byte).
+    bits_read: u64
+}
+
+pub fn RevBitReader.new(data: [u8], start: u64, end: u64) -> Result<RevBitReader, ZstdError> {
+    if end <= start || end > data.len() {
+        return .Err(ZstdError.Truncated { msg: "empty reverse bitstream" })
+    }
+    let last = data[end - 1]
+    if last == 0 {
+        return .Err(ZstdError.CorruptStream { msg: "reverse bitstream missing sentinel bit" })
+    }
+    let top_bit = highest_bit_u64(last.to_u64()).to_u64()
+    let total_bits = (end - start - 1) * 8 + top_bit
+    .Ok(RevBitReader {
+        start
+        end
+        total_bits
+        bits_read: 0
+    })
+}
+
+pub fn RevBitReader.bits_remaining(val: RevBitReader) -> i64 {
+    val.total_bits.to_i64() - val.bits_read.to_i64()
+}
+
+/// Peeks up to 32 bits from the current reverse-stream position (zero-padded past end).
+pub fn RevBitReader.peek_bits(val: RevBitReader, data: [u8], n: u32) -> u32 {
+    if n == 0 {
+        return 0
+    }
+    let n64 = n.to_u64()
+    if val.bits_read >= val.total_bits {
+        return 0
+    }
+    let avail = val.total_bits - val.bits_read
+    let take = if n64 > avail { avail } else { n64 }
+    let high_bit = val.total_bits - val.bits_read // exclusive bit offset from bit 0 of `start`
+    let low_bit = high_bit - take
+    let res: u64 = 0
+    let byte_lo = low_bit / 8
+    let byte_hi = (high_bit - 1) / 8
+    let cur = byte_hi
+    while true {
+        let b = data[val.start + cur].to_u64()
+        let lo_in = if cur == byte_lo { low_bit & 7 } else { 0 }
+        let hi_in = if cur == byte_hi { ((high_bit - 1) & 7) + 1 } else { 8 }
+        let width = hi_in - lo_in
+        let chunk = (b >> lo_in) & ((1u64 << width) - 1)
+        res = (res << width) | chunk
+        if cur == byte_lo {
+            break
+        }
+        cur -= 1
+    }
+    if n64 > avail {
+        res = res << (n64 - avail)
+    }
+    res.to_u32()
+}
+
+/// Consumes `n` bits (allowing RFC 8878 zero-padded tail reads up to caller check).
+pub fn RevBitReader.read_bits(mut val: RevBitReader, data: [u8], n: u32) -> u32 {
+    let v = val.peek_bits(data, n)
+    val.bits_read += n.to_u64()
+    v
+}
+
+/// Consumes `n` bits strictly, returning `Err` if reading past bit 0.
+pub fn RevBitReader.read_bits_strict(mut val: RevBitReader, data: [u8], n: u32) -> Result<u32, ZstdError> {
+    if n.to_u64() > (if val.bits_read < val.total_bits { val.total_bits - val.bits_read } else { 0 }) {
+        return .Err(ZstdError.Truncated { msg: "reverse bitstream underflow" })
+    }
+    .Ok(val.read_bits(data, n))
+}
+
+/// Reads an FSE normalized frequency distribution table (RFC 8878 §4.1.1).
+/// Returns `(norm_counts, table_log, bytes_consumed)`.
+pub fn fse_read_ncount(data: [u8], start: u64, end: u64, max_sym: u64, max_log: u32) -> Result<(Vec<i16>, u32, u64), ZstdError> {
+    if start >= end || end > data.len() {
+        return .Err(ZstdError.Truncated { msg: "FSE NCount header truncated" })
+    }
+    let ip = start
+    let bit_buf: u64 = 0
+    let bit_count: u32 = 0
+    while bit_count < 32 && ip < end {
+        bit_buf = bit_buf | (data[ip].to_u64() << bit_count.to_u64())
+        bit_count += 8
+        ip += 1
+    }
+    let acc_log = ((bit_buf & 0x0F) + 5).to_u32()
+    if acc_log > max_log {
+        return .Err(ZstdError.CorruptTable { msg: "FSE accuracyLog exceeds maximum" })
+    }
+    bit_buf = bit_buf >> 4
+    bit_count = if bit_count >= 4 { bit_count - 4 } else { 0 }
+
+    let norm: Vec<i16> = Vec.filled(max_sym + 1, 0)
+    let remaining: i32 = (1i32 << acc_log.to_i32()) + 1
+    let threshold: i32 = 1i32 << acc_log.to_i32()
+    let nb_bits: u32 = acc_log + 1
+    let charnum: u64 = 0
+    let previous0 = false
+
+    while remaining > 1 && charnum <= max_sym {
+        while bit_count < 32 && ip < end {
+            bit_buf = bit_buf | (data[ip].to_u64() << bit_count.to_u64())
+            bit_count += 8
+            ip += 1
+        }
+        if previous0 {
+            let repeats: u64 = 0
+            while true {
+                if bit_count < 2 {
+                    return .Err(ZstdError.Truncated { msg: "FSE zero-run truncated" })
+                }
+                let r = bit_buf & 3
+                bit_buf = bit_buf >> 2
+                bit_count -= 2
+                repeats += r
+                if r != 3 {
+                    break
+                }
+                while bit_count < 16 && ip < end {
+                    bit_buf = bit_buf | (data[ip].to_u64() << bit_count.to_u64())
+                    bit_count += 8
+                    ip += 1
+                }
+            }
+            charnum += repeats
+            if charnum > max_sym {
+                break
+            }
+            while bit_count < 32 && ip < end {
+                bit_buf = bit_buf | (data[ip].to_u64() << bit_count.to_u64())
+                bit_count += 8
+                ip += 1
+            }
+        }
+
+        let max_val: i32 = (2 * threshold - 1) - remaining
+        let count: i32 = 0
+        if (bit_buf & ((1u64 << (nb_bits - 1).to_u64()) - 1)).to_i32() < max_val {
+            count = (bit_buf & ((1u64 << (nb_bits - 1).to_u64()) - 1)).to_i32()
+            if bit_count < nb_bits - 1 {
+                return .Err(ZstdError.Truncated { msg: "FSE NCount bits truncated" })
+            }
+            bit_buf = bit_buf >> (nb_bits - 1).to_u64()
+            bit_count -= nb_bits - 1
+        } else {
+            count = (bit_buf & ((1u64 << nb_bits.to_u64()) - 1)).to_i32()
+            if count >= threshold {
+                count -= max_val
+            }
+            if bit_count < nb_bits {
+                return .Err(ZstdError.Truncated { msg: "FSE NCount bits truncated" })
+            }
+            bit_buf = bit_buf >> nb_bits.to_u64()
+            bit_count -= nb_bits
+        }
+        count -= 1 // extra accuracy: 0 => -1 (less than 1)
+        remaining -= if count < 0 { -count } else { count }
+        norm[charnum] = count.to_i16()
+        charnum += 1
+        previous0 = count == 0
+        while remaining < threshold {
+            nb_bits -= 1
+            threshold = threshold >> 1
+        }
+    }
+
+    if remaining != 1 {
+        return .Err(ZstdError.CorruptTable { msg: "FSE NCount sum mismatch" })
+    }
+    // Exact consumed byte count: rewind any unused whole bytes in `bit_buf`.
+    let consumed_bytes = (ip - start) - (bit_count / 8).to_u64()
+    .Ok((norm, acc_log, consumed_bytes))
+}
+
+/// Decoded FSE table with flat arrays for zero-allocation symbol transitions.
+pub struct FseTable {
+    pub accuracy_log: u32
+    pub symbol: Vec<u8>
+    pub nb_bits: Vec<u8>
+    pub baseline: Vec<u16>
+}
+
+pub fn FseTable.empty() -> FseTable {
+    FseTable {
+        accuracy_log: 0
+        symbol: []
+        nb_bits: []
+        baseline: []
+    }
+}
+
+pub fn FseTable.build_rle(sym: u8) -> FseTable {
+    FseTable {
+        accuracy_log: 0
+        symbol: [sym]
+        nb_bits: [0]
+        baseline: [0]
+    }
+}
+
+/// Builds an FSE decoding table from normalized frequencies (RFC 8878 §4.1.1).
+pub fn FseTable.build(norm: [i16], accuracy_log: u32) -> Result<FseTable, ZstdError> {
+    if accuracy_log > 15 {
+        return .Err(ZstdError.CorruptTable { msg: "FSE accuracyLog > 15" })
+    }
+    let table_size: u64 = 1u64 << accuracy_log.to_u64()
+    let table_mask = table_size - 1
+    let symbol: Vec<u8> = Vec.filled(table_size, 0)
+    let nb_bits: Vec<u8> = Vec.filled(table_size, 0)
+    let baseline: Vec<u16> = Vec.filled(table_size, 0)
+    let symbol_next: Vec<u32> = Vec.filled(norm.len(), 0)
+
+    let high_threshold = table_size - 1
+    for s in 0..norm.len() {
+        let c = norm[s]
+        if c == -1 {
+            symbol[high_threshold] = s.to_u8()
+            if high_threshold > 0 {
+                high_threshold -= 1
+            }
+            symbol_next[s] = 1
+        } else if c > 0 {
+            symbol_next[s] = c.to_u32()
+        } else if c < -1 {
+            return .Err(ZstdError.CorruptTable { msg: "invalid negative FSE norm count" })
+        }
+    }
+
+    let step = (table_size >> 1) + (table_size >> 3) + 3
+    let position: u64 = 0
+    for s in 0..norm.len() {
+        let c = norm[s]
+        if c <= 0 {
+            continue
+        }
+        for _ in 0..c.to_u64() {
+            symbol[position] = s.to_u8()
+            position = (position + step) & table_mask
+            while position > high_threshold {
+                position = (position + step) & table_mask
+            }
+        }
+    }
+    if position != 0 {
+        return .Err(ZstdError.CorruptTable { msg: "FSE table spread did not wrap to 0" })
+    }
+
+    for i in 0..table_size {
+        let sym = symbol[i].to_u64()
+        let next_state = symbol_next[sym]
+        symbol_next[sym] = next_state + 1
+        let nb = accuracy_log - highest_bit_u64(next_state.to_u64())
+        nb_bits[i] = nb.to_u8()
+        baseline[i] = ((next_state << nb) - table_size.to_u32()).to_u16()
+    }
+
+    .Ok(FseTable {
+        accuracy_log
+        symbol
+        nb_bits
+        baseline
+    })
+}
+
+/// Decoded canonical Huffman literal table (`max_bits <= 11`).
+pub struct HuffTable {
+    pub max_bits: u32
+    pub valid: bool
+    pub sym: Vec<u8>
+    pub nb_bits: Vec<u8>
+}
+
+pub fn HuffTable.empty() -> HuffTable {
+    HuffTable {
+        max_bits: 0
+        valid: false
+        sym: []
+        nb_bits: []
+    }
+}
+
+/// Decodes an FSE-compressed or direct 4-bit Huffman weight table (RFC 8878 §4.2.1.1).
+/// Returns `(table, bytes_consumed)`.
+pub fn read_huff_table(data: [u8], start: u64, end: u64) -> Result<(HuffTable, u64), ZstdError> {
+    if start >= end || end > data.len() {
+        return .Err(ZstdError.Truncated { msg: "Huffman header truncated" })
+    }
+    let header_byte = data[start].to_u64()
+    let weights: Vec<u8> = []
+    let bytes_used: u64 = 1
+
+    if header_byte >= 128 {
+        let num_weights = header_byte - 127
+        let packed_bytes = (num_weights + 1) / 2
+        if start + 1 + packed_bytes > end {
+            return .Err(ZstdError.Truncated { msg: "direct Huffman weights truncated" })
+        }
+        for i in 0..num_weights {
+            let b = data[start + 1 + i / 2]
+            weights.push(if (i & 1) == 0 { b >> 4 } else { b & 0x0F })
+        }
+        bytes_used = 1 + packed_bytes
+    } else {
+        let comp_size = header_byte
+        if comp_size == 0 || start + 1 + comp_size > end {
+            return .Err(ZstdError.Truncated { msg: "FSE Huffman weights truncated" })
+        }
+        let ws = start + 1
+        let we = ws + comp_size
+        let (norm, alog, nc_len) = fse_read_ncount(data, ws, we, 12, 6)?
+        let tbl = FseTable.build(norm.view_of(), alog)?
+        let br = RevBitReader.new(data, ws + nc_len, we)?
+        let st1: u64 = br.read_bits(data, alog).to_u64()
+        let st2: u64 = br.read_bits(data, alog).to_u64()
+        let max_w: u64 = 255
+        while weights.len() < max_w {
+            weights.push(tbl.symbol[st1])
+            let nb1 = tbl.nb_bits[st1].to_u32()
+            st1 = tbl.baseline[st1].to_u64() + br.read_bits(data, nb1).to_u64()
+            if br.bits_remaining() < 0 {
+                weights.push(tbl.symbol[st2])
+                break
+            }
+            weights.push(tbl.symbol[st2])
+            let nb2 = tbl.nb_bits[st2].to_u32()
+            st2 = tbl.baseline[st2].to_u64() + br.read_bits(data, nb2).to_u64()
+            if br.bits_remaining() < 0 {
+                weights.push(tbl.symbol[st1])
+                break
+            }
+        }
+        bytes_used = 1 + comp_size
+    }
+
+    if weights.len() == 0 || weights.len() > 255 {
+        return .Err(ZstdError.CorruptTable { msg: "invalid Huffman weight count" })
+    }
+
+    let sum: u64 = 0
+    for i in 0..weights.len() {
+        let w = weights[i]
+        if w > 11 {
+            return .Err(ZstdError.CorruptTable { msg: "Huffman weight > 11" })
+        }
+        if w > 0 {
+            sum += 1u64 << (w - 1).to_u64()
+        }
+    }
+    if sum == 0 {
+        return .Err(ZstdError.CorruptTable { msg: "empty Huffman weight sum" })
+    }
+    let max_bits = highest_bit_u64(sum) + 1
+    if max_bits > 11 {
+        return .Err(ZstdError.CorruptTable { msg: "Huffman max_bits > 11" })
+    }
+    let left = (1u64 << max_bits.to_u64()) - sum
+    if left == 0 || (left & (left - 1)) != 0 {
+        return .Err(ZstdError.CorruptTable { msg: "Huffman last weight is not a power of 2" })
+    }
+    let last_w = (highest_bit_u64(left) + 1).to_u8()
+    weights.push(last_w)
+
+    let rank_count: Vec<u64> = Vec.filled(13, 0)
+    for i in 0..weights.len() {
+        rank_count[weights[i].to_u64()] += 1
+    }
+    let rank_start: Vec<u64> = Vec.filled(13, 0)
+    let cur: u64 = 0
+    for w in 1..=max_bits.to_u64() {
+        rank_start[w] = cur
+        cur += rank_count[w] << (w - 1)
+    }
+
+    let table_size: u64 = 1u64 << max_bits.to_u64()
+    let sym: Vec<u8> = Vec.filled(table_size, 0)
+    let nb_bits: Vec<u8> = Vec.filled(table_size, 0)
+    for s in 0..weights.len() {
+        let w = weights[s]
+        if w == 0 {
+            continue
+        }
+        let wu = w.to_u64()
+        let span: u64 = 1u64 << (wu - 1)
+        let nbl = (max_bits + 1 - w.to_u32()).to_u8()
+        let start_idx = rank_start[wu]
+        for j in 0..span {
+            sym[start_idx + j] = s.to_u8()
+            nb_bits[start_idx + j] = nbl
+        }
+        rank_start[wu] = start_idx + span
+    }
+
+    .Ok((HuffTable {
+        max_bits
+        valid: true
+        sym
+        nb_bits
+    }, bytes_used))
+}
+
+/// Decodes one Huffman literal stream of exactly `count` bytes into `out`.
+pub fn decode_huff_stream(data: [u8], start: u64, end: u64, tbl: HuffTable, count: u64, mut out: Vec<u8>) -> Result<(), ZstdError> {
+    if !tbl.valid {
+        return .Err(ZstdError.CorruptTable { msg: "missing Huffman table for treeless literals" })
+    }
+    let br = RevBitReader.new(data, start, end)?
+    let mb = tbl.max_bits
+    for _ in 0..count {
+        let idx = br.peek_bits(data, mb).to_u64()
+        let s = tbl.sym[idx]
+        let n = tbl.nb_bits[idx].to_u32()
+        out.push(s)
+        br.bits_read += n.to_u64()
+    }
+    .Ok(())
+}
