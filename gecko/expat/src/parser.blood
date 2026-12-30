@@ -1,0 +1,561 @@
+namespace fireblood_gecko_expat
+
+// Streaming XML 1.0 + Namespaces parser modeled on GARGO's `parser/expat/expat/lib/moz_xmlparse.c`.
+
+pub struct XmlAttr {
+    pub name: str
+    pub ns_uri: str
+    pub local_name: str
+    pub value: str
+}
+
+pub enum XmlEvent {
+    XmlDecl { version: str, encoding: str, standalone: str }
+    Doctype { name: str }
+    StartElement { name: str, ns_uri: str, local_name: str, attrs: Vec<XmlAttr> }
+    EndElement { name: str, ns_uri: str, local_name: str }
+    Text { content: str }
+    Cdata { content: str }
+    Comment { content: str }
+    ProcessingInstruction { target: str, data: str }
+}
+
+@derive(Copy)
+pub struct ExpatConfig {
+    pub namespaces: bool
+    pub max_depth: u64
+    pub max_amplification: u64
+    pub activation_threshold: u64
+    pub forced_encoding: Option<XmlEncoding>
+}
+
+pub fn expat_config_default() -> ExpatConfig {
+    ExpatConfig {
+        namespaces: true
+        max_depth: 256u64
+        max_amplification: DEFAULT_MAX_AMPLIFICATION
+        activation_threshold: DEFAULT_ACTIVATION_THRESHOLD
+        forced_encoding: .None
+    }
+}
+
+priv struct OpenTag {
+    priv qname: str
+    priv ns_uri: str
+    priv local: str
+}
+
+priv struct ExpatScanner {
+    priv text: str
+    priv bytes: Vec<u8>
+    priv pos: u64
+    priv len: u64
+    priv line: u64
+    priv col: u64
+    priv cfg: ExpatConfig
+    priv entities: EntityTable
+    priv ns: NsStack
+    priv stack: Vec<OpenTag>
+    priv seen_root: bool
+    priv finished_root: bool
+    priv seen_prolog_token: bool
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_name_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 58u8 || b >= 0x80u8
+}
+
+priv fn is_name_char(b: u8) -> bool {
+    is_name_start(b) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 46u8
+}
+
+priv fn ExpatScanner.peek(val: ExpatScanner) -> Option<u8> {
+    if val.pos < val.len { .Some(val.bytes[val.pos]) } else { .None }
+}
+
+priv fn ExpatScanner.starts_with(val: ExpatScanner, lit: str) -> bool {
+    let lb = std.bytes.of_str(lit)
+    if val.pos + lb.len() > val.len { return false }
+    for i in 0u64..lb.len() {
+        if val.bytes[val.pos + i] != lb[i] { return false }
+    }
+    true
+}
+
+priv fn ExpatScanner.advance(mut val: ExpatScanner) -> Option<u8> {
+    if val.pos >= val.len { return .None }
+    let b = val.bytes[val.pos]
+    val.pos += 1u64
+    if b == 10u8 {
+        val.line += 1u64
+        val.col = 1u64
+    } else {
+        val.col += 1u64
+    }
+    .Some(b)
+}
+
+priv fn ExpatScanner.skip_ws(mut val: ExpatScanner) {
+    while val.peek() is .Some(b) && is_ws(b) {
+        let _ = val.advance()
+    }
+}
+
+priv fn ExpatScanner.err(val: ExpatScanner, code: XmlErrorCode, msg: str) -> XmlError {
+    xml_error(code, val.line, val.col, val.pos, msg)
+}
+
+priv fn ExpatScanner.read_name(mut val: ExpatScanner) -> Result<str, XmlError> {
+    let start = val.pos
+    let .Some(b0) = val.peek() else {
+        return .Err(val.err(.UnclosedToken, "expected XML name"))
+    }
+    if !is_name_start(b0) {
+        return .Err(val.err(.InvalidToken, "invalid XML name start character"))
+    }
+    let _ = val.advance()
+    while val.peek() is .Some(b) && is_name_char(b) {
+        let _ = val.advance()
+    }
+    .Ok(val.text[start..val.pos].clone())
+}
+
+priv fn ExpatScanner.read_quoted_raw(mut val: ExpatScanner) -> Result<str, XmlError> {
+    let .Some(q) = val.advance() else {
+        return .Err(val.err(.UnclosedToken, "expected quote"))
+    }
+    if q != 34u8 && q != 39u8 {
+        return .Err(val.err(.Syntax, "expected '\"' or '\\''"))
+    }
+    let start = val.pos
+    while val.peek() is .Some(b) {
+        if b == q {
+            let s = val.text[start..val.pos].clone()
+            let _ = val.advance()
+            return .Ok(s)
+        }
+        let _ = val.advance()
+    }
+    .Err(val.err(.UnclosedToken, "unterminated quoted string"))
+}
+
+priv fn ExpatScanner.read_until(mut val: ExpatScanner, delim: str, err_code: XmlErrorCode) -> Result<str, XmlError> {
+    let start = val.pos
+    while val.pos < val.len {
+        if val.starts_with(delim) {
+            let content = val.text[start..val.pos].clone()
+            for _ in 0u64..delim.len() {
+                let _ = val.advance()
+            }
+            return .Ok(content)
+        }
+        let _ = val.advance()
+    }
+    .Err(val.err(err_code, "unterminated construct"))
+}
+
+priv fn ExpatScanner.parse_comment(mut val: ExpatScanner) -> Result<XmlEvent, XmlError> {
+    for _ in 0u64..4u64 { let _ = val.advance() } // "<!--"
+    let content = val.read_until("-->", .UnclosedToken)?
+    if content.contains("--") {
+        return .Err(val.err(.Syntax, "'--' is forbidden inside XML comment"))
+    }
+    val.seen_prolog_token = true
+    .Ok(.Comment { content })
+}
+
+priv fn ExpatScanner.parse_cdata(mut val: ExpatScanner) -> Result<XmlEvent, XmlError> {
+    if !val.seen_root || val.finished_root {
+        return .Err(val.err(.Syntax, "CDATA outside document element"))
+    }
+    for _ in 0u64..9u64 { let _ = val.advance() } // "<![CDATA["
+    let content = val.read_until("]]>", .UnclosedCdataSection)?
+    .Ok(.Cdata { content })
+}
+
+priv fn is_ascii_xml_ci(s: str) -> bool {
+    if s.len() != 3u64 { return false }
+    let b0 = s.byte(0u64) | 32u8
+    let b1 = s.byte(1u64) | 32u8
+    let b2 = s.byte(2u64) | 32u8
+    b0 == 120u8 && b1 == 109u8 && b2 == 108u8
+}
+
+priv fn ExpatScanner.parse_pi(mut val: ExpatScanner) -> Result<XmlEvent, XmlError> {
+    let is_start = val.pos == 0u64
+    let _ = val.advance() // '<'
+    let _ = val.advance() // '?'
+    let target = val.read_name()?
+    if is_ascii_xml_ci(target) {
+        if target != "xml" {
+            return .Err(val.err(.MisplacedXmlPi, "XML declaration target must be lowercase 'xml'"))
+        }
+        if !is_start || val.seen_prolog_token {
+            return .Err(val.err(.MisplacedXmlPi, "misplaced XML declaration"))
+        }
+        let ver = ""
+        let enc = ""
+        let sa = ""
+        val.skip_ws()
+        while !val.starts_with("?>") {
+            if val.pos >= val.len {
+                return .Err(val.err(.UnclosedToken, "unterminated XML declaration"))
+            }
+            let an = val.read_name()?
+            val.skip_ws()
+            if val.advance() != .Some(61u8) {
+                return .Err(val.err(.XmlDecl, "expected '=' in XML declaration"))
+            }
+            val.skip_ws()
+            let av = val.read_quoted_raw()?
+            if an == "version" { ver = av }
+            else if an == "encoding" { enc = av }
+            else if an == "standalone" { sa = av }
+            else { return .Err(val.err(.XmlDecl, "unexpected attribute in XML declaration")) }
+            val.skip_ws()
+        }
+        let _ = val.advance()
+        let _ = val.advance()
+        val.seen_prolog_token = true
+        return .Ok(.XmlDecl { version: ver, encoding: enc, standalone: sa })
+    }
+    let data = ""
+    if val.peek() is .Some(b) && is_ws(b) {
+        val.skip_ws()
+        data = val.read_until("?>", .UnclosedToken)?
+    } else if val.starts_with("?>") {
+        let _ = val.advance()
+        let _ = val.advance()
+    } else {
+        return .Err(val.err(.Syntax, "expected whitespace or '?>' in processing instruction"))
+    }
+    val.seen_prolog_token = true
+    .Ok(.ProcessingInstruction { target, data })
+}
+
+priv fn ExpatScanner.parse_doctype(mut val: ExpatScanner) -> Result<XmlEvent, XmlError> {
+    if val.seen_root {
+        return .Err(val.err(.Syntax, "DOCTYPE after root element"))
+    }
+    for _ in 0u64..9u64 { let _ = val.advance() } // "<!DOCTYPE"
+    val.skip_ws()
+    let root_name = val.read_name()?
+    val.skip_ws()
+    let in_subset = false
+    loop {
+        let .Some(b) = val.peek() else {
+            return .Err(val.err(.UnclosedToken, "unterminated DOCTYPE"))
+        }
+        if !in_subset && b == 62u8 { // '>'
+            let _ = val.advance()
+            val.seen_prolog_token = true
+            return .Ok(.Doctype { name: root_name })
+        }
+        if !in_subset && b == 91u8 { // '['
+            let _ = val.advance()
+            in_subset = true
+            continue
+        }
+        if in_subset && b == 93u8 { // ']'
+            let _ = val.advance()
+            in_subset = false
+            val.skip_ws()
+            continue
+        }
+        if in_subset && val.starts_with("<!ENTITY") {
+            for _ in 0u64..8u64 { let _ = val.advance() }
+            val.skip_ws()
+            let is_pe = false
+            if val.peek() == .Some(37u8) { // '%'
+                is_pe = true
+                let _ = val.advance()
+                val.skip_ws()
+            }
+            let ename = val.read_name()?
+            val.skip_ws()
+            if val.peek() is .Some(q) && (q == 34u8 || q == 39u8) {
+                let eval = val.read_quoted_raw()?
+                if !is_pe {
+                    entity_table_define(mut val.entities, ename, eval)
+                }
+            } else {
+                // Skip SYSTEM/PUBLIC external entity decl
+                let _ = val.read_until(">", .UnclosedToken)?
+                continue
+            }
+            val.skip_ws()
+            if val.advance() != .Some(62u8) {
+                return .Err(val.err(.Syntax, "expected '>' closing ENTITY decl"))
+            }
+            continue
+        }
+        if in_subset && val.starts_with("<!--") {
+            let _ = val.parse_comment()?
+            continue
+        }
+        if in_subset && val.starts_with("<?") {
+            let _ = val.parse_pi()?
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            let _ = val.read_quoted_raw()?
+            continue
+        }
+        let _ = val.advance()
+    }
+}
+
+priv fn ExpatScanner.parse_start_tag(mut val: ExpatScanner, mut events: Vec<XmlEvent>) -> Result<(), XmlError> {
+    if val.finished_root {
+        return .Err(val.err(.JunkAfterDocElement, "content after closing root element"))
+    }
+    if val.stack.len() >= val.cfg.max_depth {
+        return .Err(val.err(.RecursionLimitExceeded, "maximum element nesting depth exceeded"))
+    }
+    let _ = val.advance() // '<'
+    let qname = val.read_name()?
+    let raw_names: Vec<str> = []
+    let raw_vals: Vec<str> = []
+    let self_closing = false
+    loop {
+        val.skip_ws()
+        let .Some(b) = val.peek() else {
+            return .Err(val.err(.UnclosedToken, "unterminated start tag"))
+        }
+        if b == 62u8 { // '>'
+            let _ = val.advance()
+            break
+        }
+        if val.starts_with("/>") {
+            let _ = val.advance()
+            let _ = val.advance()
+            self_closing = true
+            break
+        }
+        let aname = val.read_name()?
+        for prev in raw_names {
+            if prev == aname {
+                return .Err(val.err(.DuplicateAttribute, "duplicate attribute"))
+            }
+        }
+        val.skip_ws()
+        if val.advance() != .Some(61u8) {
+            return .Err(val.err(.Syntax, "expected '=' after attribute name"))
+        }
+        val.skip_ws()
+        let raw_v = val.read_quoted_raw()?
+        if raw_v.contains("<") {
+            return .Err(val.err(.Syntax, "'<' not allowed in attribute value"))
+        }
+        let estack: Vec<str> = []
+        let expanded_v = expand_entities(raw_v, mut val.entities, mut estack, 0u64, val.line, val.col, val.pos)?
+        raw_names.push(aname)
+        raw_vals.push(expanded_v)
+    }
+
+    let depth = val.stack.len() + 1u64
+    // Pass 1: apply xmlns declarations before resolving element/attr prefixes.
+    if val.cfg.namespaces {
+        for i in 0u64..raw_names.len() {
+            let an = raw_names[i]
+            let av = raw_vals[i]
+            if an == "xmlns" {
+                ns_stack_push(mut val.ns, "", av, depth, val.line, val.col, val.pos)?
+            } else if an.starts_with("xmlns:") {
+                let pfx = an[6u64..an.len()].clone()
+                if pfx.is_empty() {
+                    return .Err(val.err(.Syntax, "empty xmlns prefix"))
+                }
+                ns_stack_push(mut val.ns, pfx, av, depth, val.line, val.col, val.pos)?
+            }
+        }
+    }
+
+    // Resolve element QName.
+    let (el_ns, el_local) = if val.cfg.namespaces {
+        let (pfx, loc) = split_qname(qname)
+        if pfx.is_empty() {
+            (ns_stack_resolve(val.ns, "") ?? "", loc)
+        } else {
+            let .Some(uri) = ns_stack_resolve(val.ns, pfx) else {
+                return .Err(val.err(.UnboundPrefix, "unbound namespace prefix on element"))
+            }
+            (uri, loc)
+        }
+    } else {
+        ("", qname.clone())
+    }
+
+    // Resolve attributes & check duplicate expanded names (`{ns}local`).
+    let attrs: Vec<XmlAttr> = []
+    let expanded_keys: Vec<str> = []
+    for i in 0u64..raw_names.len() {
+        let an = raw_names[i]
+        let av = raw_vals[i]
+        let (ans, aloc) = if val.cfg.namespaces && an != "xmlns" && !an.starts_with("xmlns:") {
+            let (pfx, loc) = split_qname(an)
+            if pfx.is_empty() {
+                ("", loc) // Default namespace does NOT apply to attributes per W3C spec!
+            } else {
+                let .Some(uri) = ns_stack_resolve(val.ns, pfx) else {
+                    return .Err(val.err(.UnboundPrefix, "unbound namespace prefix on attribute"))
+                }
+                (uri, loc)
+            }
+        } else {
+            ("", an.clone())
+        }
+        let ek = expand_name(ans, aloc)
+        for pk in expanded_keys {
+            if pk == ek {
+                return .Err(val.err(.DuplicateAttribute, "duplicate namespace-expanded attribute"))
+            }
+        }
+        expanded_keys.push(ek)
+        attrs.push(XmlAttr { name: an.clone(), ns_uri: ans, local_name: aloc, value: av.clone() })
+    }
+
+    val.seen_root = true
+    val.seen_prolog_token = true
+    events.push(.StartElement { name: qname.clone(), ns_uri: el_ns.clone(), local_name: el_local.clone(), attrs })
+    if self_closing {
+        events.push(.EndElement { name: qname, ns_uri: el_ns, local_name: el_local })
+        if val.cfg.namespaces {
+            ns_stack_pop_depth(mut val.ns, depth)
+        }
+        if val.stack.is_empty() {
+            val.finished_root = true
+        }
+    } else {
+        val.stack.push(OpenTag { qname, ns_uri: el_ns, local: el_local })
+    }
+    .Ok(())
+}
+
+priv fn ExpatScanner.parse_end_tag(mut val: ExpatScanner) -> Result<XmlEvent, XmlError> {
+    let _ = val.advance() // '<'
+    let _ = val.advance() // '/'
+    let qname = val.read_name()?
+    val.skip_ws()
+    if val.advance() != .Some(62u8) {
+        return .Err(val.err(.UnclosedToken, "expected '>' in end tag"))
+    }
+    let open = val.stack.pop() catch {
+        NotFound { .. } => return .Err(val.err(.TagMismatch, "unexpected closing tag"))
+    }
+    if open.qname != qname {
+        return .Err(val.err(.TagMismatch, "mismatched closing tag"))
+    }
+    let depth = val.stack.len() + 1u64
+    if val.cfg.namespaces {
+        ns_stack_pop_depth(mut val.ns, depth)
+    }
+    if val.stack.is_empty() {
+        val.finished_root = true
+    }
+    .Ok(.EndElement { name: open.qname, ns_uri: open.ns_uri, local_name: open.local })
+}
+
+priv fn ExpatScanner.parse_text(mut val: ExpatScanner) -> Result<Option<XmlEvent>, XmlError> {
+    let start = val.pos
+    let has_non_ws = false
+    while val.peek() is .Some(b) && b != 60u8 { // '<'
+        if !is_ws(b) { has_non_ws = true }
+        let _ = val.advance()
+    }
+    let raw = val.text[start..val.pos].clone()
+    if raw.contains("]]>") {
+        return .Err(val.err(.Syntax, "']]>' is forbidden in character data"))
+    }
+    if !val.seen_root || val.finished_root {
+        if has_non_ws {
+            return .Err(val.err(if val.finished_root { .JunkAfterDocElement } else { .Syntax }, "non-whitespace text outside root element"))
+        }
+        return .Ok(.None)
+    }
+    let estack: Vec<str> = []
+    let expanded = expand_entities(raw, mut val.entities, mut estack, 0u64, val.line, val.col, start)?
+    .Ok(.Some(.Text { content: expanded }))
+}
+
+/// Parses a complete XML byte buffer with automatic BOM/encoding detection and full validation.
+pub fn parse_xml_bytes(data: Vec<u8>, cfg: ExpatConfig) -> Result<Vec<XmlEvent>, XmlError> {
+    let (utf8_bytes, _) = decode_to_xml_utf8(data, cfg.forced_encoding)?
+    let text = utf8_bytes.to_str() catch {
+        std.Malformed { .. } => return .Err(xml_error(.InvalidToken, 1u64, 1u64, 0u64, "invalid UTF-8"))
+    }
+    let n = utf8_bytes.len()
+    let sc = ExpatScanner {
+        text
+        bytes: utf8_bytes
+        pos: 0u64
+        len: n
+        line: 1u64
+        col: 1u64
+        cfg
+        entities: entity_table_new(cfg.max_amplification, cfg.activation_threshold)
+        ns: ns_stack_new()
+        stack: []
+        seen_root: false
+        finished_root: false
+        seen_prolog_token: false
+    }
+    sc.entities.direct_bytes = n
+    let events: Vec<XmlEvent> = []
+    while sc.pos < sc.len {
+        if sc.peek() == .Some(60u8) {
+            if sc.starts_with("<!--") {
+                events.push(sc.parse_comment()?)
+            } else if sc.starts_with("<![CDATA[") {
+                events.push(sc.parse_cdata()?)
+            } else if sc.starts_with("<!DOCTYPE") {
+                events.push(sc.parse_doctype()?)
+            } else if sc.starts_with("<?") {
+                events.push(sc.parse_pi()?)
+            } else if sc.starts_with("</") {
+                events.push(sc.parse_end_tag()?)
+            } else {
+                sc.parse_start_tag(mut events)?
+            }
+        } else {
+            if sc.parse_text()? is .Some(ev) {
+                events.push(ev)
+            }
+        }
+    }
+    if !sc.seen_root {
+        return .Err(sc.err(.NoElements, "no root element found"))
+    }
+    if !sc.stack.is_empty() {
+        return .Err(sc.err(.UnclosedToken, "unclosed element at EOF"))
+    }
+    .Ok(events)
+}
+
+pub fn parse_xml(xml: str) -> Result<Vec<XmlEvent>, XmlError> {
+    parse_xml_bytes(std.bytes.of_str(xml), expat_config_default())
+}
+
+/// Chunked streaming wrapper (`XML_Parse` equivalent) buffering chunks until `is_final`.
+pub struct ExpatStream {
+    priv buf: Vec<u8>
+    priv cfg: ExpatConfig
+}
+
+pub fn expat_stream_new(move cfg: ExpatConfig) -> ExpatStream {
+    ExpatStream { buf: [], cfg }
+}
+
+pub fn ExpatStream.feed(mut val: ExpatStream, chunk: Vec<u8>, is_final: bool) -> Result<Option<Vec<XmlEvent>>, XmlError> {
+    for b in chunk { val.buf.push(b) }
+    if !is_final {
+        return .Ok(.None)
+    }
+    let evs = parse_xml_bytes(val.buf, val.cfg)?
+    val.buf.clear()
+    .Ok(.Some(evs))
+}
