@@ -1,0 +1,196 @@
+namespace fireblood_gecko_h2
+
+// Comprehensive RFC 9113 HTTP/2 test suite covering all 10 frame types,
+// reserved-bit masking, padding/priority validation, CONTINUATION reassembly,
+// HPACK integration (`gecko/hpack`), streaming 1-byte decode, flow control,
+// and stream state machine transitions.
+
+test "preface_and_stream_ids" {
+    assert(check_client_preface(std.bytes.of_str(H2_CLIENT_PREFACE).view_of()) == .Ok(true))
+    assert(check_client_preface(std.bytes.of_str("PRI * HTTP/2.0").view_of()) == .Ok(false))
+    assert(check_client_preface(std.bytes.of_str("GET / HTTP/1.1\r\n\r\n").view_of()) == .Err(.ProtocolError))
+
+    let s1_res = stream_id_new(1u32)
+    let .Ok(s1) = s1_res else { assert(false); return }
+    assert(stream_id_is_client(s1))
+    assert(!stream_id_is_server(s1))
+    assert(stream_id_next(s1) == .Ok(StreamId { id: 3u32 }))
+    assert(stream_id_new(0x80000001u32) == .Err(.InvalidStreamId))
+    assert(stream_id_next(STREAM_ID_MAX) == .Err(.StreamIdOverflow))
+
+    // Reserved MSB cleared cleanly on parse.
+    let (parsed, flag) = stream_id_parse_be([0x80u8, 0x00u8, 0x00u8, 0x05u8], 0u64)
+    assert(flag)
+    assert(parsed.id == 5u32)
+}
+
+test "all_frame_codecs_roundtrip_and_errors" {
+    let frames: Vec<H2Frame> = []
+    frames.push(.Data { stream_id: StreamId { id: 1u32 }, end_stream: true, payload: std.bytes.of_str("hello h2") })
+    let s = settings_empty()
+    s.header_table_size = .Some(8192u32)
+    s.enable_push = .Some(0u32)
+    s.max_concurrent_streams = .Some(100u32)
+    s.initial_window_size = .Some(131072u32)
+    s.max_frame_size = .Some(32768u32)
+    s.max_header_list_size = .Some(65536u32)
+    s.enable_connect_protocol = .Some(1u32)
+    frames.push(.Settings { settings: s })
+    frames.push(.Settings { settings: settings_ack() })
+    frames.push(.Priority { stream_id: StreamId { id: 3u32 }, dependency: StreamDependency { dependency_id: StreamId { id: 1u32 }, weight: 42u8, is_exclusive: true } })
+    frames.push(.Reset { stream_id: StreamId { id: 3u32 }, reason: REASON_CANCEL })
+    frames.push(.PushPromise { stream_id: StreamId { id: 1u32 }, promised_id: StreamId { id: 2u32 }, end_headers: true, header_block: [0x82u8, 0x86u8] })
+    frames.push(.Ping { ack: true, payload: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8] })
+    frames.push(.GoAway { last_stream_id: StreamId { id: 7u32 }, reason: REASON_NO_ERROR, debug_data: std.bytes.of_str("bye") })
+    frames.push(.WindowUpdate { stream_id: STREAM_ID_ZERO, increment: 65535u32 })
+    frames.push(.Unknown { kind: 0x42u8, flags: 0x5u8, stream_id: StreamId { id: 1u32 }, payload: [0xaau8, 0xbbu8] })
+
+    let wire: Vec<u8> = []
+    for f in frames {
+        assert(h2_frame_encode(f, mut wire).is_ok())
+    }
+
+    // Feed 1 byte at a time into streaming reader!
+    let reader = h2_reader_new(H2_DEFAULT_MAX_FRAME_SIZE, H2_DEFAULT_HEADER_TABLE_SIZE)
+    let decoded: Vec<H2Frame> = []
+    for i in 0..wire.len() {
+        let res = h2_reader_feed(mut reader, wire[i..i + 1u64])
+        let .Ok(batch) = res else { assert(false); return }
+        for df in batch {
+            decoded.push(df.clone())
+        }
+    }
+    assert(decoded.len() == frames.len())
+    for i in 0..frames.len() {
+        assert(decoded[i] == frames[i])
+    }
+
+    // WindowUpdate MUST clear reserved MSB across the FULL 32-bit word (regression for rust2blood#92!).
+    let wu_head = FrameHead { length: 4u32, kind: .WindowUpdate, flags: 0u8, stream_id: STREAM_ID_ZERO }
+    assert(h2_frame_decode(wu_head, [0x80u8, 0x00u8, 0x00u8, 0x01u8]) == .Ok(.WindowUpdate { stream_id: STREAM_ID_ZERO, increment: 1u32 }))
+    assert(h2_frame_decode(wu_head, [0x80u8, 0x00u8, 0x00u8, 0x00u8]) == .Err(.InvalidWindowUpdateValue))
+
+    // Settings validation errors.
+    let s_head = FrameHead { length: 6u32, kind: .Settings, flags: 0u8, stream_id: STREAM_ID_ZERO }
+    assert(h2_frame_decode(s_head, [0u8, 2u8, 0u8, 0u8, 0u8, 2u8]) == .Err(.InvalidSettingValue))
+    assert(h2_frame_decode(s_head, [0u8, 4u8, 0x80u8, 0u8, 0u8, 0u8]) == .Err(.InvalidSettingValue))
+    assert(h2_frame_decode(s_head, [0u8, 5u8, 0u8, 0u8, 0x10u8, 0u8]) == .Err(.InvalidSettingValue))
+    let s_ack_bad = FrameHead { length: 1u32, kind: .Settings, flags: FLAG_ACK, stream_id: STREAM_ID_ZERO }
+    assert(h2_frame_decode(s_ack_bad, [0u8]) == .Err(.InvalidPayloadLength))
+    let s_len_bad = FrameHead { length: 5u32, kind: .Settings, flags: 0u8, stream_id: STREAM_ID_ZERO }
+    assert(h2_frame_decode(s_len_bad, [0u8, 0u8, 0u8, 0u8, 0u8]) == .Err(.InvalidPayloadAckSettings))
+
+    // Self-dependency rejected on PRIORITY and HEADERS.
+    let p_head = FrameHead { length: 5u32, kind: .Priority, flags: 0u8, stream_id: StreamId { id: 3u32 } }
+    assert(h2_frame_decode(p_head, [0u8, 0u8, 0u8, 3u8, 15u8]) == .Err(.InvalidDependencyId))
+
+    // Excessive padding rejected.
+    let d_head = FrameHead { length: 3u32, kind: .Data, flags: FLAG_PADDED, stream_id: StreamId { id: 1u32 } }
+    assert(h2_frame_decode(d_head, [3u8, 0x61u8, 0x62u8]) == .Err(.TooMuchPadding))
+    assert(h2_frame_decode(d_head, [1u8, 0x61u8, 0x62u8]) == .Ok(.Data { stream_id: StreamId { id: 1u32 }, end_stream: false, payload: [0x61u8] }))
+}
+
+test "headers_hpack_and_continuation_reassembly" {
+    let enc = fireblood_gecko_hpack.HpackCodec.new(H2_DEFAULT_HEADER_TABLE_SIZE)
+    let hdrs = [
+        h2_header(":method", "GET"),
+        h2_header(":scheme", "https"),
+        h2_header(":authority", "example.com"),
+        h2_header(":path", "/hello"),
+        h2_header("x-custom", "value-123"),
+    ]
+    let wire: Vec<u8> = []
+    assert(h2_encode_headers_chunked(mut enc, StreamId { id: 1u32 }, hdrs, true, H2_DEFAULT_MAX_FRAME_SIZE, mut wire).is_ok())
+
+    let reader = h2_reader_new(H2_DEFAULT_MAX_FRAME_SIZE, H2_DEFAULT_HEADER_TABLE_SIZE)
+    let frames_res = h2_reader_feed(mut reader, wire.view_of())
+    let .Ok(frames) = frames_res else { assert(false); return }
+    assert(frames.len() == 1u64)
+    let .Headers { stream_id, end_stream, end_headers, header_block, .. } = frames[0] else { assert(false); return }
+    assert(stream_id.id == 1u32 && end_stream && end_headers)
+    let dec_res = h2_reader_decode_hpack(mut reader, header_block.view_of())
+    let .Ok(decoded) = dec_res else { assert(false); return }
+    assert(decoded.len() == hdrs.len())
+    for i in 0..hdrs.len() {
+        assert(decoded[i] == hdrs[i])
+    }
+
+    // Explicit HEADERS (no END_HEADERS) + CONTINUATION reassembly.
+    let split_wire: Vec<u8> = []
+    assert(h2_frame_encode(.Headers { stream_id: StreamId { id: 5u32 }, end_stream: false, end_headers: false, dependency: .None, header_block: [0x82u8, 0x86u8] }, mut split_wire).is_ok())
+    assert(h2_frame_encode(.Continuation { stream_id: StreamId { id: 5u32 }, end_headers: true, header_block: [0x84u8] }, mut split_wire).is_ok())
+    let r2 = h2_reader_new(H2_DEFAULT_MAX_FRAME_SIZE, H2_DEFAULT_HEADER_TABLE_SIZE)
+    let f2_res = h2_reader_feed(mut r2, split_wire.view_of())
+    let .Ok(f2) = f2_res else { assert(false); return }
+    assert(f2.len() == 1u64)
+    assert(!h2_reader_awaiting_continuation(r2))
+    assert(f2[0] == .Headers { stream_id: StreamId { id: 5u32 }, end_stream: false, end_headers: true, dependency: .None, header_block: [0x82u8, 0x86u8, 0x84u8] })
+
+    // Interleaved frame during CONTINUATION -> ProtocolError!
+    let bad_wire: Vec<u8> = []
+    assert(h2_frame_encode(.Headers { stream_id: StreamId { id: 5u32 }, end_stream: false, end_headers: false, dependency: .None, header_block: [0x82u8] }, mut bad_wire).is_ok())
+    assert(h2_frame_encode(.Ping { ack: false, payload: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] }, mut bad_wire).is_ok())
+    let r3 = h2_reader_new(H2_DEFAULT_MAX_FRAME_SIZE, H2_DEFAULT_HEADER_TABLE_SIZE)
+    assert(h2_reader_feed(mut r3, bad_wire.view_of()) == .Err(.ProtocolError))
+
+    // Oversized frame rejected with FrameSizeError.
+    let big_head: Vec<u8> = []
+    frame_head_encode(FrameHead { length: H2_DEFAULT_MAX_FRAME_SIZE + 1u32, kind: .Data, flags: 0u8, stream_id: StreamId { id: 1u32 } }, mut big_head)
+    let r4 = h2_reader_new(H2_DEFAULT_MAX_FRAME_SIZE, H2_DEFAULT_HEADER_TABLE_SIZE)
+    assert(h2_reader_feed(mut r4, big_head.view_of()) == .Err(.FrameSizeError))
+
+    // Auto-split >16 KiB header list across HEADERS + CONTINUATION and roundtrip via gecko/hpack!
+    let enc_big = fireblood_gecko_hpack.HpackCodec.new(H2_DEFAULT_HEADER_TABLE_SIZE)
+    let big_val: Vec<u8> = Vec.filled(600u64, 0x61u8)
+    let many: Vec<H2Header> = []
+    for k in 0..32u64 {
+        many.push(H2Header { name: "x-big-${k}", value: big_val.clone() })
+    }
+    let big_wire: Vec<u8> = []
+    assert(h2_encode_headers_chunked(mut enc_big, StreamId { id: 9u32 }, many, true, H2_DEFAULT_MAX_FRAME_SIZE, mut big_wire).is_ok())
+    assert(big_wire.len() > H2_DEFAULT_MAX_FRAME_SIZE.to_u64() + 18u64)
+    let r5 = h2_reader_new(H2_DEFAULT_MAX_FRAME_SIZE, H2_DEFAULT_HEADER_TABLE_SIZE)
+    let f5_res = h2_reader_feed(mut r5, big_wire.view_of())
+    let .Ok(f5) = f5_res else { assert(false); return }
+    assert(f5.len() == 1u64)
+    let .Headers { stream_id: sid5, end_stream: es5, end_headers: eh5, header_block: blk5, .. } = f5[0] else { assert(false); return }
+    assert(sid5.id == 9u32 && es5 && eh5)
+    let dec5_res = h2_reader_decode_hpack(mut r5, blk5.view_of())
+    let .Ok(dec5) = dec5_res else { assert(false); return }
+    assert(dec5.len() == 32u64)
+    assert(dec5[31] == many[31])
+}
+
+test "flow_control_and_stream_state_machine" {
+    let fc_res = flow_control_new(65535u32)
+    let .Ok(fc) = fc_res else { assert(false); return }
+    assert(flow_control_window_size(fc) == 65535u32)
+    assert(flow_control_unclaimed(fc).is_none())
+
+    assert(flow_control_send_data(mut fc, 30000u32).is_ok())
+    assert(flow_control_window_size(fc) == 35535u32)
+    assert(flow_control_assign(mut fc, 30000u32).is_ok())
+    assert(flow_control_unclaimed(fc) == .Some(30000u32))
+
+    // Negative window after SETTINGS_INITIAL_WINDOW_SIZE shrink.
+    assert(flow_control_dec_send_window(mut fc, 40000u32).is_ok())
+    assert(fc.window_size == -4465i32)
+    assert(flow_control_window_size(fc) == 0u32)
+
+    // Overflow past 2^31 - 1 rejected.
+    let fc_max_res = flow_control_new(H2_STREAM_ID_MAX_U32)
+    let .Ok(fc_max) = fc_max_res else { assert(false); return }
+    assert(flow_control_inc_window(mut fc_max, 1u32) == .Err(.FlowControlError))
+
+    // Stream state machine: 1xx informational headers stay AwaitingHeaders,
+    // recv_reset preserves received END_STREAM (matching upstream h2 test!).
+    let st = stream_state_new()
+    assert(stream_state_send_open(mut st, false).is_ok())
+    assert(stream_state_recv_open(mut st, RecvOpenFlags { end_stream: false, informational: true }) == .Ok(false))
+    assert(stream_state_recv_open(mut st, RecvOpenFlags { end_stream: true, informational: false }) == .Ok(false))
+    assert(stream_state_is_recv_end_stream(st))
+    stream_state_recv_reset(mut st, REASON_NO_ERROR, true)
+    assert(stream_state_is_recv_end_stream(st))
+    assert(stream_state_is_closed(st))
+    assert(stream_state_reset_reason(st) == .Some(REASON_NO_ERROR))
+}

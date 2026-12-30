@@ -1,0 +1,301 @@
+namespace fireblood_gecko_h2
+
+// RFC 9113 HTTP/2 streaming FramedRead/FramedWrite with CONTINUATION
+// reassembly (RFC 9113 §6.10) and HPACK integration reusing `gecko/hpack`.
+
+@derive(Eq)
+pub struct H2Header {
+    pub name: str
+    pub value: Vec<u8>
+}
+
+pub fn h2_header(name: str, value: str) -> H2Header {
+    H2Header {
+        name: name.clone()
+        value: std.bytes.of_str(value)
+    }
+}
+
+pub struct H2FramedReader {
+    priv buf: Vec<u8>
+    priv pos: u64
+    priv max_frame_size: u32
+    priv cont_stream: Option<StreamId>
+    priv cont_end_stream: bool
+    priv cont_dep: Option<StreamDependency>
+    priv cont_is_push: bool
+    priv cont_promised_id: StreamId
+    priv cont_block: Vec<u8>
+    priv hpack: fireblood_gecko_hpack.HpackCodec
+}
+
+pub fn h2_reader_new(max_frame_size: u32, hpack_table_size: u32) -> H2FramedReader {
+    H2FramedReader {
+        buf: []
+        pos: 0u64
+        max_frame_size
+        cont_stream: .None
+        cont_end_stream: false
+        cont_dep: .None
+        cont_is_push: false
+        cont_promised_id: STREAM_ID_ZERO
+        cont_block: []
+        hpack: fireblood_gecko_hpack.HpackCodec.new(hpack_table_size)
+    }
+}
+
+pub fn h2_reader_set_max_frame_size(mut r: H2FramedReader, max_size: u32) -> Result<(), H2Error> {
+    if max_size < H2_DEFAULT_MAX_FRAME_SIZE || max_size > H2_MAX_FRAME_PAYLOAD_CAP {
+        return .Err(.InvalidSettingValue)
+    }
+    r.max_frame_size = max_size
+    .Ok(())
+}
+
+pub fn h2_reader_set_hpack_table_size(mut r: H2FramedReader, max_bytes: u32) -> Result<(), H2Error> {
+    let rc = fireblood_gecko_hpack.HpackCodec.set_max_size(mut r.hpack, max_bytes)
+    if rc != fireblood_gecko_hpack.FB_OK {
+        return .Err(.CompressionError)
+    }
+    .Ok(())
+}
+
+pub fn h2_reader_awaiting_continuation(r: H2FramedReader) -> bool {
+    r.cont_stream.is_some()
+}
+
+priv fn reader_compact(mut r: H2FramedReader) {
+    if r.pos == 0u64 {
+        return
+    }
+    if r.pos >= r.buf.len() {
+        r.buf.clear()
+        r.pos = 0u64
+        return
+    }
+    if r.pos >= 4096u64 {
+        let keep = r.buf.len() - r.pos
+        for i in 0..keep {
+            r.buf[i] = r.buf[r.pos + i]
+        }
+        r.buf.truncate(keep)
+        r.pos = 0u64
+    }
+}
+
+// Feeds raw bytes into the streaming decoder, enforcing `max_frame_size` and
+// RFC 9113 §6.10 CONTINUATION sequencing. Complete `HEADERS` / `PUSH_PROMISE`
+// sequences are returned as single reassembled frames with `end_headers: true`.
+pub fn h2_reader_feed(mut r: H2FramedReader, chunk: [u8]) -> Result<Vec<H2Frame>, H2Error> {
+    for b in chunk {
+        r.buf.push(b)
+    }
+    let out: Vec<H2Frame> = []
+    loop {
+        let avail = r.buf.len() - r.pos
+        if avail < H2_HEADER_LEN {
+            break
+        }
+        let head = frame_head_parse(r.buf[r.pos..r.pos + H2_HEADER_LEN])?
+        if head.length > r.max_frame_size {
+            return .Err(.FrameSizeError)
+        }
+        let frame_total = H2_HEADER_LEN + head.length.to_u64()
+        if avail < frame_total {
+            break
+        }
+        let payload_start = r.pos + H2_HEADER_LEN
+        let payload_end = r.pos + frame_total
+        let frame = h2_frame_decode(head, r.buf[payload_start..payload_end])?
+        r.pos = payload_end
+
+        if r.cont_stream is .Some(expected_sid) {
+            match frame {
+                .Continuation { stream_id, end_headers, header_block } => {
+                    if stream_id != expected_sid {
+                        return .Err(.ProtocolError)
+                    }
+                    for b in header_block {
+                        r.cont_block.push(b)
+                    }
+                    if end_headers {
+                        let block = std.mem.take(mut r.cont_block)
+                        r.cont_stream = .None
+                        if r.cont_is_push {
+                            r.cont_is_push = false
+                            out.push(.PushPromise {
+                                stream_id: expected_sid
+                                promised_id: r.cont_promised_id
+                                end_headers: true
+                                header_block: block
+                            })
+                        } else {
+                            let dep = r.cont_dep
+                            r.cont_dep = .None
+                            out.push(.Headers {
+                                stream_id: expected_sid
+                                end_stream: r.cont_end_stream
+                                end_headers: true
+                                dependency: dep
+                                header_block: block
+                            })
+                        }
+                    }
+                }
+                _ => return .Err(.ProtocolError)
+            }
+        } else {
+            match frame {
+                .Headers { stream_id, end_stream, end_headers, dependency, header_block } => {
+                    if end_headers {
+                        out.push(.Headers { stream_id, end_stream, end_headers: true, dependency, header_block: header_block.clone() })
+                    } else {
+                        r.cont_stream = .Some(stream_id)
+                        r.cont_end_stream = end_stream
+                        r.cont_dep = dependency
+                        r.cont_is_push = false
+                        r.cont_block = header_block.clone()
+                    }
+                }
+                .PushPromise { stream_id, promised_id, end_headers, header_block } => {
+                    if end_headers {
+                        out.push(.PushPromise { stream_id, promised_id, end_headers: true, header_block: header_block.clone() })
+                    } else {
+                        r.cont_stream = .Some(stream_id)
+                        r.cont_promised_id = promised_id
+                        r.cont_is_push = true
+                        r.cont_block = header_block.clone()
+                    }
+                }
+                .Continuation { .. } => return .Err(.ProtocolError)
+                _ => out.push(frame.clone())
+            }
+        }
+    }
+    reader_compact(mut r)
+    .Ok(out)
+}
+
+// Decodes an assembled HPACK header block via `gecko/hpack`.
+pub fn h2_reader_decode_hpack(mut r: H2FramedReader, block: [u8]) -> Result<Vec<H2Header>, H2Error> {
+    let text_cap = if block.len() * 8u64 + 1024u64 > 65536u64 {
+        block.len() * 8u64 + 1024u64
+    } else {
+        65536u64
+    }
+    let out_text: Vec<u8> = Vec.filled(text_cap, 0u8)
+    let out_hdrs: Vec<fireblood_gecko_hpack.FbHpackHeader> = Vec.filled(
+        256u64
+        fireblood_gecko_hpack.FbHpackHeader {
+            name: fireblood_gecko_hpack.FbSpan { off: 0u32, len: 0u32 }
+            value: fireblood_gecko_hpack.FbSpan { off: 0u32, len: 0u32 }
+        }
+    )
+    let (status, _, count) = fireblood_gecko_hpack.HpackCodec.decode_block(
+        mut r.hpack
+        block
+        mut out_text.view_of_mut()
+        mut out_hdrs.view_of_mut()
+    )
+    if status != fireblood_gecko_hpack.FB_OK {
+        return .Err(.CompressionError)
+    }
+    let headers: Vec<H2Header> = []
+    for i in 0..count {
+        let h = out_hdrs[i]
+        let n_off = h.name.off.to_u64()
+        let n_end = n_off + h.name.len.to_u64()
+        let v_off = h.value.off.to_u64()
+        let v_end = v_off + h.value.len.to_u64()
+        let name_str = try {
+            std.text.from_utf8_slice(out_text[n_off..n_end])?
+        } catch {
+            std.Malformed { .. } => return .Err(.CompressionError)
+        }
+        headers.push(H2Header {
+            name: name_str
+            value: copy_slice(out_text.view_of(), v_off, v_end)
+        })
+    }
+    .Ok(headers)
+}
+
+// Encodes headers via `gecko/hpack` and splits into `HEADERS` + `CONTINUATION`
+// frames respecting `max_frame_size`.
+pub fn h2_encode_headers_chunked(
+    mut codec: fireblood_gecko_hpack.HpackCodec
+    stream_id: StreamId
+    headers: [H2Header]
+    end_stream: bool
+    max_frame_size: u32
+    mut dst: Vec<u8>
+) -> Result<(), H2Error> {
+    if stream_id_is_zero(stream_id) {
+        return .Err(.InvalidStreamId)
+    }
+    if max_frame_size < H2_DEFAULT_MAX_FRAME_SIZE || max_frame_size > H2_MAX_FRAME_PAYLOAD_CAP {
+        return .Err(.InvalidSettingValue)
+    }
+    let block: Vec<u8> = []
+    let scratch: Vec<u8> = Vec.filled(4096u64, 0u8)
+    for h in headers {
+        let name_bytes = std.bytes.of_str(h.name)
+        let needed = name_bytes.len() + h.value.len() + 64u64
+        if scratch.len() < needed {
+            scratch = Vec.filled(needed, 0u8)
+        }
+        let (st, n) = fireblood_gecko_hpack.HpackCodec.encode_header(
+            mut codec
+            name_bytes.view_of()
+            h.value.view_of()
+            fireblood_gecko_hpack.HPACK_FLAG_INDEX
+            mut scratch.view_of_mut()
+        )
+        if st != fireblood_gecko_hpack.FB_OK {
+            return .Err(.CompressionError)
+        }
+        for i in 0..n {
+            block.push(scratch[i])
+        }
+    }
+    let max_chunk = max_frame_size.to_u64()
+    if block.len() <= max_chunk {
+        return h2_frame_encode(
+            .Headers {
+                stream_id
+                end_stream
+                end_headers: true
+                dependency: .None
+                header_block: block
+            }
+            mut dst
+        )
+    }
+    let first = copy_slice(block.view_of(), 0u64, max_chunk)
+    h2_frame_encode(
+        .Headers {
+            stream_id
+            end_stream
+            end_headers: false
+            dependency: .None
+            header_block: first
+        }
+        mut dst
+    )?
+    let off = max_chunk
+    while off < block.len() {
+        let rem = block.len() - off
+        let take = if rem < max_chunk { rem } else { max_chunk }
+        let is_last = off + take >= block.len()
+        h2_frame_encode(
+            .Continuation {
+                stream_id
+                end_headers: is_last
+                header_block: copy_slice(block.view_of(), off, off + take)
+            }
+            mut dst
+        )?
+        off += take
+    }
+    .Ok(())
+}
