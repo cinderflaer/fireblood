@@ -1,0 +1,248 @@
+namespace fireblood_gecko_hyper
+
+// Core HTTP types, errors, and RFC 9110/9112 header helpers mirroring
+// `hyper` (`src/error.rs`, `src/headers.rs`).
+// Reuses `fireblood_gecko_h2` for HTTP/2 framing, HPACK, and flow control.
+
+pub const HYPER_MAX_HEADERS: u64 = 128u64
+pub const HYPER_MAX_HEADER_LINE_LEN: u64 = 16384u64
+pub const HYPER_MAX_CHUNK_SIZE: u64 = 67108864u64 // 64 MiB
+
+@derive(Copy, Eq, std.Show)
+pub enum HyperError {
+    Incomplete
+    InvalidMethod
+    InvalidTarget
+    InvalidVersion
+    InvalidStatus
+    InvalidHeaderName
+    InvalidHeaderValue
+    TooManyHeaders
+    HeaderTooLarge
+    ContentLengthConflict
+    TransferEncodingConflict
+    InvalidChunkSize
+    ChunkSizeOverflow
+    InvalidChunkTerminator
+    IncompleteMessage
+    H2Error(fireblood_gecko_h2.H2Error)
+    InvalidUtf8
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum HttpVersion {
+    Http10
+    Http11
+    Http2
+}
+
+@derive(Eq)
+pub struct Header {
+    pub name: str
+    pub value: Vec<u8>
+}
+
+pub fn header_new(name: str, value: str) -> Header {
+    Header {
+        name: name.clone()
+        value: std.bytes.of_str(value)
+    }
+}
+
+pub fn header_bytes(name: str, value: [u8]) -> Header {
+    let v: Vec<u8> = []
+    for b in value {
+        v.push(b)
+    }
+    Header { name: name.clone(), value: v }
+}
+
+pub fn ascii_lower_u8(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn str_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ascii_lower_u8(a.byte(i)) != ascii_lower_u8(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn bytes_eq_ci(a: [u8], b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ascii_lower_u8(a[i]) != ascii_lower_u8(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_ows_slice(s: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    let end = s.len()
+    while start < end && (s[start] == 32u8 || s[start] == 9u8) {
+        start += 1u64
+    }
+    while end > start && (s[end - 1u64] == 32u8 || s[end - 1u64] == 9u8) {
+        end -= 1u64
+    }
+    s[start..end]
+}
+
+pub fn headers_get_first(headers: [Header], name: str) -> Option<Header> {
+    for h in headers {
+        if str_eq_ci(h.name, name) {
+            return .Some(h.clone())
+        }
+    }
+    .None
+}
+
+pub fn headers_has(headers: [Header], name: str) -> bool {
+    for h in headers {
+        if str_eq_ci(h.name, name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn value_has_token_ci(val: [u8], needle: str) -> bool {
+    let i: u64 = 0u64
+    let start: u64 = 0u64
+    while i <= val.len() {
+        if i == val.len() || val[i] == 44u8 {
+            let tok = trim_ows_slice(val[start..i])
+            if bytes_eq_ci(tok, needle) {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn headers_contains_token(headers: [Header], name: str, needle: str) -> bool {
+    for h in headers {
+        if str_eq_ci(h.name, name) && value_has_token_ci(h.value.view_of(), needle) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn connection_keep_alive(headers: [Header]) -> bool {
+    headers_contains_token(headers, "connection", "keep-alive")
+}
+
+pub fn connection_close(headers: [Header]) -> bool {
+    headers_contains_token(headers, "connection", "close")
+}
+
+pub fn is_keep_alive(version: HttpVersion, headers: [Header]) -> bool {
+    if connection_close(headers) {
+        return false
+    }
+    if version == .Http10 {
+        return connection_keep_alive(headers)
+    }
+    true
+}
+
+// Strict unsigned decimal parser (no leading sign allowed per hyper `headers.rs`).
+pub fn parse_content_length_digits(bytes: [u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return .None
+    }
+    let result: u64 = 0u64
+    for b in bytes {
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d = (b - 48u8).to_u64()
+        let next = try { std.u64.checked_mul(result, 10u64)? } catch { std.Overflow { .. } => return .None }
+        result = try { std.u64.checked_add(next, d)? } catch { std.Overflow { .. } => return .None }
+    }
+    .Some(result)
+}
+
+// Validates all `Content-Length` headers (incl. comma-separated lists).
+// Returns `.Err(.ContentLengthConflict)` on invalid or conflicting values.
+pub fn content_length_parse_all(headers: [Header]) -> Result<Option<u64>, HyperError> {
+    let found: Option<u64> = .None
+    for h in headers {
+        if !str_eq_ci(h.name, "content-length") {
+            continue
+        }
+        let v = h.value.view_of()
+        let i: u64 = 0u64
+        let start: u64 = 0u64
+        while i <= v.len() {
+            if i == v.len() || v[i] == 44u8 {
+                let tok = trim_ows_slice(v[start..i])
+                let .Some(n) = parse_content_length_digits(tok) else {
+                    return .Err(.ContentLengthConflict)
+                }
+                if found is .Some(prev) {
+                    if prev != n {
+                        return .Err(.ContentLengthConflict)
+                    }
+                } else {
+                    found = .Some(n)
+                }
+                start = i + 1u64
+            }
+            i += 1u64
+        }
+    }
+    .Ok(found)
+}
+
+// Checks `Transfer-Encoding` headers; rejects duplicate `chunked` smuggling.
+pub fn transfer_encoding_is_chunked(headers: [Header]) -> Result<bool, HyperError> {
+    let last_is_chunked = false
+    let chunked_count: u64 = 0u64
+    for h in headers {
+        if !str_eq_ci(h.name, "transfer-encoding") {
+            continue
+        }
+        let v = h.value.view_of()
+        let i: u64 = 0u64
+        let start: u64 = 0u64
+        while i <= v.len() {
+            if i == v.len() || v[i] == 44u8 {
+                let tok = trim_ows_slice(v[start..i])
+                if !tok.is_empty() {
+                    if bytes_eq_ci(tok, "chunked") {
+                        chunked_count += 1u64
+                        last_is_chunked = true
+                    } else {
+                        last_is_chunked = false
+                    }
+                }
+                start = i + 1u64
+            }
+            i += 1u64
+        }
+    }
+    if chunked_count > 1u64 {
+        return .Err(.TransferEncodingConflict)
+    }
+    .Ok(last_is_chunked)
+}
+
+pub fn method_has_body(method: str) -> bool {
+    !str_eq_ci(method, "GET")
+        && !str_eq_ci(method, "HEAD")
+        && !str_eq_ci(method, "DELETE")
+        && !str_eq_ci(method, "CONNECT")
+}

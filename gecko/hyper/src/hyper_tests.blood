@@ -1,0 +1,122 @@
+namespace fireblood_gecko_hyper
+
+// Comprehensive HTTP/1.1 + HTTP/2 wire corpus tests mirroring `hyper`.
+
+test "h1_pipelined_requests_and_smuggling_defense" {
+    let req1 = "GET /one HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n"
+    let req2 = "POST /two HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"
+    let wire = std.bytes.of_str("${req1}${req2}")
+
+    let r1 = h1_parse_request(wire.view_of())
+    let .Ok((h1, off1)) = r1 else { assert(false); return }
+    assert(h1.method == "GET" && h1.target == "/one" && h1.version == .Http11)
+    assert(is_keep_alive(h1.version, h1.headers.view_of()))
+
+    let r2 = h1_parse_request(wire[off1..wire.len()])
+    let .Ok((h2, off2)) = r2 else { assert(false); return }
+    assert(h2.method == "POST" && h2.target == "/two")
+    assert(determine_request_body_kind(h2.headers.view_of()) == .Ok(.ContentLength(5u64)))
+    assert(std.bytes.of_str("hello").view_of().len() == wire.len() - (off1 + off2))
+
+    // Conflicting Content-Length rejected (request smuggling defense!).
+    let bad_cl = std.bytes.of_str("POST /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n")
+    let .Ok((bh, _)) = h1_parse_request(bad_cl.view_of()) else { assert(false); return }
+    assert(determine_request_body_kind(bh.headers.view_of()) == .Err(.ContentLengthConflict))
+
+    // Simultaneous Transfer-Encoding + Content-Length rejected!
+    let bad_te_cl = std.bytes.of_str("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n")
+    let .Ok((bh2, _)) = h1_parse_request(bad_te_cl.view_of()) else { assert(false); return }
+    assert(determine_request_body_kind(bh2.headers.view_of()) == .Err(.TransferEncodingConflict))
+
+    // Request head roundtrip.
+    let enc: Vec<u8> = []
+    h1_encode_request(h1, mut enc)
+    let .Ok((rt, _)) = h1_parse_request(enc.view_of()) else { assert(false); return }
+    assert(rt == h1)
+}
+
+test "chunked_decoder_extensions_trailers_and_roundtrip" {
+    let raw = std.bytes.of_str("5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\ngrpc-status: 0\r\n\r\n")
+    // Feed 1 byte at a time!
+    let dec = chunk_decoder_new()
+    let body: Vec<u8> = []
+    let done = false
+    for i in 0..raw.len() {
+        let step = chunk_decoder_feed(mut dec, raw[i..i + 1u64], mut body)
+        let .Ok((used, is_done)) = step else { assert(false); return }
+        assert(used == 1u64)
+        done = is_done
+    }
+    assert(done)
+    let text = try { std.text.from_utf8_slice(body.view_of())? } catch {
+        std.Malformed { .. } => { assert(false); return }
+    }
+    assert(text == "hello world")
+    assert(dec.trailers.len() == 1u64)
+    assert(dec.trailers[0] == header_new("grpc-status", "0"))
+
+    // Roundtrip via chunk_encode_data + chunk_encode_end.
+    let enc: Vec<u8> = []
+    chunk_encode_data(std.bytes.of_str("hello").view_of(), mut enc)
+    chunk_encode_data(std.bytes.of_str(" world").view_of(), mut enc)
+    chunk_encode_end([header_new("x-trailer", "ok")], mut enc)
+    let dec2 = chunk_decoder_new()
+    let body2: Vec<u8> = []
+    let .Ok((u2, d2)) = chunk_decoder_feed(mut dec2, enc.view_of(), mut body2) else { assert(false); return }
+    assert(d2 && u2 == enc.len())
+    assert(body2 == body)
+    assert(dec2.trailers[0] == header_new("x-trailer", "ok"))
+
+    // Malformed chunk terminator rejected.
+    let bad = std.bytes.of_str("2\r\nabXX")
+    let dec3 = chunk_decoder_new()
+    let b3: Vec<u8> = []
+    assert(chunk_decoder_feed(mut dec3, bad.view_of(), mut b3) == .Err(.InvalidChunkTerminator))
+}
+
+test "interim_1xx_responses_and_101_upgrade_rewind" {
+    let raw = std.bytes.of_str(
+        "HTTP/1.1 100 Continue\r\n\r\n"
+    )
+    let full = std.bytes.Bytes.new()
+    full.push_bytes(raw.view_of())
+    full.push_str("HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n")
+    full.push_str("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
+
+    let res = h1_read_full_response(full.view_of(), "GET", false)
+    let .Ok(r) = res else { assert(false); return }
+    assert(r.interim.len() == 2u64)
+    assert(r.interim[0].status == 100u16 && r.interim[1].status == 103u16)
+    assert(r.response.status == 200u16)
+    assert(r.body == std.bytes.of_str("done"))
+    assert(r.keep_alive)
+    assert(r.upgraded.is_none())
+
+    // 101 Switching Protocols preserves exact trailing WebSocket frame bytes!
+    let up_raw = std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+    up_raw.push(0x81u8)
+    up_raw.push(0x02u8)
+    up_raw.push(0x68u8)
+    up_raw.push(0x69u8)
+    let up_res = h1_read_full_response(up_raw.view_of(), "GET", false)
+    let .Ok(ur) = up_res else { assert(false); return }
+    let .Some(up) = ur.upgraded else { assert(false); return }
+    assert(up.protocol == "websocket")
+    assert(up.rewind_bytes == [0x81u8, 0x02u8, 0x68u8, 0x69u8])
+}
+
+test "h2_bridge_reusing_gecko_h2" {
+    assert(h2_check_preface(std.bytes.of_str(fireblood_gecko_h2.H2_CLIENT_PREFACE).view_of()) == .Ok(true))
+    let wire: Vec<u8> = []
+    assert(fireblood_gecko_h2.h2_frame_encode(.Settings { settings: fireblood_gecko_h2.settings_ack() }, mut wire).is_ok())
+    assert(fireblood_gecko_h2.h2_frame_encode(.Data { stream_id: fireblood_gecko_h2.StreamId { id: 1u32 }, end_stream: true, payload: std.bytes.of_str("hyper-h2") }, mut wire).is_ok())
+
+    let reader = fireblood_gecko_h2.h2_reader_new(
+        fireblood_gecko_h2.H2_DEFAULT_MAX_FRAME_SIZE
+        fireblood_gecko_h2.H2_DEFAULT_HEADER_TABLE_SIZE
+    )
+    let fs_res = h2_feed_frames(mut reader, wire.view_of())
+    let .Ok(fs) = fs_res else { assert(false); return }
+    assert(fs.len() == 2u64)
+    assert(fs[1] == .Data { stream_id: fireblood_gecko_h2.StreamId { id: 1u32 }, end_stream: true, payload: std.bytes.of_str("hyper-h2") })
+}

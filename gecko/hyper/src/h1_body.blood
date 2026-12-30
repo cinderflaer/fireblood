@@ -1,0 +1,278 @@
+namespace fireblood_gecko_hyper
+
+// HTTP/1.1 Body Decoder & Chunked Transfer-Encoding Codec (incl. extensions
+// and trailing headers) mirroring `hyper/src/proto/h1/{decode,encode}.rs`.
+
+@derive(Copy, Eq, std.Show)
+priv enum ChunkState {
+    Size
+    SizeExt
+    SizeLf
+    Body
+    BodyCr
+    BodyLf
+    TrailerLine
+    Done
+}
+
+pub struct ChunkDecoder {
+    priv state: ChunkState
+    priv chunk_size: u64
+    priv saw_hex: bool
+    priv remaining: u64
+    priv trailer_buf: Vec<u8>
+    pub trailers: Vec<Header>
+}
+
+pub fn chunk_decoder_new() -> ChunkDecoder {
+    ChunkDecoder {
+        state: .Size
+        chunk_size: 0u64
+        saw_hex: false
+        remaining: 0u64
+        trailer_buf: []
+        trailers: []
+    }
+}
+
+pub fn chunk_decoder_done(d: ChunkDecoder) -> bool {
+    d.state == .Done
+}
+
+priv fn hex_val(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u64())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u64())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn push_trailer_line(mut d: ChunkDecoder) -> Result<(), HyperError> {
+    let line = d.trailer_buf.view_of()
+    let colon: Option<u64> = for i in 0..line.len() {
+        if line[i] == 58u8 { break .Some(i) }
+    } else { .None }
+    let .Some(cidx) = colon else { return .Err(.InvalidHeaderName) }
+    if cidx == 0u64 { return .Err(.InvalidHeaderName) }
+    let name = try { std.text.from_utf8_slice(line[0..cidx])? } catch { std.Malformed { .. } => return .Err(.InvalidUtf8) }
+    let vs = cidx + 1u64
+    let ve = line.len()
+    while vs < ve && (line[vs] == 32u8 || line[vs] == 9u8) { vs += 1u64 }
+    while ve > vs && (line[ve - 1u64] == 32u8 || line[ve - 1u64] == 9u8) { ve -= 1u64 }
+    let val: Vec<u8> = []
+    for i in vs..ve {
+        val.push(line[i])
+    }
+    d.trailers.push(Header { name, value: val })
+    d.trailer_buf.clear()
+    .Ok(())
+}
+
+// Feeds arbitrarily chunked bytes into the HTTP/1.1 chunked decoder.
+// Returns `(bytes_consumed, is_done)`.
+pub fn chunk_decoder_feed(
+    mut d: ChunkDecoder
+    src: [u8]
+    mut out: Vec<u8>
+) -> Result<(u64, bool), HyperError> {
+    let pos: u64 = 0u64
+    while pos < src.len() && d.state != .Done {
+        let b = src[pos]
+        match d.state {
+            .Size => {
+                if b == 13u8 {
+                    if !d.saw_hex { return .Err(.InvalidChunkSize) }
+                    d.state = .SizeLf
+                } else if b == 59u8 {
+                    if !d.saw_hex { return .Err(.InvalidChunkSize) }
+                    d.state = .SizeExt
+                } else if hex_val(b) is .Some(dig) {
+                    if d.chunk_size > (HYPER_MAX_CHUNK_SIZE >> 4u64) {
+                        return .Err(.ChunkSizeOverflow)
+                    }
+                    d.chunk_size = (d.chunk_size << 4u64) | dig
+                    if d.chunk_size > HYPER_MAX_CHUNK_SIZE {
+                        return .Err(.ChunkSizeOverflow)
+                    }
+                    d.saw_hex = true
+                } else {
+                    return .Err(.InvalidChunkSize)
+                }
+                pos += 1u64
+            }
+            .SizeExt => {
+                if b == 13u8 {
+                    d.state = .SizeLf
+                } else if b == 10u8 || b == 0u8 {
+                    return .Err(.InvalidChunkTerminator)
+                }
+                pos += 1u64
+            }
+            .SizeLf => {
+                if b != 10u8 { return .Err(.InvalidChunkTerminator) }
+                pos += 1u64
+                if d.chunk_size == 0u64 {
+                    d.state = .TrailerLine
+                    d.trailer_buf.clear()
+                } else {
+                    d.remaining = d.chunk_size
+                    d.state = .Body
+                }
+            }
+            .Body => {
+                let avail = src.len() - pos
+                let take = if avail < d.remaining { avail } else { d.remaining }
+                for i in 0..take {
+                    out.push(src[pos + i])
+                }
+                pos += take
+                d.remaining -= take
+                if d.remaining == 0u64 {
+                    d.state = .BodyCr
+                }
+            }
+            .BodyCr => {
+                if b != 13u8 { return .Err(.InvalidChunkTerminator) }
+                d.state = .BodyLf
+                pos += 1u64
+            }
+            .BodyLf => {
+                if b != 10u8 { return .Err(.InvalidChunkTerminator) }
+                d.chunk_size = 0u64
+                d.saw_hex = false
+                d.state = .Size
+                pos += 1u64
+            }
+            .TrailerLine => {
+                if b == 10u8 {
+                    if d.trailer_buf.is_empty() {
+                        d.state = .Done
+                    } else if d.trailer_buf[d.trailer_buf.len() - 1u64] == 13u8 {
+                        d.trailer_buf.truncate(d.trailer_buf.len() - 1u64)
+                        if d.trailer_buf.is_empty() {
+                            d.state = .Done
+                        } else {
+                            push_trailer_line(mut d)?
+                        }
+                    } else {
+                        return .Err(.InvalidChunkTerminator)
+                    }
+                } else {
+                    if d.trailer_buf.len() >= HYPER_MAX_HEADER_LINE_LEN {
+                        return .Err(.HeaderTooLarge)
+                    }
+                    d.trailer_buf.push(b)
+                }
+                pos += 1u64
+            }
+            .Done => {}
+        }
+    }
+    .Ok((pos, d.state == .Done))
+}
+
+priv fn push_hex_u64(mut dst: Vec<u8>, v: u64) {
+    if v == 0u64 {
+        dst.push(48u8)
+        return
+    }
+    let digits: Vec<u8> = []
+    let n = v
+    while n > 0u64 {
+        let d = (n & 0xfu64).to_u8()
+        digits.push(if d < 10u8 { 48u8 + d } else { 87u8 + d })
+        n = n >> 4u64
+    }
+    let k = digits.len()
+    while k > 0u64 {
+        k -= 1u64
+        dst.push(digits[k])
+    }
+}
+
+pub fn chunk_encode_data(data: [u8], mut dst: Vec<u8>) {
+    if data.is_empty() {
+        return
+    }
+    push_hex_u64(mut dst, data.len())
+    dst.push(13u8)
+    dst.push(10u8)
+    for b in data {
+        dst.push(b)
+    }
+    dst.push(13u8)
+    dst.push(10u8)
+}
+
+pub fn chunk_encode_end(trailers: [Header], mut dst: Vec<u8>) {
+    dst.push(48u8)
+    dst.push(13u8)
+    dst.push(10u8)
+    for h in trailers {
+        for i in 0..h.name.len() { dst.push(h.name.byte(i)) }
+        dst.push(58u8)
+        dst.push(32u8)
+        for b in h.value { dst.push(b) }
+        dst.push(13u8)
+        dst.push(10u8)
+    }
+    dst.push(13u8)
+    dst.push(10u8)
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum BodyKind {
+    Empty
+    ContentLength(u64)
+    Chunked
+    CloseDelimited
+}
+
+// Determines RFC 9112 §6.3 message body framing and rejects smuggling conflicts.
+pub fn determine_request_body_kind(headers: [Header]) -> Result<BodyKind, HyperError> {
+    let is_chunked = transfer_encoding_is_chunked(headers)?
+    let has_te = headers_has(headers, "transfer-encoding")
+    let cl_opt = content_length_parse_all(headers)?
+    if has_te && cl_opt.is_some() {
+        return .Err(.TransferEncodingConflict)
+    }
+    if is_chunked {
+        return .Ok(.Chunked)
+    }
+    if has_te {
+        return .Err(.TransferEncodingConflict)
+    }
+    match cl_opt {
+        .Some(0u64) => .Ok(.Empty)
+        .Some(n) => .Ok(.ContentLength(n))
+        .None => .Ok(.Empty)
+    }
+}
+
+pub fn determine_response_body_kind(
+    status: u16
+    request_method: str
+    headers: [Header]
+) -> Result<BodyKind, HyperError> {
+    if (status >= 100u16 && status < 200u16) || status == 204u16 || status == 304u16 || str_eq_ci(request_method, "HEAD") {
+        return .Ok(.Empty)
+    }
+    let is_chunked = transfer_encoding_is_chunked(headers)?
+    let has_te = headers_has(headers, "transfer-encoding")
+    let cl_opt = content_length_parse_all(headers)?
+    if has_te && cl_opt.is_some() {
+        return .Err(.TransferEncodingConflict)
+    }
+    if is_chunked {
+        return .Ok(.Chunked)
+    }
+    match cl_opt {
+        .Some(0u64) => .Ok(.Empty)
+        .Some(n) => .Ok(.ContentLength(n))
+        .None => .Ok(.CloseDelimited)
+    }
+}
