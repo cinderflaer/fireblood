@@ -1,0 +1,254 @@
+namespace fireblood_gecko_mozilla_oneshot
+
+// Pure-Blood port of `oneshot` (`engine/third_party/rust/oneshot/`):
+// Exact-once SPSC oneshot channel state machine (`EMPTY`/`MESSAGE`/`DISCONNECTED`/
+// `RECEIVING`/`CONSUMED`), generic `Oneshot<T>`, and generational `OneshotPoolU64`
+// RPC arena. Zero unsafe.
+
+pub const STATE_EMPTY: u8 = 0u8
+pub const STATE_MESSAGE: u8 = 1u8
+pub const STATE_DISCONNECTED: u8 = 2u8
+pub const STATE_RECEIVING: u8 = 4u8
+pub const STATE_CONSUMED: u8 = 8u8
+
+/// Error returned by `Oneshot.try_send` / `OneshotPoolU64.try_send`.
+@derive(Copy, Eq)
+pub enum OneshotSendErr {
+    Closed,
+    AlreadySent,
+}
+
+/// Error returned by `Oneshot.try_recv` / `OneshotPoolU64.try_recv`.
+@derive(Copy, Eq)
+pub enum OneshotRecvErr {
+    Empty,
+    Disconnected,
+}
+
+/// Single-use SPSC oneshot channel enforcing exact-once delivery and zero leak on close.
+@derive(Copy)
+pub struct Oneshot<T> {
+    state: u8,
+    value: Option<T>,
+}
+
+pub fn Oneshot.new<T>() -> Oneshot<T> {
+    Oneshot { state: STATE_EMPTY, value: .None }
+}
+
+pub fn Oneshot.state<T>(c: Oneshot<T>) -> u8 {
+    c.state
+}
+
+pub fn Oneshot.is_closed<T>(c: Oneshot<T>) -> bool {
+    (c.state & STATE_DISCONNECTED) != 0u8
+}
+
+pub fn Oneshot.has_message<T>(c: Oneshot<T>) -> bool {
+    (c.state & STATE_MESSAGE) != 0u8 && (c.state & STATE_CONSUMED) == 0u8
+}
+
+pub fn Oneshot.is_consumed<T>(c: Oneshot<T>) -> bool {
+    (c.state & STATE_CONSUMED) != 0u8
+}
+
+pub fn Oneshot.is_receiving<T>(c: Oneshot<T>) -> bool {
+    (c.state & STATE_RECEIVING) != 0u8
+}
+
+pub fn Oneshot.try_send<T>(mut c: Oneshot<T>, move val: T) -> Result<(), OneshotSendErr> {
+    if (c.state & STATE_DISCONNECTED) != 0u8 {
+        return .Err(.Closed)
+    }
+    if (c.state & (STATE_MESSAGE | STATE_CONSUMED)) != 0u8 {
+        return .Err(.AlreadySent)
+    }
+    c.value = .Some(val)
+    c.state = (c.state & (0xFFu8 ^ STATE_RECEIVING)) | STATE_MESSAGE
+    .Ok(())
+}
+
+pub fn Oneshot.try_recv<T: std.Storable>(mut c: Oneshot<T>) -> Result<T, OneshotRecvErr> {
+    if (c.state & STATE_CONSUMED) != 0u8 {
+        return .Err(.Disconnected)
+    }
+    if (c.state & STATE_MESSAGE) != 0u8 {
+        c.state = (c.state & (0xFFu8 ^ STATE_MESSAGE)) | STATE_CONSUMED
+        let extracted = std.mem.replace(mut c.value, .None)
+        return match extracted {
+            .Some(v) => .Ok(v),
+            .None => .Err(.Disconnected),
+        }
+    }
+    if (c.state & STATE_DISCONNECTED) != 0u8 {
+        return .Err(.Disconnected)
+    }
+    c.state = c.state | STATE_RECEIVING
+    .Err(.Empty)
+}
+
+/// Marks the sender as dropped while preserving any already-sent unread message.
+pub fn Oneshot.drop_sender<T>(mut c: Oneshot<T>) {
+    c.state = (c.state & (0xFFu8 ^ STATE_RECEIVING)) | STATE_DISCONNECTED
+}
+
+/// Marks the receiver as dropped and immediately releases any unread message.
+pub fn Oneshot.drop_receiver<T>(mut c: Oneshot<T>) {
+    c.value = .None
+    c.state = (c.state & (0xFFu8 ^ (STATE_MESSAGE | STATE_RECEIVING))) | STATE_DISCONNECTED
+}
+
+priv fn pack_id(slot: u64, gen: u32) -> u64 {
+    (slot & 0xFFFFFFFFu64) | (gen.to_u64() << 32u32)
+}
+
+priv fn id_slot(id: u64) -> u64 {
+    id & 0xFFFFFFFFu64
+}
+
+priv fn id_gen(id: u64) -> u32 {
+    (id >> 32u32).to_u32()
+}
+
+/// Generational free-list arena of concurrent `u64` oneshot RPC channels.
+pub struct OneshotPoolU64 {
+    states: Vec<u8>,
+    values: Vec<u64>,
+    gens: Vec<u32>,
+    alive: Vec<u8>,
+    free_list: Vec<u64>,
+    active: u64,
+}
+
+pub fn OneshotPoolU64.new() -> OneshotPoolU64 {
+    OneshotPoolU64 {
+        states: Vec.new(),
+        values: Vec.new(),
+        gens: Vec.new(),
+        alive: Vec.new(),
+        free_list: Vec.new(),
+        active: 0u64,
+    }
+}
+
+pub fn OneshotPoolU64.active_count(p: OneshotPoolU64) -> u64 {
+    p.active
+}
+
+pub fn OneshotPoolU64.capacity(p: OneshotPoolU64) -> u64 {
+    p.states.len()
+}
+
+pub fn OneshotPoolU64.allocate(mut p: OneshotPoolU64) -> u64 {
+    if p.free_list.len() > 0u64 {
+        let slot = p.free_list.pop() catch { std.NotFound { .. } => 0u64 }
+        p.states[slot] = STATE_EMPTY
+        p.values[slot] = 0u64
+        p.alive[slot] = 1u8
+        p.active = p.active + 1u64
+        return pack_id(slot, p.gens[slot])
+    }
+    let slot = p.states.len()
+    p.states.push(STATE_EMPTY)
+    p.values.push(0u64)
+    p.gens.push(0u32)
+    p.alive.push(1u8)
+    p.active = p.active + 1u64
+    pack_id(slot, 0u32)
+}
+
+priv fn pool_valid(p: OneshotPoolU64, id: u64) -> bool {
+    let slot = id_slot(id)
+    slot < p.states.len() && p.alive[slot] != 0u8 && p.gens[slot] == id_gen(id)
+}
+
+pub fn OneshotPoolU64.has_message(p: OneshotPoolU64, id: u64) -> bool {
+    if !pool_valid(p, id) {
+        return false
+    }
+    let st = p.states[id_slot(id)]
+    (st & STATE_MESSAGE) != 0u8 && (st & STATE_CONSUMED) == 0u8
+}
+
+pub fn OneshotPoolU64.is_closed(p: OneshotPoolU64, id: u64) -> bool {
+    if !pool_valid(p, id) {
+        return true
+    }
+    (p.states[id_slot(id)] & STATE_DISCONNECTED) != 0u8
+}
+
+pub fn OneshotPoolU64.try_send(mut p: OneshotPoolU64, id: u64, val: u64) -> Result<(), OneshotSendErr> {
+    if !pool_valid(p, id) {
+        return .Err(.Closed)
+    }
+    let slot = id_slot(id)
+    let st = p.states[slot]
+    if (st & STATE_DISCONNECTED) != 0u8 {
+        return .Err(.Closed)
+    }
+    if (st & (STATE_MESSAGE | STATE_CONSUMED)) != 0u8 {
+        return .Err(.AlreadySent)
+    }
+    p.values[slot] = val
+    p.states[slot] = (st & (0xFFu8 ^ STATE_RECEIVING)) | STATE_MESSAGE
+    .Ok(())
+}
+
+pub fn OneshotPoolU64.try_recv(mut p: OneshotPoolU64, id: u64) -> Result<u64, OneshotRecvErr> {
+    if !pool_valid(p, id) {
+        return .Err(.Disconnected)
+    }
+    let slot = id_slot(id)
+    let st = p.states[slot]
+    if (st & STATE_CONSUMED) != 0u8 {
+        return .Err(.Disconnected)
+    }
+    if (st & STATE_MESSAGE) != 0u8 {
+        let v = p.values[slot]
+        p.values[slot] = 0u64
+        p.states[slot] = (st & (0xFFu8 ^ STATE_MESSAGE)) | STATE_CONSUMED
+        return .Ok(v)
+    }
+    if (st & STATE_DISCONNECTED) != 0u8 {
+        return .Err(.Disconnected)
+    }
+    p.states[slot] = st | STATE_RECEIVING
+    .Err(.Empty)
+}
+
+pub fn OneshotPoolU64.drop_sender(mut p: OneshotPoolU64, id: u64) {
+    if !pool_valid(p, id) {
+        return
+    }
+    let slot = id_slot(id)
+    p.states[slot] = (p.states[slot] & (0xFFu8 ^ STATE_RECEIVING)) | STATE_DISCONNECTED
+}
+
+pub fn OneshotPoolU64.drop_receiver(mut p: OneshotPoolU64, id: u64) {
+    if !pool_valid(p, id) {
+        return
+    }
+    let slot = id_slot(id)
+    p.values[slot] = 0u64
+    p.states[slot] = (p.states[slot] & (0xFFu8 ^ (STATE_MESSAGE | STATE_RECEIVING))) | STATE_DISCONNECTED
+}
+
+@overflow(wrap)
+priv fn inc_u32_wrap(v: u32) -> u32 {
+    v + 1u32
+}
+
+/// Releases `id` back to the free list and bumps its generation so stale handles fail.
+pub fn OneshotPoolU64.release(mut p: OneshotPoolU64, id: u64) -> bool {
+    if !pool_valid(p, id) {
+        return false
+    }
+    let slot = id_slot(id)
+    p.alive[slot] = 0u8
+    p.values[slot] = 0u64
+    p.states[slot] = STATE_DISCONNECTED
+    p.gens[slot] = inc_u32_wrap(p.gens[slot])
+    p.free_list.push(slot)
+    p.active = p.active - 1u64
+    true
+}
