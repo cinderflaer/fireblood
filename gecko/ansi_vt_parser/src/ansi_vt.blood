@@ -1,0 +1,853 @@
+// Pure-Blood port of `anstyle` + Paul Williams VT100/ANSI state machine.
+// Streaming CSI/OSC/DCS/ESC parser with UTF-8 passthrough, full SGR color/effect
+// styling (4-bit, 256-color, 24-bit RGB, underline styles & color),
+// `strip_ansi_escapes`, and `render_sgr_style`. Zero unsafe.
+
+// ---------------------------------------------------------------------------
+// anstyle-compatible Color, Effects, and Style model
+// ---------------------------------------------------------------------------
+
+pub const EFFECT_BOLD: u16 = 1u16;
+pub const EFFECT_DIMMED: u16 = 2u16;
+pub const EFFECT_ITALIC: u16 = 4u16;
+pub const EFFECT_UNDERLINE: u16 = 8u16;
+pub const EFFECT_DOUBLE_UNDERLINE: u16 = 16u16;
+pub const EFFECT_CURLY_UNDERLINE: u16 = 32u16;
+pub const EFFECT_DOTTED_UNDERLINE: u16 = 64u16;
+pub const EFFECT_DASHED_UNDERLINE: u16 = 128u16;
+pub const EFFECT_BLINK: u16 = 256u16;
+pub const EFFECT_INVERT: u16 = 512u16;
+pub const EFFECT_HIDDEN: u16 = 1024u16;
+pub const EFFECT_STRIKETHROUGH: u16 = 2048u16;
+const EFFECT_ANY_UNDERLINE: u16 = 248u16; // 8 | 16 | 32 | 64 | 128
+
+/// 4-bit ANSI palette color indices (0..=7 standard, 8..=15 bright).
+pub const ANSI_BLACK: u8 = 0u8;
+pub const ANSI_RED: u8 = 1u8;
+pub const ANSI_GREEN: u8 = 2u8;
+pub const ANSI_YELLOW: u8 = 3u8;
+pub const ANSI_BLUE: u8 = 4u8;
+pub const ANSI_MAGENTA: u8 = 5u8;
+pub const ANSI_CYAN: u8 = 6u8;
+pub const ANSI_WHITE: u8 = 7u8;
+pub const ANSI_BRIGHT_BLACK: u8 = 8u8;
+pub const ANSI_BRIGHT_RED: u8 = 9u8;
+pub const ANSI_BRIGHT_GREEN: u8 = 10u8;
+pub const ANSI_BRIGHT_YELLOW: u8 = 11u8;
+pub const ANSI_BRIGHT_BLUE: u8 = 12u8;
+pub const ANSI_BRIGHT_MAGENTA: u8 = 13u8;
+pub const ANSI_BRIGHT_CYAN: u8 = 14u8;
+pub const ANSI_BRIGHT_WHITE: u8 = 15u8;
+
+@derive(Copy, Eq)
+pub enum Color {
+    /// 4-bit palette index `0..=15` (`0..=7` normal, `8..=15` bright).
+    Ansi(u8),
+    /// 8-bit 256-color palette index `0..=255`.
+    Ansi256(u8),
+    /// 24-bit truecolor RGB.
+    Rgb(u8, u8, u8),
+}
+
+pub fn color_is_bright_ansi(idx: u8) -> bool {
+    idx >= 8u8 && idx <= 15u8
+}
+
+pub fn color_ansi_set_bright(idx: u8, yes: bool) -> u8 {
+    let base = idx & 7u8;
+    if yes { base + 8u8 } else { base }
+}
+
+@derive(Copy, Eq)
+pub struct Style {
+    pub fg: Option<Color>,
+    pub bg: Option<Color>,
+    pub underline_color: Option<Color>,
+    pub effects: u16,
+}
+
+pub fn style_new() -> Style {
+    Style {
+        fg: .None,
+        bg: .None,
+        underline_color: .None,
+        effects: 0u16,
+    }
+}
+
+pub fn style_is_plain(s: Style) -> bool {
+    let no_fg = match s.fg { .None => true, .Some(_) => false };
+    let no_bg = match s.bg { .None => true, .Some(_) => false };
+    let no_ul = match s.underline_color { .None => true, .Some(_) => false };
+    no_fg && no_bg && no_ul && s.effects == 0u16
+}
+
+fn push_ascii(mut out: Vec<u8>, s: str) {
+    let i: u64 = 0u64;
+    let n = s.len();
+    while i < n {
+        out.push(s.byte(i));
+        i += 1u64;
+    }
+}
+
+fn push_u8_dec(mut out: Vec<u8>, v: u8) {
+    let c1 = v / 100u8;
+    let c2 = (v / 10u8) % 10u8;
+    let c3 = v % 10u8;
+    if c1 != 0u8 {
+        out.push(48u8 + c1);
+        out.push(48u8 + c2);
+    } else if c2 != 0u8 {
+        out.push(48u8 + c2);
+    }
+    out.push(48u8 + c3);
+}
+
+fn push_sgr_color(mut out: Vec<u8>, c: Color, kind: u8) {
+    // kind: 0 = fg, 1 = bg, 2 = underline
+    match c {
+        .Ansi(idx) => {
+            if kind == 2u8 {
+                push_ascii(mut out, "\x1b[58;5;");
+                push_u8_dec(mut out, idx);
+                out.push(109u8);
+            } else {
+                out.push(27u8);
+                out.push(91u8);
+                let base: u8 = if idx < 8u8 {
+                    if kind == 0u8 { 30u8 + idx } else { 40u8 + idx }
+                } else {
+                    if kind == 0u8 { 90u8 + (idx - 8u8) } else { 100u8 + (idx - 8u8) }
+                };
+                push_u8_dec(mut out, base);
+                out.push(109u8);
+            }
+        }
+        .Ansi256(idx) => {
+            if kind == 0u8 {
+                push_ascii(mut out, "\x1b[38;5;");
+            } else if kind == 1u8 {
+                push_ascii(mut out, "\x1b[48;5;");
+            } else {
+                push_ascii(mut out, "\x1b[58;5;");
+            }
+            push_u8_dec(mut out, idx);
+            out.push(109u8);
+        }
+        .Rgb(r, g, b) => {
+            if kind == 0u8 {
+                push_ascii(mut out, "\x1b[38;2;");
+            } else if kind == 1u8 {
+                push_ascii(mut out, "\x1b[48;2;");
+            } else {
+                push_ascii(mut out, "\x1b[58;2;");
+            }
+            push_u8_dec(mut out, r);
+            out.push(59u8);
+            push_u8_dec(mut out, g);
+            out.push(59u8);
+            push_u8_dec(mut out, b);
+            out.push(109u8);
+        }
+    }
+}
+
+/// Render `Style` into exact `anstyle`-compatible ANSI SGR escape bytes.
+pub fn render_sgr_style_bytes(s: Style) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new();
+    let e = s.effects;
+    if (e & EFFECT_BOLD) != 0u16 { push_ascii(mut out, "\x1b[1m"); }
+    if (e & EFFECT_DIMMED) != 0u16 { push_ascii(mut out, "\x1b[2m"); }
+    if (e & EFFECT_ITALIC) != 0u16 { push_ascii(mut out, "\x1b[3m"); }
+    if (e & EFFECT_UNDERLINE) != 0u16 { push_ascii(mut out, "\x1b[4m"); }
+    if (e & EFFECT_DOUBLE_UNDERLINE) != 0u16 { push_ascii(mut out, "\x1b[21m"); }
+    if (e & EFFECT_CURLY_UNDERLINE) != 0u16 { push_ascii(mut out, "\x1b[4:3m"); }
+    if (e & EFFECT_DOTTED_UNDERLINE) != 0u16 { push_ascii(mut out, "\x1b[4:4m"); }
+    if (e & EFFECT_DASHED_UNDERLINE) != 0u16 { push_ascii(mut out, "\x1b[4:5m"); }
+    if (e & EFFECT_BLINK) != 0u16 { push_ascii(mut out, "\x1b[5m"); }
+    if (e & EFFECT_INVERT) != 0u16 { push_ascii(mut out, "\x1b[7m"); }
+    if (e & EFFECT_HIDDEN) != 0u16 { push_ascii(mut out, "\x1b[8m"); }
+    if (e & EFFECT_STRIKETHROUGH) != 0u16 { push_ascii(mut out, "\x1b[9m"); }
+    match s.fg { .Some(c) => push_sgr_color(mut out, c, 0u8), .None => {} }
+    match s.bg { .Some(c) => push_sgr_color(mut out, c, 1u8), .None => {} }
+    match s.underline_color { .Some(c) => push_sgr_color(mut out, c, 2u8), .None => {} }
+    out
+}
+
+/// Render `Style` as an ANSI SGR escape string.
+pub fn render_sgr_style(s: Style) -> str {
+    let bytes = render_sgr_style_bytes(s);
+    std.text.from_utf8(bytes) ?? ""
+}
+
+/// Wrap `text` with `style` SGR codes and trailing `\x1b[0m` (elided when plain).
+pub fn format_styled(s: Style, text: str) -> str {
+    if style_is_plain(s) {
+        return text.clone();
+    }
+    let prefix = render_sgr_style(s);
+    "${prefix}${text}\x1b[0m"
+}
+
+// ---------------------------------------------------------------------------
+// Paul Williams VT100/ANSI Streaming State Machine
+// ---------------------------------------------------------------------------
+
+pub const MAX_CSI_PARAMS: u64 = 16u64;
+pub const MAX_CSI_SUBPARAMS: u64 = 8u64;
+pub const MAX_INTERMEDIATES: u64 = 4u64;
+pub const MAX_OSC_LEN: u64 = 512u64;
+
+@derive(Copy, Eq)
+pub enum VtState {
+    Ground,
+    Escape,
+    EscapeIntermediate,
+    CsiEntry,
+    CsiParam,
+    CsiIntermediate,
+    CsiIgnore,
+    OscString,
+    OscEscape,
+    DcsEntry,
+    DcsParam,
+    DcsIntermediate,
+    DcsPassthrough,
+    DcsEscape,
+    DcsIgnore,
+    SosPmApcString,
+    SosPmApcEscape,
+}
+
+/// One CSI parameter group with optional colon-separated subparameters (e.g. `4:3`, `38:2::r:g:b`).
+@derive(Copy, Eq)
+pub struct CsiParamGroup {
+    pub value: u16,
+    pub sub_count: u8,
+    pub subs: [u16; 5],
+}
+
+fn empty_param_group() -> CsiParamGroup {
+    CsiParamGroup { value: 0u16, sub_count: 0u8, subs: [0u16; 5] }
+}
+
+@derive(Eq)
+pub struct CsiEvent {
+    pub final_byte: u8,
+    pub intermediate_len: u8,
+    pub intermediates: [u8; 4],
+    pub param_count: u8,
+    pub params: [CsiParamGroup; 16],
+}
+
+pub enum VtAction {
+    None,
+    PrintByte(u8),
+    Execute(u8),
+    EscDispatch(u8, u8),
+    CsiDispatch(CsiEvent),
+    OscDispatch,
+    DcsEnd,
+}
+
+pub struct VtParser {
+    pub state: VtState,
+    pub params: [CsiParamGroup; 16],
+    pub param_count: u8,
+    pub cur_param: u16,
+    pub cur_in_sub: bool,
+    pub cur_sub_count: u8,
+    pub cur_subs: [u16; 5],
+    pub has_param: bool,
+    pub intermediates: [u8; 4],
+    pub intermediate_len: u8,
+    pub osc_buf: Vec<u8>,
+    pub osc_truncated: bool,
+    pub last_osc: Vec<u8>,
+    pub csi_count: u64,
+    pub osc_count: u64,
+    pub dcs_count: u64,
+    pub esc_count: u64,
+}
+
+pub fn vt_parser_new() -> VtParser {
+    VtParser {
+        state: .Ground,
+        params: [empty_param_group(); 16],
+        param_count: 0u8,
+        cur_param: 0u16,
+        cur_in_sub: false,
+        cur_sub_count: 0u8,
+        cur_subs: [0u16; 5],
+        has_param: false,
+        intermediates: [0u8; 4],
+        intermediate_len: 0u8,
+        osc_buf: Vec.new(),
+        osc_truncated: false,
+        last_osc: Vec.new(),
+        csi_count: 0u64,
+        osc_count: 0u64,
+        dcs_count: 0u64,
+        esc_count: 0u64,
+    }
+}
+
+fn clear_csi(mut p: VtParser) {
+    p.param_count = 0u8;
+    p.cur_param = 0u16;
+    p.cur_in_sub = false;
+    p.cur_sub_count = 0u8;
+    p.cur_subs = [0u16; 5];
+    p.has_param = false;
+    p.intermediate_len = 0u8;
+    p.intermediates = [0u8; 4];
+}
+
+fn commit_param(mut p: VtParser) {
+    if p.param_count.to_u64() < MAX_CSI_PARAMS {
+        let idx = p.param_count.to_u64();
+        p.params[idx] = CsiParamGroup {
+            value: p.cur_param,
+            sub_count: p.cur_sub_count,
+            subs: p.cur_subs,
+        };
+        p.param_count += 1u8;
+    }
+    p.cur_param = 0u16;
+    p.cur_in_sub = false;
+    p.cur_sub_count = 0u8;
+    p.cur_subs = [0u16; 5];
+    p.has_param = false;
+}
+
+fn push_param_digit(mut p: VtParser, digit: u8) {
+    p.has_param = true;
+    let d = digit.to_u32();
+    if !p.cur_in_sub {
+        let next = p.cur_param.to_u32() * 10u32 + d;
+        p.cur_param = if next > 65535u32 { 65535u16 } else { next.to_u16() };
+    } else if p.cur_sub_count > 0u8 && p.cur_sub_count <= 5u8 {
+        let si = (p.cur_sub_count - 1u8).to_u64();
+        let next = p.cur_subs[si].to_u32() * 10u32 + d;
+        p.cur_subs[si] = if next > 65535u32 { 65535u16 } else { next.to_u16() };
+    }
+}
+
+fn push_intermediate(mut p: VtParser, byte: u8) -> bool {
+    if p.intermediate_len.to_u64() < MAX_INTERMEDIATES {
+        p.intermediates[p.intermediate_len.to_u64()] = byte;
+        p.intermediate_len += 1u8;
+        true
+    } else {
+        false
+    }
+}
+
+fn finish_csi(mut p: VtParser, final_byte: u8) -> CsiEvent {
+    if p.has_param || p.param_count > 0u8 {
+        commit_param(mut p);
+    }
+    p.csi_count += 1u64;
+    CsiEvent {
+        final_byte,
+        intermediate_len: p.intermediate_len,
+        intermediates: p.intermediates,
+        param_count: p.param_count,
+        params: p.params,
+    }
+}
+
+fn is_c0_exec(b: u8) -> bool {
+    b <= 0x17u8 || b == 0x19u8 || (b >= 0x1cu8 && b <= 0x1fu8)
+}
+
+/// Feed a single byte into the streaming Paul Williams VT100/ANSI state machine.
+pub fn vt_advance(mut p: VtParser, byte: u8) -> VtAction {
+    // Handle string-termination ESC checks first
+    match p.state {
+        .OscEscape => {
+            if byte == 0x5cu8 { // '\' => ST
+                p.last_osc = std.mem.take(mut p.osc_buf);
+                p.osc_count += 1u64;
+                p.state = .Ground;
+                return .OscDispatch;
+            }
+            // Aborted OSC, re-enter Escape with this byte
+            p.osc_buf.clear();
+            p.state = .Escape;
+        }
+        .DcsEscape => {
+            if byte == 0x5cu8 {
+                p.dcs_count += 1u64;
+                p.state = .Ground;
+                return .DcsEnd;
+            }
+            p.state = .Escape;
+        }
+        .SosPmApcEscape => {
+            if byte == 0x5cu8 {
+                p.state = .Ground;
+                return .None;
+            }
+            p.state = .Escape;
+        }
+        _ => {}
+    }
+
+    // String states consume bytes until BEL/ST/CAN/SUB/ESC
+    match p.state {
+        .OscString => {
+            if byte == 0x07u8 { // BEL
+                p.last_osc = std.mem.take(mut p.osc_buf);
+                p.osc_count += 1u64;
+                p.state = .Ground;
+                return .OscDispatch;
+            } else if byte == 0x1bu8 { // ESC (possible ST)
+                p.state = .OscEscape;
+                return .None;
+            } else if byte == 0x18u8 || byte == 0x1au8 { // CAN / SUB
+                p.osc_buf.clear();
+                p.state = .Ground;
+                return .Execute(byte);
+            } else {
+                if p.osc_buf.len() < MAX_OSC_LEN {
+                    p.osc_buf.push(byte);
+                } else {
+                    p.osc_truncated = true;
+                }
+                return .None;
+            }
+        }
+        .DcsPassthrough => {
+            if byte == 0x1bu8 {
+                p.state = .DcsEscape;
+            } else if byte == 0x18u8 || byte == 0x1au8 {
+                p.state = .Ground;
+                return .Execute(byte);
+            }
+            return .None;
+        }
+        .SosPmApcString => {
+            if byte == 0x1bu8 {
+                p.state = .SosPmApcEscape;
+            } else if byte == 0x18u8 || byte == 0x1au8 {
+                p.state = .Ground;
+                return .Execute(byte);
+            }
+            return .None;
+        }
+        _ => {}
+    }
+
+    // Anywhere transitions (ESC, CAN, SUB)
+    if byte == 0x1bu8 {
+        clear_csi(mut p);
+        p.state = .Escape;
+        return .None;
+    }
+    if byte == 0x18u8 || byte == 0x1au8 {
+        p.state = .Ground;
+        return .Execute(byte);
+    }
+
+    match p.state {
+        .Ground => {
+            if is_c0_exec(byte) {
+                .Execute(byte)
+            } else {
+                // Both printable ASCII (0x20..=0x7e) and UTF-8 bytes (>= 0x80) pass through
+                .PrintByte(byte)
+            }
+        }
+        .Escape => {
+            if is_c0_exec(byte) {
+                .Execute(byte)
+            } else if byte >= 0x20u8 && byte <= 0x2fu8 {
+                let _ok = push_intermediate(mut p, byte);
+                p.state = .EscapeIntermediate;
+                .None
+            } else if byte == 0x5bu8 { // '[' -> CSI
+                clear_csi(mut p);
+                p.state = .CsiEntry;
+                .None
+            } else if byte == 0x5du8 { // ']' -> OSC
+                p.osc_buf.clear();
+                p.osc_truncated = false;
+                p.state = .OscString;
+                .None
+            } else if byte == 0x50u8 { // 'P' -> DCS
+                clear_csi(mut p);
+                p.state = .DcsEntry;
+                .None
+            } else if byte == 0x58u8 || byte == 0x5eu8 || byte == 0x5fu8 { // X / ^ / _ -> SOS/PM/APC
+                p.state = .SosPmApcString;
+                .None
+            } else if byte >= 0x30u8 && byte <= 0x7eu8 {
+                p.esc_count += 1u64;
+                p.state = .Ground;
+                .EscDispatch(0u8, byte)
+            } else {
+                .None
+            }
+        }
+        .EscapeIntermediate => {
+            if is_c0_exec(byte) {
+                .Execute(byte)
+            } else if byte >= 0x20u8 && byte <= 0x2fu8 {
+                let _ok = push_intermediate(mut p, byte);
+                .None
+            } else if byte >= 0x30u8 && byte <= 0x7eu8 {
+                let inter = if p.intermediate_len > 0u8 { p.intermediates[0u64] } else { 0u8 };
+                p.esc_count += 1u64;
+                p.state = .Ground;
+                .EscDispatch(inter, byte)
+            } else {
+                .None
+            }
+        }
+        .CsiEntry => {
+            if is_c0_exec(byte) {
+                .Execute(byte)
+            } else if byte >= 0x20u8 && byte <= 0x2fu8 {
+                if !push_intermediate(mut p, byte) { p.state = .CsiIgnore; } else { p.state = .CsiIntermediate; }
+                .None
+            } else if byte >= 0x30u8 && byte <= 0x39u8 {
+                push_param_digit(mut p, byte - 0x30u8);
+                p.state = .CsiParam;
+                .None
+            } else if byte == 0x3au8 { // ':' subparam
+                p.has_param = true;
+                p.cur_in_sub = true;
+                if p.cur_sub_count < 5u8 { p.cur_sub_count += 1u8; }
+                p.state = .CsiParam;
+                .None
+            } else if byte == 0x3bu8 { // ';'
+                commit_param(mut p);
+                p.has_param = true;
+                p.state = .CsiParam;
+                .None
+            } else if byte >= 0x3cu8 && byte <= 0x3fu8 { // private prefix (?, >, =, <)
+                if !push_intermediate(mut p, byte) { p.state = .CsiIgnore; } else { p.state = .CsiParam; }
+                .None
+            } else if byte >= 0x40u8 && byte <= 0x7eu8 {
+                let ev = finish_csi(mut p, byte);
+                p.state = .Ground;
+                .CsiDispatch(ev)
+            } else {
+                .None
+            }
+        }
+        .CsiParam => {
+            if is_c0_exec(byte) {
+                .Execute(byte)
+            } else if byte >= 0x30u8 && byte <= 0x39u8 {
+                push_param_digit(mut p, byte - 0x30u8);
+                .None
+            } else if byte == 0x3au8 { // ':'
+                p.has_param = true;
+                p.cur_in_sub = true;
+                if p.cur_sub_count < 5u8 { p.cur_sub_count += 1u8; }
+                .None
+            } else if byte == 0x3bu8 { // ';'
+                commit_param(mut p);
+                p.has_param = true;
+                .None
+            } else if byte >= 0x20u8 && byte <= 0x2fu8 {
+                if !push_intermediate(mut p, byte) { p.state = .CsiIgnore; } else { p.state = .CsiIntermediate; }
+                .None
+            } else if byte >= 0x3cu8 && byte <= 0x3fu8 {
+                p.state = .CsiIgnore;
+                .None
+            } else if byte >= 0x40u8 && byte <= 0x7eu8 {
+                let ev = finish_csi(mut p, byte);
+                p.state = .Ground;
+                .CsiDispatch(ev)
+            } else {
+                .None
+            }
+        }
+        .CsiIntermediate => {
+            if is_c0_exec(byte) {
+                .Execute(byte)
+            } else if byte >= 0x20u8 && byte <= 0x2fu8 {
+                if !push_intermediate(mut p, byte) { p.state = .CsiIgnore; }
+                .None
+            } else if byte >= 0x30u8 && byte <= 0x3fu8 {
+                p.state = .CsiIgnore;
+                .None
+            } else if byte >= 0x40u8 && byte <= 0x7eu8 {
+                let ev = finish_csi(mut p, byte);
+                p.state = .Ground;
+                .CsiDispatch(ev)
+            } else {
+                .None
+            }
+        }
+        .CsiIgnore => {
+            if is_c0_exec(byte) {
+                .Execute(byte)
+            } else if byte >= 0x40u8 && byte <= 0x7eu8 {
+                p.state = .Ground;
+                .None
+            } else {
+                .None
+            }
+        }
+        .DcsEntry => {
+            if byte >= 0x40u8 && byte <= 0x7eu8 {
+                p.state = .DcsPassthrough;
+            } else if byte >= 0x20u8 && byte <= 0x2fu8 {
+                p.state = .DcsIntermediate;
+            } else if byte >= 0x30u8 && byte <= 0x3fu8 {
+                p.state = .DcsParam;
+            }
+            .None
+        }
+        .DcsParam => {
+            if byte >= 0x40u8 && byte <= 0x7eu8 {
+                p.state = .DcsPassthrough;
+            } else if byte >= 0x20u8 && byte <= 0x2fu8 {
+                p.state = .DcsIntermediate;
+            } else if byte >= 0x3cu8 && byte <= 0x3fu8 {
+                p.state = .DcsIgnore;
+            }
+            .None
+        }
+        .DcsIntermediate => {
+            if byte >= 0x40u8 && byte <= 0x7eu8 {
+                p.state = .DcsPassthrough;
+            } else if byte >= 0x30u8 && byte <= 0x3fu8 {
+                p.state = .DcsIgnore;
+            }
+            .None
+        }
+        .DcsIgnore => {
+            .None
+        }
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SGR Parser (Select Graphic Rendition: CSI ... m)
+// ---------------------------------------------------------------------------
+
+fn clamp_u8(v: u16) -> u8 {
+    if v > 255u16 { 255u8 } else { v.to_u8() }
+}
+
+/// Apply a CSI `m` (SGR) event onto `base` style.
+pub fn apply_sgr_csi(base: Style, ev: CsiEvent) -> Style {
+    if ev.final_byte != 109u8 || ev.intermediate_len != 0u8 {
+        return base;
+    }
+    if ev.param_count == 0u8 {
+        return style_new();
+    }
+    let s = base;
+    let i: u64 = 0u64;
+    let n = ev.param_count.to_u64();
+    while i < n {
+        let grp = ev.params[i];
+        let code = grp.value;
+        if code == 0u16 {
+            s = style_new();
+        } else if code == 1u16 {
+            s.effects = s.effects | EFFECT_BOLD;
+        } else if code == 2u16 {
+            s.effects = s.effects | EFFECT_DIMMED;
+        } else if code == 3u16 {
+            s.effects = s.effects | EFFECT_ITALIC;
+        } else if code == 4u16 {
+            s.effects = s.effects & (65535u16 - EFFECT_ANY_UNDERLINE);
+            if grp.sub_count == 0u8 {
+                s.effects = s.effects | EFFECT_UNDERLINE;
+            } else {
+                let sub = grp.subs[0u64];
+                if sub == 0u16 {
+                    // disable underline
+                } else if sub == 2u16 {
+                    s.effects = s.effects | EFFECT_DOUBLE_UNDERLINE;
+                } else if sub == 3u16 {
+                    s.effects = s.effects | EFFECT_CURLY_UNDERLINE;
+                } else if sub == 4u16 {
+                    s.effects = s.effects | EFFECT_DOTTED_UNDERLINE;
+                } else if sub == 5u16 {
+                    s.effects = s.effects | EFFECT_DASHED_UNDERLINE;
+                } else {
+                    s.effects = s.effects | EFFECT_UNDERLINE;
+                }
+            }
+        } else if code == 5u16 {
+            s.effects = s.effects | EFFECT_BLINK;
+        } else if code == 7u16 {
+            s.effects = s.effects | EFFECT_INVERT;
+        } else if code == 8u16 {
+            s.effects = s.effects | EFFECT_HIDDEN;
+        } else if code == 9u16 {
+            s.effects = s.effects | EFFECT_STRIKETHROUGH;
+        } else if code == 21u16 {
+            s.effects = (s.effects & (65535u16 - EFFECT_ANY_UNDERLINE)) | EFFECT_DOUBLE_UNDERLINE;
+        } else if code == 22u16 {
+            s.effects = s.effects & (65535u16 - (EFFECT_BOLD | EFFECT_DIMMED));
+        } else if code == 23u16 {
+            s.effects = s.effects & (65535u16 - EFFECT_ITALIC);
+        } else if code == 24u16 {
+            s.effects = s.effects & (65535u16 - EFFECT_ANY_UNDERLINE);
+        } else if code == 25u16 {
+            s.effects = s.effects & (65535u16 - EFFECT_BLINK);
+        } else if code == 27u16 {
+            s.effects = s.effects & (65535u16 - EFFECT_INVERT);
+        } else if code == 28u16 {
+            s.effects = s.effects & (65535u16 - EFFECT_HIDDEN);
+        } else if code == 29u16 {
+            s.effects = s.effects & (65535u16 - EFFECT_STRIKETHROUGH);
+        } else if code >= 30u16 && code <= 37u16 {
+            s.fg = .Some(.Ansi((code - 30u16).to_u8()));
+        } else if code == 39u16 {
+            s.fg = .None;
+        } else if code >= 40u16 && code <= 47u16 {
+            s.bg = .Some(.Ansi((code - 40u16).to_u8()));
+        } else if code == 49u16 {
+            s.bg = .None;
+        } else if code == 59u16 {
+            s.underline_color = .None;
+        } else if code >= 90u16 && code <= 97u16 {
+            s.fg = .Some(.Ansi((code - 90u16 + 8u16).to_u8()));
+        } else if code >= 100u16 && code <= 107u16 {
+            s.bg = .Some(.Ansi((code - 100u16 + 8u16).to_u8()));
+        } else if code == 38u16 || code == 48u16 || code == 58u16 {
+            let parsed: Option<Color> = .None;
+            // Colon subparameter form: 38:5:n or 38:2:cs:r:g:b (or 38:2:r:g:b)
+            if grp.sub_count >= 2u8 && grp.subs[0u64] == 5u16 {
+                parsed = .Some(.Ansi256(clamp_u8(grp.subs[1u64])));
+            } else if grp.sub_count >= 4u8 && grp.subs[0u64] == 2u16 {
+                let offset: u64 = if grp.sub_count >= 5u8 { 2u64 } else { 1u64 };
+                if offset + 2u64 < 5u64 {
+                    parsed = .Some(.Rgb(
+                        clamp_u8(grp.subs[offset]),
+                        clamp_u8(grp.subs[offset + 1u64]),
+                        clamp_u8(grp.subs[offset + 2u64]),
+                    ));
+                }
+            } else if i + 1u64 < n {
+                let mode = ev.params[i + 1u64].value;
+                if mode == 5u16 && i + 2u64 < n {
+                    parsed = .Some(.Ansi256(clamp_u8(ev.params[i + 2u64].value)));
+                    i += 2u64;
+                } else if mode == 2u16 && i + 4u64 < n {
+                    parsed = .Some(.Rgb(
+                        clamp_u8(ev.params[i + 2u64].value),
+                        clamp_u8(ev.params[i + 3u64].value),
+                        clamp_u8(ev.params[i + 4u64].value),
+                    ));
+                    i += 4u64;
+                }
+            }
+            match parsed {
+                .Some(c) => {
+                    if code == 38u16 {
+                        s.fg = .Some(c);
+                    } else if code == 48u16 {
+                        s.bg = .Some(c);
+                    } else {
+                        s.underline_color = .Some(c);
+                    }
+                }
+                .None => {}
+            }
+        }
+        i += 1u64;
+    }
+    s
+}
+
+/// Strip all ANSI/VT100 escape sequences (CSI, OSC, DCS, ESC, SOS/PM/APC), preserving UTF-8 & C0 controls.
+pub fn strip_ansi_escapes(input: [u8]) -> Vec<u8> {
+    let p = vt_parser_new();
+    let out: Vec<u8> = Vec.with_capacity(input.len());
+    let i: u64 = 0u64;
+    while i < input.len() {
+        let act = vt_advance(mut p, input[i]);
+        match act {
+            .PrintByte(b) => out.push(b),
+            .Execute(b) => {
+                if b != 0x18u8 && b != 0x1au8 {
+                    out.push(b);
+                }
+            }
+            _ => {}
+        }
+        i += 1u64;
+    }
+    out
+}
+
+/// Strip all ANSI/VT100 escape sequences from a UTF-8 string.
+pub fn strip_ansi_str(input: str) -> str {
+    let raw = std.bytes.of_str(input);
+    let stripped = strip_ansi_escapes(raw.view_of());
+    std.text.from_utf8(stripped) ?? ""
+}
+
+/// A contiguous span of stripped text carrying its active `Style`.
+pub struct StyledSpan {
+    pub style: Style,
+    pub text: Vec<u8>,
+}
+
+/// Parse an ANSI-styled byte stream into contiguous styled text spans.
+pub fn parse_styled_spans(input: [u8]) -> Vec<StyledSpan> {
+    let p = vt_parser_new();
+    let spans: Vec<StyledSpan> = Vec.new();
+    let cur_style = style_new();
+    let cur_buf: Vec<u8> = Vec.new();
+    let i: u64 = 0u64;
+    while i < input.len() {
+        let act = vt_advance(mut p, input[i]);
+        match act {
+            .PrintByte(b) => cur_buf.push(b),
+            .Execute(b) => {
+                if b != 0x18u8 && b != 0x1au8 {
+                    cur_buf.push(b);
+                }
+            }
+            .CsiDispatch(ev) => {
+                if ev.final_byte == 109u8 && ev.intermediate_len == 0u8 {
+                    let next_style = apply_sgr_csi(cur_style, ev);
+                    if next_style != cur_style {
+                        if cur_buf.len() > 0u64 {
+                            spans.push(StyledSpan { style: cur_style, text: cur_buf });
+                            cur_buf = Vec.new();
+                        }
+                        cur_style = next_style;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1u64;
+    }
+    if cur_buf.len() > 0u64 {
+        spans.push(StyledSpan { style: cur_style, text: cur_buf });
+    }
+    spans
+}
+
+/// Parse a single ANSI SGR sequence (e.g. `\x1b[1;38;2;255;128;0m`) onto `style_new()`.
+pub fn parse_sgr(seq: [u8]) -> Style {
+    let p = vt_parser_new();
+    let s = style_new();
+    let i: u64 = 0u64;
+    while i < seq.len() {
+        match vt_advance(mut p, seq[i]) {
+            .CsiDispatch(ev) => {
+                s = apply_sgr_csi(s, ev);
+            }
+            _ => {}
+        }
+        i += 1u64;
+    }
+    s
+}

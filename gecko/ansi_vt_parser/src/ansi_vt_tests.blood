@@ -1,0 +1,117 @@
+// Tests for anstyle color/effect rendering, Paul Williams VT100/ANSI state machine,
+// SGR parsing, UTF-8 passthrough, malformed/unterminated sequences, and stripping.
+
+fn bytes_eq_str(b: [u8], s: str) -> bool {
+    let n = s.len();
+    if b.len() != n {
+        return false;
+    }
+    let i: u64 = 0u64;
+    while i < n {
+        if b[i] != s.byte(i) {
+            return false;
+        }
+        i += 1u64;
+    }
+    true
+}
+
+test "anstyle color effects and max rgb buffer rendering" {
+    // Max 19-byte RGB sequence from anstyle/src/color.rs test `max_display_buffer`
+    let max_s = Style {
+        fg: .Some(.Rgb(255u8, 255u8, 255u8)),
+        bg: .None,
+        underline_color: .None,
+        effects: 0u16,
+    };
+    let max_rendered = render_sgr_style(max_s);
+    assert(max_rendered.len() == 19u64);
+    assert(max_rendered == "\x1b[38;2;255;255;255m");
+
+    // 4-bit normal + bright colors, 256-color, bg, underline color, and effects
+    let s = Style {
+        fg: .Some(.Ansi(ANSI_BRIGHT_RED)),
+        bg: .Some(.Ansi256(236u8)),
+        underline_color: .Some(.Rgb(10u8, 20u8, 30u8)),
+        effects: EFFECT_BOLD | EFFECT_CURLY_UNDERLINE | EFFECT_STRIKETHROUGH,
+    };
+    let rendered = render_sgr_style(s);
+    assert(rendered == "\x1b[1m\x1b[4:3m\x1b[9m\x1b[91m\x1b[48;5;236m\x1b[58;2;10;20;30m");
+
+    // Roundtrip parse back into exact Style
+    let rb = std.bytes.of_str(rendered);
+    let parsed = parse_sgr(rb.view_of());
+    assert(parsed == s);
+
+    // format_styled elides reset on plain style
+    assert(format_styled(style_new(), "plain") == "plain");
+    assert(format_styled(Style {
+        fg: .Some(.Ansi(ANSI_GREEN)),
+        bg: .None,
+        underline_color: .None,
+        effects: EFFECT_BOLD,
+    }, "ok") == "\x1b[1m\x1b[32mok\x1b[0m");
+
+    // Bright helpers
+    assert(!color_is_bright_ansi(ANSI_RED));
+    assert(color_is_bright_ansi(ANSI_BRIGHT_RED));
+    assert(color_ansi_set_bright(ANSI_RED, true) == ANSI_BRIGHT_RED);
+    assert(color_ansi_set_bright(ANSI_BRIGHT_RED, false) == ANSI_RED);
+}
+
+test "vt100 state machine csi osc dcs utf8 strip and malformed safety" {
+    // Strip CSI SGR + cursor moves + OSC BEL + OSC ST + DCS ST + SOS/PM/APC + ESC while keeping UTF-8
+    let mixed = "hi \x1b[1;31mred\x1b[0m \x1b]0;window title\x07\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ \x1bPq#0;2;0;0;0\x1b\\ \x1b_apc payload\x1b\\ \x1b(B\x1b[?25l\x1b[2J🦀 café\n";
+    let clean = strip_ansi_str(mixed);
+    assert(clean == "hi red link   🦀 café\n");
+
+    // Check parser counters directly on mixed stream
+    let p = vt_parser_new();
+    let mb = std.bytes.of_str(mixed);
+    let i: u64 = 0u64;
+    while i < mb.len() {
+        let _a = vt_advance(mut p, mb[i]);
+        i += 1u64;
+    }
+    assert(p.csi_count == 4u64); // 1;31m, 0m, ?25l, 2J
+    assert(p.osc_count == 3u64); // title BEL, link start ST, link end ST
+    assert(p.dcs_count == 1u64); // sixel DCS ST
+    assert(p.esc_count == 1u64); // ESC ( B
+    assert(p.state == .Ground);
+
+    // Styled spans parsing with incremental SGR, 256-color, RGB, reset, and selective disables
+    let styled_stream = std.bytes.of_str("a\x1b[1;34mb\x1b[22;38;5;208mc\x1b[4:3;48;2;1;2;3md\x1b[me");
+    let spans = parse_styled_spans(styled_stream.view_of());
+    assert(spans.len() == 5u64);
+    assert(style_is_plain(spans[0u64].style) && bytes_eq_str(spans[0u64].text.view_of(), "a"));
+    assert(spans[1u64].style.effects == EFFECT_BOLD && bytes_eq_str(spans[1u64].text.view_of(), "b"));
+    assert(spans[2u64].style.effects == 0u16 && spans[2u64].style.fg == .Some(.Ansi256(208u8)) && bytes_eq_str(spans[2u64].text.view_of(), "c"));
+    assert(spans[3u64].style.effects == EFFECT_CURLY_UNDERLINE && spans[3u64].style.bg == .Some(.Rgb(1u8, 2u8, 3u8)) && bytes_eq_str(spans[3u64].text.view_of(), "d"));
+    assert(style_is_plain(spans[4u64].style) && bytes_eq_str(spans[4u64].text.view_of(), "e"));
+
+    // Unterminated & malformed escape sequences (must never panic, loop, or hang)
+    assert(strip_ansi_str("abc\x1b") == "abc");
+    assert(strip_ansi_str("abc\x1b[1;2;3") == "abc");
+    assert(strip_ansi_str("abc\x1b[1;2\x18def") == "abcdef"); // CAN aborts CSI
+    assert(strip_ansi_str("abc\x1b]0;unterminated") == "abc");
+    assert(strip_ansi_str("abc\x1b[1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16;17;18;19mX") == "abcX");
+
+    // Intermediate overflow (>4 bytes) transitions cleanly to CsiIgnore without corrupting following text
+    assert(strip_ansi_str("ok\x1b[!!!!!m!") == "ok!");
+
+    // Private CSI sequence must NOT be misparsed as SGR
+    let priv_b = std.bytes.of_str("\x1b[?31m");
+    let priv_s = parse_sgr(priv_b.view_of());
+    assert(style_is_plain(priv_s));
+
+    // Colon subparameter 38:2:r:g:b (5-part, no colorspace slot) and 38:5:idx
+    let c256_b = std.bytes.of_str("\x1b[38:5:196m");
+    let colon_256 = parse_sgr(c256_b.view_of());
+    assert(colon_256.fg == .Some(.Ansi256(196u8)));
+    let crgb_b = std.bytes.of_str("\x1b[38:2:12:34:56m");
+    let colon_rgb = parse_sgr(crgb_b.view_of());
+    assert(colon_rgb.fg == .Some(.Rgb(12u8, 34u8, 56u8)));
+    let crgb_cs_b = std.bytes.of_str("\x1b[38:2::99:88:77m");
+    let colon_rgb_cs = parse_sgr(crgb_cs_b.view_of());
+    assert(colon_rgb_cs.fg == .Some(.Rgb(99u8, 88u8, 77u8)));
+}
