@@ -1,0 +1,459 @@
+namespace fireblood_gecko_media_aac_adts
+
+// Pure-Blood ISO/IEC 14496-3 AAC ADTS frame header parser/builder, stream scanner,
+// AudioSpecificConfig (`esds`) parser/builder (incl. SBR/PS), ADTS<->ASC converter,
+// and RFC 6381 `mp4a.40.X` codec string formatter.
+// Zero unsafe; modeled after Gecko dom/media/ADTS.cpp.
+
+pub const ADTS_HEADER_LEN_NO_CRC: u64 = 7u64
+pub const ADTS_HEADER_LEN_CRC: u64 = 9u64
+pub const AAC_SAMPLES_PER_FRAME: u64 = 1024u64
+
+@derive(Copy, Eq)
+pub enum AacError {
+    Truncated
+    InvalidSync
+    InvalidLayer
+    ReservedSampleRate
+    InvalidFrameLength
+    InvalidObjectType
+    EsdsNotFound
+    MalformedEsds
+}
+
+// ISO/IEC 14496-3 Table 1.18 sampling frequency index lookup (0..=12).
+pub fn sample_rate_from_index(idx: u8) -> Option<u32> {
+    match idx {
+        0u8 => .Some(96000u32),
+        1u8 => .Some(88200u32),
+        2u8 => .Some(64000u32),
+        3u8 => .Some(48000u32),
+        4u8 => .Some(44100u32),
+        5u8 => .Some(32000u32),
+        6u8 => .Some(24000u32),
+        7u8 => .Some(22050u32),
+        8u8 => .Some(16000u32),
+        9u8 => .Some(12000u32),
+        10u8 => .Some(11025u32),
+        11u8 => .Some(8000u32),
+        12u8 => .Some(7350u32),
+        _ => .None,
+    }
+}
+
+pub fn index_from_sample_rate(rate: u32) -> u8 {
+    match rate {
+        96000u32 => 0u8,
+        88200u32 => 1u8,
+        64000u32 => 2u8,
+        48000u32 => 3u8,
+        44100u32 => 4u8,
+        32000u32 => 5u8,
+        24000u32 => 6u8,
+        22050u32 => 7u8,
+        16000u32 => 8u8,
+        12000u32 => 9u8,
+        11025u32 => 10u8,
+        8000u32 => 11u8,
+        7350u32 => 12u8,
+        _ => 15u8, // explicit 24-bit rate escape
+    }
+}
+
+// ISO/IEC 14496-3 Table 1.19 channel configuration -> channel count.
+pub fn channels_from_config(cfg: u8) -> u8 {
+    match cfg {
+        1u8 => 1u8,
+        2u8 => 2u8,
+        3u8 => 3u8,
+        4u8 => 4u8,
+        5u8 => 5u8,
+        6u8 => 6u8, // 5.1
+        7u8 => 8u8, // 7.1
+        _ => 0u8,   // 0 = PCE-defined
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ADTS Frame Header Parser, Builder & Stream Scanner
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct AdtsHeader {
+    pub is_mpeg2: bool
+    pub protection_absent: bool
+    pub profile: u8              // 0=Main, 1=LC, 2=SSR, 3=LTP (AOT = profile + 1)
+    pub sample_rate_idx: u8
+    pub sample_rate: u32
+    pub channel_config: u8
+    pub channels: u8
+    pub frame_length: u16        // includes ADTS header (7 or 9 bytes)
+    pub buffer_fullness: u16
+    pub num_raw_data_blocks: u8  // actual blocks = num_raw_data_blocks + 1
+    pub crc16: Option<u16>
+}
+
+pub fn adts_header_len(hdr: AdtsHeader) -> u64 {
+    if hdr.protection_absent { ADTS_HEADER_LEN_NO_CRC } else { ADTS_HEADER_LEN_CRC }
+}
+
+pub fn parse_adts_header(data: [u8]) -> AdtsHeader fails { AacError } {
+    if data.len() < ADTS_HEADER_LEN_NO_CRC { fail .Truncated }
+    let b0 = data[0u64]
+    let b1 = data[1u64]
+    let b2 = data[2u64]
+    let b3 = data[3u64]
+    let b4 = data[4u64]
+    let b5 = data[5u64]
+    let b6 = data[6u64]
+
+    // 12-bit syncword must be 0xFFF.
+    if b0 != 0xffu8 || (b1 & 0xf0u8) != 0xf0u8 {
+        fail .InvalidSync
+    }
+    let is_mpeg2 = ((b1 >> 3u8) & 1u8) == 1u8
+    let layer = (b1 >> 1u8) & 0x03u8
+    if layer != 0u8 { fail .InvalidLayer }
+    let prot_absent = (b1 & 1u8) == 1u8
+    let hdr_len = if prot_absent { ADTS_HEADER_LEN_NO_CRC } else { ADTS_HEADER_LEN_CRC }
+    if data.len() < hdr_len { fail .Truncated }
+
+    let profile = (b2 >> 6u8) & 0x03u8
+    let sr_idx = (b2 >> 2u8) & 0x0fu8
+    let .Some(sr) = sample_rate_from_index(sr_idx) else {
+        fail .ReservedSampleRate
+    }
+    let ch_cfg = ((b2 & 0x01u8) << 2u8) | ((b3 >> 6u8) & 0x03u8)
+    let flen = ((b3 & 0x03u8).to_u16() << 11u16) | (b4.to_u16() << 3u16) | ((b5 >> 5u8).to_u16() & 0x07u16)
+    if flen.to_u64() < hdr_len { fail .InvalidFrameLength }
+
+    let buf_full = ((b5 & 0x1fu8).to_u16() << 6u16) | ((b6 >> 2u8).to_u16() & 0x3fu16)
+    let rdb = b6 & 0x03u8
+    let crc: Option<u16> = if prot_absent {
+        .None
+    } else {
+        .Some((data[7u64].to_u16() << 8u16) | data[8u64].to_u16())
+    }
+
+    AdtsHeader {
+        is_mpeg2: is_mpeg2,
+        protection_absent: prot_absent,
+        profile: profile,
+        sample_rate_idx: sr_idx,
+        sample_rate: sr,
+        channel_config: ch_cfg,
+        channels: channels_from_config(ch_cfg),
+        frame_length: flen,
+        buffer_fullness: buf_full,
+        num_raw_data_blocks: rdb,
+        crc16: crc,
+    }
+}
+
+pub fn build_adts_header(hdr: AdtsHeader) -> Vec<u8> fails { AacError } {
+    let sr_idx = hdr.sample_rate_idx
+    if sample_rate_from_index(sr_idx).is_none() { fail .ReservedSampleRate }
+    let hdr_len = adts_header_len(hdr)
+    if hdr.frame_length.to_u64() < hdr_len { fail .InvalidFrameLength }
+
+    let b0: u8 = 0xffu8
+    let b1: u8 = 0xf0u8 | (if hdr.is_mpeg2 { 0x08u8 } else { 0u8 }) | (if hdr.protection_absent { 0x01u8 } else { 0u8 })
+    let b2: u8 = ((hdr.profile & 0x03u8) << 6u8) | ((sr_idx & 0x0fu8) << 2u8) | ((hdr.channel_config >> 2u8) & 0x01u8)
+    let b3: u8 = ((hdr.channel_config & 0x03u8) << 6u8) | (((hdr.frame_length >> 11u16) & 0x03u16).to_u8())
+    let b4: u8 = ((hdr.frame_length >> 3u16) & 0xffu16).to_u8()
+    let b5: u8 = (((hdr.frame_length & 0x07u16) << 5u16).to_u8()) | (((hdr.buffer_fullness >> 6u16) & 0x1fu16).to_u8())
+    let b6: u8 = (((hdr.buffer_fullness & 0x3fu16) << 2u16).to_u8()) | (hdr.num_raw_data_blocks & 0x03u8)
+
+    if hdr.protection_absent {
+        [b0, b1, b2, b3, b4, b5, b6]
+    } else {
+        let crc = hdr.crc16 ?? 0u16
+        [b0, b1, b2, b3, b4, b5, b6, ((crc >> 8u16) & 0xffu16).to_u8(), (crc & 0xffu16).to_u8()]
+    }
+}
+
+@derive(Copy, Eq)
+pub struct AdtsStreamSummary {
+    pub frame_count: u64
+    pub total_samples: u64
+    pub duration_ms: u64
+    pub first_header: AdtsHeader
+}
+
+pub fn scan_adts_stream(data: [u8]) -> AdtsStreamSummary fails { AacError } {
+    if data.is_empty() { fail .Truncated }
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    let total_samples: u64 = 0u64
+    let first: Option<AdtsHeader> = .None
+    while pos < data.len() {
+        let hdr = parse_adts_header(data[pos..data.len()])?
+        let flen = hdr.frame_length.to_u64()
+        if data.len() - pos < flen { fail .Truncated }
+        if first.is_none() { first = .Some(hdr) }
+        count += 1u64
+        total_samples += (hdr.num_raw_data_blocks.to_u64() + 1u64) * AAC_SAMPLES_PER_FRAME
+        pos += flen
+    }
+    let .Some(fh) = first else { fail .Truncated }
+    let dur_ms = (total_samples * 1000u64) / fh.sample_rate.to_u64()
+    AdtsStreamSummary {
+        frame_count: count,
+        total_samples: total_samples,
+        duration_ms: dur_ms,
+        first_header: fh,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ISO/IEC 14496-3 AudioSpecificConfig (`esds`) & RFC 6381 `mp4a.40.X`
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct BitR {
+    pos: u64
+    bit: u8
+    len: u64
+}
+
+priv fn br_read_bits(data: [u8], mut r: BitR, n: u64) -> u32 fails { AacError } {
+    let val: u32 = 0u32
+    for _i in 0u64..n {
+        if r.pos >= r.len { fail .Truncated }
+        let shift = 7u8 - r.bit
+        let b = ((data[r.pos] >> shift) & 1u8).to_u32()
+        val = (val << 1u32) | b
+        r.bit += 1u8
+        if r.bit == 8u8 {
+            r.bit = 0u8
+            r.pos += 1u64
+        }
+    }
+    val
+}
+
+@derive(Copy)
+priv struct BitW {
+    buf: u64
+    bits: u8
+}
+
+priv fn bw_push(mut w: BitW, mut out: Vec<u8>, val: u32, n: u8) {
+    let i: u8 = n
+    while i > 0u8 {
+        i -= 1u8
+        let b = ((val >> i.to_u32()) & 1u32).to_u64()
+        w.buf = (w.buf << 1u64) | b
+        w.bits += 1u8
+        if w.bits == 8u8 {
+            out.push((w.buf & 0xffu64).to_u8())
+            w.buf = 0u64
+            w.bits = 0u8
+        }
+    }
+}
+
+priv fn bw_flush(mut w: BitW, mut out: Vec<u8>) {
+    if w.bits > 0u8 {
+        let shift = (8u8 - w.bits).to_u64()
+        out.push(((w.buf << shift) & 0xffu64).to_u8())
+        w.buf = 0u64
+        w.bits = 0u8
+    }
+}
+
+@derive(Copy, Eq)
+pub struct AudioSpecificConfig {
+    pub object_type: u8           // e.g. 2=AAC-LC, 5=SBR (HE-AAC), 29=PS (HE-AACv2)
+    pub base_object_type: u8
+    pub sample_rate_idx: u8
+    pub sample_rate: u32
+    pub channel_config: u8
+    pub channels: u8
+    pub ext_sample_rate: Option<u32>
+    pub has_sbr: bool
+    pub has_ps: bool
+}
+
+priv fn read_aot(data: [u8], mut r: BitR) -> u8 fails { AacError } {
+    let aot = br_read_bits(data, mut r, 5u64)?
+    if aot == 31u32 {
+        (32u32 + br_read_bits(data, mut r, 6u64)?).to_u8()
+    } else {
+        aot.to_u8()
+    }
+}
+
+priv fn bits_remaining(r: BitR) -> u64 {
+    if r.pos >= r.len { 0u64 } else { (r.len - r.pos) * 8u64 - r.bit.to_u64() }
+}
+
+pub fn parse_audio_specific_config(data: [u8]) -> AudioSpecificConfig fails { AacError } {
+    if data.len() < 2u64 { fail .Truncated }
+    let r = BitR { pos: 0u64, bit: 0u8, len: data.len() }
+    let aot = read_aot(data, mut r)?
+    if aot == 0u8 { fail .InvalidObjectType }
+    let sr_idx = br_read_bits(data, mut r, 4u64)?.to_u8()
+    let sr: u32 = if sr_idx == 15u8 {
+        br_read_bits(data, mut r, 24u64)?
+    } else {
+        let .Some(s) = sample_rate_from_index(sr_idx) else { fail .ReservedSampleRate }
+        s
+    }
+    let ch_cfg = br_read_bits(data, mut r, 4u64)?.to_u8()
+    let has_sbr = false
+    let has_ps = false
+    let ext_sr: Option<u32> = .None
+    let base_aot = aot
+    let reported_aot = aot
+
+    if aot == 5u8 || aot == 29u8 {
+        has_sbr = true
+        has_ps = aot == 29u8
+        let esr_idx = br_read_bits(data, mut r, 4u64)?.to_u8()
+        let esr: u32 = if esr_idx == 15u8 {
+            br_read_bits(data, mut r, 24u64)?
+        } else {
+            let .Some(s) = sample_rate_from_index(esr_idx) else { fail .ReservedSampleRate }
+            s
+        }
+        ext_sr = .Some(esr)
+        base_aot = read_aot(data, mut r)?
+    } else if bits_remaining(r) >= 16u64 {
+        // Check backward-compatible explicit SBR syncExtensionType (0x2b7, 11 bits)
+        // Skip GASpecificConfig (3 bits: frameLengthFlag, dependsOnCoreCoder, extensionFlag) for LC/Main/SSR/LTP
+        let saved = r
+        let _gas = br_read_bits(data, mut r, 3u64)?
+        if bits_remaining(r) >= 16u64 {
+            let sync = br_read_bits(data, mut r, 11u64)?
+            if sync == 0x2b7u32 {
+                let ext_aot = read_aot(data, mut r)?
+                if ext_aot == 5u8 {
+                    let sbr_present = br_read_bits(data, mut r, 1u64)? == 1u32
+                    if sbr_present {
+                        has_sbr = true
+                        reported_aot = 5u8
+                        let esr_idx = br_read_bits(data, mut r, 4u64)?.to_u8()
+                        let esr: u32 = if esr_idx == 15u8 {
+                            br_read_bits(data, mut r, 24u64)?
+                        } else {
+                            let .Some(s) = sample_rate_from_index(esr_idx) else { fail .ReservedSampleRate }
+                            s
+                        }
+                        ext_sr = .Some(esr)
+                        if bits_remaining(r) >= 12u64 {
+                            let sync2 = br_read_bits(data, mut r, 11u64)?
+                            if sync2 == 0x548u32 && br_read_bits(data, mut r, 1u64)? == 1u32 {
+                                has_ps = true
+                                reported_aot = 29u8
+                            }
+                        }
+                    }
+                }
+            } else {
+                r = saved
+            }
+        }
+    }
+
+    AudioSpecificConfig {
+        object_type: reported_aot,
+        base_object_type: base_aot,
+        sample_rate_idx: sr_idx,
+        sample_rate: sr,
+        channel_config: ch_cfg,
+        channels: channels_from_config(ch_cfg),
+        ext_sample_rate: ext_sr,
+        has_sbr: has_sbr,
+        has_ps: has_ps,
+    }
+}
+
+pub fn build_audio_specific_config(object_type: u8, sample_rate: u32, channel_config: u8) -> Vec<u8> {
+    let w = BitW { buf: 0u64, bits: 0u8 }
+    let out: Vec<u8> = []
+    if object_type >= 32u8 {
+        bw_push(mut w, mut out, 31u32, 5u8)
+        bw_push(mut w, mut out, (object_type - 32u8).to_u32(), 6u8)
+    } else {
+        bw_push(mut w, mut out, object_type.to_u32(), 5u8)
+    }
+    let idx = index_from_sample_rate(sample_rate)
+    bw_push(mut w, mut out, idx.to_u32(), 4u8)
+    if idx == 15u8 {
+        bw_push(mut w, mut out, sample_rate, 24u8)
+    }
+    bw_push(mut w, mut out, channel_config.to_u32(), 4u8)
+    bw_flush(mut w, mut out)
+    out
+}
+
+pub fn adts_header_from_asc(asc: AudioSpecificConfig, raw_payload_len: u64) -> AdtsHeader fails { AacError } {
+    if asc.sample_rate_idx >= 13u8 { fail .ReservedSampleRate }
+    if asc.base_object_type == 0u8 || asc.base_object_type > 4u8 { fail .InvalidObjectType }
+    let total_len = ADTS_HEADER_LEN_NO_CRC + raw_payload_len
+    if total_len > 8191u64 { fail .InvalidFrameLength }
+    AdtsHeader {
+        is_mpeg2: false,
+        protection_absent: true,
+        profile: asc.base_object_type - 1u8,
+        sample_rate_idx: asc.sample_rate_idx,
+        sample_rate: asc.sample_rate,
+        channel_config: asc.channel_config,
+        channels: asc.channels,
+        frame_length: total_len.to_u16(),
+        buffer_fullness: 0x7ffu16,
+        num_raw_data_blocks: 0u8,
+        crc16: .None,
+    }
+}
+
+// Formats RFC 6381 codec string: e.g. `mp4a.40.2`, `mp4a.40.5`, `mp4a.40.29`.
+pub fn format_mp4a_codec_string(asc: AudioSpecificConfig) -> str {
+    let out = "mp4a.40."
+    std.text.push_u64(mut out, asc.object_type.to_u64())
+    out
+}
+
+// Extracts DecoderSpecificInfo (tag 0x05) payload from an `esds` descriptor body (after version+flags).
+pub fn extract_esds_asc(esds_body: [u8]) -> Vec<u8> fails { AacError } {
+    let pos: u64 = 0u64
+    let n = esds_body.len()
+    while pos + 2u64 < n {
+        let tag = esds_body[pos]
+        pos += 1u64
+        // Read ISO/IEC 14496-1 expandable length (up to 4 bytes, 7 bits/byte).
+        let dlen: u64 = 0u64
+        let k: u64 = 0u64
+        while pos < n && k < 4u64 {
+            let lb = esds_body[pos]
+            pos += 1u64
+            dlen = (dlen << 7u64) | (lb & 0x7fu8).to_u64()
+            k += 1u64
+            if (lb & 0x80u8) == 0u8 { break }
+        }
+        if tag == 0x03u8 { // ES_Descriptor: skip ES_ID (2B) + flags (1B) + optional fields
+            if n - pos < 3u64 { fail .MalformedEsds }
+            let flags = esds_body[pos + 2u64]
+            pos += 3u64
+            if (flags & 0x80u8) != 0u8 { pos += 2u64 }
+            if (flags & 0x40u8) != 0u8 {
+                if pos >= n { fail .MalformedEsds }
+                pos += 1u64 + esds_body[pos].to_u64()
+            }
+            if (flags & 0x20u8) != 0u8 { pos += 2u64 }
+        } else if tag == 0x04u8 { // DecoderConfigDescriptor: skip fixed 13B header
+            if n - pos < 13u64 { fail .MalformedEsds }
+            pos += 13u64
+        } else if tag == 0x05u8 { // DecoderSpecificInfo -> AudioSpecificConfig!
+            if n - pos < dlen { fail .MalformedEsds }
+            let out: Vec<u8> = Vec.with_capacity<u8>(dlen)
+            for i in 0u64..dlen { out.push(esds_body[pos + i]) }
+            return out
+        } else {
+            if n - pos < dlen { fail .MalformedEsds }
+            pos += dlen
+        }
+    }
+    fail .EsdsNotFound
+}
