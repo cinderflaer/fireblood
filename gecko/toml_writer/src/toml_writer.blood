@@ -1,0 +1,478 @@
+namespace fireblood_gecko_toml_writer
+
+/// String encoding mode selected by `ValueMetrics` / `KeyMetrics`.
+@derive(Copy, Eq)
+pub enum StringEncoding {
+    Bare,
+    Basic,
+    Literal,
+    MlBasic,
+    MlLiteral,
+}
+
+/// Streaming TOML v1.0.0 serializer backed by `std.bytes.Bytes`.
+pub struct TomlWriter {
+    pub buf: std.bytes.Bytes,
+}
+
+/// Create a new empty `TomlWriter`.
+pub fn writer_new() -> TomlWriter {
+    TomlWriter { buf: std.bytes.Bytes.new() }
+}
+
+/// Create a new `TomlWriter` with preallocated capacity.
+pub fn writer_with_capacity(cap: u64) -> TomlWriter {
+    TomlWriter { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+/// Consume `w` and return the serialized UTF-8 TOML string.
+pub fn writer_finish(move w: TomlWriter) -> str {
+    std.text.from_utf8_slice(w.buf.view_of()) catch {
+        std.Malformed { .. } => { return "" }
+    }
+}
+
+priv fn is_bare_key_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57)
+        || b == 45
+        || b == 95
+}
+
+priv fn push_hex_u4(mut buf: std.bytes.Bytes, nibble: u32) {
+    let d = nibble & 0xFu32
+    if d < 10u32 {
+        buf.push_byte((48u32 + d).to_u8())
+    } else {
+        buf.push_byte((55u32 + d).to_u8())
+    }
+}
+
+priv fn push_unicode_escape(mut buf: std.bytes.Bytes, b: u8) {
+    buf.push_str("\\u")
+    let cp = b.to_u32()
+    push_hex_u4(mut buf, cp >> 12)
+    push_hex_u4(mut buf, cp >> 8)
+    push_hex_u4(mut buf, cp >> 4)
+    push_hex_u4(mut buf, cp)
+}
+
+@derive(Copy)
+priv struct ValueMetrics {
+    max_seq_single: u8,
+    max_seq_double: u8,
+    escape_codes: bool,
+    has_escape: bool,
+    has_newline: bool,
+}
+
+priv fn calc_value_metrics(s: str) -> ValueMetrics {
+    let max_s: u8 = 0
+    let max_d: u8 = 0
+    let cur_s: u8 = 0
+    let cur_d: u8 = 0
+    let esc_codes = false
+    let has_esc = false
+    let has_nl = false
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 39 {
+            if cur_s < 255 { cur_s += 1 }
+            if cur_s > max_s { max_s = cur_s }
+        } else {
+            cur_s = 0
+        }
+        if b == 34 {
+            if cur_d < 255 { cur_d += 1 }
+            if cur_d > max_d { max_d = cur_d }
+        } else {
+            cur_d = 0
+        }
+        if b == 92 {
+            has_esc = true
+        } else if b == 9 {
+            // tabs allowed unescaped
+        } else if b == 10 {
+            has_nl = true
+        } else if b <= 0x1F || b == 0x7F {
+            esc_codes = true
+        }
+        i += 1
+    }
+    ValueMetrics {
+        max_seq_single: max_s,
+        max_seq_double: max_d,
+        escape_codes: esc_codes,
+        has_escape: has_esc,
+        has_newline: has_nl,
+    }
+}
+
+/// Choose canonical `toml_writer` string encoding matching `TomlStringBuilder::as_default`.
+pub fn choose_string_encoding(s: str) -> StringEncoding {
+    let m = calc_value_metrics(s)
+    if !m.escape_codes && !m.has_escape && m.max_seq_double == 0 && !m.has_newline {
+        return StringEncoding.Basic
+    }
+    if !m.escape_codes && m.max_seq_single == 0 && !m.has_newline {
+        return StringEncoding.Literal
+    }
+    if !m.escape_codes && !m.has_escape && m.max_seq_double <= 2 {
+        return StringEncoding.MlBasic
+    }
+    if !m.escape_codes && m.max_seq_single <= 2 {
+        return StringEncoding.MlLiteral
+    }
+    if m.has_newline { StringEncoding.MlBasic } else { StringEncoding.Basic }
+}
+
+/// Choose canonical `toml_writer` key encoding matching `TomlKeyBuilder::as_default`.
+pub fn choose_key_encoding(s: str) -> StringEncoding {
+    if s.is_empty() {
+        return StringEncoding.Basic
+    }
+    let unquoted = true
+    let has_s = false
+    let has_d = false
+    let esc_codes = false
+    let has_esc = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if !is_bare_key_byte(b) {
+            unquoted = false
+        }
+        if b == 39 {
+            has_s = true
+        } else if b == 34 {
+            has_d = true
+        } else if b == 92 {
+            has_esc = true
+        } else if b == 9 {
+            // tabs allowed
+        } else if b <= 0x1F || b == 0x7F {
+            esc_codes = true
+        }
+        i += 1
+    }
+    if unquoted {
+        return StringEncoding.Bare
+    }
+    if !esc_codes && !has_esc && !has_d {
+        return StringEncoding.Basic
+    }
+    if !esc_codes && !has_s {
+        return StringEncoding.Literal
+    }
+    StringEncoding.Basic
+}
+
+priv fn write_escaped_basic_body(mut buf: std.bytes.Bytes, s: str, is_ml: bool) {
+    let max_q: u64 = if is_ml { 2 } else { 0 }
+    let seq_q: u64 = 0
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 34 {
+            seq_q += 1
+            if seq_q > max_q {
+                buf.push_str("\\\"")
+                seq_q = 0
+            } else {
+                buf.push_byte(34)
+            }
+        } else {
+            seq_q = 0
+            match b {
+                0x08 => { buf.push_str("\\b") }
+                0x09 => { buf.push_str("\\t") }
+                0x0A => {
+                    if is_ml { buf.push_byte(10) } else { buf.push_str("\\n") }
+                }
+                0x0C => { buf.push_str("\\f") }
+                0x0D => { buf.push_str("\\r") }
+                0x5C => { buf.push_str("\\\\") }
+                _ => {
+                    if b <= 0x1F || b == 0x7F {
+                        push_unicode_escape(mut buf, b)
+                    } else {
+                        buf.push_byte(b)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+/// Write a string using an explicit TOML encoding mode.
+pub fn write_string_encoded(mut w: TomlWriter, s: str, enc: StringEncoding) {
+    match enc {
+        .Bare => { w.buf.push_str(s) }
+        .Basic => {
+            w.buf.push_byte(34)
+            write_escaped_basic_body(mut w.buf, s, false)
+            w.buf.push_byte(34)
+        }
+        .Literal => {
+            w.buf.push_byte(39)
+            w.buf.push_str(s)
+            w.buf.push_byte(39)
+        }
+        .MlBasic => {
+            w.buf.push_str("\"\"\"")
+            if s.contains("\n") {
+                w.buf.push_byte(10)
+            }
+            write_escaped_basic_body(mut w.buf, s, true)
+            w.buf.push_str("\"\"\"")
+        }
+        .MlLiteral => {
+            w.buf.push_str("'''")
+            if s.contains("\n") {
+                w.buf.push_byte(10)
+            }
+            w.buf.push_str(s)
+            w.buf.push_str("'''")
+        }
+    }
+}
+
+/// Write a TOML basic string `"..."` with full control-char escaping.
+pub fn write_basic_string(mut w: TomlWriter, s: str) {
+    write_string_encoded(mut w, s, StringEncoding.Basic)
+}
+
+/// Write a TOML literal string `'...'`.
+pub fn write_literal_string(mut w: TomlWriter, s: str) {
+    write_string_encoded(mut w, s, StringEncoding.Literal)
+}
+
+/// Write a TOML multiline basic string `"""..."""`.
+pub fn write_ml_basic_string(mut w: TomlWriter, s: str) {
+    write_string_encoded(mut w, s, StringEncoding.MlBasic)
+}
+
+/// Write a TOML multiline literal string `'''...'''`.
+pub fn write_ml_literal_string(mut w: TomlWriter, s: str) {
+    write_string_encoded(mut w, s, StringEncoding.MlLiteral)
+}
+
+/// Write a TOML string choosing the cleanest valid representation automatically.
+pub fn write_string(mut w: TomlWriter, s: str) {
+    let enc = choose_string_encoding(s)
+    write_string_encoded(mut w, s, enc)
+}
+
+/// Write a single TOML key (bare when valid `[A-Za-z0-9_-]+`, otherwise quoted).
+pub fn write_key(mut w: TomlWriter, k: str) {
+    let enc = choose_key_encoding(k)
+    write_string_encoded(mut w, k, enc)
+}
+
+/// Write a dotted TOML key `a."b c".d`.
+pub fn write_dotted_key(mut w: TomlWriter, parts: Vec<str>) {
+    let i: u64 = 0
+    while i < parts.len() {
+        if i > 0 {
+            w.buf.push_byte(46)
+        }
+        write_key(mut w, parts[i])
+        i += 1
+    }
+}
+
+/// Write a TOML boolean literal.
+pub fn write_bool(mut w: TomlWriter, v: bool) {
+    if v { w.buf.push_str("true") } else { w.buf.push_str("false") }
+}
+
+/// Write a TOML signed 64-bit integer.
+pub fn write_i64(mut w: TomlWriter, v: i64) {
+    w.buf.push_i64(v)
+}
+
+/// Write a TOML unsigned 64-bit integer.
+pub fn write_u64(mut w: TomlWriter, v: u64) {
+    w.buf.push_u64(v)
+}
+
+/// Write a TOML IEEE 754 `f64` handling `nan`/`-nan`/`inf`/`-inf`/`-0.0`/`0.0` and `.0` suffix.
+pub fn write_f64(mut w: TomlWriter, v: f64) {
+    let bits = std.f64.to_bits(v)
+    let neg = (bits >> 63) != 0
+    if v != v {
+        if neg { w.buf.push_str("-nan") } else { w.buf.push_str("nan") }
+        return
+    }
+    let inf = 1.0e308 * 10.0
+    if v == inf {
+        w.buf.push_str("inf")
+        return
+    }
+    if v == 0.0 - inf {
+        w.buf.push_str("-inf")
+        return
+    }
+    if v == 0.0 {
+        if neg { w.buf.push_str("-0.0") } else { w.buf.push_str("0.0") }
+        return
+    }
+    let txt = "$v"
+    w.buf.push_str(txt)
+    if !txt.contains(".") && !txt.contains("e") && !txt.contains("E") {
+        w.buf.push_str(".0")
+    }
+}
+
+priv fn push_2d(mut buf: std.bytes.Bytes, v: u64) {
+    let d1 = (v / 10) % 10
+    let d2 = v % 10
+    buf.push_byte((48 + d1).to_u8())
+    buf.push_byte((48 + d2).to_u8())
+}
+
+priv fn push_4d(mut buf: std.bytes.Bytes, v: u64) {
+    push_2d(mut buf, v / 100)
+    push_2d(mut buf, v % 100)
+}
+
+/// Write an RFC 3339 offset date-time (e.g. `2026-12-30T18:53:00Z` or `+02:00`).
+pub fn write_rfc3339_datetime(
+    mut w: TomlWriter,
+    year: u64,
+    month: u64,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+    nanos: u32,
+    offset_mins: Option<i32>,
+) {
+    push_4d(mut w.buf, year)
+    w.buf.push_byte(45)
+    push_2d(mut w.buf, month)
+    w.buf.push_byte(45)
+    push_2d(mut w.buf, day)
+    w.buf.push_byte(84)
+    push_2d(mut w.buf, hour)
+    w.buf.push_byte(58)
+    push_2d(mut w.buf, minute)
+    w.buf.push_byte(58)
+    push_2d(mut w.buf, second)
+    if nanos > 0u32 {
+        w.buf.push_byte(46)
+        let frac = std.bytes.Bytes.new()
+        let v = nanos.to_u64()
+        let div: u64 = 100000000
+        let i: u64 = 0
+        while i < 9 {
+            frac.push_byte((48 + (v / div) % 10).to_u8())
+            div = div / 10
+            i += 1
+        }
+        let end = frac.len()
+        let fv = frac.view_of()
+        while end > 0 && fv[end - 1] == 48 {
+            end -= 1
+        }
+        let k: u64 = 0
+        while k < end {
+            w.buf.push_byte(fv[k])
+            k += 1
+        }
+    }
+    if offset_mins is .Some(off) {
+        if off == 0i32 {
+            w.buf.push_byte(90)
+        } else {
+            let abs_m: u64 = if off < 0i32 {
+                w.buf.push_byte(45)
+                (0 - off.to_i64()).to_u64()
+            } else {
+                w.buf.push_byte(43)
+                off.to_u64()
+            }
+            push_2d(mut w.buf, abs_m / 60)
+            w.buf.push_byte(58)
+            push_2d(mut w.buf, abs_m % 60)
+        }
+    }
+}
+
+pub fn write_keyval_sep(mut w: TomlWriter) { w.buf.push_str(" = ") }
+pub fn write_val_sep(mut w: TomlWriter) { w.buf.push_str(", ") }
+pub fn write_newline(mut w: TomlWriter) { w.buf.push_byte(10) }
+pub fn open_array(mut w: TomlWriter) { w.buf.push_byte(91) }
+pub fn close_array(mut w: TomlWriter) { w.buf.push_byte(93) }
+pub fn open_inline_table(mut w: TomlWriter) { w.buf.push_str("{ ") }
+pub fn close_inline_table(mut w: TomlWriter) { w.buf.push_str(" }") }
+
+/// Write a standard TOML `[table.path]\n` header.
+pub fn write_table_header(mut w: TomlWriter, path: Vec<str>) {
+    w.buf.push_byte(91)
+    write_dotted_key(mut w, path)
+    w.buf.push_str("]\n")
+}
+
+/// Write a TOML array-of-tables `[[table.path]]\n` header.
+pub fn write_array_table_header(mut w: TomlWriter, path: Vec<str>) {
+    w.buf.push_str("[[")
+    write_dotted_key(mut w, path)
+    w.buf.push_str("]]\n")
+}
+
+pub fn write_kv_str(mut w: TomlWriter, k: str, v: str) {
+    write_key(mut w, k)
+    write_keyval_sep(mut w)
+    write_string(mut w, v)
+    write_newline(mut w)
+}
+
+pub fn write_kv_i64(mut w: TomlWriter, k: str, v: i64) {
+    write_key(mut w, k)
+    write_keyval_sep(mut w)
+    write_i64(mut w, v)
+    write_newline(mut w)
+}
+
+pub fn write_kv_u64(mut w: TomlWriter, k: str, v: u64) {
+    write_key(mut w, k)
+    write_keyval_sep(mut w)
+    write_u64(mut w, v)
+    write_newline(mut w)
+}
+
+pub fn write_kv_f64(mut w: TomlWriter, k: str, v: f64) {
+    write_key(mut w, k)
+    write_keyval_sep(mut w)
+    write_f64(mut w, v)
+    write_newline(mut w)
+}
+
+pub fn write_kv_bool(mut w: TomlWriter, k: str, v: bool) {
+    write_key(mut w, k)
+    write_keyval_sep(mut w)
+    write_bool(mut w, v)
+    write_newline(mut w)
+}
+
+pub fn write_kv_str_array(mut w: TomlWriter, k: str, vals: Vec<str>) {
+    write_key(mut w, k)
+    write_keyval_sep(mut w)
+    open_array(mut w)
+    let i: u64 = 0
+    while i < vals.len() {
+        if i > 0 {
+            write_val_sep(mut w)
+        }
+        write_string(mut w, vals[i])
+        i += 1
+    }
+    close_array(mut w)
+    write_newline(mut w)
+}
