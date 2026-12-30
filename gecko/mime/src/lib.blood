@@ -1,0 +1,710 @@
+namespace fireblood_gecko_mime
+
+// Clean-room Pure-Blood WHATWG MIME Sniffing + RFC 9110 Content-Type / Accept-Encoding
+// + RFC 9111 Cache-Control parser. Zero C dependencies, zero external packages.
+// Replaces Gecko's netwerk/base/nsNetUtil.cpp / nsURLHelper.cpp / MIME sniffer hot paths.
+
+priv const MAX_MIME_PARAMS: u64 = 64u64
+priv const MAX_ACCEPT_ENCODINGS: u64 = 32u64
+priv const MAX_SNIFF_BYTES: u64 = 512u64
+
+pub struct MimeParam {
+    pub name: str
+    pub value: str
+}
+
+pub struct MediaType {
+    pub type_name: str
+    pub subtype: str
+    pub essence: str
+    pub charset: str
+    pub boundary: str
+    pub params: Vec<MimeParam>
+}
+
+@derive(Copy)
+pub struct CacheControl {
+    pub public_dir: bool
+    pub private_dir: bool
+    pub no_cache: bool
+    pub no_store: bool
+    pub no_transform: bool
+    pub must_revalidate: bool
+    pub proxy_revalidate: bool
+    pub immutable: bool
+    pub only_if_cached: bool
+    pub has_max_age: bool
+    pub max_age: u64
+    pub has_s_maxage: bool
+    pub s_maxage: u64
+    pub has_stale_while_revalidate: bool
+    pub stale_while_revalidate: u64
+    pub has_stale_if_error: bool
+    pub stale_if_error: u64
+    pub has_min_fresh: bool
+    pub min_fresh: u64
+    pub has_max_stale: bool
+    pub has_max_stale_limit: bool
+    pub max_stale: u64
+}
+
+pub struct EncodingPref {
+    pub name: str
+    pub q_milli: u16
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 65u8 && b <= 90u8) { b + 32u8 } else { b }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() catch { Malformed { .. } => s.clone() }
+}
+
+priv fn is_ows(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn is_http_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8
+}
+
+// RFC 9110 §5.6.2 token character class (`tchar`).
+priv fn is_token_byte(b: u8) -> bool {
+    if ((b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)) {
+        return true
+    }
+    match b {
+        33u8 | 35u8 | 36u8 | 37u8 | 38u8 | 39u8 | 42u8 | 43u8 |
+        45u8 | 46u8 | 94u8 | 95u8 | 96u8 | 124u8 | 126u8 => true,
+        _ => false,
+    }
+}
+
+priv fn is_valid_token(s: str) -> bool {
+    if (s.is_empty()) { return false }
+    for i in 0..s.len() {
+        if (!is_token_byte(s.byte(i))) { return false }
+    }
+    true
+}
+
+priv fn trim_ows(s: str) -> str {
+    let n = s.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while (lo < hi && is_ows(s.byte(lo))) { lo += 1u64 }
+    while (hi > lo && is_ows(s.byte(hi - 1u64))) { hi -= 1u64 }
+    s[lo..hi].clone()
+}
+
+priv fn parse_delta_seconds(raw: str) -> Option<u64> {
+    let t = trim_ows(raw)
+    if (t.is_empty()) { return .None }
+    let acc: u64 = 0u64
+    let limit = 0xFFFF_FFFF_FFFF_FFFFu64
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if (b < 48u8 || b > 57u8) {
+            return .None
+        }
+        let d = (b - 48u8).to_u64()
+        if (acc > (limit - d) / 10u64) {
+            return .Some(0xFFFF_FFFFu64) // RFC 9111 §1.2.2 recommends capping overflow at >= 2^31.
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+/// Parses an RFC 9110 §8.3 / WHATWG §4.4 `Content-Type` header into normalized components.
+/// First occurrence of any parameter name wins per WHATWG MIME Sniffing §4.4.
+pub fn parse_content_type(header: str) -> Option<MediaType> {
+    let trimmed = trim_ows(header)
+    if (trimmed.is_empty()) { return .None }
+    let n = trimmed.len()
+
+    let slash: u64 = n
+    let semi: u64 = n
+    for i in 0..n {
+        let b = trimmed.byte(i)
+        if (b == 47u8 && slash == n) {
+            slash = i
+        } else if (b == 59u8) {
+            semi = i
+            break
+        }
+    }
+    if (slash == n || slash == 0u64 || slash >= semi) {
+        return .None
+    }
+    let type_raw = trim_ows(trimmed[0..slash].clone())
+    let sub_raw = trim_ows(trimmed[(slash + 1u64)..semi].clone())
+    if (!is_valid_token(type_raw) || !is_valid_token(sub_raw)) {
+        return .None
+    }
+    let type_name = ascii_lower(type_raw)
+    let subtype = ascii_lower(sub_raw)
+    let essence = "${type_name}/${subtype}"
+    let charset = ""
+    let boundary = ""
+    let params: Vec<MimeParam> = []
+
+    let pos = if (semi < n) { semi + 1u64 } else { n }
+    while (pos < n && params.len() < MAX_MIME_PARAMS) {
+        while (pos < n && (is_ows(trimmed.byte(pos)) || trimmed.byte(pos) == 59u8)) {
+            pos += 1u64
+        }
+        if (pos >= n) { break }
+        let name_start = pos
+        while (pos < n && trimmed.byte(pos) != 61u8 && trimmed.byte(pos) != 59u8) {
+            pos += 1u64
+        }
+        if (pos >= n || trimmed.byte(pos) != 61u8) {
+            // Parameter without `=`; skip to next `;`.
+            while (pos < n && trimmed.byte(pos) != 59u8) { pos += 1u64 }
+            continue
+        }
+        let pname_raw = trim_ows(trimmed[name_start..pos].clone())
+        pos += 1u64 // skip '='
+        while (pos < n && is_ows(trimmed.byte(pos))) { pos += 1u64 }
+
+        let pval = ""
+        if (pos < n && trimmed.byte(pos) == 34u8) {
+            // Quoted string with backslash escapes.
+            pos += 1u64
+            let vstart_q = pos
+            let vb = std.bytes.Bytes.new()
+            while (pos < n) {
+                let ch = trimmed.byte(pos)
+                pos += 1u64
+                if (ch == 92u8 && pos < n) {
+                    vb.push_byte(trimmed.byte(pos))
+                    pos += 1u64
+                } else if (ch == 34u8) {
+                    break
+                } else {
+                    vb.push_byte(ch)
+                }
+            }
+            while (pos < n && trimmed.byte(pos) != 59u8) { pos += 1u64 }
+            let q_ok = true
+            pval = vb.to_str() catch {
+                Malformed { .. } => {
+                    q_ok = false
+                    trimmed[vstart_q..pos].clone()
+                }
+            }
+            if (!q_ok) { continue }
+        } else {
+            let vstart = pos
+            while (pos < n && trimmed.byte(pos) != 59u8) { pos += 1u64 }
+            pval = trim_ows(trimmed[vstart..pos].clone())
+        }
+
+        if (!is_valid_token(pname_raw)) { continue }
+        let pname = ascii_lower(pname_raw)
+        let dup = for k in 0..params.len() {
+            if (params[k].name == pname) {
+                break true
+            }
+        } else {
+            false
+        }
+        if (dup) { continue }
+        if (pname == "charset") {
+            charset = ascii_lower(pval)
+        } else if (pname == "boundary") {
+            boundary = pval.clone()
+        }
+        params.push(MimeParam { name: move pname, value: move pval })
+    }
+
+    .Some(MediaType {
+        type_name: move type_name,
+        subtype: move subtype,
+        essence: move essence,
+        charset: move charset,
+        boundary: move boundary,
+        params: move params,
+    })
+}
+
+/// Extracts the lowercased `charset` parameter from a `Content-Type` header (or `""`).
+pub fn extract_charset(header: str) -> str {
+    if (parse_content_type(header) is .Some(mt)) {
+        return mt.charset
+    }
+    ""
+}
+
+priv fn starts_with_bytes(data: [u8], pat: [u8]) -> bool {
+    if (data.len() < pat.len()) { return false }
+    for i in 0..pat.len() {
+        if (data[i] != pat[i]) { return false }
+    }
+    true
+}
+
+priv fn eq_4(data: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    off + 4u64 <= data.len()
+        && data[off] == a
+        && data[off + 1u64] == b
+        && data[off + 2u64] == c
+        && data[off + 3u64] == d
+}
+
+priv fn eq_ci_prefix(data: [u8], start: u64, pat: [u8]) -> bool {
+    if (start + pat.len() > data.len()) { return false }
+    for i in 0..pat.len() {
+        if (ascii_lower_byte(data[start + i]) != pat[i]) { return false }
+    }
+    true
+}
+
+priv fn skip_ws_and_bom(data: [u8]) -> u64 {
+    let i: u64 = 0u64
+    let n = data.len()
+    if (n >= 3u64 && data[0] == 0xEFu8 && data[1] == 0xBBu8 && data[2] == 0xBFu8) {
+        i = 3u64
+    }
+    while (i < n && is_http_ws(data[i])) {
+        i += 1u64
+    }
+    i
+}
+
+/// WHATWG MIME Sniffing §6.1 image type pattern matching.
+pub fn sniff_image_type(data: [u8]) -> str {
+    let n = data.len()
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (n >= 8u64 && data[0] == 0x89u8 && data[1] == 0x50u8 && data[2] == 0x4Eu8 && data[3] == 0x47u8
+        && data[4] == 0x0Du8 && data[5] == 0x0Au8 && data[6] == 0x1Au8 && data[7] == 0x0Au8) {
+        return "image/png"
+    }
+    // JPEG: FF D8 FF
+    if (n >= 3u64 && data[0] == 0xFFu8 && data[1] == 0xD8u8 && data[2] == 0xFFu8) {
+        return "image/jpeg"
+    }
+    // GIF87a / GIF89a
+    if (n >= 6u64 && eq_4(data, 0u64, 71u8, 73u8, 70u8, 56u8)
+        && (data[4] == 55u8 || data[4] == 57u8) && data[5] == 97u8) {
+        return "image/gif"
+    }
+    // WebP: "RIFF" ???? "WEBP"
+    if (n >= 12u64 && eq_4(data, 0u64, 82u8, 73u8, 70u8, 70u8) && eq_4(data, 8u64, 87u8, 69u8, 66u8, 80u8)) {
+        return "image/webp"
+    }
+    // BMP: "BM"
+    if (n >= 2u64 && data[0] == 66u8 && data[1] == 77u8) {
+        return "image/bmp"
+    }
+    // ICO: 00 00 01 00 / CUR: 00 00 02 00
+    if (n >= 4u64 && data[0] == 0u8 && data[1] == 0u8 && (data[2] == 1u8 || data[2] == 2u8) && data[3] == 0u8) {
+        return "image/x-icon"
+    }
+    // AVIF / HEIF ISO BMFF `ftyp`
+    if (n >= 12u64 && eq_4(data, 4u64, 102u8, 116u8, 121u8, 112u8)) {
+        if (eq_4(data, 8u64, 97u8, 118u8, 105u8, 102u8) || eq_4(data, 8u64, 97u8, 118u8, 105u8, 115u8)) {
+            return "image/avif"
+        }
+        if (eq_4(data, 8u64, 104u8, 101u8, 105u8, 99u8) || eq_4(data, 8u64, 104u8, 101u8, 105u8, 120u8)
+            || eq_4(data, 8u64, 109u8, 105u8, 102u8, 49u8)) {
+            return "image/heif"
+        }
+    }
+    // SVG (XML/root `<svg`)
+    let s = skip_ws_and_bom(data)
+    let svg_pat = [60u8, 115u8, 118u8, 103u8] // "<svg"
+    if (eq_ci_prefix(data, s, svg_pat)) {
+        if (s + 4u64 < n) {
+            let next = data[s + 4u64]
+            if (is_http_ws(next) || next == 62u8 || next == 47u8) {
+                return "image/svg+xml"
+            }
+        }
+    }
+    ""
+}
+
+/// WHATWG MIME Sniffing §6.2 audio/video type pattern matching.
+pub fn sniff_audio_video_type(data: [u8]) -> str {
+    let n = data.len()
+    // Ogg: "OggS\0"
+    if (n >= 5u64 && eq_4(data, 0u64, 79u8, 103u8, 103u8, 83u8) && data[4] == 0u8) {
+        return "application/ogg"
+    }
+    // WebM / Matroska EBML: 1A 45 DF A3
+    if (n >= 4u64 && data[0] == 0x1Au8 && data[1] == 0x45u8 && data[2] == 0xDFu8 && data[3] == 0xA3u8) {
+        return "video/webm"
+    }
+    // FLAC: "fLaC"
+    if (eq_4(data, 0u64, 102u8, 76u8, 97u8, 67u8)) {
+        return "audio/flac"
+    }
+    // WAV: "RIFF" ???? "WAVE"
+    if (n >= 12u64 && eq_4(data, 0u64, 82u8, 73u8, 70u8, 70u8) && eq_4(data, 8u64, 87u8, 65u8, 86u8, 69u8)) {
+        return "audio/wave"
+    }
+    // AIFF: "FORM" ???? "AIFF"
+    if (n >= 12u64 && eq_4(data, 0u64, 70u8, 79u8, 82u8, 77u8) && eq_4(data, 8u64, 65u8, 73u8, 70u8, 70u8)) {
+        return "audio/aiff"
+    }
+    // MIDI: "MThd"
+    if (eq_4(data, 0u64, 77u8, 84u8, 104u8, 100u8)) {
+        return "audio/midi"
+    }
+    // MP3 ID3 tag: "ID3"
+    if (n >= 3u64 && data[0] == 73u8 && data[1] == 68u8 && data[2] == 51u8) {
+        return "audio/mpeg"
+    }
+    // MP3 frame sync (FF FB / FF F3 / FF F2 / FF E0..FF FF with valid layer != 0)
+    if (n >= 2u64 && data[0] == 0xFFu8 && (data[1] & 0xE0u8) == 0xE0u8 && (data[1] & 0x06u8) != 0u8) {
+        return "audio/mpeg"
+    }
+    // MP4 / M4A ISO BMFF `ftyp`
+    if (n >= 12u64 && eq_4(data, 4u64, 102u8, 116u8, 121u8, 112u8)) {
+        if (eq_4(data, 8u64, 77u8, 52u8, 65u8, 32u8)) {
+            return "audio/mp4"
+        }
+        if (eq_4(data, 8u64, 105u8, 115u8, 111u8, 109u8)
+            || eq_4(data, 8u64, 109u8, 112u8, 52u8, 49u8)
+            || eq_4(data, 8u64, 109u8, 112u8, 52u8, 50u8)
+            || eq_4(data, 8u64, 77u8, 52u8, 86u8, 32u8)
+            || eq_4(data, 8u64, 113u8, 116u8, 32u8, 32u8)) {
+            return "video/mp4"
+        }
+    }
+    ""
+}
+
+/// WHATWG MIME Sniffing §6.3 font type pattern matching.
+pub fn sniff_font_type(data: [u8]) -> str {
+    if (data.len() < 4u64) { return "" }
+    // WOFF2: "wOF2"
+    if (eq_4(data, 0u64, 119u8, 79u8, 70u8, 50u8)) { return "font/woff2" }
+    // WOFF1: "wOFF"
+    if (eq_4(data, 0u64, 119u8, 79u8, 70u8, 70u8)) { return "font/woff" }
+    // TrueType 1.0 / "true"
+    if (eq_4(data, 0u64, 0u8, 1u8, 0u8, 0u8) || eq_4(data, 0u64, 116u8, 114u8, 117u8, 101u8)) { return "font/ttf" }
+    // OpenType CFF: "OTTO"
+    if (eq_4(data, 0u64, 79u8, 84u8, 84u8, 79u8)) { return "font/otf" }
+    // TrueType Collection: "ttcf"
+    if (eq_4(data, 0u64, 116u8, 116u8, 99u8, 102u8)) { return "font/collection" }
+    ""
+}
+
+/// Sniffs common archive, executable, and document magic headers.
+pub fn sniff_archive_or_doc_type(data: [u8]) -> str {
+    let n = data.len()
+    // WASM: "\0asm\x01\x00\x00\x00"
+    let wasm_pat = [0u8, 97u8, 115u8, 109u8, 1u8, 0u8, 0u8, 0u8]
+    if (starts_with_bytes(data, wasm_pat)) { return "application/wasm" }
+    // PDF: "%PDF-"
+    let pdf_pat = [37u8, 80u8, 68u8, 70u8, 45u8]
+    if (starts_with_bytes(data, pdf_pat)) { return "application/pdf" }
+    // GZIP: 1F 8B 08
+    if (n >= 3u64 && data[0] == 0x1Fu8 && data[1] == 0x8Bu8 && data[2] == 0x08u8) {
+        return "application/x-gzip"
+    }
+    // ZIP: "PK\x03\x04"
+    if (eq_4(data, 0u64, 80u8, 75u8, 3u8, 4u8)) {
+        return "application/zip"
+    }
+    // PostScript: "%!PS-Adobe-"
+    let ps_pat = [37u8, 33u8, 80u8, 83u8, 45u8, 65u8, 100u8, 111u8, 98u8, 101u8, 45u8]
+    if (starts_with_bytes(data, ps_pat)) { return "application/postscript" }
+    ""
+}
+
+/// WHATWG MIME Sniffing §3 definition of a binary data byte.
+pub fn is_binary_data_byte(b: u8) -> bool {
+    b <= 0x08u8 || b == 0x0Bu8 || (b >= 0x0Eu8 && b <= 0x1Au8) || (b >= 0x1Cu8 && b <= 0x1Fu8)
+}
+
+priv fn sniff_text_markup(data: [u8]) -> str {
+    let s = skip_ws_and_bom(data)
+    if (s >= data.len()) { return "" }
+    let doctype = [60u8, 33u8, 100u8, 111u8, 99u8, 116u8, 121u8, 112u8, 101u8, 32u8, 104u8, 116u8, 109u8, 108u8]
+    let html_tag = [60u8, 104u8, 116u8, 109u8, 108u8]
+    let head_tag = [60u8, 104u8, 101u8, 97u8, 100u8]
+    let script_tag = [60u8, 115u8, 99u8, 114u8, 105u8, 112u8, 116u8]
+    let xml_decl = [60u8, 63u8, 120u8, 109u8, 108u8]
+    if (eq_ci_prefix(data, s, doctype)
+        || eq_ci_prefix(data, s, html_tag)
+        || eq_ci_prefix(data, s, head_tag)
+        || eq_ci_prefix(data, s, script_tag)) {
+        return "text/html"
+    }
+    if (eq_ci_prefix(data, s, xml_decl)) {
+        return "text/xml"
+    }
+    ""
+}
+
+/// Computes the effective MIME type per WHATWG MIME Sniffing §7.
+/// Honors `no_sniff` (`X-Content-Type-Options: nosniff`).
+pub fn sniff_mime_type(declared: str, data: [u8], no_sniff: bool) -> str {
+    let parsed = parse_content_type(declared)
+    if (no_sniff) {
+        if (parsed is .Some(mt)) {
+            return mt.essence
+        }
+        return "application/octet-stream"
+    }
+    let essence = if (parsed is .Some(mt)) { mt.essence } else { "" }
+    let unknown = essence.is_empty()
+        || essence == "unknown/unknown"
+        || essence == "application/unknown"
+        || essence == "*/*"
+        || essence == "application/octet-stream"
+
+    if (!unknown && essence != "text/plain") {
+        return essence
+    }
+
+    // Check UTF-16/UTF-8 BOMs first per §7.2.
+    if (data.len() >= 2u64 && ((data[0] == 0xFEu8 && data[1] == 0xFFu8) || (data[0] == 0xFFu8 && data[1] == 0xFEu8))) {
+        return "text/plain"
+    }
+    if (data.len() >= 3u64 && data[0] == 0xEFu8 && data[1] == 0xBBu8 && data[2] == 0xBFu8) {
+        return "text/plain"
+    }
+
+    if (unknown) {
+        let markup = sniff_text_markup(data)
+        if (!markup.is_empty()) { return markup }
+        let img = sniff_image_type(data)
+        if (!img.is_empty()) { return img }
+        let av = sniff_audio_video_type(data)
+        if (!av.is_empty()) { return av }
+        let fnt = sniff_font_type(data)
+        if (!fnt.is_empty()) { return fnt }
+        let doc = sniff_archive_or_doc_type(data)
+        if (!doc.is_empty()) { return doc }
+    }
+
+    let limit = if (data.len() < MAX_SNIFF_BYTES) { data.len() } else { MAX_SNIFF_BYTES }
+    for i in 0..limit {
+        if (is_binary_data_byte(data[i])) {
+            return "application/octet-stream"
+        }
+    }
+    "text/plain"
+}
+
+/// Parses an RFC 9111 §5.2 `Cache-Control` header (handles quoted field lists & overflow clamping).
+pub fn parse_cache_control(header: str) -> CacheControl {
+    let cc = CacheControl {
+        public_dir: false,
+        private_dir: false,
+        no_cache: false,
+        no_store: false,
+        no_transform: false,
+        must_revalidate: false,
+        proxy_revalidate: false,
+        immutable: false,
+        only_if_cached: false,
+        has_max_age: false,
+        max_age: 0u64,
+        has_s_maxage: false,
+        s_maxage: 0u64,
+        has_stale_while_revalidate: false,
+        stale_while_revalidate: 0u64,
+        has_stale_if_error: false,
+        stale_if_error: 0u64,
+        has_min_fresh: false,
+        min_fresh: 0u64,
+        has_max_stale: false,
+        has_max_stale_limit: false,
+        max_stale: 0u64,
+    }
+    let n = header.len()
+    let pos: u64 = 0u64
+    while (pos < n) {
+        while (pos < n && (is_ows(header.byte(pos)) || header.byte(pos) == 44u8)) {
+            pos += 1u64
+        }
+        if (pos >= n) { break }
+        let nstart = pos
+        while (pos < n && header.byte(pos) != 61u8 && header.byte(pos) != 44u8) {
+            pos += 1u64
+        }
+        let dname = ascii_lower(trim_ows(header[nstart..pos].clone()))
+        let has_val = false
+        let dval = ""
+        if (pos < n && header.byte(pos) == 61u8) {
+            has_val = true
+            pos += 1u64
+            while (pos < n && is_ows(header.byte(pos))) { pos += 1u64 }
+            if (pos < n && header.byte(pos) == 34u8) {
+                pos += 1u64
+                let vstart_q = pos
+                let vb = std.bytes.Bytes.new()
+                while (pos < n) {
+                    let ch = header.byte(pos)
+                    pos += 1u64
+                    if (ch == 92u8 && pos < n) {
+                        vb.push_byte(header.byte(pos))
+                        pos += 1u64
+                    } else if (ch == 34u8) {
+                        break
+                    } else {
+                        vb.push_byte(ch)
+                    }
+                }
+                while (pos < n && header.byte(pos) != 44u8) { pos += 1u64 }
+                dval = vb.to_str() catch {
+                    Malformed { .. } => header[vstart_q..pos].clone()
+                }
+            } else {
+                let vstart = pos
+                while (pos < n && header.byte(pos) != 44u8) { pos += 1u64 }
+                dval = trim_ows(header[vstart..pos].clone())
+            }
+        }
+        if (dname == "public") { cc.public_dir = true }
+        else if (dname == "private") { cc.private_dir = true }
+        else if (dname == "no-cache") { cc.no_cache = true }
+        else if (dname == "no-store") { cc.no_store = true }
+        else if (dname == "no-transform") { cc.no_transform = true }
+        else if (dname == "must-revalidate") { cc.must_revalidate = true }
+        else if (dname == "proxy-revalidate") { cc.proxy_revalidate = true }
+        else if (dname == "immutable") { cc.immutable = true }
+        else if (dname == "only-if-cached") { cc.only_if_cached = true }
+        else if (dname == "max-age" && has_val) {
+            if (parse_delta_seconds(dval) is .Some(v)) {
+                cc.has_max_age = true
+                cc.max_age = v
+            }
+        } else if (dname == "s-maxage" && has_val) {
+            if (parse_delta_seconds(dval) is .Some(v)) {
+                cc.has_s_maxage = true
+                cc.s_maxage = v
+            }
+        } else if (dname == "stale-while-revalidate" && has_val) {
+            if (parse_delta_seconds(dval) is .Some(v)) {
+                cc.has_stale_while_revalidate = true
+                cc.stale_while_revalidate = v
+            }
+        } else if (dname == "stale-if-error" && has_val) {
+            if (parse_delta_seconds(dval) is .Some(v)) {
+                cc.has_stale_if_error = true
+                cc.stale_if_error = v
+            }
+        } else if (dname == "min-fresh" && has_val) {
+            if (parse_delta_seconds(dval) is .Some(v)) {
+                cc.has_min_fresh = true
+                cc.min_fresh = v
+            }
+        } else if (dname == "max-stale") {
+            cc.has_max_stale = true
+            if (has_val) {
+                if (parse_delta_seconds(dval) is .Some(v)) {
+                    cc.has_max_stale_limit = true
+                    cc.max_stale = v
+                }
+            }
+        }
+    }
+    cc
+}
+
+priv fn parse_q_milli(raw: str) -> Option<u16> {
+    let t = trim_ows(raw)
+    if (t.is_empty()) { return .None }
+    let b0 = t.byte(0)
+    if (b0 == 49u8) {
+        // "1" or "1.0" / "1.00" / "1.000"
+        if (t.len() == 1u64) { return .Some(1000u16) }
+        if (t.byte(1) != 46u8 || t.len() > 5u64) { return .None }
+        for i in 2..t.len() {
+            if (t.byte(i) != 48u8) { return .None }
+        }
+        return .Some(1000u16)
+    }
+    if (b0 == 48u8) {
+        if (t.len() == 1u64) { return .Some(0u16) }
+        if (t.byte(1) != 46u8 || t.len() > 5u64) { return .None }
+        let val: u16 = 0u16
+        let weight: u16 = 100u16
+        for i in 2..t.len() {
+            let ch = t.byte(i)
+            if (ch < 48u8 || ch > 57u8) { return .None }
+            val += (ch - 48u8).to_u16() * weight
+            weight /= 10u16
+        }
+        return .Some(val)
+    }
+    .None
+}
+
+/// Parses an RFC 9110 §12.5.3 `Accept-Encoding` header into `(name, q_milli)` entries.
+pub fn parse_accept_encoding(header: str) -> Vec<EncodingPref> {
+    let out: Vec<EncodingPref> = []
+    let parts = header.split(",")
+    for i in 0..parts.len() {
+        if (out.len() >= MAX_ACCEPT_ENCODINGS) { break }
+        let item = trim_ows(parts[i])
+        if (item.is_empty()) { continue }
+        let segs = item.split(";")
+        let name = ascii_lower(trim_ows(segs[0]))
+        if (name.is_empty() || (name != "*" && !is_valid_token(name))) { continue }
+        let q: u16 = 1000u16
+        let valid = for j in 1..segs.len() {
+            let p = trim_ows(segs[j])
+            if (p.len() >= 2u64 && ascii_lower_byte(p.byte(0)) == 113u8 && p.byte(1) == 61u8) {
+                let .Some(parsed_q) = parse_q_milli(p[2..p.len()].clone()) else {
+                    break false
+                }
+                q = parsed_q
+            }
+        } else {
+            true
+        }
+        if (valid) {
+            out.push(EncodingPref { name: move name, q_milli: q })
+        }
+    }
+    out
+}
+
+/// Negotiates the best supported content encoding per RFC 9110 §12.5.3.
+/// Returns `""` when no supported encoding is acceptable.
+pub fn negotiate_encoding(header: str, supported: [str]) -> str {
+    let prefs = parse_accept_encoding(header)
+    if (prefs.is_empty() || supported.is_empty()) { return "" }
+    let has_star = false
+    let star_q: u16 = 0u16
+    for i in 0..prefs.len() {
+        if (prefs[i].name == "*") {
+            has_star = true
+            star_q = prefs[i].q_milli
+        }
+    }
+    let best_name = ""
+    let best_q: u16 = 0u16
+    for i in 0..supported.len() {
+        let cand = ascii_lower(supported[i])
+        let found = false
+        let cand_q: u16 = 0u16
+        for j in 0..prefs.len() {
+            if (prefs[j].name == cand) {
+                found = true
+                cand_q = prefs[j].q_milli
+                break
+            }
+        }
+        let eff_q = if (found) { cand_q } else if (has_star) { star_q } else { 0u16 }
+        if (eff_q > best_q) {
+            best_q = eff_q
+            best_name = move cand
+        }
+    }
+    best_name
+}
