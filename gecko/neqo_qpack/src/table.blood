@@ -1,0 +1,275 @@
+namespace fireblood_gecko_neqo_qpack
+
+// RFC 9204 §3.2 dynamic header table matching Mozilla neqo-qpack's `table.rs`.
+// Entries are appended oldest -> newest with a logical `head` cursor so both
+// insert (push back) and evict (advance head) are O(1) amortized.
+
+pub const ADDITIONAL_TABLE_ENTRY_SIZE: u64 = 32u64
+
+pub struct DynamicEntry {
+    pub abs_index: u64
+    pub name: Vec<u8>
+    pub value: Vec<u8>
+    pub refs: u64
+}
+
+pub fn dynamic_entry_size(e: DynamicEntry) -> u64 {
+    e.name.len() + e.value.len() + ADDITIONAL_TABLE_ENTRY_SIZE
+}
+
+pub fn dynamic_entry_can_reduce(e: DynamicEntry, first_not_acked: u64) -> bool {
+    e.refs == 0u64 && e.abs_index < first_not_acked
+}
+
+pub struct HeaderTable {
+    pub entries: Vec<DynamicEntry>
+    pub head: u64
+    pub capacity: u64
+    pub used: u64
+    pub base: u64
+    pub acked_inserts_cnt: u64
+}
+
+pub fn header_table_new(is_encoder: bool) -> HeaderTable {
+    let acked = if is_encoder { 0u64 } else { std.u64.MAX }
+    HeaderTable {
+        entries: [],
+        head: 0u64,
+        capacity: 0u64,
+        used: 0u64,
+        base: 0u64,
+        acked_inserts_cnt: acked,
+    }
+}
+
+pub fn header_table_len(t: HeaderTable) -> u64 {
+    if t.entries.len() <= t.head { 0u64 } else { t.entries.len() - t.head }
+}
+
+pub fn header_table_max_entries(t: HeaderTable) -> u64 {
+    t.capacity / ADDITIONAL_TABLE_ENTRY_SIZE
+}
+
+pub fn header_table_compact(mut t: HeaderTable) {
+    if t.head == 0u64 {
+        return
+    }
+    if t.head == t.entries.len() {
+        t.entries.clear()
+        t.head = 0u64
+        return
+    }
+    if t.head >= 64u64 && t.head * 2u64 >= t.entries.len() {
+        let kept: Vec<DynamicEntry> = Vec.with_capacity(t.entries.len() - t.head)
+        for i in t.head..t.entries.len() {
+            kept.push(DynamicEntry {
+                abs_index: t.entries[i].abs_index,
+                name: t.entries[i].name.clone(),
+                value: t.entries[i].value.clone(),
+                refs: t.entries[i].refs,
+            })
+        }
+        t.entries = kept
+        t.head = 0u64
+    }
+}
+
+pub fn header_table_can_evict_to(t: HeaderTable, target: u64) -> bool {
+    let evictable: u64 = 0u64
+    for i in t.head..t.entries.len() {
+        if dynamic_entry_can_reduce(t.entries[i], t.acked_inserts_cnt) {
+            evictable += dynamic_entry_size(t.entries[i])
+        } else {
+            break
+        }
+    }
+    t.used <= target + evictable
+}
+
+pub fn header_table_evict_to(mut t: HeaderTable, target: u64) -> bool {
+    loop {
+        if t.used <= target {
+            header_table_compact(mut t)
+            return true
+        }
+        if t.head >= t.entries.len() {
+            return false
+        }
+        if !dynamic_entry_can_reduce(t.entries[t.head], t.acked_inserts_cnt) {
+            return false
+        }
+        t.used -= dynamic_entry_size(t.entries[t.head])
+        t.head += 1u64
+    }
+}
+
+pub fn header_table_set_capacity(mut t: HeaderTable, cap: u64) -> Result<(), QpackError> {
+    if cap > QPACK_TABLE_SIZE_LIMIT {
+        return .Err(.ChangeCapacity)
+    }
+    if !header_table_evict_to(mut t, cap) {
+        return .Err(.ChangeCapacity)
+    }
+    t.capacity = cap
+    .Ok(())
+}
+
+pub fn header_table_insert_possible(t: HeaderTable, entry_size: u64) -> bool {
+    entry_size <= t.capacity && header_table_can_evict_to(t, t.capacity - entry_size)
+}
+
+pub fn header_table_insert(mut t: HeaderTable, name: [u8], value: [u8]) -> Result<u64, QpackError> {
+    let esize = name.len() + value.len() + ADDITIONAL_TABLE_ENTRY_SIZE
+    if esize > t.capacity {
+        return .Err(.DynamicTableFull)
+    }
+    if !header_table_evict_to(mut t, t.capacity - esize) {
+        return .Err(.DynamicTableFull)
+    }
+    let idx = t.base
+    t.base += 1u64
+    t.used += esize
+    t.entries.push(DynamicEntry {
+        abs_index: idx,
+        name: name.to_vec(),
+        value: value.to_vec(),
+        refs: 0u64,
+    })
+    .Ok(idx)
+}
+
+// Resolves a dynamic table entry using `rel_index` (0 = newest at `base - 1`) or
+// post-base index when `post == true` (RFC 9204 §3.2.4 / §3.2.6).
+pub fn header_table_get_dynamic_pos(t: HeaderTable, index: u64, base: u64, post: bool) -> Result<u64, QpackError> {
+    let rel = if post {
+        if base > std.u64.MAX - index {
+            return .Err(.IntegerOverflow)
+        }
+        let s = base + index
+        if s == std.u64.MAX {
+            return .Err(.IntegerOverflow)
+        }
+        let abs_plus_1 = s + 1u64
+        if t.base < abs_plus_1 {
+            return .Err(.HeaderLookup)
+        }
+        t.base - abs_plus_1
+    } else {
+        if t.base > std.u64.MAX - index {
+            return .Err(.IntegerOverflow)
+        }
+        let sum = t.base + index
+        if sum < base {
+            return .Err(.HeaderLookup)
+        }
+        sum - base
+    }
+    let live = header_table_len(t)
+    if rel >= live {
+        return .Err(.HeaderLookup)
+    }
+    .Ok(t.entries.len() - 1u64 - rel)
+}
+
+pub fn header_table_get_dynamic_field(t: HeaderTable, index: u64, base: u64, post: bool) -> Result<HeaderField, QpackError> {
+    let pos = header_table_get_dynamic_pos(t, index, base, post)?
+    .Ok(HeaderField {
+        name: t.entries[pos].name.clone(),
+        value: t.entries[pos].value.clone(),
+    })
+}
+
+pub fn header_table_get_dynamic_abs(t: HeaderTable, index: u64, base: u64, post: bool) -> Result<u64, QpackError> {
+    let pos = header_table_get_dynamic_pos(t, index, base, post)?
+    .Ok(t.entries[pos].abs_index)
+}
+
+pub fn header_table_insert_with_name_ref(mut t: HeaderTable, is_static: bool, name_index: u64, value: [u8]) -> Result<u64, QpackError> {
+    let name: Vec<u8> = if is_static {
+        let se = static_table_get(name_index)?
+        std.bytes.of_str(se.name)
+    } else {
+        let pos = header_table_get_dynamic_pos(t, name_index, t.base, false)?
+        t.entries[pos].name.clone()
+    }
+    header_table_insert(mut t, name.view_of(), value)
+}
+
+pub fn header_table_duplicate(mut t: HeaderTable, rel_index: u64) -> Result<u64, QpackError> {
+    let pos = header_table_get_dynamic_pos(t, rel_index, t.base, false)?
+    let name = t.entries[pos].name.clone()
+    let value = t.entries[pos].value.clone()
+    header_table_insert(mut t, name.view_of(), value.view_of())
+}
+
+pub fn header_table_add_ref(mut t: HeaderTable, abs_index: u64) -> Result<(), QpackError> {
+    if t.base <= abs_index {
+        return .Err(.HeaderLookup)
+    }
+    let rel = t.base - abs_index - 1u64
+    let live = header_table_len(t)
+    if rel >= live {
+        return .Err(.HeaderLookup)
+    }
+    let pos = t.entries.len() - 1u64 - rel
+    t.entries[pos].refs += 1u64
+    .Ok(())
+}
+
+pub fn header_table_remove_ref(mut t: HeaderTable, abs_index: u64) -> Result<(), QpackError> {
+    if t.base <= abs_index {
+        return .Err(.HeaderLookup)
+    }
+    let rel = t.base - abs_index - 1u64
+    let live = header_table_len(t)
+    if rel >= live {
+        return .Err(.HeaderLookup)
+    }
+    let pos = t.entries.len() - 1u64 - rel
+    if t.entries[pos].refs == 0u64 {
+        return .Err(.InvalidArgument)
+    }
+    t.entries[pos].refs -= 1u64
+    .Ok(())
+}
+
+pub fn header_table_increment_acked(mut t: HeaderTable, increment: u64) -> Result<(), QpackError> {
+    if t.acked_inserts_cnt > std.u64.MAX - increment {
+        return .Err(.IncrementAck)
+    }
+    let next = t.acked_inserts_cnt + increment
+    if next > t.base {
+        return .Err(.IncrementAck)
+    }
+    t.acked_inserts_cnt = next
+    .Ok(())
+}
+
+// Searches static then dynamic table (newest first). Exact static match wins outright;
+// static name-only match beats dynamic name-only match (matching neqo-qpack).
+pub fn header_table_lookup(t: HeaderTable, name: [u8], value: [u8], can_block: bool) -> Option<LookupResult> {
+    let static_match = static_lookup(name, value)
+    if static_match is .Some(sm) {
+        if sm.value_matches {
+            return .Some(sm)
+        }
+    }
+    let name_match = static_match
+    let live = header_table_len(t)
+    for rel in 0..live {
+        let pos = t.entries.len() - 1u64 - rel
+        let entry = t.entries[pos]
+        if !can_block && entry.abs_index >= t.acked_inserts_cnt {
+            continue
+        }
+        if bytes_eq(entry.name.view_of(), name) {
+            if bytes_eq(entry.value.view_of(), value) {
+                return .Some(LookupResult { index: entry.abs_index, static_table: false, value_matches: true })
+            }
+            if name_match.is_none() {
+                name_match = .Some(LookupResult { index: entry.abs_index, static_table: false, value_matches: false })
+            }
+        }
+    }
+    name_match
+}

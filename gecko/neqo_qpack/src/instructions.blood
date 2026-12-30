@@ -1,0 +1,203 @@
+namespace fireblood_gecko_neqo_qpack
+
+// RFC 9204 §4.3 Encoder instructions & §4.4 Decoder instructions.
+// Supports both slice encode/decode and streaming byte-by-byte decoding.
+
+pub enum EncoderInstruction {
+    SetCapacity { value: u64 }
+    InsertWithNameRefStatic { index: u64, value: Vec<u8> }
+    InsertWithNameRefDynamic { index: u64, value: Vec<u8> }
+    InsertWithLiteralName { name: Vec<u8>, value: Vec<u8> }
+    Duplicate { index: u64 }
+}
+
+pub fn encoder_instruction_clone(inst: EncoderInstruction) -> EncoderInstruction {
+    match inst {
+        .SetCapacity { value } => .SetCapacity { value }
+        .InsertWithNameRefStatic { index, value } => .InsertWithNameRefStatic { index, value: value.clone() }
+        .InsertWithNameRefDynamic { index, value } => .InsertWithNameRefDynamic { index, value: value.clone() }
+        .InsertWithLiteralName { name, value } => .InsertWithLiteralName { name: name.clone(), value: value.clone() }
+        .Duplicate { index } => .Duplicate { index }
+    }
+}
+
+pub fn encode_encoder_instruction(inst: EncoderInstruction, use_huffman: bool, mut out: Vec<u8>) {
+    match inst {
+        .SetCapacity { value } => {
+            encode_prefixed_int(mut out, PREFIX_ENCODER_CAPACITY, value)
+        }
+        .InsertWithNameRefStatic { index, value } => {
+            encode_prefixed_int(mut out, PREFIX_ENCODER_INSERT_NAME_REF_STATIC, index)
+            encode_string_literal(mut out, PREFIX_NO_PREFIX, value.view_of(), use_huffman)
+        }
+        .InsertWithNameRefDynamic { index, value } => {
+            encode_prefixed_int(mut out, PREFIX_ENCODER_INSERT_NAME_REF_DYNAMIC, index)
+            encode_string_literal(mut out, PREFIX_NO_PREFIX, value.view_of(), use_huffman)
+        }
+        .InsertWithLiteralName { name, value } => {
+            encode_string_literal(mut out, PREFIX_ENCODER_INSERT_NAME_LITERAL, name.view_of(), use_huffman)
+            encode_string_literal(mut out, PREFIX_NO_PREFIX, value.view_of(), use_huffman)
+        }
+        .Duplicate { index } => {
+            encode_prefixed_int(mut out, PREFIX_ENCODER_DUPLICATE, index)
+        }
+    }
+}
+
+pub fn decode_encoder_instruction(src: [u8], pos: u64, trie: HuffmanTrie) -> Result<(EncoderInstruction, u64), QpackError> {
+    if pos >= src.len() {
+        return .Err(.NeedMoreData)
+    }
+    let first = src[pos]
+    if prefix_matches(PREFIX_ENCODER_CAPACITY, first) {
+        let (v, next) = decode_prefixed_int(src, pos, PREFIX_ENCODER_CAPACITY.len)?
+        return .Ok((.SetCapacity { value: v }, next))
+    }
+    if prefix_matches(PREFIX_ENCODER_INSERT_NAME_REF_STATIC, first) {
+        let (idx, p1) = decode_prefixed_int(src, pos, PREFIX_ENCODER_INSERT_NAME_REF_STATIC.len)?
+        let (val, next) = decode_string_literal(src, p1, 0u8, trie)?
+        return .Ok((.InsertWithNameRefStatic { index: idx, value: val }, next))
+    }
+    if prefix_matches(PREFIX_ENCODER_INSERT_NAME_REF_DYNAMIC, first) {
+        let (idx, p1) = decode_prefixed_int(src, pos, PREFIX_ENCODER_INSERT_NAME_REF_DYNAMIC.len)?
+        let (val, next) = decode_string_literal(src, p1, 0u8, trie)?
+        return .Ok((.InsertWithNameRefDynamic { index: idx, value: val }, next))
+    }
+    if prefix_matches(PREFIX_ENCODER_INSERT_NAME_LITERAL, first) {
+        let (name, p1) = decode_string_literal(src, pos, PREFIX_ENCODER_INSERT_NAME_LITERAL.len, trie)?
+        let (val, next) = decode_string_literal(src, p1, 0u8, trie)?
+        return .Ok((.InsertWithLiteralName { name, value: val }, next))
+    }
+    if prefix_matches(PREFIX_ENCODER_DUPLICATE, first) {
+        let (idx, next) = decode_prefixed_int(src, pos, PREFIX_ENCODER_DUPLICATE.len)?
+        return .Ok((.Duplicate { index: idx }, next))
+    }
+    .Err(.EncoderStream)
+}
+
+@derive(Copy, Eq)
+pub enum DecoderInstruction {
+    InsertCountIncrement { increment: u64 }
+    HeaderAck { stream_id: u64 }
+    StreamCancellation { stream_id: u64 }
+}
+
+pub fn encode_decoder_instruction(inst: DecoderInstruction, mut out: Vec<u8>) {
+    match inst {
+        .InsertCountIncrement { increment } => {
+            encode_prefixed_int(mut out, PREFIX_DECODER_INSERT_COUNT_INC, increment)
+        }
+        .HeaderAck { stream_id } => {
+            encode_prefixed_int(mut out, PREFIX_DECODER_HEADER_ACK, stream_id)
+        }
+        .StreamCancellation { stream_id } => {
+            encode_prefixed_int(mut out, PREFIX_DECODER_STREAM_CANCEL, stream_id)
+        }
+    }
+}
+
+pub fn decode_decoder_instruction(src: [u8], pos: u64) -> Result<(DecoderInstruction, u64), QpackError> {
+    if pos >= src.len() {
+        return .Err(.NeedMoreData)
+    }
+    let first = src[pos]
+    if prefix_matches(PREFIX_DECODER_HEADER_ACK, first) {
+        let (sid, next) = decode_prefixed_int(src, pos, PREFIX_DECODER_HEADER_ACK.len)?
+        return .Ok((.HeaderAck { stream_id: sid }, next))
+    }
+    if prefix_matches(PREFIX_DECODER_STREAM_CANCEL, first) {
+        let (sid, next) = decode_prefixed_int(src, pos, PREFIX_DECODER_STREAM_CANCEL.len)?
+        return .Ok((.StreamCancellation { stream_id: sid }, next))
+    }
+    if prefix_matches(PREFIX_DECODER_INSERT_COUNT_INC, first) {
+        let (inc, next) = decode_prefixed_int(src, pos, PREFIX_DECODER_INSERT_COUNT_INC.len)?
+        // RFC 9204 §4.4.3: increment of 0 is a QPACK_DECODER_STREAM_ERROR.
+        if inc == 0u64 {
+            return .Err(.IncrementAck)
+        }
+        return .Ok((.InsertCountIncrement { increment: inc }, next))
+    }
+    .Err(.DecoderStream)
+}
+
+// Streaming decoder-instruction reader (split-chunk safe across arbitrary boundaries).
+pub struct DecoderInstructionStream {
+    pub buf: Vec<u8>
+    pub pos: u64
+}
+
+pub fn decoder_inst_stream_new() -> DecoderInstructionStream {
+    DecoderInstructionStream { buf: [], pos: 0u64 }
+}
+
+pub fn decoder_inst_stream_feed(mut s: DecoderInstructionStream, chunk: [u8]) -> Result<Vec<DecoderInstruction>, QpackError> {
+    for i in 0..chunk.len() {
+        s.buf.push(chunk[i])
+    }
+    let out: Vec<DecoderInstruction> = []
+    loop {
+        if s.pos >= s.buf.len() {
+            s.buf.clear()
+            s.pos = 0u64
+            return .Ok(out)
+        }
+        match decode_decoder_instruction(s.buf.view_of(), s.pos) {
+            .Ok((inst, next)) => {
+                out.push(inst)
+                s.pos = next
+            }
+            .Err(.NeedMoreData) => {
+                if s.pos > 0u64 {
+                    let rem = s.buf[s.pos..s.buf.len()].to_vec()
+                    s.buf = rem
+                    s.pos = 0u64
+                }
+                return .Ok(out)
+            }
+            .Err(e) => {
+                return .Err(e)
+            }
+        }
+    }
+}
+
+// Streaming encoder-instruction reader (split-chunk safe across arbitrary boundaries).
+pub struct EncoderInstructionStream {
+    pub buf: Vec<u8>
+    pub pos: u64
+}
+
+pub fn encoder_inst_stream_new() -> EncoderInstructionStream {
+    EncoderInstructionStream { buf: [], pos: 0u64 }
+}
+
+pub fn encoder_inst_stream_feed(mut s: EncoderInstructionStream, chunk: [u8], trie: HuffmanTrie) -> Result<Vec<EncoderInstruction>, QpackError> {
+    for i in 0..chunk.len() {
+        s.buf.push(chunk[i])
+    }
+    let out: Vec<EncoderInstruction> = []
+    loop {
+        if s.pos >= s.buf.len() {
+            s.buf.clear()
+            s.pos = 0u64
+            return .Ok(out)
+        }
+        match decode_encoder_instruction(s.buf.view_of(), s.pos, trie) {
+            .Ok((inst, next)) => {
+                out.push(inst)
+                s.pos = next
+            }
+            .Err(.NeedMoreData) => {
+                if s.pos > 0u64 {
+                    let rem = s.buf[s.pos..s.buf.len()].to_vec()
+                    s.buf = rem
+                    s.pos = 0u64
+                }
+                return .Ok(out)
+            }
+            .Err(e) => {
+                return .Err(e)
+            }
+        }
+    }
+}

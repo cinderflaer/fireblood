@@ -1,0 +1,466 @@
+namespace fireblood_gecko_neqo_qpack
+
+// RFC 9204 §4.5 Header Block encoding/decoding + stateful QpackEncoder/QpackDecoder
+// matching Mozilla neqo-qpack's `header_block.rs`, `encoder.rs`, and `decoder.rs`.
+
+pub struct HeaderBlockEncoder {
+    pub body: Vec<u8>
+    pub base: u64
+    pub use_huffman: bool
+    pub max_entries: u64
+    pub has_dynamic_ref: bool
+    pub max_dynamic_ref: u64
+}
+
+pub fn header_block_encoder_new(base: u64, use_huffman: bool, max_entries: u64) -> HeaderBlockEncoder {
+    HeaderBlockEncoder {
+        body: [],
+        base,
+        use_huffman,
+        max_entries,
+        has_dynamic_ref: false,
+        max_dynamic_ref: 0u64,
+    }
+}
+
+pub fn hb_record_ref(mut enc: HeaderBlockEncoder, abs_index: u64) {
+    if !enc.has_dynamic_ref || abs_index > enc.max_dynamic_ref {
+        enc.has_dynamic_ref = true
+        enc.max_dynamic_ref = abs_index
+    }
+}
+
+pub fn hb_encode_indexed_static(mut enc: HeaderBlockEncoder, index: u64) {
+    encode_prefixed_int(mut enc.body, PREFIX_FIELD_INDEX_STATIC, index)
+}
+
+pub fn hb_encode_indexed_dynamic(mut enc: HeaderBlockEncoder, abs_index: u64) {
+    if abs_index < enc.base {
+        encode_prefixed_int(mut enc.body, PREFIX_FIELD_INDEX_DYNAMIC, enc.base - abs_index - 1u64)
+    } else {
+        encode_prefixed_int(mut enc.body, PREFIX_FIELD_INDEX_DYNAMIC_POST, abs_index - enc.base)
+    }
+    hb_record_ref(mut enc, abs_index)
+}
+
+pub fn hb_encode_literal_name_ref(mut enc: HeaderBlockEncoder, is_static: bool, index: u64, value: [u8]) {
+    if is_static {
+        encode_prefixed_int(mut enc.body, PREFIX_FIELD_LIT_NAME_REF_STATIC, index)
+    } else if index < enc.base {
+        encode_prefixed_int(mut enc.body, PREFIX_FIELD_LIT_NAME_REF_DYNAMIC, enc.base - index - 1u64)
+        hb_record_ref(mut enc, index)
+    } else {
+        encode_prefixed_int(mut enc.body, PREFIX_FIELD_LIT_NAME_REF_DYNAMIC_POST, index - enc.base)
+        hb_record_ref(mut enc, index)
+    }
+    encode_string_literal(mut enc.body, PREFIX_NO_PREFIX, value, enc.use_huffman)
+}
+
+pub fn hb_encode_literal(mut enc: HeaderBlockEncoder, name: [u8], value: [u8]) {
+    encode_string_literal(mut enc.body, PREFIX_FIELD_LIT_NAME_LITERAL, name, enc.use_huffman)
+    encode_string_literal(mut enc.body, PREFIX_NO_PREFIX, value, enc.use_huffman)
+}
+
+pub fn hb_finish(enc: HeaderBlockEncoder) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(enc.body.len() + 8u64)
+    let enc_insert_cnt: u64 = 0u64
+    let delta = enc.base
+    let sign_prefix = PREFIX_BASE_POSITIVE
+    if enc.has_dynamic_ref && enc.max_entries > 0u64 {
+        let req_insert_cnt = enc.max_dynamic_ref + 1u64
+        enc_insert_cnt = (req_insert_cnt % (2u64 * enc.max_entries)) + 1u64
+        if req_insert_cnt <= enc.base {
+            delta = enc.base - req_insert_cnt
+            sign_prefix = PREFIX_BASE_POSITIVE
+        } else {
+            delta = req_insert_cnt - enc.base - 1u64
+            sign_prefix = PREFIX_BASE_NEGATIVE
+        }
+    }
+    encode_prefixed_int(mut out, PREFIX_NO_PREFIX, enc_insert_cnt)
+    encode_prefixed_int(mut out, sign_prefix, delta)
+    for i in 0..enc.body.len() {
+        out.push(enc.body[i])
+    }
+    out
+}
+
+// RFC 9204 §4.5.1.1 Required Insert Count decoding formula.
+pub fn calc_req_insert_cnt(encoded: u64, max_entries: u64, total_num_inserts: u64) -> Result<u64, QpackError> {
+    if encoded == 0u64 {
+        return .Ok(0u64)
+    }
+    if max_entries == 0u64 {
+        return .Err(.Decompression)
+    }
+    let full_range = 2u64 * max_entries
+    if encoded > full_range {
+        return .Err(.Decompression)
+    }
+    let max_value = total_num_inserts + max_entries
+    let max_wrapped = (max_value / full_range) * full_range
+    let req = max_wrapped + encoded - 1u64
+    if req > max_value {
+        if req < full_range {
+            return .Err(.Decompression)
+        }
+        req -= full_range
+    }
+    if req == 0u64 {
+        return .Err(.Decompression)
+    }
+    .Ok(req)
+}
+
+pub enum DecodeBlockResult {
+    Blocked { req_insert_cnt: u64 }
+    Headers { headers: Vec<HeaderField>, req_insert_cnt: u64 }
+}
+
+pub fn map_decomp<T>(move r: Result<T, QpackError>) -> Result<T, QpackError> {
+    match r {
+        .Ok(v) => .Ok(v)
+        .Err(_) => .Err(.Decompression)
+    }
+}
+
+pub fn decode_header_block_raw(src: [u8], table: HeaderTable, max_entries: u64, trie: HuffmanTrie) -> Result<DecodeBlockResult, QpackError> {
+    let (enc_ric, p1) = map_decomp(decode_prefixed_int(src, 0u64, 0u8))?
+    let req_insert_cnt = calc_req_insert_cnt(enc_ric, max_entries, table.base)?
+    if p1 >= src.len() {
+        return .Err(.Decompression)
+    }
+    let sign_neg = (src[p1] & 0x80u8) != 0u8
+    let (base_delta, pos) = map_decomp(decode_prefixed_int(src, p1, 1u8))?
+    let base = if sign_neg {
+        if req_insert_cnt <= base_delta {
+            return .Err(.Decompression)
+        }
+        req_insert_cnt - base_delta - 1u64
+    } else {
+        if req_insert_cnt > std.u64.MAX - base_delta {
+            return .Err(.Decompression)
+        }
+        req_insert_cnt + base_delta
+    }
+    if table.base < req_insert_cnt {
+        return .Ok(.Blocked { req_insert_cnt })
+    }
+
+    let headers: Vec<HeaderField> = []
+    let remaining = QPACK_MAX_LITERAL_LEN
+    loop {
+        if pos >= src.len() {
+            return .Ok(.Headers { headers, req_insert_cnt })
+        }
+        let b = src[pos]
+        let field = if prefix_matches(PREFIX_FIELD_INDEX_STATIC, b) {
+            let (idx, nxt) = map_decomp(decode_prefixed_int(src, pos, PREFIX_FIELD_INDEX_STATIC.len))?
+            pos = nxt
+            let se = map_decomp(static_table_get(idx))?
+            header_field_str(se.name, se.value)
+        } else if prefix_matches(PREFIX_FIELD_INDEX_DYNAMIC, b) {
+            let (idx, nxt) = map_decomp(decode_prefixed_int(src, pos, PREFIX_FIELD_INDEX_DYNAMIC.len))?
+            pos = nxt
+            let abs = map_decomp(header_table_get_dynamic_abs(table, idx, base, false))?
+            // RFC 9204 §2.2.3: dynamic ref must be strictly below Required Insert Count.
+            if abs >= req_insert_cnt {
+                return .Err(.Decompression)
+            }
+            map_decomp(header_table_get_dynamic_field(table, idx, base, false))?
+        } else if prefix_matches(PREFIX_FIELD_INDEX_DYNAMIC_POST, b) {
+            let (idx, nxt) = map_decomp(decode_prefixed_int(src, pos, PREFIX_FIELD_INDEX_DYNAMIC_POST.len))?
+            pos = nxt
+            let abs = map_decomp(header_table_get_dynamic_abs(table, idx, base, true))?
+            if abs >= req_insert_cnt {
+                return .Err(.Decompression)
+            }
+            map_decomp(header_table_get_dynamic_field(table, idx, base, true))?
+        } else if prefix_matches(PREFIX_FIELD_LIT_NAME_REF_STATIC, b) {
+            let (idx, p_val) = map_decomp(decode_prefixed_int(src, pos, PREFIX_FIELD_LIT_NAME_REF_STATIC.len))?
+            let se = map_decomp(static_table_get(idx))?
+            let (val, nxt) = map_decomp(decode_string_literal(src, p_val, 0u8, trie))?
+            pos = nxt
+            HeaderField { name: std.bytes.of_str(se.name), value: val }
+        } else if prefix_matches(PREFIX_FIELD_LIT_NAME_REF_DYNAMIC, b) {
+            let (idx, p_val) = map_decomp(decode_prefixed_int(src, pos, PREFIX_FIELD_LIT_NAME_REF_DYNAMIC.len))?
+            let abs = map_decomp(header_table_get_dynamic_abs(table, idx, base, false))?
+            if abs >= req_insert_cnt {
+                return .Err(.Decompression)
+            }
+            let df = map_decomp(header_table_get_dynamic_field(table, idx, base, false))?
+            let (val, nxt) = map_decomp(decode_string_literal(src, p_val, 0u8, trie))?
+            pos = nxt
+            HeaderField { name: df.name, value: val }
+        } else if prefix_matches(PREFIX_FIELD_LIT_NAME_LITERAL, b) {
+            let (name, p_val) = map_decomp(decode_string_literal(src, pos, PREFIX_FIELD_LIT_NAME_LITERAL.len, trie))?
+            let (val, nxt) = map_decomp(decode_string_literal(src, p_val, 0u8, trie))?
+            pos = nxt
+            HeaderField { name, value: val }
+        } else if prefix_matches(PREFIX_FIELD_LIT_NAME_REF_DYNAMIC_POST, b) {
+            let (idx, p_val) = map_decomp(decode_prefixed_int(src, pos, PREFIX_FIELD_LIT_NAME_REF_DYNAMIC_POST.len))?
+            let abs = map_decomp(header_table_get_dynamic_abs(table, idx, base, true))?
+            if abs >= req_insert_cnt {
+                return .Err(.Decompression)
+            }
+            let df = map_decomp(header_table_get_dynamic_field(table, idx, base, true))?
+            let (val, nxt) = map_decomp(decode_string_literal(src, p_val, 0u8, trie))?
+            pos = nxt
+            HeaderField { name: df.name, value: val }
+        } else {
+            return .Err(.Decompression)
+        }
+        let fsize = header_field_size(field)
+        if fsize > remaining {
+            return .Err(.Decompression)
+        }
+        remaining -= fsize
+        headers.push(field)
+    }
+}
+
+// High-level stateful QPACK encoder/decoder pair with encoder/decoder instruction streams.
+pub struct QpackEncoder {
+    pub table: HeaderTable
+    pub use_huffman: bool
+    pub max_table_size: u64
+    pub max_blocked_streams: u64
+    pub encoder_stream_buf: Vec<u8>
+    pub unacked_streams: Vec<(u64, Vec<u64>)>
+}
+
+pub fn qpack_encoder_new(max_table_size: u64, max_blocked_streams: u64, use_huffman: bool) -> Result<QpackEncoder, QpackError> {
+    let table = header_table_new(true)
+    header_table_set_capacity(mut table, max_table_size)?
+    let encoder_stream_buf: Vec<u8> = []
+    if max_table_size > 0u64 {
+        encode_encoder_instruction(.SetCapacity { value: max_table_size }, use_huffman, mut encoder_stream_buf)
+    }
+    .Ok(QpackEncoder {
+        table,
+        use_huffman,
+        max_table_size,
+        max_blocked_streams,
+        encoder_stream_buf,
+        unacked_streams: [],
+    })
+}
+
+pub fn qpack_encoder_take_instructions(mut enc: QpackEncoder) -> Vec<u8> {
+    std.mem.take(mut enc.encoder_stream_buf)
+}
+
+pub fn qpack_encoder_encode(mut enc: QpackEncoder, stream_id: u64, headers: [HeaderField]) -> Vec<u8> {
+    let base = enc.table.base
+    let max_entries = header_table_max_entries(enc.table)
+    let can_block = enc.unacked_streams.len() < enc.max_blocked_streams
+    let hb = header_block_encoder_new(base, enc.use_huffman, max_entries)
+    let refs: Vec<u64> = []
+
+    for i in 0..headers.len() {
+        let h = headers[i]
+        let name = h.name.view_of()
+        let value = h.value.view_of()
+        let look = header_table_lookup(enc.table, name, value, can_block)
+        if look is .Some(lr) {
+            if lr.value_matches {
+                if lr.static_table {
+                    hb_encode_indexed_static(mut hb, lr.index)
+                } else {
+                    hb_encode_indexed_dynamic(mut hb, lr.index)
+                    let _r = header_table_add_ref(mut enc.table, lr.index)
+                    refs.push(lr.index)
+                }
+            } else {
+                // Value mismatch: optionally insert into dynamic table when permitted.
+                let inserted: Option<u64> = if can_block && enc.table.capacity > 0u64 {
+                    let esize = name.len() + value.len() + ADDITIONAL_TABLE_ENTRY_SIZE
+                    if header_table_insert_possible(enc.table, esize) {
+                        match header_table_insert(mut enc.table, name, value) {
+                            .Ok(abs) => {
+                                encode_encoder_instruction(
+                                    .InsertWithLiteralName { name: name.to_vec(), value: value.to_vec() },
+                                    enc.use_huffman,
+                                    mut enc.encoder_stream_buf,
+                                )
+                                .Some(abs)
+                            }
+                            .Err(_) => .None
+                        }
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+                if inserted is .Some(abs) {
+                    hb_encode_indexed_dynamic(mut hb, abs)
+                    let _r = header_table_add_ref(mut enc.table, abs)
+                    refs.push(abs)
+                } else {
+                    hb_encode_literal_name_ref(mut hb, lr.static_table, lr.index, value)
+                    if !lr.static_table {
+                        let _r = header_table_add_ref(mut enc.table, lr.index)
+                        refs.push(lr.index)
+                    }
+                }
+            }
+        } else {
+            let inserted: Option<u64> = if can_block && enc.table.capacity > 0u64 {
+                let esize = name.len() + value.len() + ADDITIONAL_TABLE_ENTRY_SIZE
+                if header_table_insert_possible(enc.table, esize) {
+                    match header_table_insert(mut enc.table, name, value) {
+                        .Ok(abs) => {
+                            encode_encoder_instruction(
+                                .InsertWithLiteralName { name: name.to_vec(), value: value.to_vec() },
+                                enc.use_huffman,
+                                mut enc.encoder_stream_buf,
+                            )
+                            .Some(abs)
+                        }
+                        .Err(_) => .None
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            if inserted is .Some(abs) {
+                hb_encode_indexed_dynamic(mut hb, abs)
+                let _r = header_table_add_ref(mut enc.table, abs)
+                refs.push(abs)
+            } else {
+                hb_encode_literal(mut hb, name, value)
+            }
+        }
+    }
+
+    if refs.len() > 0u64 {
+        enc.unacked_streams.push((stream_id, refs))
+    }
+    hb_finish(hb)
+}
+
+pub fn qpack_encoder_release_stream(mut enc: QpackEncoder, stream_id: u64, ack_inserts: bool) {
+    let idx: Option<u64> = .None
+    for i in 0..enc.unacked_streams.len() {
+        let (sid, _refs) = enc.unacked_streams[i]
+        if sid == stream_id {
+            idx = .Some(i)
+            break
+        }
+    }
+    if idx is .Some(pos) {
+        let (_sid, refs) = enc.unacked_streams[pos]
+        let max_ref: u64 = 0u64
+        for j in 0..refs.len() {
+            let _r = header_table_remove_ref(mut enc.table, refs[j])
+            if refs[j] + 1u64 > max_ref {
+                max_ref = refs[j] + 1u64
+            }
+        }
+        if ack_inserts && max_ref > enc.table.acked_inserts_cnt {
+            enc.table.acked_inserts_cnt = max_ref
+        }
+        let kept: Vec<(u64, Vec<u64>)> = []
+        for i in 0..enc.unacked_streams.len() {
+            if i != pos {
+                kept.push((enc.unacked_streams[i].0, enc.unacked_streams[i].1.clone()))
+            }
+        }
+        enc.unacked_streams = kept
+    }
+}
+
+pub fn qpack_encoder_feed_decoder_stream(mut enc: QpackEncoder, data: [u8]) -> Result<(), QpackError> {
+    let pos: u64 = 0u64
+    loop {
+        if pos >= data.len() {
+            return .Ok(())
+        }
+        let (inst, next) = decode_decoder_instruction(data, pos)?
+        pos = next
+        match inst {
+            .InsertCountIncrement { increment } => {
+                header_table_increment_acked(mut enc.table, increment)?
+            }
+            .HeaderAck { stream_id } => {
+                qpack_encoder_release_stream(mut enc, stream_id, true)
+            }
+            .StreamCancellation { stream_id } => {
+                qpack_encoder_release_stream(mut enc, stream_id, false)
+            }
+        }
+    }
+}
+
+pub struct QpackDecoder {
+    pub table: HeaderTable
+    pub max_table_size: u64
+    pub trie: HuffmanTrie
+    pub decoder_stream_buf: Vec<u8>
+}
+
+pub fn qpack_decoder_new(max_table_size: u64) -> QpackDecoder {
+    QpackDecoder {
+        table: header_table_new(false),
+        max_table_size,
+        trie: huffman_trie_new(),
+        decoder_stream_buf: [],
+    }
+}
+
+pub fn qpack_decoder_take_instructions(mut dec: QpackDecoder) -> Vec<u8> {
+    std.mem.take(mut dec.decoder_stream_buf)
+}
+
+pub fn qpack_decoder_feed_encoder_stream(mut dec: QpackDecoder, data: [u8]) -> Result<u64, QpackError> {
+    let pos: u64 = 0u64
+    let inserted: u64 = 0u64
+    loop {
+        if pos >= data.len() {
+            if inserted > 0u64 {
+                encode_decoder_instruction(.InsertCountIncrement { increment: inserted }, mut dec.decoder_stream_buf)
+            }
+            return .Ok(inserted)
+        }
+        let (inst, next) = decode_encoder_instruction(data, pos, dec.trie)?
+        pos = next
+        match inst {
+            .SetCapacity { value } => {
+                if value > dec.max_table_size {
+                    return .Err(.ChangeCapacity)
+                }
+                header_table_set_capacity(mut dec.table, value)?
+            }
+            .InsertWithNameRefStatic { index, value } => {
+                let _abs = header_table_insert_with_name_ref(mut dec.table, true, index, value.view_of())?
+                inserted += 1u64
+            }
+            .InsertWithNameRefDynamic { index, value } => {
+                let _abs = header_table_insert_with_name_ref(mut dec.table, false, index, value.view_of())?
+                inserted += 1u64
+            }
+            .InsertWithLiteralName { name, value } => {
+                let _abs = header_table_insert(mut dec.table, name.view_of(), value.view_of())?
+                inserted += 1u64
+            }
+            .Duplicate { index } => {
+                let _abs = header_table_duplicate(mut dec.table, index)?
+                inserted += 1u64
+            }
+        }
+    }
+}
+
+pub fn qpack_decoder_decode_block(mut dec: QpackDecoder, stream_id: u64, block: [u8]) -> Result<DecodeBlockResult, QpackError> {
+    let max_entries = dec.max_table_size / ADDITIONAL_TABLE_ENTRY_SIZE
+    let res = decode_header_block_raw(block, dec.table, max_entries, dec.trie)?
+    if res is .Headers { headers: _, req_insert_cnt } {
+        if req_insert_cnt > 0u64 {
+            encode_decoder_instruction(.HeaderAck { stream_id }, mut dec.decoder_stream_buf)
+        }
+    }
+    .Ok(res)
+}

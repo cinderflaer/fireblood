@@ -1,0 +1,284 @@
+namespace fireblood_gecko_neqo_qpack
+
+test "qpack static table has 99 RFC 9204 entries and exact lookup precedence" {
+    assert(HEADER_STATIC_TABLE.len() == 99u64)
+    let e0 = static_table_get(0u64)?
+    assert(e0.name == ":authority" && e0.value == "")
+    let e17 = static_table_get(17u64)?
+    assert(e17.name == ":method" && e17.value == "GET")
+    let e98 = static_table_get(98u64)?
+    assert(e98.name == "x-frame-options" && e98.value == "sameorigin")
+    let oob = static_table_get(99u64)
+    assert(oob is .Err(.HeaderLookup))
+
+    let m1 = static_lookup(std.bytes.of_str(":status").view_of(), std.bytes.of_str("200").view_of())
+    assert(m1 is .Some(r) && r.index == 25u64 && r.static_table && r.value_matches)
+
+    let m2 = static_lookup(std.bytes.of_str(":status").view_of(), std.bytes.of_str("201").view_of())
+    assert(m2 is .Some(r) && r.index == 24u64 && r.static_table && !r.value_matches)
+
+    let m3 = static_lookup(std.bytes.of_str("x-missing").view_of(), std.bytes.of_str("v").view_of())
+    assert(m3.is_none())
+}
+
+test "qpack prefixed integer matches RFC 7541 vectors and guards overflow" {
+    // 10 with 5-bit prefix (prefix_len = 3) -> [0x0A]
+    let b1: Vec<u8> = []
+    encode_prefixed_int(mut b1, prefix_make(0x00u8, 3u8), 10u64)
+    assert(b1.len() == 1u64 && b1[0] == 10u8)
+    let (v1, n1) = decode_prefixed_int(b1.view_of(), 0u64, 3u8)?
+    assert(v1 == 10u64 && n1 == 1u64)
+
+    // 1337 with 5-bit prefix -> [0x1F, 0x9A, 0x0A]
+    let b2: Vec<u8> = []
+    encode_prefixed_int(mut b2, prefix_make(0x00u8, 3u8), 1337u64)
+    assert(b2.len() == 3u64 && b2[0] == 0x1Fu8 && b2[1] == 0x9Au8 && b2[2] == 0x0Au8)
+    let (v2, n2) = decode_prefixed_int(b2.view_of(), 0u64, 3u8)?
+    assert(v2 == 1337u64 && n2 == 3u64)
+
+    // Streaming IntReader byte-by-byte
+    let ir = int_reader_start(b2[0], 3u8)
+    assert(!ir.done)
+    let s1 = int_reader_feed(mut ir, b2[1])?
+    assert(s1.is_none())
+    let s2 = int_reader_feed(mut ir, b2[2])?
+    assert(s2 is .Some(v) && v == 1337u64)
+
+    // Overflowing continuation sequence rejected cleanly.
+    let bad: [u8; 12] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x01u8]
+    let ov = decode_prefixed_int(bad, 0u64, 0u8)
+    assert(ov is .Err(.IntegerOverflow))
+}
+
+test "qpack huffman round-trip and strict RFC 7541 EOS/padding checks" {
+    let trie = huffman_trie_new()
+    let samples: [str; 4] = ["www.example.com", "no-cache", "custom-key", "custom-value"]
+    for i in 0..samples.len() {
+        let raw = std.bytes.of_str(samples[i])
+        let enc = huffman_encode(raw.view_of())
+        let dec = huffman_decode_with(trie, enc.view_of())?
+        assert(bytes_eq(raw.view_of(), dec.view_of()))
+    }
+    // RFC 7541 Appendix C.4.1 "www.example.com" -> f1e3 c2e5 f23a 6ba0 ab90 f4ff
+    let exp: [u8; 12] = [0xF1u8, 0xE3u8, 0xC2u8, 0xE5u8, 0xF2u8, 0x3Au8, 0x6Bu8, 0xA0u8, 0xABu8, 0x90u8, 0xF4u8, 0xFFu8]
+    let enc_www = huffman_encode(std.bytes.of_str("www.example.com").view_of())
+    assert(bytes_eq(enc_www.view_of(), exp))
+
+    // Non-1 padding byte (0x00 is invalid after 'a'=00011 -> pad 000)
+    let bad_pad: [u8; 1] = [0x18u8]
+    assert(huffman_decode_with(trie, bad_pad) is .Err(.HuffmanDecompression))
+
+    // Overlong padding (0xFF = 8 bits of 1s)
+    let long_pad: [u8; 1] = [0xFFu8]
+    assert(huffman_decode_with(trie, long_pad) is .Err(.HuffmanDecompression))
+
+    // Embedded EOS (30 bits of 1s)
+    let eos: [u8; 4] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    assert(huffman_decode_with(trie, eos) is .Err(.HuffmanDecompression))
+}
+
+test "qpack dynamic table insert, ref pinning, ack, duplicate, and eviction" {
+    let t = header_table_new(true)
+    header_table_set_capacity(mut t, 128u64)?
+    let idx0 = header_table_insert(mut t, std.bytes.of_str("x-one").view_of(), std.bytes.of_str("1").view_of())?
+    assert(idx0 == 0u64 && t.used == 38u64 && t.base == 1u64)
+
+    // Pin entry 0 and ensure eviction/capacity reduction refuses.
+    header_table_add_ref(mut t, 0u64)?
+    assert(header_table_set_capacity(mut t, 0u64) is .Err(.ChangeCapacity))
+
+    // Unacked entry cannot be evicted even after ref removed.
+    header_table_remove_ref(mut t, 0u64)?
+    assert(header_table_set_capacity(mut t, 0u64) is .Err(.ChangeCapacity))
+
+    // Acking allows eviction when inserting larger entries or reducing capacity.
+    header_table_increment_acked(mut t, 1u64)?
+    assert(header_table_increment_acked(mut t, 1u64) is .Err(.IncrementAck))
+
+    let idx1 = header_table_duplicate(mut t, 0u64)?
+    assert(idx1 == 1u64 && header_table_len(t) == 2u64)
+
+    let idx2 = header_table_insert(mut t, std.bytes.of_str("x-two").view_of(), std.bytes.of_str("222222222222222222222222").view_of())?
+    assert(idx2 == 2u64)
+    header_table_increment_acked(mut t, 2u64)?
+
+    // Insert with static name ref (index 17 -> ":method")
+    let idx3 = header_table_insert_with_name_ref(mut t, true, 17u64, std.bytes.of_str("PATCH").view_of())?
+    assert(idx3 == 3u64)
+    let f3 = header_table_get_dynamic_field(t, 0u64, t.base, false)?
+    assert(bytes_eq(f3.name.view_of(), std.bytes.of_str(":method").view_of()))
+    assert(bytes_eq(f3.value.view_of(), std.bytes.of_str("PATCH").view_of()))
+}
+
+test "qpack encoder/decoder instructions round-trip byte-by-byte" {
+    let trie = huffman_trie_new()
+    let ebuf: Vec<u8> = []
+    encode_encoder_instruction(.SetCapacity { value: 4096u64 }, true, mut ebuf)
+    encode_encoder_instruction(.InsertWithNameRefStatic { index: 17u64, value: std.bytes.of_str("TRACE") }, true, mut ebuf)
+    encode_encoder_instruction(.InsertWithNameRefDynamic { index: 0u64, value: std.bytes.of_str("v2") }, false, mut ebuf)
+    encode_encoder_instruction(.InsertWithLiteralName { name: std.bytes.of_str("x-custom-hdr"), value: std.bytes.of_str("hello-world") }, true, mut ebuf)
+    encode_encoder_instruction(.Duplicate { index: 1u64 }, true, mut ebuf)
+
+    let es = encoder_inst_stream_new()
+    let got_e: Vec<EncoderInstruction> = []
+    for i in 0..ebuf.len() {
+        let part = encoder_inst_stream_feed(mut es, ebuf[i..(i + 1u64)], trie)?
+        for j in 0..part.len() {
+            got_e.push(encoder_instruction_clone(part[j]))
+        }
+    }
+    assert(got_e.len() == 5u64)
+    assert(got_e[0] is .SetCapacity { value: 4096u64 })
+    assert(got_e[4] is .Duplicate { index: 1u64 })
+
+    let dbuf: Vec<u8> = []
+    encode_decoder_instruction(.InsertCountIncrement { increment: 7u64 }, mut dbuf)
+    encode_decoder_instruction(.HeaderAck { stream_id: 10000u64 }, mut dbuf)
+    encode_decoder_instruction(.StreamCancellation { stream_id: 42u64 }, mut dbuf)
+
+    let ds = decoder_inst_stream_new()
+    let got_d: Vec<DecoderInstruction> = []
+    for i in 0..dbuf.len() {
+        let part = decoder_inst_stream_feed(mut ds, dbuf[i..(i + 1u64)])?
+        for j in 0..part.len() {
+            got_d.push(part[j])
+        }
+    }
+    assert(got_d.len() == 3u64)
+    assert(got_d[0] == .InsertCountIncrement { increment: 7u64 })
+    assert(got_d[1] == .HeaderAck { stream_id: 10000u64 })
+    assert(got_d[2] == .StreamCancellation { stream_id: 42u64 })
+
+    // Increment of 0 must fail per RFC 9204 §4.4.3.
+    let zero_inc: [u8; 1] = [0x00u8]
+    assert(decode_decoder_instruction(zero_inc, 0u64) is .Err(.IncrementAck))
+}
+
+test "qpack stateful encoder/decoder handles dynamic blocking, ack, and RIC guard" {
+    let enc = qpack_encoder_new(4096u64, 10u64, true)?
+    let dec = qpack_decoder_new(4096u64)
+
+    let req1: Vec<HeaderField> = [
+        header_field_str(":method", "GET"),
+        header_field_str(":scheme", "https"),
+        header_field_str(":authority", "www.example.com"),
+        header_field_str(":path", "/index.html"),
+        header_field_str("x-trace-id", "abc-123-def-456"),
+    ]
+    let blk1 = qpack_encoder_encode(mut enc, 0u64, req1.view_of())
+    let inst1 = qpack_encoder_take_instructions(mut enc)
+
+    // Before encoder stream arrives, decoding blk1 must block.
+    let bres = qpack_decoder_decode_block(mut dec, 0u64, blk1.view_of())?
+    assert(bres is .Blocked { req_insert_cnt: _ })
+
+    // Feed encoder stream -> unblock -> decode exact headers.
+    let n_ins = qpack_decoder_feed_encoder_stream(mut dec, inst1.view_of())?
+    assert(n_ins > 0u64)
+    let dres = qpack_decoder_decode_block(mut dec, 0u64, blk1.view_of())?
+    let .Headers { headers: out1, req_insert_cnt: ric1 } = dres else {
+        assert(false)
+        return
+    }
+    assert(ric1 == n_ins)
+    assert(out1.len() == req1.len())
+    for i in 0..req1.len() {
+        assert(header_field_eq(req1[i], out1[i]))
+    }
+
+    // Feed decoder acks back to encoder -> stream 0 released and inserts acked.
+    let dinst = qpack_decoder_take_instructions(mut dec)
+    qpack_encoder_feed_decoder_stream(mut enc, dinst.view_of())?
+    assert(enc.unacked_streams.len() == 0u64)
+    assert(enc.table.acked_inserts_cnt >= n_ins)
+
+    // Second request reuses dynamic table with zero new insertions.
+    let blk2 = qpack_encoder_encode(mut enc, 4u64, req1.view_of())
+    let inst2 = qpack_encoder_take_instructions(mut enc)
+    assert(inst2.len() == 0u64)
+    let dres2 = qpack_decoder_decode_block(mut dec, 4u64, blk2.view_of())?
+    assert(dres2 is .Headers { headers: _, req_insert_cnt: _ })
+
+    // Post-base dynamic index round-trip + RFC 9204 §2.2.3 RIC guard.
+    let hb = header_block_encoder_new(0u64, false, 128u64)
+    hb_encode_indexed_dynamic(mut hb, 0u64)
+    let pblk = hb_finish(hb)
+    let pres = decode_header_block_raw(pblk.view_of(), dec.table, 128u64, dec.trie)?
+    assert(pres is .Headers { headers: _, req_insert_cnt: 1u64 })
+
+    // Craft illegal block declaring RIC=1 while referencing post-base dynamic entry 1 (>= RIC).
+    let bad_hb = header_block_encoder_new(1u64, false, 128u64)
+    bad_hb.body.push(0x10u8)
+    bad_hb.has_dynamic_ref = true
+    bad_hb.max_dynamic_ref = 0u64
+    let bad_blk = hb_finish(bad_hb)
+    assert(decode_header_block_raw(bad_blk.view_of(), dec.table, 128u64, dec.trie) is .Err(.Decompression))
+}
+
+test "quic varint RFC 9000 vectors, strictness, and core frame round-trips" {
+    // RFC 9000 Appendix A.1 vectors.
+    let v1: Vec<u8> = []
+    quic_varint_encode(mut v1, 37u64)?
+    assert(v1.len() == 1u64 && v1[0] == 0x25u8)
+    let (d1, n1) = quic_varint_decode_strict(v1.view_of(), 0u64)?
+    assert(d1 == 37u64 && n1 == 1u64)
+
+    let v2: Vec<u8> = []
+    quic_varint_encode(mut v2, 15293u64)?
+    assert(v2.len() == 2u64 && v2[0] == 0x7Bu8 && v2[1] == 0xBDu8)
+    let (d2, n2) = quic_varint_decode_strict(v2.view_of(), 0u64)?
+    assert(d2 == 15293u64 && n2 == 2u64)
+
+    let v4: Vec<u8> = []
+    quic_varint_encode(mut v4, 494878333u64)?
+    assert(v4.len() == 4u64 && v4[0] == 0x9Du8 && v4[1] == 0x7Fu8 && v4[2] == 0x3Eu8 && v4[3] == 0x7Du8)
+    let (d4, n4) = quic_varint_decode_strict(v4.view_of(), 0u64)?
+    assert(d4 == 494878333u64 && n4 == 4u64)
+
+    let v8: Vec<u8> = []
+    quic_varint_encode(mut v8, 151288809941952652u64)?
+    assert(v8.len() == 8u64 && v8[0] == 0xC2u8 && v8[7] == 0x8Cu8)
+    let (d8, n8) = quic_varint_decode_strict(v8.view_of(), 0u64)?
+    assert(d8 == 151288809941952652u64 && n8 == 8u64)
+
+    // Non-canonical 2-byte encoding of 37 accepted by decode, rejected by strict.
+    let nc: [u8; 2] = [0x40u8, 0x25u8]
+    let (dnc, _) = quic_varint_decode(nc, 0u64)?
+    assert(dnc == 37u64)
+    assert(quic_varint_decode_strict(nc, 0u64) is .Err(.NonCanonicalVarint))
+
+    // Overflow (> 2^62 - 1) rejected.
+    let ov: Vec<u8> = []
+    assert(quic_varint_encode(mut ov, QUIC_MAX_VARINT + 1u64) is .Err(.VarintOverflow))
+
+    // Frame encode/decode round-trips.
+    let fbuf: Vec<u8> = []
+    quic_frame_encode(.Padding { count: 3u64 }, mut fbuf)?
+    quic_frame_encode(.Ping, mut fbuf)?
+    quic_frame_encode(.Stream { stream_id: 4u64, offset: 128u64, has_len: true, fin: true, data: std.bytes.of_str("hello") }, mut fbuf)?
+    quic_frame_encode(.ConnectionCloseApplication { error_code: 0x100u64, reason: std.bytes.of_str("bye") }, mut fbuf)?
+    quic_frame_encode(.PathChallenge { data: std.bytes.of_str("01234567") }, mut fbuf)?
+    quic_frame_encode(.HandshakeDone, mut fbuf)?
+    quic_frame_encode(.Datagram { has_len: true, data: std.bytes.of_str("dg") }, mut fbuf)?
+
+    let pos: u64 = 0u64
+    let (f0, p0) = quic_frame_decode(fbuf.view_of(), pos)?
+    assert(f0 is .Padding { count: 3u64 })
+    let (f1, p1) = quic_frame_decode(fbuf.view_of(), p0)?
+    assert(f1 is .Ping)
+    let (f2, p2) = quic_frame_decode(fbuf.view_of(), p1)?
+    assert(f2 is .Stream { stream_id: 4u64, offset: 128u64, has_len: true, fin: true, data: _ })
+    let (f3, p3) = quic_frame_decode(fbuf.view_of(), p2)?
+    assert(f3 is .ConnectionCloseApplication { error_code: 0x100u64, reason: _ })
+    let (f4, p4) = quic_frame_decode(fbuf.view_of(), p3)?
+    assert(f4 is .PathChallenge { data: _ })
+    let (f5, p5) = quic_frame_decode(fbuf.view_of(), p4)?
+    assert(f5 is .HandshakeDone)
+    let (f6, p6) = quic_frame_decode(fbuf.view_of(), p5)?
+    assert(f6 is .Datagram { has_len: true, data: _ })
+    assert(p6 == fbuf.len())
+
+    // Unknown frame type rejected cleanly.
+    let unk: [u8; 1] = [0x3Fu8]
+    assert(quic_frame_decode(unk, 0u64) is .Err(.UnknownFrameType))
+}
