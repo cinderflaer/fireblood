@@ -1,0 +1,526 @@
+namespace fireblood_gecko_cbor_webauthn
+
+pub const CBOR_MAX_DEPTH: u32 = 64
+pub const CBOR_MAX_ITEMS: u64 = 65536
+pub const CBOR_MAX_BYTES: u64 = 16777216 // 16 MiB
+
+@derive(Eq)
+pub enum CborError {
+    Truncated
+    InvalidAdditionalInfo { info: u8 }
+    InvalidBreak
+    NonCanonical { msg: str }
+    IndefiniteNotAllowed
+    InvalidUtf8
+    DepthExceeded
+    AllocationLimit
+    TrailingBytes
+    DuplicateMapKey
+    InvalidKey { msg: str }
+    InvalidWebAuthn { msg: str }
+}
+
+/// RFC 8949 CBOR data item. Negative integers store `raw` where value is `-1 - raw`,
+/// representing the full 65-bit range down to `-18446744073709551616`.
+@derive(Eq)
+pub enum CborValue {
+    Unsigned { val: u64 }
+    Negative { raw: u64 }
+    Bytes { val: Vec<u8> }
+    Text { val: str }
+    Array { items: Vec<CborValue> }
+    Map { entries: Vec<(CborValue, CborValue)> }
+    Tag { num: u64, value: CborValue }
+    Bool { val: bool }
+    Null
+    Undefined
+    Simple { val: u8 }
+    Float { bits: u64, width: u8 }
+}
+
+priv fn read_be(data: [u8], pos: u64, n: u64) -> Result<u64, CborError> {
+    if pos + n > data.len() {
+        return .Err(CborError.Truncated)
+    }
+    let v: u64 = 0
+    for i in 0..n {
+        v = (v << 8) | data[pos + i].to_u64()
+    }
+    .Ok(v)
+}
+
+priv fn read_arg(data: [u8], pos: u64, info: u8, strict: bool) -> Result<(u64, u64), CborError> {
+    if info < 24 {
+        return .Ok((info.to_u64(), pos))
+    }
+    if info == 24 {
+        let v = read_be(data, pos, 1)?
+        if strict && v < 24 {
+            return .Err(CborError.NonCanonical { msg: "integer/length not minimal (1B)" })
+        }
+        return .Ok((v, pos + 1))
+    }
+    if info == 25 {
+        let v = read_be(data, pos, 2)?
+        if strict && v <= 0xFF {
+            return .Err(CborError.NonCanonical { msg: "integer/length not minimal (2B)" })
+        }
+        return .Ok((v, pos + 2))
+    }
+    if info == 26 {
+        let v = read_be(data, pos, 4)?
+        if strict && v <= 0xFFFF {
+            return .Err(CborError.NonCanonical { msg: "integer/length not minimal (4B)" })
+        }
+        return .Ok((v, pos + 4))
+    }
+    if info == 27 {
+        let v = read_be(data, pos, 8)?
+        if strict && v <= 0xFFFFFFFF {
+            return .Err(CborError.NonCanonical { msg: "integer/length not minimal (8B)" })
+        }
+        return .Ok((v, pos + 8))
+    }
+    .Err(CborError.InvalidAdditionalInfo { info })
+}
+
+/// Converts IEEE-754 binary16 bits to `f64`.
+pub fn f16_bits_to_f64(bits: u16) -> f64 {
+    let sign = ((bits >> 15) & 1).to_u64()
+    let exp = ((bits >> 10) & 0x1F).to_i32()
+    let mant = (bits & 0x3FF).to_u64()
+    let mag: f64 = if exp == 0 {
+        if mant == 0 {
+            0.0
+        } else {
+            let v = mant.to_f64()
+            // mant * 2^-24
+            let s: f64 = 1.0
+            for _ in 0..24u32 { s = s * 0.5 }
+            v * s
+        }
+    } else if exp == 31 {
+        if mant == 0 { 1.0 / 0.0 } else { 0.0 / 0.0 }
+    } else {
+        let base = (1024 + mant).to_f64() // * 2^-10
+        let shift = exp - 25
+        let f = base
+        if shift > 0 {
+            for _ in 0..shift.to_u32() { f = f * 2.0 }
+        } else if shift < 0 {
+            for _ in 0..(-shift).to_u32() { f = f * 0.5 }
+        }
+        f
+    }
+    if sign == 1 { -mag } else { mag }
+}
+
+/// Converts IEEE-754 binary32 bits to `f64`.
+pub fn f32_bits_to_f64(bits: u32) -> f64 {
+    let sign = (bits >> 31) & 1
+    let exp = ((bits >> 23) & 0xFF).to_i32()
+    let mant = (bits & 0x7FFFFF).to_u64()
+    let mag: f64 = if exp == 0 {
+        if mant == 0 {
+            0.0
+        } else {
+            let f = mant.to_f64()
+            for _ in 0..149u32 { f = f * 0.5 }
+            f
+        }
+    } else if exp == 255 {
+        if mant == 0 { 1.0 / 0.0 } else { 0.0 / 0.0 }
+    } else {
+        let f = (8388608 + mant).to_f64()
+        let shift = exp - 150
+        if shift > 0 {
+            for _ in 0..shift.to_u32() { f = f * 2.0 }
+        } else if shift < 0 {
+            for _ in 0..(-shift).to_u32() { f = f * 0.5 }
+        }
+        f
+    }
+    if sign == 1 { -mag } else { mag }
+}
+
+/// Decodes IEEE-754 `f64` from raw big-endian 64-bit integer bits.
+pub fn f64_bits_to_f64(bits: u64) -> f64 {
+    let sign = (bits >> 63) & 1
+    let exp = ((bits >> 52) & 0x7FF).to_i32()
+    let mant = bits & 0x000FFFFFFFFFFFFF
+    let mag: f64 = if exp == 0 {
+        if mant == 0 {
+            0.0
+        } else {
+            let f = mant.to_f64()
+            for _ in 0..1074u32 { f = f * 0.5 }
+            f
+        }
+    } else if exp == 2047 {
+        if mant == 0 { 1.0 / 0.0 } else { 0.0 / 0.0 }
+    } else {
+        let f = (4503599627370496 + mant).to_f64()
+        let shift = exp - 1075
+        if shift > 0 {
+            for _ in 0..shift.to_u32() { f = f * 2.0 }
+        } else if shift < 0 {
+            for _ in 0..(-shift).to_u32() { f = f * 0.5 }
+        }
+        f
+    }
+    if sign == 1 { -mag } else { mag }
+}
+
+priv fn decode_item(data: [u8], pos: u64, depth: u32, strict: bool, mut budget: u64) -> Result<(CborValue, u64), CborError> {
+    if depth > CBOR_MAX_DEPTH {
+        return .Err(CborError.DepthExceeded)
+    }
+    if budget == 0 {
+        return .Err(CborError.AllocationLimit)
+    }
+    budget -= 1
+    if pos >= data.len() {
+        return .Err(CborError.Truncated)
+    }
+    let ib = data[pos]
+    let p = pos + 1
+    let major = ib >> 5
+    let info = ib & 0x1F
+
+    // Major 0: unsigned integer
+    if major == 0 {
+        let (v, np) = read_arg(data, p, info, strict)?
+        return .Ok((CborValue.Unsigned { val: v }, np))
+    }
+    // Major 1: negative integer (-1 - raw)
+    if major == 1 {
+        let (v, np) = read_arg(data, p, info, strict)?
+        return .Ok((CborValue.Negative { raw: v }, np))
+    }
+    // Major 2: byte string
+    if major == 2 {
+        if info == 31 {
+            if strict {
+                return .Err(CborError.IndefiniteNotAllowed)
+            }
+            let out: Vec<u8> = []
+            while true {
+                if p >= data.len() { return .Err(CborError.Truncated) }
+                if data[p] == 0xFF {
+                    p += 1
+                    break
+                }
+                let cb = data[p]
+                if (cb >> 5) != 2 || (cb & 0x1F) == 31 {
+                    return .Err(CborError.InvalidAdditionalInfo { info: cb })
+                }
+                let (clen, cp) = read_arg(data, p + 1, cb & 0x1F, false)?
+                if clen > CBOR_MAX_BYTES || cp + clen > data.len() || out.len() + clen > CBOR_MAX_BYTES {
+                    return .Err(CborError.AllocationLimit)
+                }
+                for i in 0..clen {
+                    out.push(data[cp + i])
+                }
+                p = cp + clen
+            }
+            return .Ok((CborValue.Bytes { val: out }, p))
+        }
+        let (len, np) = read_arg(data, p, info, strict)?
+        if len > CBOR_MAX_BYTES {
+            return .Err(CborError.AllocationLimit)
+        }
+        if np + len > data.len() {
+            return .Err(CborError.Truncated)
+        }
+        return .Ok((CborValue.Bytes { val: data[np..np + len].to_vec() }, np + len))
+    }
+    // Major 3: UTF-8 text string
+    if major == 3 {
+        if info == 31 {
+            if strict {
+                return .Err(CborError.IndefiniteNotAllowed)
+            }
+            let out: Vec<u8> = []
+            while true {
+                if p >= data.len() { return .Err(CborError.Truncated) }
+                if data[p] == 0xFF {
+                    p += 1
+                    break
+                }
+                let cb = data[p]
+                if (cb >> 5) != 3 || (cb & 0x1F) == 31 {
+                    return .Err(CborError.InvalidAdditionalInfo { info: cb })
+                }
+                let (clen, cp) = read_arg(data, p + 1, cb & 0x1F, false)?
+                if clen > CBOR_MAX_BYTES || cp + clen > data.len() || out.len() + clen > CBOR_MAX_BYTES {
+                    return .Err(CborError.AllocationLimit)
+                }
+                for i in 0..clen {
+                    out.push(data[cp + i])
+                }
+                p = cp + clen
+            }
+            let s = std.text.from_utf8(out) catch { _ => return .Err(CborError.InvalidUtf8) }
+            return .Ok((CborValue.Text { val: s }, p))
+        }
+        let (len, np) = read_arg(data, p, info, strict)?
+        if len > CBOR_MAX_BYTES {
+            return .Err(CborError.AllocationLimit)
+        }
+        if np + len > data.len() {
+            return .Err(CborError.Truncated)
+        }
+        let s = std.text.from_utf8(data[np..np + len].to_vec()) catch { _ => return .Err(CborError.InvalidUtf8) }
+        return .Ok((CborValue.Text { val: s }, np + len))
+    }
+    // Major 4: array
+    if major == 4 {
+        let items: Vec<CborValue> = []
+        if info == 31 {
+            if strict {
+                return .Err(CborError.IndefiniteNotAllowed)
+            }
+            while true {
+                if p >= data.len() { return .Err(CborError.Truncated) }
+                if data[p] == 0xFF {
+                    p += 1
+                    break
+                }
+                let (it, np) = decode_item(data, p, depth + 1, strict, mut budget)?
+                items.push(it)
+                p = np
+            }
+            return .Ok((CborValue.Array { items }, p))
+        }
+        let (count, np) = read_arg(data, p, info, strict)?
+        if count > CBOR_MAX_ITEMS || count > budget {
+            return .Err(CborError.AllocationLimit)
+        }
+        p = np
+        for _ in 0..count {
+            let (it, next_p) = decode_item(data, p, depth + 1, strict, mut budget)?
+            items.push(it)
+            p = next_p
+        }
+        return .Ok((CborValue.Array { items }, p))
+    }
+    // Major 5: map
+    if major == 5 {
+        let entries: Vec<(CborValue, CborValue)> = []
+        if info == 31 {
+            if strict {
+                return .Err(CborError.IndefiniteNotAllowed)
+            }
+            while true {
+                if p >= data.len() { return .Err(CborError.Truncated) }
+                if data[p] == 0xFF {
+                    p += 1
+                    break
+                }
+                let (k, kp) = decode_item(data, p, depth + 1, strict, mut budget)?
+                let (v, vp) = decode_item(data, kp, depth + 1, strict, mut budget)?
+                entries.push((k, v))
+                p = vp
+            }
+            return .Ok((CborValue.Map { entries }, p))
+        }
+        let (count, np) = read_arg(data, p, info, strict)?
+        if count > CBOR_MAX_ITEMS || count * 2 > budget {
+            return .Err(CborError.AllocationLimit)
+        }
+        p = np
+        for _ in 0..count {
+            let (k, kp) = decode_item(data, p, depth + 1, strict, mut budget)?
+            if strict {
+                for ei in 0..entries.len() {
+                    if entries[ei].0 == k {
+                        return .Err(CborError.DuplicateMapKey)
+                    }
+                }
+            }
+            let (v, vp) = decode_item(data, kp, depth + 1, strict, mut budget)?
+            entries.push((k, v))
+            p = vp
+        }
+        return .Ok((CborValue.Map { entries }, p))
+    }
+    // Major 6: semantic tag
+    if major == 6 {
+        let (tag_num, np) = read_arg(data, p, info, strict)?
+        let (inner, end_p) = decode_item(data, np, depth + 1, strict, mut budget)?
+        return .Ok((CborValue.Tag { num: tag_num, value: inner }, end_p))
+    }
+    // Major 7: simple values & IEEE-754 floats
+    if info == 31 {
+        return .Err(CborError.InvalidBreak)
+    }
+    if info < 20 {
+        return .Ok((CborValue.Simple { val: info }, p))
+    }
+    if info == 20 { return .Ok((CborValue.Bool { val: false }, p)) }
+    if info == 21 { return .Ok((CborValue.Bool { val: true }, p)) }
+    if info == 22 { return .Ok((CborValue.Null, p)) }
+    if info == 23 { return .Ok((CborValue.Undefined, p)) }
+    if info == 24 {
+        let sv = read_be(data, p, 1)?
+        if strict && sv < 32 {
+            return .Err(CborError.NonCanonical { msg: "simple value < 32 encoded in 2 bytes" })
+        }
+        return .Ok((CborValue.Simple { val: sv.to_u8() }, p + 1))
+    }
+    if info == 25 {
+        let bits = read_be(data, p, 2)?
+        return .Ok((CborValue.Float { bits, width: 16 }, p + 2))
+    }
+    if info == 26 {
+        let bits = read_be(data, p, 4)?
+        return .Ok((CborValue.Float { bits, width: 32 }, p + 4))
+    }
+    if info == 27 {
+        let bits = read_be(data, p, 8)?
+        return .Ok((CborValue.Float { bits, width: 64 }, p + 8))
+    }
+    .Err(CborError.InvalidAdditionalInfo { info })
+}
+
+/// Decodes one RFC 8949 CBOR value (allowing definite & indefinite lengths),
+/// returning `(value, bytes_consumed)`.
+pub fn decode_cbor_prefix(data: [u8]) -> Result<(CborValue, u64), CborError> {
+    let budget = CBOR_MAX_ITEMS
+    decode_item(data, 0, 0, false, mut budget)
+}
+
+/// Decodes an exact RFC 8949 CBOR value (rejecting trailing bytes).
+pub fn decode_cbor(data: [u8]) -> Result<CborValue, CborError> {
+    let (v, consumed) = decode_cbor_prefix(data)?
+    if consumed != data.len() {
+        return .Err(CborError.TrailingBytes)
+    }
+    .Ok(v)
+}
+
+/// Decodes an exact deterministic/canonical RFC 8949 §4.2 CBOR value.
+pub fn decode_cbor_strict(data: [u8]) -> Result<CborValue, CborError> {
+    let budget = CBOR_MAX_ITEMS
+    let (v, consumed) = decode_item(data, 0, 0, true, mut budget)?
+    if consumed != data.len() {
+        return .Err(CborError.TrailingBytes)
+    }
+    .Ok(v)
+}
+
+priv fn write_head(mut out: Vec<u8>, major: u8, arg: u64) {
+    let m = major << 5
+    if arg < 24 {
+        out.push(m | arg.to_u8())
+    } else if arg <= 0xFF {
+        out.push(m | 24)
+        out.push(arg.to_u8())
+    } else if arg <= 0xFFFF {
+        out.push(m | 25)
+        out.push(((arg >> 8) & 0xFF).to_u8())
+        out.push((arg & 0xFF).to_u8())
+    } else if arg <= 0xFFFFFFFF {
+        out.push(m | 26)
+        out.push(((arg >> 24) & 0xFF).to_u8())
+        out.push(((arg >> 16) & 0xFF).to_u8())
+        out.push(((arg >> 8) & 0xFF).to_u8())
+        out.push((arg & 0xFF).to_u8())
+    } else {
+        out.push(m | 27)
+        for i in 0..8u64 {
+            out.push(((arg >> ((7 - i) * 8)) & 0xFF).to_u8())
+        }
+    }
+}
+
+priv fn encode_item(val: CborValue, mut out: Vec<u8>) {
+    match val {
+        .Unsigned { val: v } => write_head(mut out, 0, v)
+        .Negative { raw } => write_head(mut out, 1, raw)
+        .Bytes { val: bs } => {
+            write_head(mut out, 2, bs.len())
+            for b in bs { out.push(b) }
+        }
+        .Text { val: s } => {
+            let bs = std.bytes.of_str(s)
+            write_head(mut out, 3, bs.len())
+            for b in bs { out.push(b) }
+        }
+        .Array { items } => {
+            write_head(mut out, 4, items.len())
+            for i in 0..items.len() { encode_item(items[i], mut out) }
+        }
+        .Map { entries } => {
+            write_head(mut out, 5, entries.len())
+            for i in 0..entries.len() {
+                encode_item(entries[i].0, mut out)
+                encode_item(entries[i].1, mut out)
+            }
+        }
+        .Tag { num, value } => {
+            write_head(mut out, 6, num)
+            encode_item(value, mut out)
+        }
+        .Bool { val: b } => out.push(if b { 0xF5 } else { 0xF4 })
+        .Null => out.push(0xF6)
+        .Undefined => out.push(0xF7)
+        .Simple { val: sv } => {
+            if sv < 24 {
+                out.push(0xE0 | sv)
+            } else {
+                out.push(0xF8)
+                out.push(sv)
+            }
+        }
+        .Float { bits, width } => {
+            if width == 16 {
+                out.push(0xF9)
+                out.push(((bits >> 8) & 0xFF).to_u8())
+                out.push((bits & 0xFF).to_u8())
+            } else if width == 32 {
+                out.push(0xFA)
+                for i in 0..4u64 {
+                    out.push(((bits >> ((3 - i) * 8)) & 0xFF).to_u8())
+                }
+            } else {
+                out.push(0xFB)
+                for i in 0..8u64 {
+                    out.push(((bits >> ((7 - i) * 8)) & 0xFF).to_u8())
+                }
+            }
+        }
+    }
+}
+
+/// Encodes a `CborValue` using minimal definite-length RFC 8949 wire encoding.
+pub fn encode_cbor(val: CborValue) -> Vec<u8> {
+    let out: Vec<u8> = []
+    encode_item(val, mut out)
+    out
+}
+
+/// Helper: looks up an integer key inside a `CborValue.Map`.
+pub fn cbor_map_get_int(entries: [(CborValue, CborValue)], key: i64) -> Option<view CborValue> {
+    for i in 0..entries.len() {
+        let matched = match entries[i].0 {
+            .Unsigned { val } => key >= 0 && val == key.to_u64()
+            .Negative { raw } => key < 0 && raw == ((-1) - key).to_u64()
+            _ => false
+        }
+        if matched {
+            return .Some(entries[i].1)
+        }
+    }
+    .None
+}
+
+/// Helper: looks up a text key inside a `CborValue.Map`.
+pub fn cbor_map_get_text(entries: [(CborValue, CborValue)], key: str) -> Option<view CborValue> {
+    for i in 0..entries.len() {
+        if entries[i].0 is .Text { val } && val == key {
+            return .Some(entries[i].1)
+        }
+    }
+    .None
+}
