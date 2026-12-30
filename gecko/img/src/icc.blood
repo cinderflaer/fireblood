@@ -1,0 +1,215 @@
+namespace fireblood_gecko_img
+
+// ICC color management integration for JPEG (APP2 multi-segment "ICC_PROFILE\0")
+// and PNG (iCCP zlib-compressed profile), powered by `fireblood_gecko_icc_profile`.
+
+pub const MAX_ICC_PROFILE_BYTES: u64 = 1_048_576
+const MAX_ICC_APP2_CHUNKS: u64 = 32
+
+priv fn icc_read_u16_be(data: [u8], off: u64) -> u16 {
+    (data[off].to_u16() << 8) | data[off + 1].to_u16()
+}
+
+priv fn icc_read_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24)
+        | (data[off + 1].to_u32() << 16)
+        | (data[off + 2].to_u32() << 8)
+        | data[off + 3].to_u32()
+}
+
+priv fn icc_has_ascii_at(data: [u8], off: u64, needle: str) -> bool {
+    if (off + needle.len() > data.len()) { return false }
+    for i in 0..needle.len() {
+        if (data[off + i] != needle.byte(i)) { return false }
+    }
+    true
+}
+
+/// Extracts and reassembles multi-segment JPEG `APP2` (`0xFFE2`) `"ICC_PROFILE\0"` chunks.
+pub fn extract_jpeg_icc_profile(jpeg: [u8]) -> Option<Vec<u8>> {
+    if (jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8) {
+        return .None
+    }
+    let chunks: Vec<Vec<u8>> = []
+    let present: Vec<bool> = []
+    let expected_cnt: u64 = 0
+    let total_bytes: u64 = 0
+    let pos: u64 = 2
+
+    while (pos + 4 <= jpeg.len()) {
+        if (jpeg[pos] != 0xFF) { break }
+        while (pos < jpeg.len() && jpeg[pos] == 0xFF) { pos += 1 }
+        if (pos >= jpeg.len()) { break }
+        let marker = jpeg[pos]
+        pos += 1
+        if (marker == 0xDA || marker == 0xD9) { break }
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) { continue }
+        if (pos + 2 > jpeg.len()) { break }
+        let seg_len = icc_read_u16_be(jpeg, pos).to_u64()
+        if (seg_len < 2 || pos + seg_len > jpeg.len()) { break }
+        let seg_start = pos + 2
+        let seg_end = pos + seg_len
+
+        // APP2 + "ICC_PROFILE\0" (12B) + seq(1B) + count(1B)
+        if (marker == 0xE2 && seg_end - seg_start >= 14 && icc_has_ascii_at(jpeg, seg_start, "ICC_PROFILE") && jpeg[seg_start + 11] == 0) {
+            let seq = jpeg[seg_start + 12].to_u64()
+            let cnt = jpeg[seg_start + 13].to_u64()
+            if (cnt == 0 || cnt > MAX_ICC_APP2_CHUNKS || seq == 0 || seq > cnt) {
+                return .None
+            }
+            if (expected_cnt == 0) {
+                expected_cnt = cnt
+                for _ in 0..cnt {
+                    chunks.push([])
+                    present.push(false)
+                }
+            } else if (expected_cnt != cnt) {
+                return .None
+            }
+            let idx = seq - 1
+            if (present[idx]) { return .None }
+            let plen = seg_end - (seg_start + 14)
+            if (total_bytes + plen > MAX_ICC_PROFILE_BYTES) { return .None }
+            total_bytes += plen
+            let part: Vec<u8> = Vec.with_capacity(plen)
+            for i in (seg_start + 14)..seg_end { part.push(jpeg[i]) }
+            chunks[idx] = part
+            present[idx] = true
+        }
+        pos = seg_end
+    }
+
+    if (expected_cnt == 0 || total_bytes == 0) { return .None }
+    let out: Vec<u8> = Vec.with_capacity(total_bytes)
+    for i in 0..expected_cnt {
+        if (!present[i]) { return .None }
+        let part = chunks[i].view_of()
+        for j in 0..part.len() { out.push(part[j]) }
+    }
+    .Some(out)
+}
+
+/// Extracts and zlib-inflates a PNG `iCCP` chunk (returning `.None` if absent or `sRGB`-only).
+pub fn extract_png_icc_profile(png: [u8]) -> Option<Vec<u8>> {
+    if (png.len() < 33 || png[0] != 0x89 || png[1] != 'P' || png[2] != 'N' || png[3] != 'G') {
+        return .None
+    }
+    let pos: u64 = 8
+    while (pos + 12 <= png.len()) {
+        let ln = icc_read_u32_be(png, pos).to_u64()
+        let ds = pos + 8
+        if (ln > png.len() - ds) { break }
+        if (icc_has_ascii_at(png, pos + 4, "IDAT") || icc_has_ascii_at(png, pos + 4, "IEND")) {
+            break
+        }
+        if (icc_has_ascii_at(png, pos + 4, "iCCP")) {
+            let de = ds + ln
+            let nul: u64 = de
+            for i in ds..de {
+                if (png[i] == 0) {
+                    nul = i
+                    break
+                }
+            }
+            if (nul + 2 >= de) { return .None }
+            let comp_method = png[nul + 1]
+            if (comp_method != 0) { return .None }
+            let inflated = inflate_zlib(png[(nul + 2)..de], MAX_ICC_PROFILE_BYTES)
+            match inflated {
+                .Ok(v) => return .Some(v),
+                .Err(_) => return .None,
+            }
+        }
+        pos = ds + ln + 4
+    }
+    .None
+}
+
+priv fn icc_abs_diff(a: u8, b: u8) -> u8 {
+    if (a >= b) { a - b } else { b - a }
+}
+
+priv fn icc_is_identity_srgb(p: fireblood_gecko_icc_profile.IccProfile) -> bool {
+    let probes: [(u8, u8, u8); 4] = [
+        (255u8, 0u8, 0u8),
+        (0u8, 255u8, 0u8),
+        (0u8, 0u8, 255u8),
+        (128u8, 128u8, 128u8),
+    ]
+    for i in 0..4u64 {
+        let (ri, gi, bi) = probes[i]
+        let (ro, go, bo) = try {
+            fireblood_gecko_icc_profile.transform_rgb_to_srgb(p, ri, gi, bi)?
+        } catch {
+            fireblood_gecko_icc_profile.IccError.Truncated
+            | fireblood_gecko_icc_profile.IccError.BadSignature
+            | fireblood_gecko_icc_profile.IccError.InvalidTagTable
+            | fireblood_gecko_icc_profile.IccError.LimitExceeded
+            | fireblood_gecko_icc_profile.IccError.InvalidTagData
+            | fireblood_gecko_icc_profile.IccError.UnsupportedCurve
+            | fireblood_gecko_icc_profile.IccError.MissingMatrixTrc => return true
+        }
+        if (icc_abs_diff(ro, ri) > 1u8 || icc_abs_diff(go, gi) > 1u8 || icc_abs_diff(bo, bi) > 1u8) {
+            return false
+        }
+    }
+    true
+}
+
+/// Applies an ICC profile to decoded RGBA8 pixels; zero-copy no-op on malformed, non-RGB, or sRGB profiles.
+pub fn apply_icc_profile_to_rgba(icc_bytes: [u8], move img: DecodedImage) -> DecodedImage {
+    let p = try {
+        fireblood_gecko_icc_profile.parse_icc_profile(icc_bytes)?
+    } catch {
+        fireblood_gecko_icc_profile.IccError.Truncated
+        | fireblood_gecko_icc_profile.IccError.BadSignature
+        | fireblood_gecko_icc_profile.IccError.InvalidTagTable
+        | fireblood_gecko_icc_profile.IccError.LimitExceeded
+        | fireblood_gecko_icc_profile.IccError.InvalidTagData
+        | fireblood_gecko_icc_profile.IccError.UnsupportedCurve
+        | fireblood_gecko_icc_profile.IccError.MissingMatrixTrc => return move img
+    }
+    if (!p.has_matrix_trc || p.header.color_space != "RGB ") {
+        return move img
+    }
+    if (icc_is_identity_srgb(p)) {
+        return move img
+    }
+    let px_count = img.width.to_u64() * img.height.to_u64()
+    if (img.rgba.len() != px_count * 4u64) {
+        return move img
+    }
+    for i in 0..px_count {
+        let off = i * 4u64
+        if (img.rgba[off + 3u64] == 0u8) { continue }
+        let (ro, go, bo) = try {
+            fireblood_gecko_icc_profile.transform_rgb_to_srgb(p, img.rgba[off], img.rgba[off + 1u64], img.rgba[off + 2u64])?
+        } catch {
+            fireblood_gecko_icc_profile.IccError.Truncated
+            | fireblood_gecko_icc_profile.IccError.BadSignature
+            | fireblood_gecko_icc_profile.IccError.InvalidTagTable
+            | fireblood_gecko_icc_profile.IccError.LimitExceeded
+            | fireblood_gecko_icc_profile.IccError.InvalidTagData
+            | fireblood_gecko_icc_profile.IccError.UnsupportedCurve
+            | fireblood_gecko_icc_profile.IccError.MissingMatrixTrc => return move img
+        }
+        img.rgba[off] = ro
+        img.rgba[off + 1u64] = go
+        img.rgba[off + 2u64] = bo
+    }
+    move img
+}
+
+priv fn apply_jpeg_icc(jpeg_bytes: [u8], move img: DecodedImage) -> DecodedImage {
+    if (extract_jpeg_icc_profile(jpeg_bytes) is .Some(icc)) {
+        return apply_icc_profile_to_rgba(icc.view_of(), move img)
+    }
+    move img
+}
+
+priv fn apply_png_icc(png_bytes: [u8], move img: DecodedImage) -> DecodedImage {
+    if (extract_png_icc_profile(png_bytes) is .Some(icc)) {
+        return apply_icc_profile_to_rgba(icc.view_of(), move img)
+    }
+    move img
+}
