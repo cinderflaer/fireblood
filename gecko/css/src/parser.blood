@@ -1773,6 +1773,83 @@ priv fn split_top_level_commas(tokens: [CssToken]) -> Vec<str> {
     out
 }
 
+priv fn replace_amp_outside_strings(raw: str, replacement: str) -> str {
+    let toks = tokenize_css(raw)
+    let out = std.bytes.Bytes.new()
+    let prev_ident_char = false
+    for i in 0..toks.len() {
+        let tk = toks[i]
+        if tk.kind == .Eof {
+            break
+        }
+        match tk.kind {
+            .Delim(38u32) => {
+                let rep_starts_ident = !replacement.is_empty() && css_is_ident_byte(replacement.byte(0u64))
+                if prev_ident_char && rep_starts_ident {
+                    out.push_str(":is(")
+                    out.push_str(replacement)
+                    out.push_byte(41u8)
+                } else {
+                    out.push_str(replacement)
+                }
+                prev_ident_char = false
+            }
+            .String(s) => {
+                let tmp: Vec<u8> = []
+                push_escaped_css_string(mut tmp, s)
+                out.push_bytes(tmp.view_of())
+                prev_ident_char = false
+            }
+            .Whitespace => {
+                out.push_byte(32u8)
+                prev_ident_char = false
+            }
+            .Ident(id) => {
+                push_escaped_selector_ident(mut out, id)
+                prev_ident_char = true
+            }
+            .Function(name) => {
+                push_escaped_selector_ident(mut out, name)
+                out.push_byte(40u8)
+                prev_ident_char = false
+            }
+            .Hash { value, .. } => {
+                out.push_byte(35u8)
+                push_escaped_selector_ident(mut out, value)
+                prev_ident_char = true
+            }
+            .Number { raw: nr, .. } => {
+                out.push_str(nr)
+                prev_ident_char = true
+            }
+            .Percentage { raw: pr, .. } => {
+                out.push_str(pr)
+                out.push_byte(37u8)
+                prev_ident_char = false
+            }
+            .Dimension { raw: dr, unit, .. } => {
+                out.push_str(dr)
+                out.push_str(unit)
+                prev_ident_char = true
+            }
+            .Delim(cp) => {
+                let tmp: Vec<u8> = []
+                push_utf8_cp(mut tmp, cp)
+                out.push_bytes(tmp.view_of())
+                prev_ident_char = false
+            }
+            .Colon => { out.push_byte(58u8); prev_ident_char = false }
+            .Comma => { out.push_byte(44u8); prev_ident_char = false }
+            .OpenSquare => { out.push_byte(91u8); prev_ident_char = false }
+            .CloseSquare => { out.push_byte(93u8); prev_ident_char = false }
+            .OpenParen => { out.push_byte(40u8); prev_ident_char = false }
+            .CloseParen => { out.push_byte(41u8); prev_ident_char = false }
+            _ => { prev_ident_char = false }
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
 priv fn desugar_nested_selector(parent_raw: str, child_raw: str) -> str {
     let p_parts = split_top_level_commas(tokenize_css(parent_raw).view_of())
     let c_parts = split_top_level_commas(tokenize_css(child_raw).view_of())
@@ -1788,9 +1865,7 @@ priv fn desugar_nested_selector(parent_raw: str, child_raw: str) -> str {
     for ci in 0..c_parts.len() {
         let c = c_parts[ci]
         if c.contains("&") {
-            out.push(c.replace("&", p_wrap))
-        } else if c.starts_with(">") || c.starts_with("+") || c.starts_with("~") {
-            out.push("$p_wrap $c")
+            out.push(replace_amp_outside_strings(c, p_wrap))
         } else {
             out.push("$p_wrap $c")
         }
@@ -1989,6 +2064,31 @@ priv fn parse_layer_prelude_names(prelude: [CssToken], parent_layer: str) -> Vec
     out
 }
 
+priv fn flush_nested_decls(
+    parent_sel_str: str,
+    mut decl_tokens: Vec<CssToken>,
+    mut out_rules: Vec<CssRule>,
+    layer_rank: u16,
+) {
+    if decl_tokens.is_empty() {
+        return
+    }
+    let ptoks = tokenize_css(parent_sel_str)
+    if parse_selector_list_tokens(ptoks.view_of(), true, 0u32) is .Some(sel_list) {
+        if !sel_list.selectors.is_empty() {
+            let decls = parse_declaration_list_tokens(decl_tokens.view_of())
+            if !decls.is_empty() {
+                out_rules.push(.Style(StyleRule {
+                    selectors: move sel_list,
+                    declarations: move decls,
+                    layer_rank: layer_rank,
+                }))
+            }
+        }
+    }
+    decl_tokens.clear()
+}
+
 priv fn parse_style_rule_body_nested(
     parent_sel_str: str,
     inner: [CssToken],
@@ -1999,7 +2099,6 @@ priv fn parse_style_rule_body_nested(
     depth: u32,
 ) {
     let decl_tokens: Vec<CssToken> = []
-    let deferred_rules: Vec<CssRule> = []
     let n = inner.len()
     let p: u64 = 0u64
 
@@ -2013,6 +2112,9 @@ priv fn parse_style_rule_body_nested(
 
         // Nested at-rule (`@media`, `@supports`, `@layer`) inside a style rule!
         if inner[p].kind is .AtKeyword(at_raw) {
+            // CSS Nesting L1 §3.1: flush prior declarations so declarations AFTER
+            // nested rules retain exact source-order precedence over the nested rule.
+            flush_nested_decls(parent_sel_str, mut decl_tokens, mut out_rules, layer_rank)
             let at_name = ascii_lower_str(at_raw)
             let prelude_start = p + 1u64
             p += 1u64
@@ -2040,7 +2142,7 @@ priv fn parse_style_rule_body_nested(
                     let nested_rules: Vec<CssRule> = []
                     parse_style_rule_body_nested(parent_sel_str, inner[blk.inner_start..blk.inner_end], mut nested_rules, mut layer_state, parent_layer, layer_rank, depth + 1u32)
                     if !nested_rules.is_empty() {
-                        deferred_rules.push(.Media {
+                        out_rules.push(.Media {
                             queries: move queries,
                             rules: move nested_rules,
                         })
@@ -2050,7 +2152,7 @@ priv fn parse_style_rule_body_nested(
                     let nested_rules: Vec<CssRule> = []
                     parse_style_rule_body_nested(parent_sel_str, inner[blk.inner_start..blk.inner_end], mut nested_rules, mut layer_state, parent_layer, layer_rank, depth + 1u32)
                     if !nested_rules.is_empty() {
-                        deferred_rules.push(.Supports {
+                        out_rules.push(.Supports {
                             supported: ok,
                             rules: move nested_rules,
                         })
@@ -2069,14 +2171,14 @@ priv fn parse_style_rule_body_nested(
                         names[0u64].clone()
                     }
                     let lrank = layer_state.register(lname)
-                    parse_style_rule_body_nested(parent_sel_str, inner[blk.inner_start..blk.inner_end], mut deferred_rules, mut layer_state, lname, lrank, depth + 1u32)
+                    parse_style_rule_body_nested(parent_sel_str, inner[blk.inner_start..blk.inner_end], mut out_rules, mut layer_state, lname, lrank, depth + 1u32)
                 } else if at_name == "container" {
                     let cond_tokens = strip_container_name(inner[prelude_start..prelude_end])
                     let queries = parse_media_query_list(cond_tokens)
                     let nested_rules: Vec<CssRule> = []
                     parse_style_rule_body_nested(parent_sel_str, inner[blk.inner_start..blk.inner_end], mut nested_rules, mut layer_state, parent_layer, layer_rank, depth + 1u32)
                     if !nested_rules.is_empty() {
-                        deferred_rules.push(.Media {
+                        out_rules.push(.Media {
                             queries: move queries,
                             rules: move nested_rules,
                         })
@@ -2106,6 +2208,7 @@ priv fn parse_style_rule_body_nested(
                 p = skip_component_value(inner, p)
             }
             if found_curly {
+                flush_nested_decls(parent_sel_str, mut decl_tokens, mut out_rules, layer_rank)
                 let sel_end = p
                 let blk = consume_curly_block(inner, p + 1u64)
                 p = blk.next_pos
@@ -2113,7 +2216,7 @@ priv fn parse_style_rule_body_nested(
                     let child_sel_str = serialize_selector_tokens(inner[sel_start..sel_end])
                     if !child_sel_str.is_empty() {
                         let merged_sel = desugar_nested_selector(parent_sel_str, child_sel_str)
-                        parse_style_rule_body_nested(merged_sel, inner[blk.inner_start..blk.inner_end], mut deferred_rules, mut layer_state, parent_layer, layer_rank, depth + 1u32)
+                        parse_style_rule_body_nested(merged_sel, inner[blk.inner_start..blk.inner_end], mut out_rules, mut layer_state, parent_layer, layer_rank, depth + 1u32)
                     }
                 }
                 continue
@@ -2135,24 +2238,7 @@ priv fn parse_style_rule_body_nested(
         }
     }
 
-    if !decl_tokens.is_empty() {
-        let ptoks = tokenize_css(parent_sel_str)
-        if parse_selector_list_tokens(ptoks.view_of(), true, 0u32) is .Some(sel_list) {
-            if !sel_list.selectors.is_empty() {
-                let decls = parse_declaration_list_tokens(decl_tokens.view_of())
-                if !decls.is_empty() {
-                    out_rules.push(.Style(StyleRule {
-                        selectors: move sel_list,
-                        declarations: move decls,
-                        layer_rank: layer_rank,
-                    }))
-                }
-            }
-        }
-    }
-    for i in 0..deferred_rules.len() {
-        out_rules.push(deferred_rules[i].clone())
-    }
+    flush_nested_decls(parent_sel_str, mut decl_tokens, mut out_rules, layer_rank)
 }
 
 priv fn parse_scope_prelude(prelude: [CssToken]) -> (str, str) {
@@ -2166,7 +2252,7 @@ priv fn parse_scope_prelude(prelude: [CssToken]) -> (str, str) {
         let depth: u32 = 1u32
         p += 1u64
         while p < n && depth > 0u32 {
-            if prelude[p].kind == .OpenParen { depth += 1u32 }
+            if prelude[p].kind == .OpenParen || (prelude[p].kind is .Function(_)) { depth += 1u32 }
             else if prelude[p].kind == .CloseParen { depth -= 1u32 }
             if depth > 0u32 { p += 1u64 }
         }
@@ -2182,7 +2268,7 @@ priv fn parse_scope_prelude(prelude: [CssToken]) -> (str, str) {
             let depth: u32 = 1u32
             p += 1u64
             while p < n && depth > 0u32 {
-                if prelude[p].kind == .OpenParen { depth += 1u32 }
+                if prelude[p].kind == .OpenParen || (prelude[p].kind is .Function(_)) { depth += 1u32 }
                 else if prelude[p].kind == .CloseParen { depth -= 1u32 }
                 if depth > 0u32 { p += 1u64 }
             }
@@ -2229,7 +2315,7 @@ priv fn rewrite_scope_block_tokens(tokens: [CssToken], scope_root: str, scope_li
                 if tokens[p].kind == .OpenCurly { saw_block = true; break }
                 p = skip_component_value(tokens, p)
             }
-            out.push("@${at_raw}")
+            out.push("@${at_raw} ")
             if saw_block {
                 out.push(serialize_selector_tokens(tokens[(at_start + 1u64)..p]))
                 let blk = consume_curly_block(tokens, p + 1u64)
