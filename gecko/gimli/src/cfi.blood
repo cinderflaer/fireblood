@@ -1,0 +1,272 @@
+namespace fireblood_gecko_gimli
+
+// `.eh_frame` Call Frame Information (CFI) parser & unwind row evaluator.
+// Mirrors `gimli/src/read/cfi.rs`.
+
+pub const DW_EH_PE_OMIT: u8 = 0xffu8
+pub const DW_EH_PE_ABSPTR: u8 = 0x00u8
+pub const DW_EH_PE_ULEB128: u8 = 0x01u8
+pub const DW_EH_PE_UDATA2: u8 = 0x02u8
+pub const DW_EH_PE_UDATA4: u8 = 0x03u8
+pub const DW_EH_PE_UDATA8: u8 = 0x04u8
+pub const DW_EH_PE_SLEB128: u8 = 0x09u8
+pub const DW_EH_PE_SDATA2: u8 = 0x0au8
+pub const DW_EH_PE_SDATA4: u8 = 0x0bu8
+pub const DW_EH_PE_SDATA8: u8 = 0x0cu8
+pub const DW_EH_PE_PCREL: u8 = 0x10u8
+pub const DW_EH_PE_DATAREL: u8 = 0x30u8
+
+@derive(Eq)
+pub struct Cie {
+    pub offset: u64
+    pub version: u8
+    pub augmentation: str
+    pub code_align: u64
+    pub data_align: i64
+    pub ra_register: u64
+    pub fde_encoding: u8
+    pub init_start: u64
+    pub init_end: u64
+}
+
+@derive(Copy, Eq)
+pub struct Fde {
+    pub offset: u64
+    pub cie_offset: u64
+    pub initial_location: u64
+    pub address_range: u64
+    pub insn_start: u64
+    pub insn_end: u64
+}
+
+pub struct EhFrame {
+    pub cies: Vec<Cie>
+    pub fdes: Vec<Fde>
+}
+
+@derive(Copy, Eq)
+pub struct UnwindRow {
+    pub cfa_reg: u64
+    pub cfa_offset: i64
+    pub ra_offset: Option<i64>
+}
+
+priv fn decode_eh_pointer(
+    section: [u8]
+    mut c: Cursor
+    encoding: u8
+    section_vaddr: u64
+    addr_size: u8
+    is_range: bool
+) -> Result<u64, GimliError> {
+    if encoding == DW_EH_PE_OMIT {
+        return .Err(.InvalidPointerEncoding)
+    }
+    let field_offset = c.pos
+    let fmt = encoding & 0x0fu8
+    let app = encoding & 0x70u8
+    let raw: i64 = match fmt {
+        0x00u8 => read_address(section, mut c, addr_size)?.to_i64()
+        0x01u8 => read_uleb128(section, mut c)?.to_i64()
+        0x02u8 => read_u16(section, mut c)?.to_i64()
+        0x03u8 => read_u32(section, mut c)?.to_i64()
+        0x04u8 => read_u64(section, mut c)?.to_i64()
+        0x09u8 => read_sleb128(section, mut c)?
+        0x0au8 => read_u16(section, mut c)?.to_i16().to_i64()
+        0x0bu8 => read_u32(section, mut c)?.to_i32().to_i64()
+        0x0cu8 => read_u64(section, mut c)?.to_i64()
+        _ => return .Err(.InvalidPointerEncoding)
+    }
+    if is_range {
+        return .Ok(raw.to_u64())
+    }
+    if app == DW_EH_PE_PCREL {
+        .Ok((section_vaddr.to_i64() + field_offset.to_i64() + raw).to_u64())
+    } else if app == DW_EH_PE_DATAREL {
+        .Ok((section_vaddr.to_i64() + raw).to_u64())
+    } else {
+        .Ok(raw.to_u64())
+    }
+}
+
+priv fn find_cie(cies: [Cie], offset: u64) -> Option<Cie> {
+    for cie in cies {
+        if cie.offset == offset {
+            return .Some(cie.clone())
+        }
+    }
+    .None
+}
+
+pub fn eh_frame_parse(
+    section: [u8]
+    section_vaddr: u64
+    addr_size: u8
+    endian: Endianity
+) -> Result<EhFrame, GimliError> {
+    let c = cursor_new(0u64, section.len(), endian)
+    let cies: Vec<Cie> = []
+    let fdes: Vec<Fde> = []
+
+    while !cursor_is_empty(c) {
+        let entry_off = c.pos
+        if cursor_remaining(c) < 4u64 {
+            break
+        }
+        let len32 = read_u32(section, mut c)?
+        if len32 == 0u32 {
+            break
+        }
+        let entry_end = c.pos + len32.to_u64()
+        if entry_end > section.len() {
+            return .Err(.UnexpectedEof)
+        }
+        let id_pos = c.pos
+        let cie_id = read_u32(section, mut c)?
+        if cie_id == 0u32 {
+            // CIE entry in `.eh_frame`.
+            let version = read_u8(section, mut c)?
+            let (as_, ae) = read_cstr_range(section, mut c)?
+            let aug = cstr_to_str(section, as_, ae)?
+            let code_align = read_uleb128(section, mut c)?
+            let data_align = read_sleb128(section, mut c)?
+            let ra_register = if version == 1u8 {
+                read_u8(section, mut c)?.to_u64()
+            } else {
+                read_uleb128(section, mut c)?
+            }
+            let fde_encoding: u8 = DW_EH_PE_ABSPTR
+            if aug.starts_with("z") {
+                let aug_len = read_uleb128(section, mut c)?
+                let aug_end = c.pos + aug_len
+                for i in 1..aug.len() {
+                    let ch = aug.byte(i)
+                    if ch == 82u8 { // 'R'
+                        fde_encoding = read_u8(section, mut c)?
+                    } else if ch == 76u8 { // 'L'
+                        let _ = read_u8(section, mut c)?
+                    } else if ch == 80u8 { // 'P'
+                        let penc = read_u8(section, mut c)?
+                        let _ = decode_eh_pointer(section, mut c, penc, section_vaddr, addr_size, false)?
+                    }
+                }
+                c.pos = aug_end
+            }
+            cies.push(Cie {
+                offset: entry_off
+                version
+                augmentation: aug
+                code_align
+                data_align
+                ra_register
+                fde_encoding
+                init_start: c.pos
+                init_end: entry_end
+            })
+        } else {
+            // FDE entry in `.eh_frame`: `cie_id` is backwards delta from `id_pos`.
+            if cie_id.to_u64() > id_pos {
+                return .Err(.InvalidCfiEntry)
+            }
+            let cie_offset = id_pos - cie_id.to_u64()
+            let .Some(cie) = find_cie(cies.view_of(), cie_offset) else {
+                return .Err(.InvalidCfiEntry)
+            }
+            let initial_location = decode_eh_pointer(section, mut c, cie.fde_encoding, section_vaddr, addr_size, false)?
+            let address_range = decode_eh_pointer(section, mut c, cie.fde_encoding, section_vaddr, addr_size, true)?
+            if cie.augmentation.starts_with("z") {
+                let aug_len = read_uleb128(section, mut c)?
+                skip_bytes(mut c, aug_len)?
+            }
+            fdes.push(Fde {
+                offset: entry_off
+                cie_offset
+                initial_location
+                address_range
+                insn_start: c.pos
+                insn_end: entry_end
+            })
+        }
+        c.pos = entry_end
+    }
+    .Ok(EhFrame { cies, fdes })
+}
+
+pub fn eh_frame_find_fde(frame: EhFrame, pc: u64) -> Option<Fde> {
+    for fde in frame.fdes {
+        if pc >= fde.initial_location && pc < fde.initial_location + fde.address_range {
+            return .Some(fde)
+        }
+    }
+    .None
+}
+
+priv fn exec_cfi_range(
+    section: [u8]
+    start: u64
+    end: u64
+    cie: Cie
+    stop_pc: u64
+    mut loc: u64
+    mut row: UnwindRow
+) -> Result<(), GimliError> {
+    let c = cursor_new(start, end, .Little)
+    while !cursor_is_empty(c) && loc <= stop_pc {
+        let op = read_u8(section, mut c)?
+        let hi = op >> 6u8
+        let lo = op & 0x3fu8
+        if hi == 1u8 {
+            // DW_CFA_advance_loc
+            loc += lo.to_u64() * cie.code_align
+        } else if hi == 2u8 {
+            // DW_CFA_offset
+            let fact = read_uleb128(section, mut c)?
+            if lo.to_u64() == cie.ra_register {
+                row.ra_offset = .Some(fact.to_i64() * cie.data_align)
+            }
+        } else if hi == 3u8 {
+            // DW_CFA_restore
+        } else {
+            match lo {
+                0x00u8 => {} // DW_CFA_nop
+                0x02u8 => { loc += read_u8(section, mut c)?.to_u64() * cie.code_align }
+                0x03u8 => { loc += read_u16(section, mut c)?.to_u64() * cie.code_align }
+                0x04u8 => { loc += read_u32(section, mut c)?.to_u64() * cie.code_align }
+                0x0cu8 => { // DW_CFA_def_cfa
+                    row.cfa_reg = read_uleb128(section, mut c)?
+                    row.cfa_offset = read_uleb128(section, mut c)?.to_i64()
+                }
+                0x0du8 => { // DW_CFA_def_cfa_register
+                    row.cfa_reg = read_uleb128(section, mut c)?
+                }
+                0x0eu8 => { // DW_CFA_def_cfa_offset
+                    row.cfa_offset = read_uleb128(section, mut c)?.to_i64()
+                }
+                0x07u8 | 0x08u8 => { let _ = read_uleb128(section, mut c)? }
+                0x05u8 => {
+                    let reg = read_uleb128(section, mut c)?
+                    let fact = read_uleb128(section, mut c)?
+                    if reg == cie.ra_register {
+                        row.ra_offset = .Some(fact.to_i64() * cie.data_align)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn eh_frame_unwind_row(
+    section: [u8]
+    cie: Cie
+    fde: Fde
+    pc: u64
+) -> Result<UnwindRow, GimliError> {
+    let row = UnwindRow { cfa_reg: 0u64, cfa_offset: 0i64, ra_offset: .None }
+    let loc = fde.initial_location
+    exec_cfi_range(section, cie.init_start, cie.init_end, cie, std.u64.MAX, mut loc, mut row)?
+    loc = fde.initial_location
+    exec_cfi_range(section, fde.insn_start, fde.insn_end, cie, pc, mut loc, mut row)?
+    .Ok(row)
+}
