@@ -1,0 +1,150 @@
+namespace fireblood_gecko_pq_hybrid_tls
+
+priv fn seed32(tag: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 {
+        out.push(((i.to_u8()).wrapping_mul(13u8)).wrapping_add(tag))
+    }
+    out
+}
+
+test "X25519MLKEM768 (0x11EC) end-to-end TLS 1.3 AES-128-GCM and ChaCha20-Poly1305" {
+    let d = seed32(0x11u8)
+    let z = seed32(0x22u8)
+    let c_xsk = seed32(0x33u8)
+    let m = seed32(0x44u8)
+    let s_xsk = seed32(0x55u8)
+
+    let client = hybrid_client_keygen(d.view_of(), z.view_of(), c_xsk.view_of())?
+    assert(client.client_share.len() == CLIENT_SHARE_LEN)
+
+    // Wire KeyShareEntry encode/parse roundtrip (0x11EC)
+    let c_entry = encode_key_share_entry(NAMED_GROUP_X25519_MLKEM768, client.client_share.view_of())?
+    assert(c_entry.len() == 4u64 + CLIENT_SHARE_LEN)
+    let c_share_parsed = parse_key_share_entry(c_entry.view_of())?
+    assert(c_share_parsed.len() == CLIENT_SHARE_LEN)
+
+    let server = hybrid_server_encaps(c_share_parsed.view_of(), m.view_of(), s_xsk.view_of())?
+    assert(server.server_share.len() == SERVER_SHARE_LEN)
+
+    let s_entry = encode_key_share_entry(NAMED_GROUP_X25519_MLKEM768, server.server_share.view_of())?
+    let s_share_parsed = parse_key_share_entry(s_entry.view_of())?
+
+    let client_ss = hybrid_client_decaps(client, s_share_parsed.view_of())?
+    for i in 0u64..HYBRID_SS_LEN {
+        assert(client_ss[i] == server.shared_secret[i])
+    }
+
+    // End-to-end TLS 1.3 1-RTT AES-128-GCM-SHA256 & ChaCha20-Poly1305-SHA256 record roundtrip
+    let transcript = std.bytes.of_str("ClientHello||ServerHello(0x11EC)")
+    let msg = std.bytes.of_str("GET /post-quantum HTTP/2\r\nHost: gargo.local\r\n\r\n")
+
+    let c_keys_gcm = derive_hybrid_tls13_keys(.Aes128GcmSha256, client_ss, transcript.view_of())?
+    let s_keys_gcm = derive_hybrid_tls13_keys(.Aes128GcmSha256, server.shared_secret, transcript.view_of())?
+    let wire_gcm = hybrid_seal_app_data(.Aes128GcmSha256, c_keys_gcm.client_app_keys, 0u64, msg.view_of())?
+    let open_gcm = hybrid_open_app_data(.Aes128GcmSha256, s_keys_gcm.client_app_keys, 0u64, wire_gcm.view_of())?
+    assert(open_gcm.len() == msg.len())
+    for i in 0u64..msg.len() { assert(open_gcm[i] == msg[i]) }
+
+    let c_keys_cc = derive_hybrid_tls13_keys(.ChaCha20Poly1305Sha256, client_ss, transcript.view_of())?
+    let s_keys_cc = derive_hybrid_tls13_keys(.ChaCha20Poly1305Sha256, server.shared_secret, transcript.view_of())?
+    let wire_cc = hybrid_seal_app_data(.ChaCha20Poly1305Sha256, s_keys_cc.server_app_keys, 7u64, msg.view_of())?
+    let open_cc = hybrid_open_app_data(.ChaCha20Poly1305Sha256, c_keys_cc.server_app_keys, 7u64, wire_cc.view_of())?
+    assert(open_cc.len() == msg.len())
+    for i in 0u64..msg.len() { assert(open_cc[i] == msg[i]) }
+}
+
+test "X25519MLKEM768 tampered ciphertext implicit rejection diverges TLS keys" {
+    let d = seed32(0x01u8)
+    let z = seed32(0x02u8)
+    let c_xsk = seed32(0x03u8)
+    let m = seed32(0x04u8)
+    let s_xsk = seed32(0x05u8)
+
+    let client = hybrid_client_keygen(d.view_of(), z.view_of(), c_xsk.view_of())?
+    let server = hybrid_server_encaps(client.client_share.view_of(), m.view_of(), s_xsk.view_of())?
+
+    // Flip 1 bit inside the ML-KEM-768 ciphertext portion.
+    let bad_share: Vec<u8> = Vec.with_capacity(SERVER_SHARE_LEN)
+    for i in 0u64..SERVER_SHARE_LEN { bad_share.push(server.server_share[i]) }
+    bad_share[42] = bad_share[42] ^ 0x01u8
+
+    // Fujisaki-Okamoto implicit rejection succeeds with a pseudorandom secret that diverges.
+    let bad_ss = hybrid_client_decaps(client, bad_share.view_of())?
+    let any_diff = false
+    for i in 0u64..32u64 {
+        if bad_ss[i] != server.shared_secret[i] { any_diff = true }
+    }
+    assert(any_diff)
+
+    // TLS 1.3 record authentication fails cleanly on diverged keys.
+    let th = std.bytes.of_str("th")
+    let msg = std.bytes.of_str("secret")
+    let s_keys = derive_hybrid_tls13_keys(.Aes128GcmSha256, server.shared_secret, th.view_of())?
+    let c_bad_keys = derive_hybrid_tls13_keys(.Aes128GcmSha256, bad_ss, th.view_of())?
+    let wire = hybrid_seal_app_data(.Aes128GcmSha256, s_keys.server_app_keys, 0u64, msg.view_of())?
+    let opened_ok = try {
+        let _ = hybrid_open_app_data(.Aes128GcmSha256, c_bad_keys.server_app_keys, 0u64, wire.view_of())?
+        true
+    } catch {
+        HybridTlsError.TlsRecordFailed => false
+        HybridTlsError.InvalidLength
+        | HybridTlsError.InvalidGroup
+        | HybridTlsError.MlKemFailed
+        | HybridTlsError.LowOrderX25519 => false
+    }
+    assert(!opened_ok)
+}
+
+test "X25519MLKEM768 low-order X25519, wrong group, and length rejections" {
+    let d = seed32(0x10u8)
+    let z = seed32(0x20u8)
+    let c_xsk = seed32(0x30u8)
+    let m = seed32(0x40u8)
+    let s_xsk = seed32(0x50u8)
+
+    let client = hybrid_client_keygen(d.view_of(), z.view_of(), c_xsk.view_of())?
+    let server = hybrid_server_encaps(client.client_share.view_of(), m.view_of(), s_xsk.view_of())?
+
+    // 1. Low-order all-zero X25519 public key rejected by server encaps
+    let zero_x_client: Vec<u8> = Vec.with_capacity(CLIENT_SHARE_LEN)
+    for i in 0u64..MLKEM768_EK_LEN { zero_x_client.push(client.client_share[i]) }
+    for _i in 0u64..32u64 { zero_x_client.push(0u8) }
+    let lo_err = try {
+        let _ = hybrid_server_encaps(zero_x_client.view_of(), m.view_of(), s_xsk.view_of())?
+        false
+    } catch {
+        HybridTlsError.LowOrderX25519 => true
+        HybridTlsError.InvalidLength
+        | HybridTlsError.InvalidGroup
+        | HybridTlsError.MlKemFailed
+        | HybridTlsError.TlsRecordFailed => false
+    }
+    assert(lo_err)
+
+    // 2. Wrong group rejected by encode_key_share_entry
+    let grp_err = try {
+        let _ = encode_key_share_entry(0x001Du16, server.server_share.view_of())?
+        false
+    } catch {
+        HybridTlsError.InvalidGroup => true
+        HybridTlsError.InvalidLength
+        | HybridTlsError.MlKemFailed
+        | HybridTlsError.LowOrderX25519
+        | HybridTlsError.TlsRecordFailed => false
+    }
+    assert(grp_err)
+
+    // 3. Wrong length rejected by hybrid_server_encaps
+    let len_err = try {
+        let _ = hybrid_server_encaps(zero_x_client[0u64..100u64], m.view_of(), s_xsk.view_of())?
+        false
+    } catch {
+        HybridTlsError.InvalidLength => true
+        HybridTlsError.InvalidGroup
+        | HybridTlsError.MlKemFailed
+        | HybridTlsError.LowOrderX25519
+        | HybridTlsError.TlsRecordFailed => false
+    }
+    assert(len_err)
+}
