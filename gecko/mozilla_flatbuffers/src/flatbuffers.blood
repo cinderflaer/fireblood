@@ -1,0 +1,582 @@
+namespace fireblood_gecko_mozilla_flatbuffers
+
+// Pure-Blood clean-room FlatBuffers binary wire format:
+// bottom-up builder with vtable deduplication, strict verifier, and zero-copy reader.
+// Zero unsafe.
+
+pub const MAX_FB_DEPTH: u32 = 64u32
+
+@derive(Copy, Eq)
+pub enum FbError {
+    TooShort
+    OutOfBounds
+    Unaligned
+    InvalidVTable
+    MissingNul
+    InvalidUtf8
+    DepthLimit
+    BadFileId
+    SelfRefCycle
+    Overflow
+}
+
+@derive(Copy, Eq)
+pub struct FbTable {
+    pub pos: u64
+}
+
+@derive(Copy)
+priv struct FbFieldLoc {
+    priv slot: u16
+    priv off: u32
+}
+
+pub struct FbBuilder {
+    pub buf: Vec<u8>
+    pub head: u64
+    pub min_align: u64
+    pub object_end: u32
+    pub table_fields: Vec<FbFieldLoc>
+    pub num_fields: u16
+    pub vtables: Vec<u32>
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian primitives (bounds-checked)
+// ---------------------------------------------------------------------------
+
+priv fn fb_u16_le(buf: [u8], pos: u64) -> Result<u16, FbError> {
+    if pos > buf.len() || buf.len() - pos < 2u64 {
+        return .Err(.OutOfBounds)
+    }
+    .Ok(buf[pos].to_u16() | (buf[pos + 1u64].to_u16() << 8))
+}
+
+priv fn fb_u32_le(buf: [u8], pos: u64) -> Result<u32, FbError> {
+    if pos > buf.len() || buf.len() - pos < 4u64 {
+        return .Err(.OutOfBounds)
+    }
+    let v = buf[pos].to_u32()
+        | (buf[pos + 1u64].to_u32() << 8)
+        | (buf[pos + 2u64].to_u32() << 16)
+        | (buf[pos + 3u64].to_u32() << 24)
+    .Ok(v)
+}
+
+priv fn fb_i32_le(buf: [u8], pos: u64) -> Result<i32, FbError> {
+    let u = fb_u32_le(buf, pos)?
+    .Ok(u.to_i32())
+}
+
+priv fn fb_u64_le(buf: [u8], pos: u64) -> Result<u64, FbError> {
+    if pos > buf.len() || buf.len() - pos < 8u64 {
+        return .Err(.OutOfBounds)
+    }
+    let lo = fb_u32_le(buf, pos)?.to_u64()
+    let hi = fb_u32_le(buf, pos + 4u64)?.to_u64()
+    .Ok(lo | (hi << 32))
+}
+
+priv fn fb_i64_le(buf: [u8], pos: u64) -> Result<i64, FbError> {
+    let u = fb_u64_le(buf, pos)?
+    .Ok(u.to_i64())
+}
+
+priv fn fb_write_u16_le(mut buf: Vec<u8>, pos: u64, val: u16) {
+    buf[pos] = (val & 0xFFu16).to_u8()
+    buf[pos + 1u64] = ((val >> 8) & 0xFFu16).to_u8()
+}
+
+priv fn fb_write_u32_le(mut buf: Vec<u8>, pos: u64, val: u32) {
+    buf[pos] = (val & 0xFFu32).to_u8()
+    buf[pos + 1u64] = ((val >> 8) & 0xFFu32).to_u8()
+    buf[pos + 2u64] = ((val >> 16) & 0xFFu32).to_u8()
+    buf[pos + 3u64] = ((val >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn fb_write_u64_le(mut buf: Vec<u8>, pos: u64, val: u64) {
+    fb_write_u32_le(mut buf, pos, (val & 0xFFFF_FFFFu64).to_u32())
+    fb_write_u32_le(mut buf, pos + 4u64, ((val >> 32) & 0xFFFF_FFFFu64).to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// Verifier
+// ---------------------------------------------------------------------------
+
+/// Verifies a table header (`soffset`, `vtable_size`, `table_size`, alignment & bounds).
+pub fn fb_verify_table(buf: [u8], table_pos: u64, depth: u32) -> Result<FbTable, FbError> {
+    if depth >= MAX_FB_DEPTH {
+        return .Err(.DepthLimit)
+    }
+    if (table_pos & 3u64) != 0u64 {
+        return .Err(.Unaligned)
+    }
+    if table_pos > buf.len() || buf.len() - table_pos < 4u64 {
+        return .Err(.OutOfBounds)
+    }
+    let soff = fb_i32_le(buf, table_pos)?.to_i64()
+    let tp_i64 = table_pos.to_i64()
+    let vt_i64 = tp_i64 - soff
+    if vt_i64 < 0i64 {
+        return .Err(.InvalidVTable)
+    }
+    let vt_pos = vt_i64.to_u64()
+    if (vt_pos & 1u64) != 0u64 {
+        return .Err(.Unaligned)
+    }
+    let vt_size = fb_u16_le(buf, vt_pos)?.to_u64()
+    let tbl_size = fb_u16_le(buf, vt_pos + 2u64)?.to_u64()
+    if vt_size < 4u64 || (vt_size & 1u64) != 0u64 || vt_pos > buf.len() || buf.len() - vt_pos < vt_size {
+        return .Err(.InvalidVTable)
+    }
+    if tbl_size < 4u64 || table_pos > buf.len() || buf.len() - table_pos < tbl_size {
+        return .Err(.InvalidVTable)
+    }
+    .Ok(FbTable { pos: table_pos })
+}
+
+/// Verifies the root table pointer and optional 4-byte file identifier.
+pub fn fb_get_root_verified(buf: [u8], file_id: str) -> Result<FbTable, FbError> {
+    if buf.len() < 8u64 {
+        return .Err(.TooShort)
+    }
+    if !file_id.is_empty() {
+        if file_id.len() != 4u64 {
+            return .Err(.BadFileId)
+        }
+        for i in 0u64..4u64 {
+            if buf[4u64 + i] != file_id.byte(i) {
+                return .Err(.BadFileId)
+            }
+        }
+    }
+    let root_off = fb_u32_le(buf, 0u64)?.to_u64()
+    fb_verify_table(buf, root_off, 0u32)
+}
+
+/// Returns the byte offset inside `tbl` for `slot`, or `0` if absent/defaulted.
+pub fn fb_field_offset(buf: [u8], tbl: FbTable, slot: u16) -> Result<u64, FbError> {
+    let soff = fb_i32_le(buf, tbl.pos)?.to_i64()
+    let vt_i64 = tbl.pos.to_i64() - soff
+    if vt_i64 < 0i64 {
+        return .Err(.InvalidVTable)
+    }
+    let vt_pos = vt_i64.to_u64()
+    let vt_size = fb_u16_le(buf, vt_pos)?.to_u64()
+    let tbl_size = fb_u16_le(buf, vt_pos + 2u64)?.to_u64()
+    let entry_rel = 4u64 + slot.to_u64() * 2u64
+    if entry_rel + 2u64 > vt_size {
+        return .Ok(0u64)
+    }
+    let foff = fb_u16_le(buf, vt_pos + entry_rel)?.to_u64()
+    if foff == 0u64 {
+        return .Ok(0u64)
+    }
+    if foff >= tbl_size {
+        return .Err(.InvalidVTable)
+    }
+    .Ok(foff)
+}
+
+/// Verifies a FlatBuffers UTF-8 string (4B aligned length prefix + UTF-8 bytes + trailing NUL).
+pub fn fb_verify_string(buf: [u8], str_pos: u64) -> Result<str, FbError> {
+    if (str_pos & 3u64) != 0u64 {
+        return .Err(.Unaligned)
+    }
+    let slen = fb_u32_le(buf, str_pos)?.to_u64()
+    if str_pos + 4u64 > buf.len() || buf.len() - (str_pos + 4u64) <= slen {
+        return .Err(.OutOfBounds)
+    }
+    let data_start = str_pos + 4u64
+    let nul_pos = data_start + slen
+    if buf[nul_pos] != 0u8 {
+        return .Err(.MissingNul)
+    }
+    let s = std.text.from_utf8_slice(buf[data_start..nul_pos]) catch {
+        std.Malformed { .. } => return .Err(.InvalidUtf8)
+    }
+    .Ok(move s)
+}
+
+priv fn fb_resolve_indirect(buf: [u8], field_abs: u64) -> Result<u64, FbError> {
+    let rel = fb_u32_le(buf, field_abs)?.to_u64()
+    if rel == 0u64 {
+        return .Err(.SelfRefCycle)
+    }
+    if field_abs > buf.len() || buf.len() - field_abs < rel {
+        return .Err(.OutOfBounds)
+    }
+    .Ok(field_abs + rel)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy Readers
+// ---------------------------------------------------------------------------
+
+pub fn fb_get_u8(buf: [u8], tbl: FbTable, slot: u16, def: u8) -> Result<u8, FbError> {
+    let off = fb_field_offset(buf, tbl, slot)?
+    if off == 0u64 { return .Ok(def) }
+    let pos = tbl.pos + off
+    if pos >= buf.len() { return .Err(.OutOfBounds) }
+    .Ok(buf[pos])
+}
+
+pub fn fb_get_bool(buf: [u8], tbl: FbTable, slot: u16, def: bool) -> Result<bool, FbError> {
+    let v = fb_get_u8(buf, tbl, slot, if def { 1u8 } else { 0u8 })?
+    .Ok(v != 0u8)
+}
+
+pub fn fb_get_i32(buf: [u8], tbl: FbTable, slot: u16, def: i32) -> Result<i32, FbError> {
+    let off = fb_field_offset(buf, tbl, slot)?
+    if off == 0u64 { return .Ok(def) }
+    fb_i32_le(buf, tbl.pos + off)
+}
+
+pub fn fb_get_u32(buf: [u8], tbl: FbTable, slot: u16, def: u32) -> Result<u32, FbError> {
+    let off = fb_field_offset(buf, tbl, slot)?
+    if off == 0u64 { return .Ok(def) }
+    fb_u32_le(buf, tbl.pos + off)
+}
+
+pub fn fb_get_i64(buf: [u8], tbl: FbTable, slot: u16, def: i64) -> Result<i64, FbError> {
+    let off = fb_field_offset(buf, tbl, slot)?
+    if off == 0u64 { return .Ok(def) }
+    fb_i64_le(buf, tbl.pos + off)
+}
+
+pub fn fb_get_u64(buf: [u8], tbl: FbTable, slot: u16, def: u64) -> Result<u64, FbError> {
+    let off = fb_field_offset(buf, tbl, slot)?
+    if off == 0u64 { return .Ok(def) }
+    fb_u64_le(buf, tbl.pos + off)
+}
+
+pub fn fb_get_f32(buf: [u8], tbl: FbTable, slot: u16, def: f32) -> Result<f32, FbError> {
+    let off = fb_field_offset(buf, tbl, slot)?
+    if off == 0u64 { return .Ok(def) }
+    let bits = fb_u32_le(buf, tbl.pos + off)?
+    .Ok(std.f32.from_bits(bits))
+}
+
+pub fn fb_get_f64(buf: [u8], tbl: FbTable, slot: u16, def: f64) -> Result<f64, FbError> {
+    let off = fb_field_offset(buf, tbl, slot)?
+    if off == 0u64 { return .Ok(def) }
+    let bits = fb_u64_le(buf, tbl.pos + off)?
+    .Ok(std.f64.from_bits(bits))
+}
+
+pub fn fb_get_string(buf: [u8], tbl: FbTable, slot: u16) -> Result<Option<str>, FbError> {
+    let off = fb_field_offset(buf, tbl, slot)?
+    if off == 0u64 { return .Ok(.None) }
+    let str_pos = fb_resolve_indirect(buf, tbl.pos + off)?
+    let s = fb_verify_string(buf, str_pos)?
+    .Ok(.Some(move s))
+}
+
+pub fn fb_get_table(buf: [u8], tbl: FbTable, slot: u16, depth: u32) -> Result<Option<FbTable>, FbError> {
+    let off = fb_field_offset(buf, tbl, slot)?
+    if off == 0u64 { return .Ok(.None) }
+    let child_pos = fb_resolve_indirect(buf, tbl.pos + off)?
+    let child = fb_verify_table(buf, child_pos, depth + 1u32)?
+    .Ok(.Some(child))
+}
+
+pub fn fb_get_vector_pos(buf: [u8], tbl: FbTable, slot: u16) -> Result<Option<u64>, FbError> {
+    let off = fb_field_offset(buf, tbl, slot)?
+    if off == 0u64 { return .Ok(.None) }
+    let vec_pos = fb_resolve_indirect(buf, tbl.pos + off)?
+    if (vec_pos & 3u64) != 0u64 { return .Err(.Unaligned) }
+    let _ = fb_u32_le(buf, vec_pos)?
+    .Ok(.Some(vec_pos))
+}
+
+pub fn fb_vector_len(buf: [u8], vec_pos: u64) -> Result<u64, FbError> {
+    Ok_len(fb_u32_le(buf, vec_pos)?.to_u64())
+}
+
+priv fn Ok_len(v: u64) -> Result<u64, FbError> {
+    .Ok(v)
+}
+
+pub fn fb_vector_get_i32(buf: [u8], vec_pos: u64, idx: u64) -> Result<i32, FbError> {
+    let vlen = fb_u32_le(buf, vec_pos)?.to_u64()
+    if idx >= vlen { return .Err(.OutOfBounds) }
+    fb_i32_le(buf, vec_pos + 4u64 + idx * 4u64)
+}
+
+pub fn fb_vector_get_u32(buf: [u8], vec_pos: u64, idx: u64) -> Result<u32, FbError> {
+    let vlen = fb_u32_le(buf, vec_pos)?.to_u64()
+    if idx >= vlen { return .Err(.OutOfBounds) }
+    fb_u32_le(buf, vec_pos + 4u64 + idx * 4u64)
+}
+
+pub fn fb_vector_get_table(buf: [u8], vec_pos: u64, idx: u64, depth: u32) -> Result<FbTable, FbError> {
+    let vlen = fb_u32_le(buf, vec_pos)?.to_u64()
+    if idx >= vlen { return .Err(.OutOfBounds) }
+    let elem_abs = vec_pos + 4u64 + idx * 4u64
+    let child_pos = fb_resolve_indirect(buf, elem_abs)?
+    fb_verify_table(buf, child_pos, depth + 1u32)
+}
+
+// ---------------------------------------------------------------------------
+// Bottom-up Builder with VTable Deduplication
+// ---------------------------------------------------------------------------
+
+pub fn fb_builder_new(initial_cap: u64) -> FbBuilder {
+    let cap = if initial_cap < 64u64 { 64u64 } else { initial_cap }
+    FbBuilder {
+        buf: Vec.filled(cap, 0u8),
+        head: cap,
+        min_align: 1u64,
+        object_end: 0u32,
+        table_fields: [],
+        num_fields: 0u16,
+        vtables: [],
+    }
+}
+
+priv fn fb_offset(b: FbBuilder) -> u32 {
+    (b.buf.len() - b.head).to_u32()
+}
+
+priv fn fb_grow(mut b: FbBuilder, need_extra: u64) {
+    let old_len = b.buf.len()
+    let used = old_len - b.head
+    let new_len = old_len * 2u64
+    while new_len < used + need_extra + 16u64 {
+        new_len = new_len * 2u64
+    }
+    let next: Vec<u8> = Vec.filled(new_len, 0u8)
+    let new_head = new_len - used
+    for i in 0u64..used {
+        next[new_head + i] = b.buf[b.head + i]
+    }
+    b.buf = move next
+    b.head = new_head
+}
+
+priv fn fb_pad(mut b: FbBuilder, count: u64) {
+    if b.head < count {
+        fb_grow(mut b, count)
+    }
+    for _ in 0u64..count {
+        b.head -= 1u64
+        b.buf[b.head] = 0u8
+    }
+}
+
+priv fn fb_prep(mut b: FbBuilder, size: u64, additional_bytes: u64) {
+    if size > b.min_align {
+        b.min_align = size
+    }
+    let used_after = (b.buf.len() - b.head) + additional_bytes
+    let rem = used_after % size
+    let align_size = if rem == 0u64 { 0u64 } else { size - rem }
+    if b.head < align_size + size + additional_bytes {
+        fb_grow(mut b, align_size + size + additional_bytes)
+    }
+    fb_pad(mut b, align_size)
+}
+
+pub fn fb_create_string(mut b: FbBuilder, s: str) -> u32 {
+    let raw = std.bytes.of_str(s)
+    let slen = raw.len()
+    fb_prep(mut b, 4u64, slen + 1u64)
+    b.head -= 1u64
+    b.buf[b.head] = 0u8
+    b.head -= slen
+    for i in 0u64..slen {
+        b.buf[b.head + i] = raw.byte(i)
+    }
+    b.head -= 4u64
+    fb_write_u32_le(mut b.buf, b.head, slen.to_u32())
+    fb_offset(b)
+}
+
+pub fn fb_create_vector_i32(mut b: FbBuilder, vals: [i32]) -> u32 {
+    let n = vals.len()
+    fb_prep(mut b, 4u64, n * 4u64)
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        b.head -= 4u64
+        fb_write_u32_le(mut b.buf, b.head, vals[i].to_u32())
+    }
+    b.head -= 4u64
+    fb_write_u32_le(mut b.buf, b.head, n.to_u32())
+    fb_offset(b)
+}
+
+pub fn fb_create_vector_u32(mut b: FbBuilder, vals: [u32]) -> u32 {
+    let n = vals.len()
+    fb_prep(mut b, 4u64, n * 4u64)
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        b.head -= 4u64
+        fb_write_u32_le(mut b.buf, b.head, vals[i])
+    }
+    b.head -= 4u64
+    fb_write_u32_le(mut b.buf, b.head, n.to_u32())
+    fb_offset(b)
+}
+
+pub fn fb_create_vector_offsets(mut b: FbBuilder, offsets: [u32]) -> u32 {
+    let n = offsets.len()
+    fb_prep(mut b, 4u64, n * 4u64)
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        b.head -= 4u64
+        let rel = fb_offset(b) - offsets[i]
+        fb_write_u32_le(mut b.buf, b.head, rel)
+    }
+    b.head -= 4u64
+    fb_write_u32_le(mut b.buf, b.head, n.to_u32())
+    fb_offset(b)
+}
+
+pub fn fb_start_table(mut b: FbBuilder, num_fields: u16) {
+    b.table_fields.clear()
+    b.num_fields = num_fields
+    b.object_end = fb_offset(b)
+}
+
+pub fn fb_add_u8(mut b: FbBuilder, slot: u16, val: u8) {
+    fb_prep(mut b, 1u64, 0u64)
+    b.head -= 1u64
+    b.buf[b.head] = val
+    b.table_fields.push(FbFieldLoc { slot: slot, off: fb_offset(b) })
+}
+
+pub fn fb_add_bool(mut b: FbBuilder, slot: u16, val: bool) {
+    fb_add_u8(mut b, slot, if val { 1u8 } else { 0u8 })
+}
+
+pub fn fb_add_u32(mut b: FbBuilder, slot: u16, val: u32) {
+    fb_prep(mut b, 4u64, 0u64)
+    b.head -= 4u64
+    fb_write_u32_le(mut b.buf, b.head, val)
+    b.table_fields.push(FbFieldLoc { slot: slot, off: fb_offset(b) })
+}
+
+pub fn fb_add_i32(mut b: FbBuilder, slot: u16, val: i32) {
+    fb_add_u32(mut b, slot, val.to_u32())
+}
+
+pub fn fb_add_u64(mut b: FbBuilder, slot: u16, val: u64) {
+    fb_prep(mut b, 8u64, 0u64)
+    b.head -= 8u64
+    fb_write_u64_le(mut b.buf, b.head, val)
+    b.table_fields.push(FbFieldLoc { slot: slot, off: fb_offset(b) })
+}
+
+pub fn fb_add_i64(mut b: FbBuilder, slot: u16, val: i64) {
+    fb_add_u64(mut b, slot, val.to_u64())
+}
+
+pub fn fb_add_f32(mut b: FbBuilder, slot: u16, val: f32) {
+    fb_add_u32(mut b, slot, std.f32.to_bits(val))
+}
+
+pub fn fb_add_f64(mut b: FbBuilder, slot: u16, val: f64) {
+    fb_add_u64(mut b, slot, std.f64.to_bits(val))
+}
+
+pub fn fb_add_offset(mut b: FbBuilder, slot: u16, target_off: u32) {
+    fb_prep(mut b, 4u64, 0u64)
+    b.head -= 4u64
+    let rel = fb_offset(b) - target_off
+    fb_write_u32_le(mut b.buf, b.head, rel)
+    b.table_fields.push(FbFieldLoc { slot: slot, off: fb_offset(b) })
+}
+
+@overflow(wrap)
+pub fn fb_end_table(mut b: FbBuilder) -> u32 {
+    // Align table soffset slot to 4B so every table starts on a 4B boundary.
+    fb_prep(mut b, 4u64, 0u64)
+    b.head -= 4u64
+    fb_write_u32_le(mut b.buf, b.head, 0u32)
+    let table_loc = fb_offset(b)
+    let table_size = (table_loc - b.object_end).to_u16()
+
+    // Build candidate vtable in a tiny scratch buffer and deduplicate against existing vtables.
+    let vt_bytes = 4u64 + b.num_fields.to_u64() * 2u64
+    let cand: Vec<u8> = Vec.filled(vt_bytes, 0u8)
+    fb_write_u16_le(mut cand, 0u64, vt_bytes.to_u16())
+    fb_write_u16_le(mut cand, 2u64, table_size)
+    for i in 0u64..b.table_fields.len() {
+        let fl = b.table_fields[i]
+        if fl.slot < b.num_fields {
+            let field_off = (table_loc - fl.off).to_u16()
+            fb_write_u16_le(mut cand, 4u64 + fl.slot.to_u64() * 2u64, field_off)
+        }
+    }
+
+    let existing_vt: u32 = 0u32
+    let total_len = b.buf.len()
+    for vi in 0u64..b.vtables.len() {
+        let vt_off = b.vtables[vi].to_u64()
+        let vt_pos = total_len - vt_off
+        if vt_pos + vt_bytes <= total_len {
+            let same = for k in 0u64..vt_bytes {
+                if b.buf[vt_pos + k] != cand[k] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if same {
+                existing_vt = b.vtables[vi]
+                break
+            }
+        }
+    }
+
+    let vt_loc: u32 = if existing_vt != 0u32 {
+        existing_vt
+    } else {
+        fb_prep(mut b, 2u64, vt_bytes)
+        b.head -= vt_bytes
+        for k in 0u64..vt_bytes {
+            b.buf[b.head + k] = cand[k]
+        }
+        let loc = fb_offset(b)
+        b.vtables.push(loc)
+        loc
+    }
+
+    // Patch table's signed soffset = table_pos - vtable_pos = vt_loc - table_loc.
+    let soff = (vt_loc.to_i64() - table_loc.to_i64()).to_i32()
+    let table_abs = b.buf.len() - table_loc.to_u64()
+    fb_write_u32_le(mut b.buf, table_abs, soff.to_u32())
+    b.table_fields.clear()
+    table_loc
+}
+
+pub fn fb_finish_with_file_id(mut b: FbBuilder, root_table: u32, file_id: str) {
+    let extra: u64 = if file_id.len() == 4u64 { 8u64 } else { 4u64 }
+    let align = if b.min_align < 4u64 { 4u64 } else { b.min_align }
+    fb_prep(mut b, align, extra)
+    if file_id.len() == 4u64 {
+        b.head -= 4u64
+        for i in 0u64..4u64 {
+            b.buf[b.head + i] = file_id.byte(i)
+        }
+    }
+    b.head -= 4u64
+    let root_off = fb_offset(b) - root_table
+    fb_write_u32_le(mut b.buf, b.head, root_off)
+}
+
+pub fn fb_finish(mut b: FbBuilder, root_table: u32) {
+    fb_finish_with_file_id(mut b, root_table, "")
+}
+
+pub fn fb_builder_finish_bytes(b: FbBuilder) -> Vec<u8> {
+    let n = b.buf.len() - b.head
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(b.buf[b.head + i])
+    }
+    out
+}
