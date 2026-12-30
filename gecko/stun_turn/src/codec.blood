@@ -1,0 +1,358 @@
+namespace fireblood_gecko_stun_turn
+
+// RFC 8489 STUN + RFC 8656 TURN + RFC 8445 ICE wire codec & Turn ChannelData framing.
+
+pub const STUN_HEADER_LEN: u64 = 20u64
+pub const STUN_MAGIC_COOKIE: u32 = 0x2112A442u32
+
+// Message classes (RFC 8489 §5)
+pub const STUN_CLASS_REQUEST: u8 = 0u8
+pub const STUN_CLASS_INDICATION: u8 = 1u8
+pub const STUN_CLASS_SUCCESS: u8 = 2u8
+pub const STUN_CLASS_ERROR: u8 = 3u8
+
+// Common STUN / TURN methods
+pub const STUN_METHOD_BINDING: u16 = 0x0001u16
+pub const TURN_METHOD_ALLOCATE: u16 = 0x0003u16
+pub const TURN_METHOD_REFRESH: u16 = 0x0004u16
+pub const TURN_METHOD_SEND: u16 = 0x0006u16
+pub const TURN_METHOD_DATA: u16 = 0x0007u16
+pub const TURN_METHOD_CREATE_PERM: u16 = 0x0008u16
+pub const TURN_METHOD_CHANNEL_BIND: u16 = 0x0009u16
+
+// Attribute types (RFC 8489, RFC 8445 ICE, RFC 8656 TURN)
+pub const ATTR_MAPPED_ADDRESS: u16 = 0x0001u16
+pub const ATTR_USERNAME: u16 = 0x0006u16
+pub const ATTR_MESSAGE_INTEGRITY: u16 = 0x0008u16
+pub const ATTR_ERROR_CODE: u16 = 0x0009u16
+pub const ATTR_CHANNEL_NUMBER: u16 = 0x000Cu16
+pub const ATTR_LIFETIME: u16 = 0x000Du16
+pub const ATTR_XOR_PEER_ADDRESS: u16 = 0x0012u16
+pub const ATTR_DATA: u16 = 0x0013u16
+pub const ATTR_REALM: u16 = 0x0014u16
+pub const ATTR_NONCE: u16 = 0x0015u16
+pub const ATTR_XOR_RELAYED_ADDRESS: u16 = 0x0016u16
+pub const ATTR_REQUESTED_TRANSPORT: u16 = 0x0019u16
+pub const ATTR_MESSAGE_INTEGRITY_SHA256: u16 = 0x001Cu16
+pub const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020u16
+pub const ATTR_PRIORITY: u16 = 0x0024u16
+pub const ATTR_USE_CANDIDATE: u16 = 0x0025u16
+pub const ATTR_SOFTWARE: u16 = 0x8022u16
+pub const ATTR_FINGERPRINT: u16 = 0x8028u16
+pub const ATTR_ICE_CONTROLLED: u16 = 0x8029u16
+pub const ATTR_ICE_CONTROLLING: u16 = 0x802Au16
+
+@derive(Copy, Eq, std.Show)
+pub enum StunError {
+    Truncated,
+    BadPrefixBits,
+    BadMagicCookie,
+    BadLength,
+    BadAddress,
+    BadIntegrity,
+    BadFingerprint,
+    MissingAttribute,
+    BadChannelNumber,
+}
+
+@derive(Copy, Eq)
+pub struct StunAttrView {
+    pub attr_type: u16
+    pub value_offset: u64
+    pub value_len: u64
+    pub attr_start: u64 // offset of the 4-byte TLV header inside the full packet
+}
+
+pub struct StunMessage {
+    pub msg_type: u16
+    pub method: u16
+    pub msg_class: u8
+    pub length: u16
+    pub txn_id: Vec<u8> // 12 bytes
+    pub attrs: Vec<StunAttrView>
+}
+
+pub enum XorAddress {
+    V4 { port: u16, addr: Vec<u8> }, // 4 bytes
+    V6 { port: u16, addr: Vec<u8> }, // 16 bytes
+}
+
+@derive(Copy, Eq)
+pub struct TurnChannelData {
+    pub channel: u16
+    pub payload_offset: u64
+    pub payload_len: u64
+}
+
+priv fn read_u16_be(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8) | b[off + 1u64].to_u16()
+}
+
+priv fn read_u32_be(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24)
+        | (b[off + 1u64].to_u32() << 16)
+        | (b[off + 2u64].to_u32() << 8)
+        | b[off + 3u64].to_u32()
+}
+
+/// Encodes `(method, class)` into RFC 8489 16-bit interleaved message type.
+pub fn encode_stun_type(method: u16, msg_class: u8) -> u16 {
+    let c0 = (msg_class & 1u8).to_u16()
+    let c1 = ((msg_class >> 1) & 1u8).to_u16()
+    let m0 = method & 0x000Fu16
+    let m1 = (method & 0x0070u16) << 1
+    let m2 = (method & 0x0F80u16) << 2
+    m2 | (c1 << 8) | m1 | (c0 << 4) | m0
+}
+
+/// Decodes RFC 8489 16-bit interleaved message type into `(method, class)`.
+pub fn decode_stun_type(msg_type: u16) -> (u16, u8) {
+    let c0 = (msg_type >> 4) & 1u16
+    let c1 = (msg_type >> 8) & 1u16
+    let msg_class = ((c1 << 1) | c0).to_u8()
+    let m0 = msg_type & 0x000Fu16
+    let m1 = (msg_type >> 1) & 0x0070u16
+    let m2 = (msg_type >> 2) & 0x0F80u16
+    (m2 | m1 | m0, msg_class)
+}
+
+/// Parses and validates an RFC 8489 STUN message header and TLV attributes.
+pub fn parse_stun_message(pkt: [u8]) -> Result<StunMessage, StunError> {
+    if pkt.len() < STUN_HEADER_LEN { return .Err(.Truncated) }
+    // First two bits MUST be 00 (distinguishes STUN from DTLS/RTP/TURN ChannelData).
+    if (pkt[0u64] & 0xC0u8) != 0u8 { return .Err(.BadPrefixBits) }
+    let msg_type = read_u16_be(pkt, 0u64)
+    let length = read_u16_be(pkt, 2u64)
+    if (length & 3u16) != 0u16 { return .Err(.BadLength) }
+    let cookie = read_u32_be(pkt, 4u64)
+    if cookie != STUN_MAGIC_COOKIE { return .Err(.BadMagicCookie) }
+    let total_expected = STUN_HEADER_LEN + length.to_u64()
+    if pkt.len() != total_expected { return .Err(.BadLength) }
+
+    let (method, msg_class) = decode_stun_type(msg_type)
+    let txn_id = pkt[8u64..20u64].to_vec()
+
+    let attrs: Vec<StunAttrView> = Vec.new()
+    let pos: u64 = STUN_HEADER_LEN
+    while pos < total_expected {
+        if pos + 4u64 > total_expected { return .Err(.Truncated) }
+        let attr_type = read_u16_be(pkt, pos)
+        let attr_len = read_u16_be(pkt, pos + 2u64).to_u64()
+        let val_off = pos + 4u64
+        let padded_len = (attr_len + 3u64) & (0xFFFFFFFFFFFFFFFFu64 ^ 3u64)
+        if val_off + padded_len > total_expected { return .Err(.BadLength) }
+        attrs.push(StunAttrView {
+            attr_type,
+            value_offset: val_off,
+            value_len: attr_len,
+            attr_start: pos,
+        })
+        pos = val_off + padded_len
+    }
+
+    .Ok(StunMessage { msg_type, method, msg_class, length, txn_id, attrs })
+}
+
+pub fn StunMessage.find_attr(m: StunMessage, attr_type: u16) -> Option<StunAttrView> {
+    for i in 0..m.attrs.len() {
+        if m.attrs[i].attr_type == attr_type {
+            return .Some(m.attrs[i])
+        }
+    }
+    .None
+}
+
+/// Decodes an `XOR-MAPPED-ADDRESS` / `XOR-PEER-ADDRESS` / `XOR-RELAYED-ADDRESS`.
+pub fn decode_xor_address(pkt: [u8], attr: StunAttrView, txn_id: [u8]) -> Result<XorAddress, StunError> {
+    let off = attr.value_offset
+    if attr.value_len < 4u64 { return .Err(.BadAddress) }
+    let family = pkt[off + 1u64]
+    let xport = read_u16_be(pkt, off + 2u64)
+    let port = xport ^ (STUN_MAGIC_COOKIE >> 16).to_u16()
+    let cookie_hi: [u8; 4] = [0x21u8, 0x12u8, 0xA4u8, 0x42u8]
+
+    if family == 1u8 {
+        if attr.value_len != 8u64 { return .Err(.BadAddress) }
+        let addr: Vec<u8> = Vec.with_capacity(4u64)
+        for i in 0u64..4u64 {
+            addr.push(pkt[off + 4u64 + i] ^ cookie_hi[i])
+        }
+        .Ok(.V4 { port, addr })
+    } else if family == 2u8 {
+        if attr.value_len != 20u64 { return .Err(.BadAddress) }
+        let addr: Vec<u8> = Vec.with_capacity(16u64)
+        for i in 0u64..4u64 {
+            addr.push(pkt[off + 4u64 + i] ^ cookie_hi[i])
+        }
+        for i in 0u64..12u64 {
+            addr.push(pkt[off + 8u64 + i] ^ txn_id[i])
+        }
+        .Ok(.V6 { port, addr })
+    } else {
+        .Err(.BadAddress)
+    }
+}
+
+/// Verifies RFC 8489 `FINGERPRINT` (`CRC-32 ^ 0x5354554E`) over the entire preceding message.
+pub fn verify_stun_fingerprint(pkt: [u8], msg: StunMessage) -> Result<(), StunError> {
+    let fp_attr = msg.find_attr(ATTR_FINGERPRINT) ?? return .Err(.MissingAttribute)
+    if fp_attr.value_len != 4u64 { return .Err(.BadFingerprint) }
+    let expected = read_u32_be(pkt, fp_attr.value_offset)
+    let actual = stun_fingerprint(pkt[0..fp_attr.attr_start])
+    if actual != expected { return .Err(.BadFingerprint) }
+    .Ok(())
+}
+
+/// Builds the adjusted STUN prefix covering up to and including `mi_attr` (RFC 8489 §14.5).
+priv fn adjusted_prefix_for_mi(pkt: [u8], mi_attr: StunAttrView) -> Vec<u8> {
+    let adjusted_body_len = (mi_attr.attr_start + 4u64 + mi_attr.value_len - STUN_HEADER_LEN).to_u16()
+    let out = std.bytes.Bytes.with_capacity(mi_attr.attr_start)
+    out.push_bytes(pkt[0..2u64])
+    out.push_u16_be(adjusted_body_len)
+    out.push_bytes(pkt[4..mi_attr.attr_start])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Verifies RFC 8489 `MESSAGE-INTEGRITY` (HMAC-SHA1) with constant-time comparison.
+pub fn verify_stun_message_integrity_sha1(pkt: [u8], msg: StunMessage, key: [u8]) -> Result<(), StunError> {
+    let mi_attr = msg.find_attr(ATTR_MESSAGE_INTEGRITY) ?? return .Err(.MissingAttribute)
+    if mi_attr.value_len != 20u64 { return .Err(.BadIntegrity) }
+    let prefix = adjusted_prefix_for_mi(pkt, mi_attr)
+    let actual = hmac_sha1(key, prefix.view_of())
+    let expected = pkt[mi_attr.value_offset..(mi_attr.value_offset + 20u64)]
+    if !std.crypto.ct_eq(actual, expected) {
+        return .Err(.BadIntegrity)
+    }
+    .Ok(())
+}
+
+/// Verifies RFC 8489 `MESSAGE-INTEGRITY-SHA256` (HMAC-SHA256) using `std.crypto.HmacSha256`.
+pub fn verify_stun_message_integrity_sha256(pkt: [u8], msg: StunMessage, key: [u8]) -> Result<(), StunError> {
+    let mi_attr = msg.find_attr(ATTR_MESSAGE_INTEGRITY_SHA256) ?? return .Err(.MissingAttribute)
+    if mi_attr.value_len != 32u64 { return .Err(.BadIntegrity) }
+    let prefix = adjusted_prefix_for_mi(pkt, mi_attr)
+    let mac = std.crypto.HmacSha256.new(key)
+    mac.update(prefix.view_of())
+    let actual = mac.finish()
+    let expected = pkt[mi_attr.value_offset..(mi_attr.value_offset + 32u64)]
+    if !std.crypto.ct_eq(actual, expected) {
+        return .Err(.BadIntegrity)
+    }
+    .Ok(())
+}
+
+// =============================================================================
+// STUN Message Builder
+// =============================================================================
+
+pub struct StunBuilder {
+    pub buf: std.bytes.Bytes
+}
+
+pub fn StunBuilder.new(method: u16, msg_class: u8, txn_id: [u8]) -> StunBuilder {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_u16_be(encode_stun_type(method, msg_class))
+    b.push_u16_be(0u16) // patched on attr push / finalize
+    b.push_u32_be(STUN_MAGIC_COOKIE)
+    for i in 0u64..12u64 {
+        b.push_byte(txn_id[i])
+    }
+    StunBuilder { buf: b }
+}
+
+priv fn StunBuilder.patch_len(mut sb: StunBuilder) {
+    let body_len = (sb.buf.len() - STUN_HEADER_LEN).to_u16()
+    let slice = sb.buf.slice_mut(2u64, 4u64)
+    slice[0u64] = (body_len >> 8).to_u8()
+    slice[1u64] = (body_len & 0xFFu16).to_u8()
+}
+
+pub fn StunBuilder.push_attr(mut sb: StunBuilder, attr_type: u16, value: [u8], pad_byte: u8) {
+    sb.buf.push_u16_be(attr_type)
+    sb.buf.push_u16_be(value.len().to_u16())
+    sb.buf.push_bytes(value)
+    let rem = value.len() & 3u64
+    if rem != 0u64 {
+        for _ in 0..(4u64 - rem) { sb.buf.push_byte(pad_byte) }
+    }
+    sb.patch_len()
+}
+
+pub fn StunBuilder.push_u32_attr(mut sb: StunBuilder, attr_type: u16, v: u32) {
+    let tmp = std.bytes.Bytes.with_capacity(4u64)
+    tmp.push_u32_be(v)
+    sb.push_attr(attr_type, tmp.view_of(), 0u8)
+}
+
+pub fn StunBuilder.push_u64_attr(mut sb: StunBuilder, attr_type: u16, v: u64) {
+    let tmp = std.bytes.Bytes.with_capacity(8u64)
+    tmp.push_u64_be(v)
+    sb.push_attr(attr_type, tmp.view_of(), 0u8)
+}
+
+pub fn StunBuilder.push_message_integrity_sha1(mut sb: StunBuilder, key: [u8]) {
+    let new_body_len = (sb.buf.len() + 24u64 - STUN_HEADER_LEN).to_u16()
+    let sl = sb.buf.slice_mut(2u64, 4u64)
+    sl[0u64] = (new_body_len >> 8).to_u8()
+    sl[1u64] = (new_body_len & 0xFFu16).to_u8()
+    let tag = hmac_sha1(key, sb.buf.view_of())
+    sb.buf.push_u16_be(ATTR_MESSAGE_INTEGRITY)
+    sb.buf.push_u16_be(20u16)
+    sb.buf.push_bytes(tag)
+}
+
+pub fn StunBuilder.push_message_integrity_sha256(mut sb: StunBuilder, key: [u8]) {
+    let new_body_len = (sb.buf.len() + 36u64 - STUN_HEADER_LEN).to_u16()
+    let sl = sb.buf.slice_mut(2u64, 4u64)
+    sl[0u64] = (new_body_len >> 8).to_u8()
+    sl[1u64] = (new_body_len & 0xFFu16).to_u8()
+    let mac = std.crypto.HmacSha256.new(key)
+    mac.update(sb.buf.view_of())
+    let tag = mac.finish()
+    sb.buf.push_u16_be(ATTR_MESSAGE_INTEGRITY_SHA256)
+    sb.buf.push_u16_be(32u16)
+    sb.buf.push_bytes(tag)
+}
+
+pub fn StunBuilder.push_fingerprint(mut sb: StunBuilder) {
+    let new_body_len = (sb.buf.len() + 8u64 - STUN_HEADER_LEN).to_u16()
+    let sl = sb.buf.slice_mut(2u64, 4u64)
+    sl[0u64] = (new_body_len >> 8).to_u8()
+    sl[1u64] = (new_body_len & 0xFFu16).to_u8()
+    let fp = stun_fingerprint(sb.buf.view_of())
+    sb.buf.push_u16_be(ATTR_FINGERPRINT)
+    sb.buf.push_u16_be(4u16)
+    sb.buf.push_u32_be(fp)
+}
+
+pub fn StunBuilder.finish(move sb: StunBuilder) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move sb.buf)
+}
+
+// =============================================================================
+// RFC 8656 §12 TURN ChannelData Framing
+// =============================================================================
+
+pub fn parse_turn_channel_data(pkt: [u8]) -> Result<TurnChannelData, StunError> {
+    if pkt.len() < 4u64 { return .Err(.Truncated) }
+    let channel = read_u16_be(pkt, 0u64)
+    if channel < 0x4000u16 || channel > 0x7FFFu16 { return .Err(.BadChannelNumber) }
+    let len = read_u16_be(pkt, 2u64).to_u64()
+    if 4u64 + len > pkt.len() { return .Err(.BadLength) }
+    .Ok(TurnChannelData { channel, payload_offset: 4u64, payload_len: len })
+}
+
+pub fn encode_turn_channel_data(channel: u16, payload: [u8], pad_to_4: bool) -> Result<Vec<u8>, StunError> {
+    if channel < 0x4000u16 || channel > 0x7FFFu16 { return .Err(.BadChannelNumber) }
+    let out = std.bytes.Bytes.with_capacity(4u64 + payload.len() + 3u64)
+    out.push_u16_be(channel)
+    out.push_u16_be(payload.len().to_u16())
+    out.push_bytes(payload)
+    if pad_to_4 {
+        let rem = payload.len() & 3u64
+        if rem != 0u64 {
+            for _ in 0..(4u64 - rem) { out.push_byte(0u8) }
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
