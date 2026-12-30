@@ -1,0 +1,576 @@
+namespace fireblood_gecko_csp
+
+// Clean-room Pure-Blood W3C Content Security Policy Level 3 parser & matcher.
+// Zero C dependencies, zero external packages, constant-time nonce/hash checks.
+// Replaces Gecko's dom/security/nsCSPParser.cpp / nsCSPContext.cpp hot paths.
+
+priv const MAX_POLICIES: u64 = 16u64
+priv const MAX_DIRECTIVES: u64 = 64u64
+priv const MAX_SOURCES: u64 = 128u64
+
+@derive(Copy, Eq)
+pub enum SourceKind {
+    NoneKw,
+    SelfKw,
+    UnsafeInline,
+    UnsafeEval,
+    StrictDynamic,
+    Wildcard,
+    Scheme,
+    Host,
+    Nonce,
+    HashSha256,
+    HashSha384,
+    HashSha512,
+}
+
+pub struct SourceExpr {
+    pub kind: SourceKind
+    pub scheme: str
+    pub host: str
+    pub port: i64       // -1 = unspecified, -2 = wildcard '*', >=0 = explicit port
+    pub path: str
+    pub value: str      // raw nonce/hash payload
+}
+
+pub struct CspDirective {
+    pub name: str
+    pub sources: Vec<SourceExpr>
+}
+
+pub struct CspPolicy {
+    pub directives: Vec<CspDirective>
+    pub upgrade_insecure_requests: bool
+    pub block_all_mixed_content: bool
+}
+
+pub struct CspPolicySet {
+    pub policies: Vec<CspPolicy>
+}
+
+priv struct ParsedUrl {
+    scheme: str
+    host: str
+    port: i64
+    path: str
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 65u8 && b <= 90u8) { b + 32u8 } else { b }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() catch { Malformed { .. } => s.clone() }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8
+}
+
+priv fn trim_ws(s: str) -> str {
+    let n = s.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while (lo < hi && is_ascii_ws(s.byte(lo))) { lo += 1u64 }
+    while (hi > lo && is_ascii_ws(s.byte(hi - 1u64))) { hi -= 1u64 }
+    s[lo..hi].clone()
+}
+
+priv fn ct_eq(a: str, b: str) -> bool {
+    if (a.len() != b.len()) { return false }
+    let diff: u8 = 0u8
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0u8
+}
+
+priv fn default_port_for_scheme(scheme: str) -> i64 {
+    if (scheme == "http" || scheme == "ws") { return 80 }
+    if (scheme == "https" || scheme == "wss") { return 443 }
+    if (scheme == "ftp") { return 21 }
+    -1
+}
+
+priv fn is_scheme_char(b: u8, first: bool) -> bool {
+    if ((b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)) { return true }
+    if (first) { return false }
+    (b >= 48u8 && b <= 57u8) || b == 43u8 || b == 45u8 || b == 46u8
+}
+
+priv fn parse_port_str(s: str) -> i64 {
+    if (s == "*") { return -2 }
+    if (s.is_empty()) { return -1 }
+    let acc: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < 48u8 || b > 57u8) { return -1 }
+        acc = acc * 10 + (b - 48u8).to_i64()
+        if (acc > 65535) { return -1 }
+    }
+    acc
+}
+
+priv fn find_opt(s: str, pat: str) -> Option<u64> {
+    let idx = s.find(pat) catch { NotFound { .. } => return .None }
+    .Some(idx)
+}
+
+priv fn parse_url(raw: str) -> Option<ParsedUrl> {
+    let t = trim_ws(raw)
+    if (t.is_empty()) { return .None }
+    let n = t.len()
+    let colon = t.find(":") catch { NotFound { .. } => return .None }
+    if (colon == 0u64) { return .None }
+    for i in 0..colon {
+        if (!is_scheme_char(t.byte(i), i == 0u64)) { return .None }
+    }
+    let scheme = ascii_lower(t[0..colon].clone())
+    let rest_start = colon + 1u64
+    let has_auth = rest_start + 1u64 < n && t.byte(rest_start) == 47u8 && t.byte(rest_start + 1u64) == 47u8
+    if (!has_auth) {
+        return .Some(ParsedUrl {
+            scheme: move scheme,
+            host: "",
+            port: -1,
+            path: t[rest_start..n].clone(),
+        })
+    }
+    let auth_start = rest_start + 2u64
+    let pos = auth_start
+    while (pos < n) {
+        let ch = t.byte(pos)
+        if (ch == 47u8 || ch == 63u8 || ch == 35u8) { break }
+        pos += 1u64
+    }
+    let auth = t[auth_start..pos].clone()
+    let host_part = auth.clone()
+    if (find_opt(auth, "@") is .Some(at)) {
+        host_part = auth[(at + 1u64)..auth.len()].clone()
+    }
+    let host = ""
+    let port: i64 = -1
+    if (host_part.starts_with("[")) {
+        let close = host_part.find("]") catch { NotFound { .. } => return .None }
+        host = ascii_lower(host_part[0..(close + 1u64)].clone())
+        if (close + 1u64 < host_part.len() && host_part.byte(close + 1u64) == 58u8) {
+            port = parse_port_str(host_part[(close + 2u64)..host_part.len()].clone())
+        }
+    } else if (find_opt(host_part, ":") is .Some(pc)) {
+        host = ascii_lower(host_part[0..pc].clone())
+        port = parse_port_str(host_part[(pc + 1u64)..host_part.len()].clone())
+    } else {
+        host = ascii_lower(host_part)
+    }
+    let path_end = pos
+    while (path_end < n) {
+        let ch = t.byte(path_end)
+        if (ch == 63u8 || ch == 35u8) { break }
+        path_end += 1u64
+    }
+    let path = if (pos < path_end) { t[pos..path_end].clone() } else { "/" }
+    .Some(ParsedUrl {
+        scheme: move scheme,
+        host: move host,
+        port: port,
+        path: move path,
+    })
+}
+
+priv fn make_empty_src(kind: SourceKind) -> SourceExpr {
+    SourceExpr { kind: kind, scheme: "", host: "", port: -1, path: "", value: "" }
+}
+
+priv fn parse_source_expr(token: str) -> Option<SourceExpr> {
+    let t = trim_ws(token)
+    if (t.is_empty()) { return .None }
+    let low = ascii_lower(t)
+    if (low == "'none'") { return .Some(make_empty_src(.NoneKw)) }
+    if (low == "'self'") { return .Some(make_empty_src(.SelfKw)) }
+    if (low == "'unsafe-inline'") { return .Some(make_empty_src(.UnsafeInline)) }
+    if (low == "'unsafe-eval'") { return .Some(make_empty_src(.UnsafeEval)) }
+    if (low == "'strict-dynamic'") { return .Some(make_empty_src(.StrictDynamic)) }
+    if (low == "*") { return .Some(make_empty_src(.Wildcard)) }
+    if (t.len() > 2u64 && t.byte(0) == 39u8 && t.byte(t.len() - 1u64) == 39u8) {
+        let inner = t[1u64..(t.len() - 1u64)].clone()
+        let inner_low = ascii_lower(inner)
+        if (inner_low.starts_with("nonce-") && inner.len() > 6u64) {
+            return .Some(SourceExpr {
+                kind: .Nonce, scheme: "", host: "", port: -1, path: "",
+                value: inner[6u64..inner.len()].clone(),
+            })
+        }
+        if (inner_low.starts_with("sha256-") && inner.len() > 7u64) {
+            return .Some(SourceExpr {
+                kind: .HashSha256, scheme: "", host: "", port: -1, path: "",
+                value: inner[7u64..inner.len()].clone(),
+            })
+        }
+        if (inner_low.starts_with("sha384-") && inner.len() > 7u64) {
+            return .Some(SourceExpr {
+                kind: .HashSha384, scheme: "", host: "", port: -1, path: "",
+                value: inner[7u64..inner.len()].clone(),
+            })
+        }
+        if (inner_low.starts_with("sha512-") && inner.len() > 7u64) {
+            return .Some(SourceExpr {
+                kind: .HashSha512, scheme: "", host: "", port: -1, path: "",
+                value: inner[7u64..inner.len()].clone(),
+            })
+        }
+        // Ignore unknown quoted keywords cleanly.
+        return .None
+    }
+    // Scheme source: e.g. "https:", "data:", "blob:"
+    if (t.byte(t.len() - 1u64) == 58u8 && t.len() >= 2u64) {
+        let sc = t[0u64..(t.len() - 1u64)].clone()
+        let ok = for i in 0..sc.len() {
+            if (!is_scheme_char(sc.byte(i), i == 0u64)) { break false }
+        } else {
+            true
+        }
+        if (ok) {
+            return .Some(SourceExpr {
+                kind: .Scheme, scheme: ascii_lower(sc), host: "", port: -1, path: "", value: "",
+            })
+        }
+    }
+    // Host source: [scheme://]host[:port][path]
+    let rest = t.clone()
+    let scheme = ""
+    if (find_opt(t, "://") is .Some(si)) {
+        let sc = t[0..si].clone()
+        let sc_ok = sc.len() > 0u64 && for i in 0..sc.len() {
+            if (!is_scheme_char(sc.byte(i), i == 0u64)) { break false }
+        } else {
+            true
+        }
+        if (!sc_ok) { return .None }
+        scheme = ascii_lower(sc)
+        rest = t[(si + 3u64)..t.len()].clone()
+    }
+    let path = ""
+    if (find_opt(rest, "/") is .Some(pi)) {
+        path = rest[pi..rest.len()].clone()
+        rest = rest[0..pi].clone()
+    }
+    let host = ""
+    let port: i64 = -1
+    if (rest.starts_with("[")) {
+        let close = rest.find("]") catch { NotFound { .. } => return .None }
+        host = ascii_lower(rest[0..(close + 1u64)].clone())
+        if (close + 1u64 < rest.len() && rest.byte(close + 1u64) == 58u8) {
+            port = parse_port_str(rest[(close + 2u64)..rest.len()].clone())
+            if (port == -1) { return .None }
+        }
+    } else if (find_opt(rest, ":") is .Some(pc)) {
+        host = ascii_lower(rest[0..pc].clone())
+        port = parse_port_str(rest[(pc + 1u64)..rest.len()].clone())
+        if (port == -1) { return .None }
+    } else {
+        host = ascii_lower(rest)
+    }
+    if (host.is_empty()) { return .None }
+    .Some(SourceExpr {
+        kind: .Host,
+        scheme: move scheme,
+        host: move host,
+        port: port,
+        path: move path,
+        value: "",
+    })
+}
+
+priv fn split_ws_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while (i < n && out.len() < MAX_SOURCES) {
+        while (i < n && is_ascii_ws(s.byte(i))) { i += 1u64 }
+        if (i >= n) { break }
+        let start = i
+        while (i < n && !is_ascii_ws(s.byte(i))) { i += 1u64 }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+priv fn parse_single_policy(raw: str) -> Option<CspPolicy> {
+    let t = trim_ws(raw)
+    if (t.is_empty()) { return .None }
+    let directives: Vec<CspDirective> = []
+    let upgrade = false
+    let block_mixed = false
+
+    let segs = t.split(";")
+    for si in 0..segs.len() {
+        if (directives.len() >= MAX_DIRECTIVES) { break }
+        let seg = trim_ws(segs[si])
+        if (seg.is_empty()) { continue }
+        let toks = split_ws_tokens(seg)
+        if (toks.is_empty()) { continue }
+        let dname = ascii_lower(toks[0])
+        // First occurrence of a directive within a policy wins (CSP L3 §2.2.1).
+        let seen = for di in 0..directives.len() {
+            if (directives[di].name == dname) { break true }
+        } else {
+            false
+        }
+        if (seen) { continue }
+        if (dname == "upgrade-insecure-requests") {
+            upgrade = true
+            continue
+        }
+        if (dname == "block-all-mixed-content") {
+            block_mixed = true
+            continue
+        }
+        let sources: Vec<SourceExpr> = []
+        for ti in 1..toks.len() {
+            if (sources.len() >= MAX_SOURCES) { break }
+            if (parse_source_expr(toks[ti]) is .Some(se)) {
+                sources.push(move se)
+            }
+        }
+        directives.push(CspDirective { name: move dname, sources: move sources })
+    }
+    if (directives.is_empty() && !upgrade && !block_mixed) {
+        return .None
+    }
+    .Some(CspPolicy {
+        directives: move directives,
+        upgrade_insecure_requests: upgrade,
+        block_all_mixed_content: block_mixed,
+    })
+}
+
+/// Parses a `Content-Security-Policy` header value (supports multiple comma-separated policies).
+pub fn parse_csp_header(header: str) -> CspPolicySet {
+    let policies: Vec<CspPolicy> = []
+    let parts = header.split(",")
+    for i in 0..parts.len() {
+        if (policies.len() >= MAX_POLICIES) { break }
+        if (parse_single_policy(parts[i]) is .Some(p)) {
+            policies.push(move p)
+        }
+    }
+    CspPolicySet { policies: move policies }
+}
+
+priv fn find_directive_idx(policy: CspPolicy, name: str) -> i64 {
+    for i in 0..policy.directives.len() {
+        if (policy.directives[i].name == name) {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+/// Resolves the effective directive index in `policy` following W3C CSP L3 §6.1 fallback chains.
+priv fn resolve_directive_idx(policy: CspPolicy, directive: str) -> i64 {
+    let d = ascii_lower(directive)
+    let idx = find_directive_idx(policy, d)
+    if (idx >= 0) { return idx }
+    if (d == "base-uri" || d == "form-action" || d == "frame-ancestors" || d == "default-src") {
+        return -1
+    }
+    if (d == "script-src-elem" || d == "script-src-attr") {
+        let s = find_directive_idx(policy, "script-src")
+        if (s >= 0) { return s }
+        return find_directive_idx(policy, "default-src")
+    }
+    if (d == "style-src-elem" || d == "style-src-attr") {
+        let s = find_directive_idx(policy, "style-src")
+        if (s >= 0) { return s }
+        return find_directive_idx(policy, "default-src")
+    }
+    if (d == "worker-src") {
+        let c = find_directive_idx(policy, "child-src")
+        if (c >= 0) { return c }
+        let s = find_directive_idx(policy, "script-src")
+        if (s >= 0) { return s }
+        return find_directive_idx(policy, "default-src")
+    }
+    if (d == "frame-src") {
+        let c = find_directive_idx(policy, "child-src")
+        if (c >= 0) { return c }
+        return find_directive_idx(policy, "default-src")
+    }
+    find_directive_idx(policy, "default-src")
+}
+
+priv fn scheme_matches(expr_scheme: str, url_scheme: str) -> bool {
+    if (expr_scheme == url_scheme) { return true }
+    if (expr_scheme == "http" && url_scheme == "https") { return true }
+    if (expr_scheme == "ws" && url_scheme == "wss") { return true }
+    false
+}
+
+priv fn host_matches(pattern: str, target: str) -> bool {
+    if (pattern == "*") { return !target.is_empty() }
+    if (pattern.starts_with("*.")) {
+        let suffix = pattern[1u64..pattern.len()].clone() // ".example.com"
+        return target.len() > suffix.len() && target.ends_with(suffix)
+    }
+    pattern == target
+}
+
+priv fn port_matches(expr_port: i64, expr_scheme: str, url_port: i64, url_scheme: str) -> bool {
+    if (expr_port == -2) { return true } // '*'
+    let eff_url = if (url_port >= 0) { url_port } else { default_port_for_scheme(url_scheme) }
+    if (expr_port >= 0) {
+        return expr_port == eff_url
+    }
+    // Unspecified port in expression matches the default port for the expression's (or URL's) scheme.
+    let def_expr = default_port_for_scheme(if (expr_scheme.is_empty()) { url_scheme } else { expr_scheme })
+    let def_url = default_port_for_scheme(url_scheme)
+    eff_url == def_expr || (expr_scheme == "http" && url_scheme == "https" && eff_url == 443)
+        || (expr_scheme == "ws" && url_scheme == "wss" && eff_url == 443)
+        || (def_expr == -1 && eff_url == def_url)
+}
+
+priv fn path_matches(expr_path: str, url_path: str) -> bool {
+    if (expr_path.is_empty()) { return true }
+    if (expr_path.byte(expr_path.len() - 1u64) == 47u8) {
+        return url_path.starts_with(expr_path)
+    }
+    expr_path == url_path
+}
+
+priv fn is_network_wildcard_scheme(scheme: str) -> bool {
+    scheme != "data" && scheme != "blob" && scheme != "filesystem"
+}
+
+priv fn source_allows_url(src: SourceExpr, target: ParsedUrl, origin: ParsedUrl) -> bool {
+    match src.kind {
+        .NoneKw => false,
+        .Wildcard => is_network_wildcard_scheme(target.scheme),
+        .SelfKw => {
+            if (!scheme_matches(origin.scheme, target.scheme)) { return false }
+            if (origin.host != target.host) { return false }
+            port_matches(origin.port, origin.scheme, target.port, target.scheme)
+        },
+        .Scheme => scheme_matches(src.scheme, target.scheme),
+        .Host => {
+            let eff_scheme = if (src.scheme.is_empty()) { origin.scheme } else { src.scheme }
+            if (!scheme_matches(eff_scheme, target.scheme)) { return false }
+            if (!host_matches(src.host, target.host)) { return false }
+            if (!port_matches(src.port, eff_scheme, target.port, target.scheme)) { return false }
+            path_matches(src.path, target.path)
+        },
+        .UnsafeInline | .UnsafeEval | .StrictDynamic | .Nonce | .HashSha256 | .HashSha384 | .HashSha512 => false,
+    }
+}
+
+/// Checks whether ALL policies in `set` allow loading `target_url` for `directive` from `origin_url`.
+pub fn allows_url(set: CspPolicySet, directive: str, target_url: str, origin_url: str) -> bool {
+    if (set.policies.is_empty()) { return true }
+    let .Some(target) = parse_url(target_url) else { return false }
+    let .Some(origin) = parse_url(origin_url) else { return false }
+
+    for pi in 0..set.policies.len() {
+        let pol = set.policies[pi]
+        if (pol.block_all_mixed_content && origin.scheme == "https" && target.scheme == "http") {
+            return false
+        }
+        let d_idx = resolve_directive_idx(pol, directive)
+        if (d_idx < 0) {
+            continue
+        }
+        let srcs = pol.directives[d_idx.to_u64()].sources
+        let allowed = for si in 0..srcs.len() {
+            if (srcs[si].kind == .NoneKw) {
+                continue
+            }
+            if (source_allows_url(srcs[si], target, origin)) {
+                break true
+            }
+        } else {
+            false
+        }
+        if (!allowed) {
+            return false
+        }
+    }
+    true
+}
+
+pub struct InlineIntegrity {
+    pub nonce: str
+    pub sha256_b64: str
+    pub sha384_b64: str
+    pub sha512_b64: str
+}
+
+/// Checks whether ALL policies in `set` allow an inline script/style with optional nonce or SRI hashes.
+/// Per W3C CSP L3 §6.7.3, any nonce or hash source disables `'unsafe-inline'`.
+pub fn allows_inline_nonce_or_hash(
+    set: CspPolicySet,
+    directive: str,
+    integrity: InlineIntegrity,
+) -> bool {
+    if (set.policies.is_empty()) { return true }
+    for pi in 0..set.policies.len() {
+        let pol = set.policies[pi]
+        let d_idx = resolve_directive_idx(pol, directive)
+        if (d_idx < 0) {
+            continue
+        }
+        let srcs = pol.directives[d_idx.to_u64()].sources
+        let has_unsafe_inline = false
+        let has_nonce_or_hash = false
+        let matched = false
+        for si in 0..srcs.len() {
+            let s = srcs[si]
+            if (s.kind == .UnsafeInline) {
+                has_unsafe_inline = true
+            } else if (s.kind == .Nonce) {
+                has_nonce_or_hash = true
+                if (!integrity.nonce.is_empty() && ct_eq(s.value, integrity.nonce)) {
+                    matched = true
+                }
+            } else if (s.kind == .HashSha256) {
+                has_nonce_or_hash = true
+                if (!integrity.sha256_b64.is_empty() && ct_eq(s.value, integrity.sha256_b64)) {
+                    matched = true
+                }
+            } else if (s.kind == .HashSha384) {
+                has_nonce_or_hash = true
+                if (!integrity.sha384_b64.is_empty() && ct_eq(s.value, integrity.sha384_b64)) {
+                    matched = true
+                }
+            } else if (s.kind == .HashSha512) {
+                has_nonce_or_hash = true
+                if (!integrity.sha512_b64.is_empty() && ct_eq(s.value, integrity.sha512_b64)) {
+                    matched = true
+                }
+            }
+        }
+        if (matched) { continue }
+        if (has_unsafe_inline && !has_nonce_or_hash) { continue }
+        return false
+    }
+    true
+}
+
+/// Checks whether `'unsafe-eval'` is permitted by ALL policies in `set` for `directive`.
+pub fn allows_eval(set: CspPolicySet, directive: str) -> bool {
+    for pi in 0..set.policies.len() {
+        let pol = set.policies[pi]
+        let d_idx = resolve_directive_idx(pol, directive)
+        if (d_idx < 0) { continue }
+        let srcs = pol.directives[d_idx.to_u64()].sources
+        let ok = for si in 0..srcs.len() {
+            if (srcs[si].kind == .UnsafeEval) { break true }
+        } else {
+            false
+        }
+        if (!ok) { return false }
+    }
+    true
+}
