@@ -1,0 +1,486 @@
+namespace fireblood_gecko_x509_der
+
+// RFC 5280 X.509 v3 Certificate parser & RFC 6125 hostname/wildcard matcher
+// (modeled on GARGO NSS `security/nss/lib/certdb/`).
+
+pub const OID_CN: str = "2.5.4.3"
+pub const OID_RSA: str = "1.2.840.113549.1.1.1"
+pub const OID_EC_PUBLIC_KEY: str = "1.2.840.10045.2.1"
+pub const OID_DSA: str = "1.2.840.10040.4.1"
+pub const OID_ED25519: str = "1.3.101.112"
+pub const OID_ED448: str = "1.3.101.113"
+
+pub const OID_EXT_SKI: str = "2.5.29.14"
+pub const OID_EXT_KEY_USAGE: str = "2.5.29.15"
+pub const OID_EXT_SAN: str = "2.5.29.17"
+pub const OID_EXT_BASIC_CONSTRAINTS: str = "2.5.29.19"
+pub const OID_EXT_AKI: str = "2.5.29.35"
+pub const OID_EXT_EKU: str = "2.5.29.37"
+
+@derive(Copy, Eq, std.Show)
+pub enum SpkiAlgorithm {
+    Rsa
+    EcDsa
+    Ed25519
+    Ed448
+    Dsa
+    Unknown
+}
+
+@derive(Copy, Eq)
+pub struct BasicConstraints {
+    pub critical: bool
+    pub is_ca: bool
+    pub path_len: Option<u64>
+}
+
+@derive(Copy, Eq)
+pub struct KeyUsage {
+    pub critical: bool
+    pub bits: u16
+}
+
+pub fn KeyUsage.digital_signature(val: KeyUsage) -> bool { (val.bits & 0x0080u16) != 0u16 }
+pub fn KeyUsage.key_encipherment(val: KeyUsage) -> bool { (val.bits & 0x0020u16) != 0u16 }
+pub fn KeyUsage.key_cert_sign(val: KeyUsage) -> bool { (val.bits & 0x0004u16) != 0u16 }
+pub fn KeyUsage.crl_sign(val: KeyUsage) -> bool { (val.bits & 0x0002u16) != 0u16 }
+
+pub enum SanEntry {
+    Dns(str)
+    IpV4(u8, u8, u8, u8)
+    IpV6(Vec<u8>)
+    Uri(str)
+    Email(str)
+}
+
+pub struct NameAttr {
+    pub oid: str
+    pub value: str
+}
+
+pub struct X509Certificate {
+    pub version: u8
+    pub serial_hex: str
+    pub sig_alg_oid: str
+    pub issuer: Vec<NameAttr>
+    pub issuer_cn: Option<str>
+    pub not_before: X509Time
+    pub not_after: X509Time
+    pub subject: Vec<NameAttr>
+    pub subject_cn: Option<str>
+    pub spki_alg: SpkiAlgorithm
+    pub spki_alg_oid: str
+    pub spki_curve_oid: Option<str>
+    pub spki_key_len: u64
+    pub basic_constraints: Option<BasicConstraints>
+    pub key_usage: Option<KeyUsage>
+    pub ext_key_usage: Vec<str>
+    pub san: Vec<SanEntry>
+    pub ski_hex: Option<str>
+    pub aki_hex: Option<str>
+    pub raw_ext_count: u64
+}
+
+priv fn parse_algorithm_id(buf: [u8], pos: u64) -> Result<(str, Option<str>, u64), X509Error> {
+    let seq = read_der_universal(buf, pos, TAG_SEQUENCE, true)?
+    let oid_tlv = read_der_universal(buf, seq.value_start, TAG_OID, false)?
+    let oid = decode_der_oid(oid_tlv.value_slice(buf))?
+    let curve_oid: Option<str> = .None
+    if oid_tlv.next_pos < seq.next_pos {
+        let param = read_der_tlv(buf, oid_tlv.next_pos)?
+        if param.tag.is_universal(TAG_OID) && !param.tag.constructed {
+            curve_oid = .Some(decode_der_oid(param.value_slice(buf))?)
+        }
+    }
+    .Ok((oid, curve_oid, seq.next_pos))
+}
+
+priv fn parse_name(buf: [u8], pos: u64) -> Result<(Vec<NameAttr>, Option<str>, u64), X509Error> {
+    let name_seq = read_der_universal(buf, pos, TAG_SEQUENCE, true)?
+    let attrs: Vec<NameAttr> = []
+    let cn: Option<str> = .None
+    let cur = name_seq.value_start
+    while cur < name_seq.next_pos {
+        let rdn = read_der_universal(buf, cur, TAG_SET, true)?
+        let rcur = rdn.value_start
+        while rcur < rdn.next_pos {
+            let atv = read_der_universal(buf, rcur, TAG_SEQUENCE, true)?
+            let oid_tlv = read_der_universal(buf, atv.value_start, TAG_OID, false)?
+            let oid = decode_der_oid(oid_tlv.value_slice(buf))?
+            if oid_tlv.next_pos >= atv.next_pos {
+                return .Err(.Truncated)
+            }
+            let val_tlv = read_der_tlv(buf, oid_tlv.next_pos)?
+            if val_tlv.next_pos != atv.next_pos {
+                return .Err(.TrailingBytes)
+            }
+            let dr = decode_der_string(val_tlv, buf)
+            let val_str = match dr {
+                .Ok(s) => s.clone()
+                .Err(.InvalidString) => bytes_to_hex(val_tlv.value_slice(buf))?
+                .Err(e) => return .Err(e)
+            }
+            if oid == OID_CN && cn.is_none() {
+                cn = .Some(val_str.clone())
+            }
+            attrs.push(NameAttr { oid, value: val_str })
+            rcur = atv.next_pos
+        }
+        cur = rdn.next_pos
+    }
+    .Ok((attrs, cn, name_seq.next_pos))
+}
+
+priv fn classify_spki(oid: str) -> SpkiAlgorithm {
+    if oid == OID_RSA { .Rsa }
+    else if oid == OID_EC_PUBLIC_KEY { .EcDsa }
+    else if oid == OID_ED25519 { .Ed25519 }
+    else if oid == OID_ED448 { .Ed448 }
+    else if oid == OID_DSA { .Dsa }
+    else { .Unknown }
+}
+
+priv fn parse_basic_constraints(val: [u8], critical: bool) -> Result<BasicConstraints, X509Error> {
+    let seq = read_der_exact(val, TAG_SEQUENCE, true)?
+    let is_ca = false
+    let path_len: Option<u64> = .None
+    let cur = seq.value_start
+    if cur < seq.next_pos {
+        let t = read_der_tlv(val, cur)?
+        if t.tag.is_universal(TAG_BOOLEAN) && !t.tag.constructed {
+            is_ca = decode_der_bool(t.value_slice(val))?
+            cur = t.next_pos
+        }
+    }
+    if cur < seq.next_pos {
+        let t = read_der_universal(val, cur, TAG_INTEGER, false)?
+        path_len = .Some(decode_der_small_u64(t.value_slice(val))?)
+        cur = t.next_pos
+    }
+    if cur != seq.next_pos {
+        return .Err(.TrailingBytes)
+    }
+    .Ok(BasicConstraints { critical, is_ca, path_len })
+}
+
+priv fn parse_key_usage(val: [u8], critical: bool) -> Result<KeyUsage, X509Error> {
+    let t = read_der_exact(val, TAG_BIT_STRING, false)?
+    let (_, bits_bytes) = decode_der_bit_string(t.value_slice(val))?
+    let bits: u16 = 0u16
+    if bits_bytes.len() >= 1u64 {
+        bits = bits_bytes[0u64].to_u16()
+    }
+    if bits_bytes.len() >= 2u64 {
+        bits = bits | (bits_bytes[1u64].to_u16() << 8u16)
+    }
+    .Ok(KeyUsage { critical, bits })
+}
+
+priv fn parse_eku(val: [u8]) -> Result<Vec<str>, X509Error> {
+    let seq = read_der_exact(val, TAG_SEQUENCE, true)?
+    let oids: Vec<str> = []
+    let cur = seq.value_start
+    while cur < seq.next_pos {
+        let t = read_der_universal(val, cur, TAG_OID, false)?
+        oids.push(decode_der_oid(t.value_slice(val))?)
+        cur = t.next_pos
+    }
+    .Ok(oids)
+}
+
+priv fn parse_san(val: [u8]) -> Result<Vec<SanEntry>, X509Error> {
+    let seq = read_der_exact(val, TAG_SEQUENCE, true)?
+    let out: Vec<SanEntry> = []
+    let cur = seq.value_start
+    while cur < seq.next_pos {
+        let t = read_der_tlv(val, cur)?
+        let slice = t.value_slice(val)
+        if t.tag.is_context(1u32) && !t.tag.constructed {
+            let s = std.text.from_utf8_slice(slice) catch {
+                std.Malformed { .. } => return .Err(.InvalidString)
+            }
+            out.push(.Email(s))
+        } else if t.tag.is_context(2u32) && !t.tag.constructed {
+            let s = std.text.from_utf8_slice(slice) catch {
+                std.Malformed { .. } => return .Err(.InvalidString)
+            }
+            out.push(.Dns(s))
+        } else if t.tag.is_context(6u32) && !t.tag.constructed {
+            let s = std.text.from_utf8_slice(slice) catch {
+                std.Malformed { .. } => return .Err(.InvalidString)
+            }
+            out.push(.Uri(s))
+        } else if t.tag.is_context(7u32) && !t.tag.constructed {
+            if slice.len() == 4u64 {
+                out.push(.IpV4(slice[0u64], slice[1u64], slice[2u64], slice[3u64]))
+            } else if slice.len() == 16u64 {
+                let ip6: Vec<u8> = []
+                for j in 0u64..16u64 { ip6.push(slice[j]) }
+                out.push(.IpV6(ip6))
+            } else {
+                return .Err(.InvalidExtension)
+            }
+        }
+        cur = t.next_pos
+    }
+    .Ok(out)
+}
+
+priv fn parse_ski(val: [u8]) -> Result<str, X509Error> {
+    let t = read_der_exact(val, TAG_OCTET_STRING, false)?
+    .Ok(bytes_to_hex(t.value_slice(val))?)
+}
+
+priv fn parse_aki(val: [u8]) -> Result<Option<str>, X509Error> {
+    let seq = read_der_exact(val, TAG_SEQUENCE, true)?
+    let cur = seq.value_start
+    while cur < seq.next_pos {
+        let t = read_der_tlv(val, cur)?
+        if t.tag.is_context(0u32) && !t.tag.constructed {
+            return .Ok(.Some(bytes_to_hex(t.value_slice(val))?))
+        }
+        cur = t.next_pos
+    }
+    .Ok(.None)
+}
+
+/// Parses a single strict DER-encoded X.509 certificate (RFC 5280).
+pub fn parse_x509_der(buf: [u8]) -> Result<X509Certificate, X509Error> {
+    let cert_seq = read_der_exact(buf, TAG_SEQUENCE, true)?
+    let tbs = read_der_universal(buf, cert_seq.value_start, TAG_SEQUENCE, true)?
+    let (outer_sig_oid, _, sig_end) = parse_algorithm_id(buf, tbs.next_pos)?
+    let sig_tlv = read_der_universal(buf, sig_end, TAG_BIT_STRING, false)?
+    let _ = decode_der_bit_string(sig_tlv.value_slice(buf))?
+    if sig_tlv.next_pos != cert_seq.next_pos {
+        return .Err(.TrailingBytes)
+    }
+
+    let cur = tbs.value_start
+    // Optional explicit [0] version (default v1)
+    let version: u8 = 1u8
+    let first = read_der_tlv(buf, cur)?
+    if first.tag.is_context(0u32) && first.tag.constructed {
+        let ver_int = read_der_universal(buf, first.value_start, TAG_INTEGER, false)?
+        if ver_int.next_pos != first.next_pos {
+            return .Err(.TrailingBytes)
+        }
+        let v = decode_der_small_u64(ver_int.value_slice(buf))?
+        if v > 2u64 {
+            return .Err(.UnsupportedVersion)
+        }
+        version = (v + 1u64).to_u8()
+        cur = first.next_pos
+    }
+
+    // Serial number (NOTE: real-world legacy certs occasionally have non-minimal/negative serials; check non-empty DER INTEGER)
+    let serial_tlv = read_der_universal(buf, cur, TAG_INTEGER, false)?
+    if serial_tlv.value_len == 0u64 {
+        return .Err(.InvalidInteger)
+    }
+    let serial_hex = bytes_to_hex(serial_tlv.value_slice(buf))?
+    cur = serial_tlv.next_pos
+
+    // TBSCertificate signature AlgorithmIdentifier
+    let (sig_alg_oid, _, after_sig_alg) = parse_algorithm_id(buf, cur)?
+    let _ = outer_sig_oid
+    cur = after_sig_alg
+
+    // Issuer Name
+    let (issuer, issuer_cn, after_issuer) = parse_name(buf, cur)?
+    cur = after_issuer
+
+    // Validity SEQUENCE { notBefore, notAfter }
+    let val_seq = read_der_universal(buf, cur, TAG_SEQUENCE, true)?
+    let nb_tlv = read_der_tlv(buf, val_seq.value_start)?
+    let not_before = decode_x509_time_tlv(nb_tlv, buf)?
+    let na_tlv = read_der_tlv(buf, nb_tlv.next_pos)?
+    let not_after = decode_x509_time_tlv(na_tlv, buf)?
+    if na_tlv.next_pos != val_seq.next_pos {
+        return .Err(.TrailingBytes)
+    }
+    cur = val_seq.next_pos
+
+    // Subject Name
+    let (subject, subject_cn, after_subject) = parse_name(buf, cur)?
+    cur = after_subject
+
+    // SubjectPublicKeyInfo SEQUENCE { algorithm, subjectPublicKey }
+    let spki_seq = read_der_universal(buf, cur, TAG_SEQUENCE, true)?
+    let (spki_alg_oid, spki_curve_oid, spki_alg_end) = parse_algorithm_id(buf, spki_seq.value_start)?
+    let spki_bits_tlv = read_der_universal(buf, spki_alg_end, TAG_BIT_STRING, false)?
+    let (_, spki_key) = decode_der_bit_string(spki_bits_tlv.value_slice(buf))?
+    if spki_bits_tlv.next_pos != spki_seq.next_pos {
+        return .Err(.TrailingBytes)
+    }
+    let spki_alg = classify_spki(spki_alg_oid)
+    let spki_key_len = spki_key.len()
+    cur = spki_seq.next_pos
+
+    // Optional issuerUniqueID [1], subjectUniqueID [2], extensions [3]
+    let basic_constraints: Option<BasicConstraints> = .None
+    let key_usage: Option<KeyUsage> = .None
+    let ext_key_usage: Vec<str> = []
+    let san: Vec<SanEntry> = []
+    let ski_hex: Option<str> = .None
+    let aki_hex: Option<str> = .None
+    let raw_ext_count: u64 = 0u64
+    let seen_ext_oids: Vec<str> = []
+
+    while cur < tbs.next_pos {
+        let opt = read_der_tlv(buf, cur)?
+        if opt.tag.is_context(3u32) && opt.tag.constructed {
+            let ext_seq = read_der_universal(buf, opt.value_start, TAG_SEQUENCE, true)?
+            if ext_seq.next_pos != opt.next_pos {
+                return .Err(.TrailingBytes)
+            }
+            let ecur = ext_seq.value_start
+            while ecur < ext_seq.next_pos {
+                let ext = read_der_universal(buf, ecur, TAG_SEQUENCE, true)?
+                let eoid_tlv = read_der_universal(buf, ext.value_start, TAG_OID, false)?
+                let eoid = decode_der_oid(eoid_tlv.value_slice(buf))?
+                for prev in seen_ext_oids {
+                    if prev == eoid {
+                        return .Err(.DuplicateExtension)
+                    }
+                }
+                seen_ext_oids.push(eoid.clone())
+                let pcur = eoid_tlv.next_pos
+                let critical = false
+                let next_e = read_der_tlv(buf, pcur)?
+                if next_e.tag.is_universal(TAG_BOOLEAN) && !next_e.tag.constructed {
+                    let cval = decode_der_bool(next_e.value_slice(buf))?
+                    if !cval {
+                        // RFC 5280 §4.2: DEFAULT FALSE must NOT be encoded in DER.
+                        return .Err(.InvalidBoolean)
+                    }
+                    critical = true
+                    pcur = next_e.next_pos
+                    next_e = read_der_tlv(buf, pcur)?
+                }
+                if !next_e.tag.is_universal(TAG_OCTET_STRING) || next_e.tag.constructed {
+                    return .Err(.InvalidExtension)
+                }
+                if next_e.next_pos != ext.next_pos {
+                    return .Err(.TrailingBytes)
+                }
+                let eval = next_e.value_slice(buf)
+                if eoid == OID_EXT_BASIC_CONSTRAINTS {
+                    basic_constraints = .Some(parse_basic_constraints(eval, critical)?)
+                } else if eoid == OID_EXT_KEY_USAGE {
+                    key_usage = .Some(parse_key_usage(eval, critical)?)
+                } else if eoid == OID_EXT_EKU {
+                    ext_key_usage = parse_eku(eval)?
+                } else if eoid == OID_EXT_SAN {
+                    san = parse_san(eval)?
+                } else if eoid == OID_EXT_SKI {
+                    ski_hex = .Some(parse_ski(eval)?)
+                } else if eoid == OID_EXT_AKI {
+                    aki_hex = parse_aki(eval)?
+                }
+                raw_ext_count += 1u64
+                ecur = ext.next_pos
+            }
+        }
+        cur = opt.next_pos
+    }
+
+    .Ok(X509Certificate {
+        version
+        serial_hex
+        sig_alg_oid
+        issuer
+        issuer_cn
+        not_before
+        not_after
+        subject
+        subject_cn
+        spki_alg
+        spki_alg_oid
+        spki_curve_oid
+        spki_key_len
+        basic_constraints
+        key_usage
+        ext_key_usage
+        san
+        ski_hex
+        aki_hex
+        raw_ext_count
+    })
+}
+
+pub fn parse_x509_pem(pem: str) -> Result<X509Certificate, X509Error> {
+    let der = extract_first_pem(pem, "CERTIFICATE")?
+    parse_x509_der(der.view_of())
+}
+
+pub fn X509Certificate.is_valid_at(val: X509Certificate, unix_secs: i64) -> bool {
+    unix_secs >= val.not_before.unix_secs && unix_secs <= val.not_after.unix_secs
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn str_eq_ci_ascii(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Strict RFC 6125 DNS hostname matcher with single-label leftmost wildcard (`*.a.b`).
+pub fn match_dns_hostname(pattern_raw: str, hostname_raw: str) -> bool {
+    let pattern = if pattern_raw.ends_with(".") { pattern_raw[0u64..(pattern_raw.len() - 1u64)].clone() } else { pattern_raw.clone() }
+    let hostname = if hostname_raw.ends_with(".") { hostname_raw[0u64..(hostname_raw.len() - 1u64)].clone() } else { hostname_raw.clone() }
+    if pattern.is_empty() || hostname.is_empty() {
+        return false
+    }
+    if !pattern.contains("*") {
+        return str_eq_ci_ascii(pattern, hostname)
+    }
+    // Wildcard must be strictly the entire leftmost label: `*.a.b` (at least 3 labels total).
+    if !pattern.starts_with("*.") {
+        return false
+    }
+    let suffix = pattern[2u64..pattern.len()].clone()
+    if suffix.contains("*") || !suffix.contains(".") {
+        return false
+    }
+    let dot_idx = hostname.find(".") catch {
+        NotFound { .. } => return false
+    }
+    if dot_idx == 0u64 {
+        return false
+    }
+    let host_suffix = hostname[(dot_idx + 1u64)..hostname.len()].clone()
+    str_eq_ci_ascii(suffix, host_suffix)
+}
+
+/// RFC 6125 hostname verification: checks SAN DNS entries first; falls back to CN only if no SAN DNS/IP exists.
+pub fn X509Certificate.matches_hostname(val: X509Certificate, hostname: str) -> bool {
+    let has_san_host = false
+    for entry in val.san {
+        match entry {
+            .Dns(pat) => {
+                has_san_host = true
+                if match_dns_hostname(pat, hostname) {
+                    return true
+                }
+            }
+            .IpV4(_, _, _, _) | .IpV6(_) => {
+                has_san_host = true
+            }
+            _ => {}
+        }
+    }
+    if has_san_host {
+        return false
+    }
+    let .Some(cn) = val.subject_cn else {
+        return false
+    }
+    match_dns_hostname(cn, hostname)
+}
