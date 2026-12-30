@@ -1,0 +1,261 @@
+namespace fireblood_gecko_nestegg_webm
+
+// WebM Cluster, SimpleBlock, BlockGroup, and Xiph/Fixed/EBML lacing parser.
+
+priv fn decode_lacing(flags: u8) -> LacingKind {
+    match (flags >> 1u8) & 0x03u8 {
+        0u8 => .None
+        1u8 => .Xiph
+        2u8 => .Fixed
+        _ => .Ebml
+    }
+}
+
+priv fn parse_block_frames(
+    data: [u8]
+    pos: u64
+    end: u64
+    track: u64
+    ts_ns: i64
+    duration_ns: u64
+    discard_padding_ns: i64
+    keyframe: bool
+    invisible: bool
+    lacing: LacingKind
+    mut out: Vec<Packet>
+    max_packets: u64
+) -> Result<(), WebmError> {
+    if lacing == .None {
+        if out.len() >= max_packets { return .Err(.LimitExceeded) }
+        out.push(Packet {
+            track
+            timestamp_ns: ts_ns
+            duration_ns
+            discard_padding_ns
+            keyframe
+            invisible
+            lacing
+            offset: pos
+            length: end - pos
+        })
+        return .Ok(())
+    }
+
+    if pos >= end {
+        return .Err(.InvalidLacing)
+    }
+    let frame_count = data[pos].to_u64() + 1u64
+    let cur = pos + 1u64
+    if frame_count == 0u64 || out.len() + frame_count > max_packets {
+        return .Err(.LimitExceeded)
+    }
+
+    if lacing == .Fixed {
+        let rem = end - cur
+        if rem % frame_count != 0u64 {
+            return .Err(.InvalidLacing)
+        }
+        let fsz = rem / frame_count
+        for i in 0..frame_count {
+            out.push(Packet {
+                track
+                timestamp_ns: ts_ns
+                duration_ns: if i == 0u64 { duration_ns } else { 0u64 }
+                discard_padding_ns: if i + 1u64 == frame_count { discard_padding_ns } else { 0i64 }
+                keyframe: keyframe && (i == 0u64)
+                invisible
+                lacing
+                offset: cur + i * fsz
+                length: fsz
+            })
+        }
+        return .Ok(())
+    }
+
+    let sizes: Vec<u64> = Vec.with_capacity(frame_count)
+    let total: u64 = 0u64
+
+    if lacing == .Xiph {
+        for _ in 0..(frame_count - 1u64) {
+            let fsz: u64 = 0u64
+            let done = false
+            while !done {
+                if cur >= end { return .Err(.InvalidLacing) }
+                let b = data[cur].to_u64()
+                cur += 1u64
+                fsz += b
+                if b < 255u64 { done = true }
+            }
+            sizes.push(fsz)
+            total += fsz
+        }
+    } else {
+        // EBML lacing: first size unsigned VINT, subsequent signed delta VINTs.
+        let first = read_vint_bare(data, cur, end, true)?
+        cur += first.length
+        let prev_sz: i64 = first.value.to_i64()
+        sizes.push(first.value)
+        total += first.value
+        for _ in 1..(frame_count - 1u64) {
+            let dv = read_vint_bare(data, cur, end, true)?
+            cur += dv.length
+            let bias: i64 = (1i64 << (dv.length * 7u64 - 1u64).to_i64()) - 1i64
+            let delta = dv.value.to_i64() - bias
+            let next_sz = prev_sz + delta
+            if next_sz < 0i64 {
+                return .Err(.InvalidLacing)
+            }
+            prev_sz = next_sz
+            sizes.push(next_sz.to_u64())
+            total += next_sz.to_u64()
+        }
+    }
+
+    if cur + total > end {
+        return .Err(.InvalidLacing)
+    }
+    sizes.push(end - cur - total)
+
+    let foff = cur
+    for i in 0..frame_count {
+        let fsz = sizes[i]
+        out.push(Packet {
+            track
+            timestamp_ns: ts_ns
+            duration_ns: if i == 0u64 { duration_ns } else { 0u64 }
+            discard_padding_ns: if i + 1u64 == frame_count { discard_padding_ns } else { 0i64 }
+            keyframe: keyframe && (i == 0u64)
+            invisible
+            lacing
+            offset: foff
+            length: fsz
+        })
+        foff += fsz
+    }
+    .Ok(())
+}
+
+priv fn parse_block_common(
+    data: [u8]
+    start: u64
+    end: u64
+    cluster_tc: u64
+    timecode_scale: u64
+    is_simple: bool
+    duration_ns: u64
+    discard_padding_ns: i64
+    has_reference_block: bool
+    mut out: Vec<Packet>
+    max_packets: u64
+) -> Result<(), WebmError> {
+    if end - start > MAX_BLOCK_SIZE {
+        return .Err(.LimitExceeded)
+    }
+    let tr = read_vint_bare(data, start, end, true)?
+    if tr.value == 0u64 {
+        return .Err(.InvalidBlock)
+    }
+    let pos = start + tr.length
+    if pos + 3u64 > end {
+        return .Err(.Truncated)
+    }
+    let rel_u16 = (data[pos].to_u16() << 8u16) | data[pos + 1u64].to_u16()
+    let rel_tc = rel_u16.to_i16().to_i64()
+    let flags = data[pos + 2u64]
+    let payload_pos = pos + 3u64
+
+    let keyframe = if is_simple {
+        (flags & 0x80u8) != 0u8
+    } else {
+        !has_reference_block
+    }
+    let invisible = (flags & 0x08u8) != 0u8
+    let lacing = decode_lacing(flags)
+    let ts_ns = (cluster_tc.to_i64() + rel_tc) * timecode_scale.to_i64()
+
+    parse_block_frames(
+        data
+        payload_pos
+        end
+        tr.value
+        ts_ns
+        duration_ns
+        discard_padding_ns
+        keyframe
+        invisible
+        lacing
+        mut out
+        max_packets
+    )
+}
+
+pub fn parse_cluster_packets(
+    data: [u8]
+    start: u64
+    end: u64
+    timecode_scale: u64
+    max_id_len: u64
+    max_size_len: u64
+    mut out: Vec<Packet>
+    max_packets: u64
+) -> Result<(), WebmError> {
+    let cluster_tc: u64 = 0u64
+    let pos = start
+    while pos < end {
+        let ch = match read_elem_header(data, pos, end, max_id_len, max_size_len) {
+            .Ok(v) => v
+            .Err(e) => {
+                // Gracefully stop at truncated trailing cluster bytes (e.g. partial streaming files).
+                if e == .Truncated { return .Ok(()) }
+                return .Err(e)
+            }
+        }
+        let ce = match elem_end(ch, end) {
+            .Ok(v) => v
+            .Err(e) => {
+                if e == .Truncated { return .Ok(()) }
+                return .Err(e)
+            }
+        }
+        if ch.id == ID_TIMECODE {
+            cluster_tc = read_uint_be(data, ch.data_offset, ch.size)?
+        } else if ch.id == ID_SIMPLE_BLOCK {
+            parse_block_common(
+                data, ch.data_offset, ce, cluster_tc, timecode_scale,
+                true, 0u64, 0i64, false, mut out, max_packets
+            )?
+        } else if ch.id == ID_BLOCK_GROUP {
+            let blk_start: u64 = 0u64
+            let blk_end: u64 = 0u64
+            let has_blk = false
+            let blk_dur: u64 = 0u64
+            let discard_pad: i64 = 0i64
+            let has_ref = false
+            let gp = ch.data_offset
+            while gp < ce {
+                let gh = read_elem_header(data, gp, ce, max_id_len, max_size_len)?
+                let ge = elem_end(gh, ce)?
+                if gh.id == ID_BLOCK {
+                    blk_start = gh.data_offset
+                    blk_end = ge
+                    has_blk = true
+                } else if gh.id == ID_BLOCK_DURATION {
+                    blk_dur = read_uint_be(data, gh.data_offset, gh.size)? * timecode_scale
+                } else if gh.id == ID_DISCARD_PADDING {
+                    discard_pad = read_sint_be(data, gh.data_offset, gh.size)?
+                } else if gh.id == ID_REFERENCE_BLOCK {
+                    has_ref = true
+                }
+                gp = ge
+            }
+            if has_blk {
+                parse_block_common(
+                    data, blk_start, blk_end, cluster_tc, timecode_scale,
+                    false, blk_dur, discard_pad, has_ref, mut out, max_packets
+                )?
+            }
+        }
+        pos = ce
+    }
+    .Ok(())
+}
