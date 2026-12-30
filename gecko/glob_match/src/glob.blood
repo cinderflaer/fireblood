@@ -1,0 +1,361 @@
+namespace fireblood_gecko_glob_match
+
+// Pure-Blood port of Mozilla's vendored `glob` crate (Unix shell pattern compiler &
+// O(N*M) memoized matcher — ReDoS-proof, zero unsafe, deps: []).
+
+@derive(Eq)
+pub struct PatternError {
+    pub pos: u64
+    pub msg: str
+}
+
+@derive(Copy, Eq)
+pub struct MatchOptions {
+    pub case_sensitive: bool
+    pub require_literal_separator: bool
+    pub require_literal_leading_dot: bool
+}
+
+pub fn match_options_new() -> MatchOptions {
+    MatchOptions {
+        case_sensitive: true,
+        require_literal_separator: false,
+        require_literal_leading_dot: false,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum CharSpecifier {
+    SingleChar(u32),
+    CharRange { start: u32, end: u32 },
+}
+
+priv enum PatternToken {
+    Lit(u32),
+    AnyChar,
+    AnySequence,
+    AnyRecursiveSequence,
+    AnyWithin(Vec<CharSpecifier>),
+    AnyExcept(Vec<CharSpecifier>),
+}
+
+pub struct Pattern {
+    pub original: str
+    pub is_recursive: bool
+    pub has_metachars: bool
+    tokens: Vec<PatternToken>
+}
+
+priv fn is_sep(cp: u32) -> bool {
+    cp == 47u32 // '/' on POSIX
+}
+
+priv fn to_ascii_lower(cp: u32) -> u32 {
+    if cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp }
+}
+
+priv fn is_ascii_alpha(cp: u32) -> bool {
+    (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32)
+}
+
+priv fn decode_utf8_codepoints(s: str) -> Vec<u32> {
+    let bs = std.bytes.of_str(s)
+    let out: Vec<u32> = Vec.with_capacity(bs.len())
+    let i: u64 = 0u64
+    let n = bs.len()
+    while i < n {
+        let b0 = bs[i].to_u32()
+        if b0 < 0x80u32 {
+            out.push(b0)
+            i += 1u64
+        } else if (b0 & 0xE0u32) == 0xC0u32 && i + 1u64 < n {
+            out.push(((b0 & 0x1Fu32) << 6u32) | (bs[i + 1u64].to_u32() & 0x3Fu32))
+            i += 2u64
+        } else if (b0 & 0xF0u32) == 0xE0u32 && i + 2u64 < n {
+            out.push(((b0 & 0x0Fu32) << 12u32) | ((bs[i + 1u64].to_u32() & 0x3Fu32) << 6u32) | (bs[i + 2u64].to_u32() & 0x3Fu32))
+            i += 3u64
+        } else if (b0 & 0xF8u32) == 0xF0u32 && i + 3u64 < n {
+            out.push(((b0 & 0x07u32) << 18u32) | ((bs[i + 1u64].to_u32() & 0x3Fu32) << 12u32) | ((bs[i + 2u64].to_u32() & 0x3Fu32) << 6u32) | (bs[i + 3u64].to_u32() & 0x3Fu32))
+            i += 4u64
+        } else {
+            out.push(0xFFFDu32)
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn parse_char_specifiers(chars: [u32]) -> Vec<CharSpecifier> {
+    let cs: Vec<CharSpecifier> = []
+    let i: u64 = 0u64
+    let n = chars.len()
+    while i < n {
+        if i + 3u64 <= n && chars[i + 1u64] == 45u32 {
+            cs.push(.CharRange { start: chars[i], end: chars[i + 2u64] })
+            i += 3u64
+        } else {
+            cs.push(.SingleChar(chars[i]))
+            i += 1u64
+        }
+    }
+    cs
+}
+
+priv fn chars_eq(a: u32, b: u32, case_sensitive: bool) -> bool {
+    if !case_sensitive && a < 128u32 && b < 128u32 {
+        to_ascii_lower(a) == to_ascii_lower(b)
+    } else {
+        a == b
+    }
+}
+
+priv fn in_char_specifiers(specs: [CharSpecifier], c: u32, opts: MatchOptions) -> bool {
+    for i in 0u64..specs.len() {
+        match specs[i] {
+            .SingleChar(sc) => {
+                if chars_eq(c, sc, opts.case_sensitive) { return true }
+            }
+            .CharRange { start, end } => {
+                if !opts.case_sensitive && c < 128u32 && start < 128u32 && end < 128u32 {
+                    if is_ascii_alpha(start) && is_ascii_alpha(end) {
+                        let cl = to_ascii_lower(c)
+                        let sl = to_ascii_lower(start)
+                        let el = to_ascii_lower(end)
+                        if cl >= sl && cl <= el { return true }
+                    }
+                }
+                if c >= start && c <= end { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn find_close_bracket(chars: [u32], start: u64) -> Option<u64> {
+    for i in start..chars.len() {
+        if chars[i] == 93u32 { // ']'
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_last_recursive(tokens: [PatternToken]) -> bool {
+    if tokens.len() <= 1u64 { return false }
+    match tokens[tokens.len() - 1u64] {
+        .AnyRecursiveSequence => true,
+        _ => false,
+    }
+}
+
+pub fn pattern_new(pattern: str) -> Result<Pattern, PatternError> {
+    let chars = decode_utf8_codepoints(pattern)
+    let tokens: Vec<PatternToken> = []
+    let is_recursive = false
+    let has_metachars = false
+    let i: u64 = 0u64
+    let n = chars.len()
+
+    while i < n {
+        let ch = chars[i]
+        if ch == 63u32 { // '?'
+            has_metachars = true
+            tokens.push(.AnyChar)
+            i += 1u64
+        } else if ch == 42u32 { // '*'
+            has_metachars = true
+            let old = i
+            while i < n && chars[i] == 42u32 {
+                i += 1u64
+            }
+            let count = i - old
+            if count > 2u64 {
+                return .Err(PatternError { pos: old + 2u64, msg: "wildcards are either regular `*` or recursive `**`" })
+            }
+            if count == 2u64 {
+                let starts_ok = (i == 2u64) || is_sep(chars[i - count - 1u64])
+                if !starts_ok {
+                    return .Err(PatternError { pos: old - 1u64, msg: "recursive wildcards must form a single path component" })
+                }
+                if i < n && is_sep(chars[i]) {
+                    i += 1u64
+                } else if i != n {
+                    return .Err(PatternError { pos: i, msg: "recursive wildcards must form a single path component" })
+                }
+                if !is_last_recursive(tokens.view_of()) {
+                    is_recursive = true
+                    tokens.push(.AnyRecursiveSequence)
+                }
+            } else {
+                tokens.push(.AnySequence)
+            }
+        } else if ch == 91u32 { // '['
+            has_metachars = true
+            if i + 4u64 <= n && chars[i + 1u64] == 33u32 { // '[!'
+                if find_close_bracket(chars.view_of(), i + 3u64) is .Some(close_idx) {
+                    let cs = parse_char_specifiers(chars[(i + 2u64)..close_idx])
+                    tokens.push(.AnyExcept(cs))
+                    i = close_idx + 1u64
+                    continue
+                }
+            } else if i + 3u64 <= n && chars[i + 1u64] != 33u32 {
+                if find_close_bracket(chars.view_of(), i + 2u64) is .Some(close_idx) {
+                    let cs = parse_char_specifiers(chars[(i + 1u64)..close_idx])
+                    tokens.push(.AnyWithin(cs))
+                    i = close_idx + 1u64
+                    continue
+                }
+            }
+            return .Err(PatternError { pos: i, msg: "invalid range pattern" })
+        } else {
+            tokens.push(.Lit(ch))
+            i += 1u64
+        }
+    }
+
+    .Ok(Pattern {
+        original: pattern.clone(),
+        is_recursive: is_recursive,
+        has_metachars: has_metachars,
+        tokens: tokens,
+    })
+}
+
+pub fn pattern_escape(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(bs.len() + 8u64)
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b == 63u8 || b == 42u8 || b == 91u8 || b == 93u8 {
+            out.push(91u8)
+            out.push(b)
+            out.push(93u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+priv fn match_token_single(tok: PatternToken, c: u32, follows_sep: bool, opts: MatchOptions) -> bool {
+    let sep = is_sep(c)
+    if (opts.require_literal_separator && sep) || (follows_sep && opts.require_literal_leading_dot && c == 46u32) {
+        match tok {
+            .Lit(c2) => return chars_eq(c, c2, opts.case_sensitive),
+            _ => return false,
+        }
+    }
+    match tok {
+        .AnyChar => true,
+        .AnyWithin(specs) => in_char_specifiers(specs.view_of(), c, opts),
+        .AnyExcept(specs) => !in_char_specifiers(specs.view_of(), c, opts),
+        .Lit(c2) => chars_eq(c, c2, opts.case_sensitive),
+        .AnySequence | .AnyRecursiveSequence => false,
+    }
+}
+
+// Memoized O(T * S * 2) matcher (state: ti, si, follows_sep). ReDoS-proof!
+priv fn match_dp(
+    tokens: [PatternToken],
+    chars: [u32],
+    ti: u64,
+    si: u64,
+    follows_sep: bool,
+    opts: MatchOptions,
+    stride_s: u64,
+    mut memo: Vec<u8>
+) -> bool {
+    let tlen = tokens.len()
+    let slen = chars.len()
+    if ti == tlen {
+        return si == slen
+    }
+    let fs_bit: u64 = if follows_sep { 1u64 } else { 0u64 }
+    let key = (ti * stride_s + si) * 2u64 + fs_bit
+    if memo[key] != 0u8 {
+        return memo[key] == 2u8
+    }
+
+    let ok = false
+    match tokens[ti] {
+        .AnySequence => {
+            // Try matching 0 chars, then extend one char at a time respecting sep & leading dot.
+            if match_dp(tokens, chars, ti + 1u64, si, follows_sep, opts, stride_s, mut memo) {
+                ok = true
+            } else {
+                let cur_s = si
+                let cur_fs = follows_sep
+                while cur_s < slen {
+                    let c = chars[cur_s]
+                    if cur_fs && opts.require_literal_leading_dot && c == 46u32 {
+                        break
+                    }
+                    let next_fs = is_sep(c)
+                    if opts.require_literal_separator && next_fs {
+                        break
+                    }
+                    cur_s += 1u64
+                    cur_fs = next_fs
+                    if match_dp(tokens, chars, ti + 1u64, cur_s, cur_fs, opts, stride_s, mut memo) {
+                        ok = true
+                        break
+                    }
+                }
+            }
+        }
+        .AnyRecursiveSequence => {
+            if match_dp(tokens, chars, ti + 1u64, si, follows_sep, opts, stride_s, mut memo) {
+                ok = true
+            } else {
+                let cur_s = si
+                let cur_fs = follows_sep
+                while cur_s < slen {
+                    let c = chars[cur_s]
+                    if cur_fs && opts.require_literal_leading_dot && c == 46u32 {
+                        break
+                    }
+                    let next_fs = is_sep(c)
+                    cur_s += 1u64
+                    cur_fs = next_fs
+                    if next_fs {
+                        if match_dp(tokens, chars, ti + 1u64, cur_s, true, opts, stride_s, mut memo) {
+                            ok = true
+                            break
+                        }
+                    }
+                }
+                // Trailing `**` matches the rest of the path even without a final `/`.
+                if !ok && cur_s == slen && ti + 1u64 == tlen {
+                    ok = true
+                }
+            }
+        }
+        _ => {
+            if si < slen {
+                let c = chars[si]
+                if match_token_single(tokens[ti], c, follows_sep, opts) {
+                    ok = match_dp(tokens, chars, ti + 1u64, si + 1u64, is_sep(c), opts, stride_s, mut memo)
+                }
+            }
+        }
+    }
+
+    memo[key] = if ok { 2u8 } else { 1u8 }
+    ok
+}
+
+pub fn pattern_matches_with(pat: Pattern, s: str, opts: MatchOptions) -> bool {
+    let chars = decode_utf8_codepoints(s)
+    let tlen = pat.tokens.len()
+    let slen = chars.len()
+    let stride_s = slen + 1u64
+    let memo_len = (tlen + 1u64) * stride_s * 2u64
+    // Cap memo table against absurdly huge pathological inputs
+    if memo_len > 4194304u64 { return false }
+    let memo = Vec.filled<u8>(memo_len, 0u8)
+    match_dp(pat.tokens.view_of(), chars.view_of(), 0u64, 0u64, true, opts, stride_s, mut memo)
+}
+
+pub fn pattern_matches(pat: Pattern, s: str) -> bool {
+    pattern_matches_with(pat, s, match_options_new())
+}
