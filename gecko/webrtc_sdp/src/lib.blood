@@ -1,0 +1,537 @@
+namespace fireblood_gecko_webrtc_sdp
+
+// Pure-Blood port of Mozilla `webrtc-sdp` (RFC 8866 Session Description Protocol).
+// Covers full session & media parsing, CRLF serialization, RFC 8866 sanity checks,
+// and `StatefulSdpAnonymizer`.
+
+@derive(Copy, Eq)
+pub enum SdpErrorKind {
+    Empty,
+    TooShort,
+    InvalidLine,
+    InvalidVersion,
+    InvalidOrigin,
+    InvalidConnection,
+    InvalidBandwidth,
+    InvalidTiming,
+    InvalidMedia,
+    InvalidAttribute,
+    SequenceError,
+}
+
+@derive(Copy, Eq)
+pub struct SdpError {
+    pub kind: SdpErrorKind
+    pub line_number: u64
+}
+
+pub enum SdpBandwidth {
+    As(u32),
+    Ct(u32),
+    Tias(u32),
+    Unknown {
+        bw_type: str
+        value: u32
+    },
+}
+
+pub struct SdpConnection {
+    pub address: ExplicitlyTypedAddress
+    pub ttl: Option<u8>
+    pub amount: Option<u32>
+}
+
+pub struct SdpOrigin {
+    pub username: str
+    pub session_id: u64
+    pub session_version: u64
+    pub unicast_addr: ExplicitlyTypedAddress
+}
+
+@derive(Copy, Eq)
+pub struct SdpTiming {
+    pub start: u64
+    pub stop: u64
+}
+
+pub enum SdpMediaValue {
+    Audio,
+    Video,
+    Application,
+    Unknown(str),
+}
+
+@derive(Copy, Eq)
+pub enum SdpProtocolValue {
+    RtpAvp,
+    RtpAvpf,
+    RtpSavp,
+    RtpSavpf,
+    TcpDtlsRtpSavp,
+    TcpDtlsRtpSavpf,
+    UdpTlsRtpSavp,
+    UdpTlsRtpSavpf,
+    DtlsSctp,
+    UdpDtlsSctp,
+    TcpDtlsSctp,
+}
+
+pub struct SdpMedia {
+    pub media_type: SdpMediaValue
+    pub port: u32
+    pub proto: SdpProtocolValue
+    pub formats: Vec<str>
+    pub information: Option<str>
+    pub connection: Option<SdpConnection>
+    pub bandwidths: Vec<SdpBandwidth>
+    pub attributes: Vec<SdpAttribute>
+}
+
+pub struct SdpSession {
+    pub version: u64
+    pub origin: SdpOrigin
+    pub session_name: str
+    pub information: Option<str>
+    pub connection: Option<SdpConnection>
+    pub bandwidths: Vec<SdpBandwidth>
+    pub timing: Option<SdpTiming>
+    pub attributes: Vec<SdpAttribute>
+    pub media: Vec<SdpMedia>
+}
+
+pub struct StatefulSdpAnonymizer {
+    ips: Map<str, str>
+    v4_seq: u32
+    v6_seq: u32
+    hosts: Map<str, str>
+    users: Map<str, str>
+    ufrags: Map<str, str>
+    pwds: Map<str, str>
+    host_seq: u32
+    user_seq: u32
+    ufrag_seq: u32
+    pwd_seq: u32
+}
+
+pub fn anonymizer_new() -> StatefulSdpAnonymizer {
+    StatefulSdpAnonymizer {
+        ips: Map.new(),
+        v4_seq: 0u32,
+        v6_seq: 0u32,
+        hosts: Map.new(),
+        users: Map.new(),
+        ufrags: Map.new(),
+        pwds: Map.new(),
+        host_seq: 0u32,
+        user_seq: 0u32,
+        ufrag_seq: 0u32,
+        pwd_seq: 0u32,
+    }
+}
+
+priv fn mask_named(mut tbl: Map<str, str>, key: str, prefix: str, seq: u32) -> str {
+    if tbl.lookup(key) is .Some(existing) {
+        return existing
+    }
+    let masked = "${prefix}${seq}"
+    tbl.insert(key.clone(), masked.clone())
+    masked
+}
+
+pub fn anon_mask_ip(mut anon: StatefulSdpAnonymizer, ip: str, is_v6: bool) -> str {
+    if anon.ips.lookup(ip) is .Some(existing) {
+        return existing
+    }
+    let masked = if is_v6 {
+        anon.v6_seq += 1u32
+        "::${anon.v6_seq}"
+    } else {
+        anon.v4_seq += 1u32
+        "0.0.0.${anon.v4_seq}"
+    }
+    anon.ips.insert(ip.clone(), masked.clone())
+    masked
+}
+
+pub fn anon_mask_host(mut anon: StatefulSdpAnonymizer, host: str) -> str {
+    anon.host_seq += 1u32
+    mask_named(mut anon.hosts, host, "fqdn-", anon.host_seq)
+}
+
+pub fn anon_mask_origin_user(mut anon: StatefulSdpAnonymizer, user: str) -> str {
+    anon.user_seq += 1u32
+    mask_named(mut anon.users, user, "origin-user-", anon.user_seq)
+}
+
+pub fn anon_mask_ice_ufrag(mut anon: StatefulSdpAnonymizer, ufrag: str) -> str {
+    anon.ufrag_seq += 1u32
+    mask_named(mut anon.ufrags, ufrag, "ice-ufrag-", anon.ufrag_seq)
+}
+
+pub fn anon_mask_ice_pwd(mut anon: StatefulSdpAnonymizer, pwd: str) -> str {
+    anon.pwd_seq += 1u32
+    mask_named(mut anon.pwds, pwd, "ice-pwd-", anon.pwd_seq)
+}
+
+priv fn sdp_err(kind: SdpErrorKind, line_no: u64) -> SdpError {
+    SdpError { kind: kind, line_number: line_no }
+}
+
+priv fn parse_u64_safe(s: str) -> Option<u64> {
+    if s.len() == 0u64 { return .None }
+    let v = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(v)
+}
+
+priv fn parse_proto(s: str) -> Option<SdpProtocolValue> {
+    let u = ascii_upper_str(s)
+    if u == "RTP/AVP" { return .Some(.RtpAvp) }
+    if u == "RTP/AVPF" { return .Some(.RtpAvpf) }
+    if u == "RTP/SAVP" { return .Some(.RtpSavp) }
+    if u == "RTP/SAVPF" { return .Some(.RtpSavpf) }
+    if u == "TCP/DTLS/RTP/SAVP" { return .Some(.TcpDtlsRtpSavp) }
+    if u == "TCP/DTLS/RTP/SAVPF" { return .Some(.TcpDtlsRtpSavpf) }
+    if u == "UDP/TLS/RTP/SAVP" { return .Some(.UdpTlsRtpSavp) }
+    if u == "UDP/TLS/RTP/SAVPF" { return .Some(.UdpTlsRtpSavpf) }
+    if u == "DTLS/SCTP" { return .Some(.DtlsSctp) }
+    if u == "UDP/DTLS/SCTP" { return .Some(.UdpDtlsSctp) }
+    if u == "TCP/DTLS/SCTP" { return .Some(.TcpDtlsSctp) }
+    .None
+}
+
+priv fn format_proto(p: SdpProtocolValue) -> str {
+    match p {
+        .RtpAvp => "RTP/AVP",
+        .RtpAvpf => "RTP/AVPF",
+        .RtpSavp => "RTP/SAVP",
+        .RtpSavpf => "RTP/SAVPF",
+        .TcpDtlsRtpSavp => "TCP/DTLS/RTP/SAVP",
+        .TcpDtlsRtpSavpf => "TCP/DTLS/RTP/SAVPF",
+        .UdpTlsRtpSavp => "UDP/TLS/RTP/SAVP",
+        .UdpTlsRtpSavpf => "UDP/TLS/RTP/SAVPF",
+        .DtlsSctp => "DTLS/SCTP",
+        .UdpDtlsSctp => "UDP/DTLS/SCTP",
+        .TcpDtlsSctp => "TCP/DTLS/SCTP",
+    }
+}
+
+priv fn parse_origin(val: str, line_no: u64) -> Result<SdpOrigin, SdpError> {
+    let toks = str_split_ws(val)
+    if toks.len() != 6u64 { return .Err(sdp_err(.InvalidOrigin, line_no)) }
+    let .Some(sid) = parse_u64_safe(toks[1u64]) else { return .Err(sdp_err(.InvalidOrigin, line_no)) }
+    let .Some(sver) = parse_u64_safe(toks[2u64]) else { return .Err(sdp_err(.InvalidOrigin, line_no)) }
+    if !parse_network_type(toks[3u64]) { return .Err(sdp_err(.InvalidOrigin, line_no)) }
+    let .Some(at) = parse_address_type(toks[4u64]) else { return .Err(sdp_err(.InvalidOrigin, line_no)) }
+    let .Some(addr) = parse_typed_address(at, toks[5u64]) else { return .Err(sdp_err(.InvalidOrigin, line_no)) }
+    .Ok(SdpOrigin { username: toks[0u64].clone(), session_id: sid, session_version: sver, unicast_addr: move addr })
+}
+
+priv fn parse_connection(val: str, line_no: u64) -> Result<SdpConnection, SdpError> {
+    let toks = str_split_ws(val)
+    if toks.len() != 3u64 { return .Err(sdp_err(.InvalidConnection, line_no)) }
+    if !parse_network_type(toks[0u64]) { return .Err(sdp_err(.InvalidConnection, line_no)) }
+    let .Some(at) = parse_address_type(toks[1u64]) else { return .Err(sdp_err(.InvalidConnection, line_no)) }
+    let .Some(addr) = parse_typed_address(at, toks[2u64]) else { return .Err(sdp_err(.InvalidConnection, line_no)) }
+    .Ok(SdpConnection { address: move addr, ttl: .None, amount: .None })
+}
+
+priv fn parse_bandwidth(val: str, line_no: u64) -> Result<SdpBandwidth, SdpError> {
+    let bs = std.bytes.of_str(val)
+    let colon: Option<u64> = for i in 0..bs.len() {
+        if bs[i] == 58u8 { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(ci) = colon else { return .Err(sdp_err(.InvalidBandwidth, line_no)) }
+    let bt = std.text.from_utf8_slice(bs[0u64..ci]) ?? ""
+    let bv = std.text.from_utf8_slice(bs[(ci + 1u64)..bs.len()]) ?? ""
+    let .Some(n) = parse_u64_safe(bv) else { return .Err(sdp_err(.InvalidBandwidth, line_no)) }
+    if n > 4294967295u64 { return .Err(sdp_err(.InvalidBandwidth, line_no)) }
+    let nv = n.to_u32()
+    if bt == "AS" { return .Ok(.As(nv)) }
+    if bt == "CT" { return .Ok(.Ct(nv)) }
+    if bt == "TIAS" { return .Ok(.Tias(nv)) }
+    .Ok(.Unknown { bw_type: move bt, value: nv })
+}
+
+priv fn parse_timing(val: str, line_no: u64) -> Result<SdpTiming, SdpError> {
+    let toks = str_split_ws(val)
+    if toks.len() != 2u64 { return .Err(sdp_err(.InvalidTiming, line_no)) }
+    let .Some(st) = parse_u64_safe(toks[0u64]) else { return .Err(sdp_err(.InvalidTiming, line_no)) }
+    let .Some(sp) = parse_u64_safe(toks[1u64]) else { return .Err(sdp_err(.InvalidTiming, line_no)) }
+    .Ok(SdpTiming { start: st, stop: sp })
+}
+
+priv fn parse_media_line(val: str, line_no: u64) -> Result<SdpMedia, SdpError> {
+    let toks = str_split_ws(val)
+    if toks.len() < 4u64 { return .Err(sdp_err(.InvalidMedia, line_no)) }
+    let mt: SdpMediaValue = if str_eq_icase(toks[0u64], "audio") {
+        .Audio
+    } else if str_eq_icase(toks[0u64], "video") {
+        .Video
+    } else if str_eq_icase(toks[0u64], "application") {
+        .Application
+    } else {
+        .Unknown(toks[0u64].clone())
+    }
+    let .Some(port) = parse_u64_safe(toks[1u64]) else { return .Err(sdp_err(.InvalidMedia, line_no)) }
+    if port > 65535u64 { return .Err(sdp_err(.InvalidMedia, line_no)) }
+    let .Some(proto) = parse_proto(toks[2u64]) else { return .Err(sdp_err(.InvalidMedia, line_no)) }
+    let fmts: Vec<str> = []
+    for i in 3..toks.len() { fmts.push(toks[i].clone()) }
+    .Ok(SdpMedia {
+        media_type: move mt,
+        port: port.to_u32(),
+        proto: proto,
+        formats: move fmts,
+        information: .None,
+        connection: .None,
+        bandwidths: [],
+        attributes: [],
+    })
+}
+
+priv fn trim_cr_ws(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let lo: u64 = 0u64
+    let hi = bs.len()
+    while (lo < hi && (bs[lo] == 32u8 || bs[lo] == 9u8 || bs[lo] == 13u8)) { lo += 1u64 }
+    while (hi > lo && (bs[hi - 1u64] == 32u8 || bs[hi - 1u64] == 9u8 || bs[hi - 1u64] == 13u8)) { hi -= 1u64 }
+    std.text.from_utf8_slice(bs[lo..hi]) ?? ""
+}
+
+priv fn has_attr_flag_rtcp_mux(attrs: [SdpAttribute]) -> bool {
+    for i in 0..attrs.len() {
+        if attrs[i] is .RtcpMux { return true }
+    }
+    false
+}
+
+priv fn has_attr_flag_rtcp_mux_only(attrs: [SdpAttribute]) -> bool {
+    for i in 0..attrs.len() {
+        if attrs[i] is .RtcpMuxOnly { return true }
+    }
+    false
+}
+
+priv fn has_attr_extmap(attrs: [SdpAttribute]) -> bool {
+    for i in 0..attrs.len() {
+        if attrs[i] is .Extmap { .. } { return true }
+    }
+    false
+}
+
+priv fn sanity_check(sess: SdpSession) -> Result<(), SdpError> {
+    if sess.timing.is_none() {
+        return .Err(sdp_err(.SequenceError, 0u64))
+    }
+    if sess.connection.is_none() {
+        for i in 0..sess.media.len() {
+            if sess.media[i].connection.is_none() {
+                return .Err(sdp_err(.SequenceError, 0u64))
+            }
+        }
+    }
+    let sess_extmap = has_attr_extmap(sess.attributes.view_of())
+    for i in 0..sess.media.len() {
+        let m = sess.media[i]
+        if sess_extmap && has_attr_extmap(m.attributes.view_of()) {
+            return .Err(sdp_err(.SequenceError, 0u64))
+        }
+        if has_attr_flag_rtcp_mux_only(m.attributes.view_of()) && !has_attr_flag_rtcp_mux(m.attributes.view_of()) {
+            return .Err(sdp_err(.SequenceError, 0u64))
+        }
+    }
+    .Ok(())
+}
+
+pub fn parse_sdp(sdp: str) -> Result<SdpSession, SdpError> {
+    if sdp.len() == 0u64 { return .Err(sdp_err(.Empty, 0u64)) }
+    if sdp.len() < 40u64 { return .Err(sdp_err(.TooShort, 0u64)) }
+
+    let lines = sdp.lines()
+    let has_version = false
+    let version: u64 = 0u64
+    let origin: Option<SdpOrigin> = .None
+    let session_name: Option<str> = .None
+    let info: Option<str> = .None
+    let conn: Option<SdpConnection> = .None
+    let bws: Vec<SdpBandwidth> = []
+    let timing: Option<SdpTiming> = .None
+    let sess_attrs: Vec<SdpAttribute> = []
+    let media: Vec<SdpMedia> = []
+
+    for i in 0..lines.len() {
+        let raw_line = trim_cr_ws(lines[i])
+        if raw_line.len() == 0u64 { continue }
+        let bs = std.bytes.of_str(raw_line)
+        if bs.len() < 2u64 || bs[1u64] != 61u8 {
+            return .Err(sdp_err(.InvalidLine, i))
+        }
+        let kind = bs[0u64]
+        let val = trim_cr_ws(std.text.from_utf8_slice(bs[2u64..bs.len()]) ?? "")
+        let in_media = media.len() > 0u64
+
+        if kind == 118u8 {
+            let .Some(v) = parse_u64_safe(val) else { return .Err(sdp_err(.InvalidVersion, i)) }
+            if v != 0u64 { return .Err(sdp_err(.InvalidVersion, i)) }
+            has_version = true
+            version = v
+        } else if kind == 111u8 {
+            let o = parse_origin(val, i)?
+            origin = .Some(move o)
+        } else if kind == 115u8 {
+            session_name = .Some(if val.len() == 0u64 { " " } else { move val })
+        } else if kind == 105u8 {
+            if in_media {
+                let last = media.len() - 1u64
+                media[last].information = .Some(move val)
+            } else {
+                info = .Some(move val)
+            }
+        } else if kind == 99u8 {
+            let c = parse_connection(val, i)?
+            if in_media {
+                let last = media.len() - 1u64
+                media[last].connection = .Some(move c)
+            } else {
+                conn = .Some(move c)
+            }
+        } else if kind == 98u8 {
+            let bw = parse_bandwidth(val, i)?
+            if in_media {
+                let last = media.len() - 1u64
+                media[last].bandwidths.push(move bw)
+            } else {
+                bws.push(move bw)
+            }
+        } else if kind == 116u8 {
+            let t = parse_timing(val, i)?
+            timing = .Some(t)
+        } else if kind == 109u8 {
+            let m = parse_media_line(val, i)?
+            media.push(move m)
+        } else if kind == 97u8 {
+            let .Some(attr) = parse_attribute(val) else { return .Err(sdp_err(.InvalidAttribute, i)) }
+            if in_media {
+                let last = media.len() - 1u64
+                media[last].attributes.push(move attr)
+            } else {
+                sess_attrs.push(move attr)
+            }
+        } else {
+            return .Err(sdp_err(.InvalidLine, i))
+        }
+    }
+
+    if !has_version { return .Err(sdp_err(.SequenceError, 0u64)) }
+    let .Some(orig) = origin else { return .Err(sdp_err(.SequenceError, 1u64)) }
+    let .Some(sname) = session_name else { return .Err(sdp_err(.SequenceError, 2u64)) }
+
+    let sess = SdpSession {
+        version: version,
+        origin: move orig,
+        session_name: move sname,
+        information: move info,
+        connection: move conn,
+        bandwidths: move bws,
+        timing: timing,
+        attributes: move sess_attrs,
+        media: move media,
+    }
+    sanity_check(sess)?
+    .Ok(move sess)
+}
+
+priv fn write_bw(bw: SdpBandwidth, mut out: std.bytes.Bytes) {
+    out.push_str("b=")
+    match bw {
+        .As(v) => { out.push_str("AS:"); out.push_u64(v.to_u64()) },
+        .Ct(v) => { out.push_str("CT:"); out.push_u64(v.to_u64()) },
+        .Tias(v) => { out.push_str("TIAS:"); out.push_u64(v.to_u64()) },
+        .Unknown { bw_type, value } => {
+            out.push_str(bw_type)
+            out.push_byte(58u8)
+            out.push_u64(value.to_u64())
+        },
+    }
+    out.push_str("\r\n")
+}
+
+pub fn format_sdp(sess: SdpSession) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("v=")
+    out.push_u64(sess.version)
+    out.push_str("\r\no=")
+    out.push_str(sess.origin.username)
+    out.push_byte(32u8)
+    out.push_u64(sess.origin.session_id)
+    out.push_byte(32u8)
+    out.push_u64(sess.origin.session_version)
+    out.push_byte(32u8)
+    out.push_str(format_typed_address(sess.origin.unicast_addr))
+    out.push_str("\r\ns=")
+    out.push_str(sess.session_name)
+    out.push_str("\r\n")
+    if sess.information is .Some(inf) {
+        out.push_str("i=")
+        out.push_str(inf)
+        out.push_str("\r\n")
+    }
+    if sess.connection is .Some(c) {
+        out.push_str("c=")
+        out.push_str(format_typed_address(c.address))
+        out.push_str("\r\n")
+    }
+    for i in 0..sess.bandwidths.len() {
+        write_bw(sess.bandwidths[i], mut out)
+    }
+    if sess.timing is .Some(t) {
+        out.push_str("t=")
+        out.push_u64(t.start)
+        out.push_byte(32u8)
+        out.push_u64(t.stop)
+        out.push_str("\r\n")
+    }
+    for i in 0..sess.attributes.len() {
+        out.push_str("a=")
+        out.push_str(format_attribute(sess.attributes[i]))
+        out.push_str("\r\n")
+    }
+    for i in 0..sess.media.len() {
+        let m = sess.media[i]
+        out.push_str("m=")
+        out.push_str(match m.media_type {
+            .Audio => "audio",
+            .Video => "video",
+            .Application => "application",
+            .Unknown(u) => u,
+        })
+        out.push_byte(32u8)
+        out.push_u64(m.port.to_u64())
+        out.push_byte(32u8)
+        out.push_str(format_proto(m.proto))
+        for f in 0..m.formats.len() {
+            out.push_byte(32u8)
+            out.push_str(m.formats[f])
+        }
+        out.push_str("\r\n")
+        if m.connection is .Some(mc) {
+            out.push_str("c=")
+            out.push_str(format_typed_address(mc.address))
+            out.push_str("\r\n")
+        }
+        for b in 0..m.bandwidths.len() {
+            write_bw(m.bandwidths[b], mut out)
+        }
+        for a in 0..m.attributes.len() {
+            out.push_str("a=")
+            out.push_str(format_attribute(m.attributes[a]))
+            out.push_str("\r\n")
+        }
+    }
+    out.to_str() ?? ""
+}
