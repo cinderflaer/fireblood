@@ -1,0 +1,341 @@
+namespace fireblood_gecko_ohttp_wire
+
+// Clean-room Pure-Blood port of Mozilla `ohttp` RFC 9458 wire layer:
+// HPKE KEM/KDF/AEAD suite registry, `application/ohttp-keys` key config list
+// codec, `message/ohttp-req` / `message/ohttp-res` headers, and RFC 9458 info labels.
+
+pub const OHTTP_REQ_MEDIA_TYPE: str = "message/ohttp-req"
+pub const OHTTP_RES_MEDIA_TYPE: str = "message/ohttp-res"
+pub const OHTTP_KEYS_MEDIA_TYPE: str = "application/ohttp-keys"
+pub const OHTTP_REQ_INFO_PREFIX: str = "message/bhttp request"
+pub const OHTTP_RES_INFO_PREFIX: str = "message/bhttp response"
+pub const OHTTP_CHUNKED_REQ_MEDIA_TYPE: str = "message/ohttp-chunked-req"
+pub const OHTTP_CHUNKED_RES_MEDIA_TYPE: str = "message/ohttp-chunked-res"
+pub const OHTTP_MAX_KEY_CONFIGS: u64 = 128u64
+
+@derive(Copy, Eq)
+pub enum OhttpError {
+    Truncated
+    InvalidFormat
+    UnsupportedKem
+    UnsupportedKdf
+    UnsupportedAead
+    EmptySuites
+    TooManyConfigs
+    InvalidKeyLength
+    TrailingBytes
+    VarintOverflow
+}
+
+// RFC 9180 HPKE Algorithm Identifiers.
+@derive(Copy, Eq)
+pub enum Kem {
+    X25519Sha256   // 0x0020
+    P256Sha256     // 0x0010
+    P384Sha384     // 0x0011
+    P521Sha512     // 0x0012
+}
+
+pub fn kem_id(k: Kem) -> u16 {
+    match k {
+        .X25519Sha256 => 0x0020u16
+        .P256Sha256 => 0x0010u16
+        .P384Sha384 => 0x0011u16
+        .P521Sha512 => 0x0012u16
+    }
+}
+
+pub fn kem_from_id(id: u16) -> Result<Kem, OhttpError> {
+    if id == 0x0020u16 { .Ok(.X25519Sha256) }
+    else if id == 0x0010u16 { .Ok(.P256Sha256) }
+    else if id == 0x0011u16 { .Ok(.P384Sha384) }
+    else if id == 0x0012u16 { .Ok(.P521Sha512) }
+    else { .Err(.UnsupportedKem) }
+}
+
+pub fn kem_pk_len(k: Kem) -> u64 {
+    match k {
+        .X25519Sha256 => 32u64
+        .P256Sha256 => 65u64
+        .P384Sha384 => 97u64
+        .P521Sha512 => 133u64
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Kdf {
+    HkdfSha256 // 0x0001
+    HkdfSha384 // 0x0002
+    HkdfSha512 // 0x0003
+}
+
+pub fn kdf_id(k: Kdf) -> u16 {
+    match k {
+        .HkdfSha256 => 0x0001u16
+        .HkdfSha384 => 0x0002u16
+        .HkdfSha512 => 0x0003u16
+    }
+}
+
+pub fn kdf_from_id(id: u16) -> Result<Kdf, OhttpError> {
+    if id == 0x0001u16 { .Ok(.HkdfSha256) }
+    else if id == 0x0002u16 { .Ok(.HkdfSha384) }
+    else if id == 0x0003u16 { .Ok(.HkdfSha512) }
+    else { .Err(.UnsupportedKdf) }
+}
+
+@derive(Copy, Eq)
+pub enum Aead {
+    Aes128Gcm        // 0x0001
+    Aes256Gcm        // 0x0002
+    ChaCha20Poly1305 // 0x0003
+}
+
+pub fn aead_id(a: Aead) -> u16 {
+    match a {
+        .Aes128Gcm => 0x0001u16
+        .Aes256Gcm => 0x0002u16
+        .ChaCha20Poly1305 => 0x0003u16
+    }
+}
+
+pub fn aead_from_id(id: u16) -> Result<Aead, OhttpError> {
+    if id == 0x0001u16 { .Ok(.Aes128Gcm) }
+    else if id == 0x0002u16 { .Ok(.Aes256Gcm) }
+    else if id == 0x0003u16 { .Ok(.ChaCha20Poly1305) }
+    else { .Err(.UnsupportedAead) }
+}
+
+pub fn aead_key_len(a: Aead) -> u64 {
+    match a {
+        .Aes128Gcm => 16u64
+        .Aes256Gcm => 32u64
+        .ChaCha20Poly1305 => 32u64
+    }
+}
+
+pub fn aead_nonce_len(_a: Aead) -> u64 { 12u64 }
+pub fn aead_tag_len(_a: Aead) -> u64 { 16u64 }
+
+@derive(Copy, Eq)
+pub struct SymmetricSuite {
+    pub kdf: Kdf
+    pub aead: Aead
+}
+
+pub struct KeyConfig {
+    pub key_id: u8
+    pub kem: Kem
+    pub public_key: Vec<u8>
+    pub suites: Vec<SymmetricSuite>
+}
+
+@derive(Copy, Eq)
+pub struct RequestHeader {
+    pub key_id: u8
+    pub kem: Kem
+    pub kdf: Kdf
+    pub aead: Aead
+}
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+priv fn read_u16_be(src: [u8], pos: u64) -> Result<(u16, u64), OhttpError> {
+    if pos > src.len() || src.len() - pos < 2u64 {
+        return .Err(.Truncated)
+    }
+    let v = (src[pos].to_u16() << 8u16) | src[pos + 1u64].to_u16()
+    .Ok((v, pos + 2u64))
+}
+
+// RFC 9458 §3.1 Key Configuration encoding:
+// Key Identifier (8) | KEM ID (16) | Public Key (Npk) | Suites Len (16) | [KDF (16) | AEAD (16)]+
+pub fn key_config_encode(cfg: KeyConfig) -> Result<Vec<u8>, OhttpError> {
+    if cfg.public_key.len() != kem_pk_len(cfg.kem) {
+        return .Err(.InvalidKeyLength)
+    }
+    if cfg.suites.len() == 0u64 {
+        return .Err(.EmptySuites)
+    }
+    let suites_bytes = cfg.suites.len() * 4u64
+    if suites_bytes > 0xFFFFu64 {
+        return .Err(.InvalidFormat)
+    }
+    let out: Vec<u8> = Vec.with_capacity(5u64 + cfg.public_key.len() + suites_bytes)
+    out.push(cfg.key_id)
+    push_u16_be(mut out, kem_id(cfg.kem))
+    for i in 0..cfg.public_key.len() { out.push(cfg.public_key[i]) }
+    push_u16_be(mut out, suites_bytes.to_u16())
+    for i in 0..cfg.suites.len() {
+        push_u16_be(mut out, kdf_id(cfg.suites[i].kdf))
+        push_u16_be(mut out, aead_id(cfg.suites[i].aead))
+    }
+    .Ok(out)
+}
+
+pub fn key_config_decode_at(src: [u8], pos: u64) -> Result<(KeyConfig, u64), OhttpError> {
+    if pos >= src.len() {
+        return .Err(.Truncated)
+    }
+    let key_id = src[pos]
+    let (kid, p1) = read_u16_be(src, pos + 1u64)?
+    let kem = kem_from_id(kid)?
+    let pk_len = kem_pk_len(kem)
+    if src.len() - p1 < pk_len {
+        return .Err(.Truncated)
+    }
+    let public_key = src[p1..(p1 + pk_len)].to_vec()
+    let (slen_u16, p2) = read_u16_be(src, p1 + pk_len)?
+    let slen = slen_u16.to_u64()
+    if slen == 0u64 || (slen & 3u64) != 0u64 {
+        return .Err(.InvalidFormat)
+    }
+    if src.len() - p2 < slen {
+        return .Err(.Truncated)
+    }
+    let suites: Vec<SymmetricSuite> = []
+    let cur = p2
+    let end = p2 + slen
+    loop {
+        if cur >= end {
+            break
+        }
+        let (kdf_u, p3) = read_u16_be(src, cur)?
+        let (aead_u, p4) = read_u16_be(src, p3)?
+        let kdf = kdf_from_id(kdf_u)?
+        let aead = aead_from_id(aead_u)?
+        suites.push(SymmetricSuite { kdf, aead })
+        cur = p4
+    }
+    .Ok((KeyConfig { key_id, kem, public_key, suites }, end))
+}
+
+pub fn key_config_decode(src: [u8]) -> Result<KeyConfig, OhttpError> {
+    let (cfg, end) = key_config_decode_at(src, 0u64)?
+    if end != src.len() {
+        return .Err(.TrailingBytes)
+    }
+    .Ok(cfg)
+}
+
+// RFC 9458 §3.2 `application/ohttp-keys`: [u16 length | KeyConfig]+
+pub fn key_config_list_encode(configs: [KeyConfig]) -> Result<Vec<u8>, OhttpError> {
+    if configs.len() == 0u64 || configs.len() > OHTTP_MAX_KEY_CONFIGS {
+        return .Err(.InvalidFormat)
+    }
+    let out: Vec<u8> = []
+    for i in 0..configs.len() {
+        let enc = key_config_encode(configs[i])?
+        if enc.len() > 0xFFFFu64 {
+            return .Err(.InvalidFormat)
+        }
+        push_u16_be(mut out, enc.len().to_u16())
+        for j in 0..enc.len() { out.push(enc[j]) }
+    }
+    .Ok(out)
+}
+
+pub fn key_config_list_decode(src: [u8]) -> Result<Vec<KeyConfig>, OhttpError> {
+    let out: Vec<KeyConfig> = []
+    let pos: u64 = 0u64
+    loop {
+        if pos >= src.len() {
+            if out.len() == 0u64 {
+                return .Err(.Truncated)
+            }
+            return .Ok(out)
+        }
+        if out.len() >= OHTTP_MAX_KEY_CONFIGS {
+            return .Err(.TooManyConfigs)
+        }
+        let (clen_u16, p1) = read_u16_be(src, pos)?
+        let clen = clen_u16.to_u64()
+        if clen == 0u64 || src.len() - p1 < clen {
+            return .Err(.Truncated)
+        }
+        let cfg = key_config_decode(src[p1..(p1 + clen)])?
+        out.push(cfg)
+        pos = p1 + clen
+    }
+}
+
+// RFC 9458 §4.3 Encapsulated Request Header (7 bytes):
+// Key Identifier (8) | KEM ID (16) | KDF ID (16) | AEAD ID (16)
+pub fn encode_request_header(hdr: RequestHeader, mut out: Vec<u8>) {
+    out.push(hdr.key_id)
+    push_u16_be(mut out, kem_id(hdr.kem))
+    push_u16_be(mut out, kdf_id(hdr.kdf))
+    push_u16_be(mut out, aead_id(hdr.aead))
+}
+
+pub fn decode_request_header(src: [u8]) -> Result<(RequestHeader, u64), OhttpError> {
+    if src.len() < 7u64 {
+        return .Err(.Truncated)
+    }
+    let key_id = src[0]
+    let (kem_u, p1) = read_u16_be(src, 1u64)?
+    let (kdf_u, p2) = read_u16_be(src, p1)?
+    let (aead_u, p3) = read_u16_be(src, p2)?
+    .Ok((RequestHeader {
+        key_id,
+        kem: kem_from_id(kem_u)?,
+        kdf: kdf_from_id(kdf_u)?,
+        aead: aead_from_id(aead_u)?,
+    }, p3))
+}
+
+// RFC 9458 §4.3 HPKE `info` context string: label || 0x00 || 7-byte RequestHeader.
+pub fn build_request_info(hdr: RequestHeader) -> Vec<u8> {
+    let lb = std.bytes.of_str(OHTTP_REQ_INFO_PREFIX)
+    let out: Vec<u8> = Vec.with_capacity(lb.len() + 8u64)
+    for i in 0..lb.len() { out.push(lb[i]) }
+    out.push(0x00u8)
+    encode_request_header(hdr, mut out)
+    out
+}
+
+// Chunked OHTTP varint length-prefix codec (matching RFC 9000 / `ohttp/src/stream.rs`).
+pub fn encode_chunk_header(chunk_len: u64, mut out: Vec<u8>) -> Result<(), OhttpError> {
+    if chunk_len < 64u64 {
+        out.push(chunk_len.to_u8())
+    } else if chunk_len < 16384u64 {
+        out.push((0x40u64 | (chunk_len >> 8u64)).to_u8())
+        out.push((chunk_len & 0xFFu64).to_u8())
+    } else if chunk_len < 1073741824u64 {
+        out.push((0x80u64 | (chunk_len >> 24u64)).to_u8())
+        out.push(((chunk_len >> 16u64) & 0xFFu64).to_u8())
+        out.push(((chunk_len >> 8u64) & 0xFFu64).to_u8())
+        out.push((chunk_len & 0xFFu64).to_u8())
+    } else if chunk_len <= ((1u64 << 62u64) - 1u64) {
+        out.push((0xC0u64 | (chunk_len >> 56u64)).to_u8())
+        out.push(((chunk_len >> 48u64) & 0xFFu64).to_u8())
+        out.push(((chunk_len >> 40u64) & 0xFFu64).to_u8())
+        out.push(((chunk_len >> 32u64) & 0xFFu64).to_u8())
+        out.push(((chunk_len >> 24u64) & 0xFFu64).to_u8())
+        out.push(((chunk_len >> 16u64) & 0xFFu64).to_u8())
+        out.push(((chunk_len >> 8u64) & 0xFFu64).to_u8())
+        out.push((chunk_len & 0xFFu64).to_u8())
+    } else {
+        return .Err(.VarintOverflow)
+    }
+    .Ok(())
+}
+
+pub fn decode_chunk_header(src: [u8], pos: u64) -> Result<(u64, u64), OhttpError> {
+    if pos >= src.len() {
+        return .Err(.Truncated)
+    }
+    let first = src[pos].to_u64()
+    let width = 1u64 << (first >> 6u64)
+    if src.len() - pos < width {
+        return .Err(.Truncated)
+    }
+    let v = first & 0x3Fu64
+    for i in 1..width {
+        v = (v << 8u64) | src[pos + i].to_u64()
+    }
+    .Ok((v, pos + width))
+}
