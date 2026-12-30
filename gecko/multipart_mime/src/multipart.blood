@@ -1,0 +1,244 @@
+namespace fireblood_gecko_multipart_mime
+
+pub const MIME_MAX_PARTS: u64 = 4096
+pub const MIME_MAX_HEADER_BYTES: u64 = 65536
+pub const MIME_MAX_TOTAL_BYTES: u64 = 67108864 // 64 MiB
+
+@derive(Eq)
+pub enum MimeError {
+    InvalidBoundary
+    InvalidHeader { msg: str }
+    InvalidEncoding { msg: str }
+    InvalidRange { msg: str }
+    Truncated
+    TooManyParts { max: u64 }
+    OutputLimitExceeded { limit: u64 }
+}
+
+@derive(Eq)
+pub struct MultipartPart {
+    pub headers: Vec<(str, str)>
+    pub content_type: Option<str>
+    pub content_range: Option<ContentRange>
+    pub disposition: Option<ContentDisposition>
+    pub body: Vec<u8>
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push(if b >= 0x41 && b <= 0x5A { b + 32 } else { b })
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+/// Extracts and validates an RFC 2046 `boundary` parameter (length 1..=70) from `Content-Type`.
+pub fn extract_boundary(content_type: str) -> Result<str, MimeError> {
+    let pos: u64 = 0
+    while pos < content_type.len() {
+        let semi = content_type.find_from(";", pos) catch { NotFound => break }
+        pos = semi + 1
+        while pos < content_type.len() && (content_type.byte(pos) == 0x20 || content_type.byte(pos) == 0x09) {
+            pos += 1
+        }
+        let eq = content_type.find_from("=", pos) catch { NotFound => break }
+        let key = ascii_lower_str(content_type[pos..eq].trim())
+        if key == "boundary" {
+            let vp = eq + 1
+            while vp < content_type.len() && (content_type.byte(vp) == 0x20 || content_type.byte(vp) == 0x09) {
+                vp += 1
+            }
+            let bval = ""
+            if vp < content_type.len() && content_type.byte(vp) == 0x22 {
+                vp += 1
+                let vend = content_type.find_from("\"", vp) catch { NotFound => return .Err(MimeError.InvalidBoundary) }
+                bval = content_type[vp..vend].clone()
+            } else {
+                let vend = content_type.find_from(";", vp) catch { NotFound => content_type.len() }
+                bval = content_type[vp..vend].trim()
+            }
+            if bval.len() == 0 || bval.len() > 70 {
+                return .Err(MimeError.InvalidBoundary)
+            }
+            return .Ok(bval)
+        }
+        pos = eq + 1
+    }
+    .Err(MimeError.InvalidBoundary)
+}
+
+priv fn match_bytes_at(data: [u8], pos: u64, needle: [u8]) -> bool {
+    if pos + needle.len() > data.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if data[pos + i] != needle[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_part_headers(hdr_bytes: [u8]) -> Result<Vec<(str, str)>, MimeError> {
+    if hdr_bytes.len() > MIME_MAX_HEADER_BYTES {
+        return .Err(MimeError.OutputLimitExceeded { limit: MIME_MAX_HEADER_BYTES })
+    }
+    let text = std.text.from_utf8(hdr_bytes.to_vec()) catch {
+        _ => return .Err(MimeError.InvalidHeader { msg: "part header is not valid UTF-8" })
+    }
+    let headers: Vec<(str, str)> = []
+    for raw_line in text.split("\n") {
+        let line = raw_line.trim()
+        if line.len() == 0 {
+            continue
+        }
+        let colon = line.find(":") catch { NotFound => continue }
+        let k = ascii_lower_str(line[0..colon].trim())
+        let v = line[colon + 1..line.len()].trim()
+        headers.push((k, v))
+    }
+    .Ok(headers)
+}
+
+/// Parses an RFC 2046 / RFC 7578 `multipart/*` body (including HTTP 206 `multipart/byteranges`).
+pub fn parse_multipart_with_limits(
+    body: [u8],
+    boundary: str,
+    max_parts: u64,
+    max_total_bytes: u64,
+) -> Result<Vec<MultipartPart>, MimeError> {
+    if boundary.len() == 0 || boundary.len() > 70 {
+        return .Err(MimeError.InvalidBoundary)
+    }
+    let delim_str = "--$boundary"
+    let delim = std.bytes.of_str(delim_str)
+    let dv = delim.view_of()
+
+    // Find all boundary line positions (`--boundary` at start or immediately after `\n`).
+    let marks: Vec<(u64, u64, bool)> = [] // (line_start_excl_crlf, content_start, is_closing)
+    let p: u64 = 0
+    while p + dv.len() <= body.len() {
+        let at_line_start = p == 0 || body[p - 1] == 0x0A
+        if at_line_start && match_bytes_at(body, p, dv) {
+            let after = p + dv.len()
+            let is_closing = after + 1 < body.len() && body[after] == 0x2D && body[after + 1] == 0x2D
+            if is_closing {
+                after += 2
+            }
+            // Skip optional horizontal transport padding until CRLF/LF/EOF.
+            while after < body.len() && (body[after] == 0x20 || body[after] == 0x09) {
+                after += 1
+            }
+            let valid_eol = after == body.len()
+                || body[after] == 0x0A
+                || (after + 1 < body.len() && body[after] == 0x0D && body[after + 1] == 0x0A)
+            if valid_eol {
+                let cstart = if after < body.len() && body[after] == 0x0D {
+                    after + 2
+                } else if after < body.len() && body[after] == 0x0A {
+                    after + 1
+                } else {
+                    after
+                }
+                let lend = if p >= 2 && body[p - 2] == 0x0D && body[p - 1] == 0x0A {
+                    p - 2
+                } else if p >= 1 && body[p - 1] == 0x0A {
+                    p - 1
+                } else {
+                    p
+                }
+                marks.push((lend, cstart, is_closing))
+                if is_closing {
+                    break
+                }
+                p = cstart
+                continue
+            }
+        }
+        p += 1
+    }
+
+    if marks.len() < 2 {
+        return .Err(MimeError.Truncated)
+    }
+
+    let parts: Vec<MultipartPart> = []
+    let total_bytes: u64 = 0
+    for i in 0..(marks.len() - 1) {
+        if parts.len() >= max_parts {
+            return .Err(MimeError.TooManyParts { max: max_parts })
+        }
+        let pstart = marks[i].1
+        let pend = marks[i + 1].0
+        if pend < pstart {
+            return .Err(MimeError.Truncated)
+        }
+        // Split headers and body at `\r\n\r\n` or `\n\n`.
+        let sep_pos = pstart
+        let body_start = pstart
+        let found_sep = false
+        while sep_pos < pend {
+            if sep_pos + 3 < pend && body[sep_pos] == 0x0D && body[sep_pos + 1] == 0x0A
+                && body[sep_pos + 2] == 0x0D && body[sep_pos + 3] == 0x0A {
+                body_start = sep_pos + 4
+                found_sep = true
+                break
+            }
+            if sep_pos + 1 < pend && body[sep_pos] == 0x0A && body[sep_pos + 1] == 0x0A {
+                body_start = sep_pos + 2
+                found_sep = true
+                break
+            }
+            sep_pos += 1
+        }
+        if !found_sep {
+            return .Err(MimeError.InvalidHeader { msg: "multipart part missing header/body separator" })
+        }
+        let headers = parse_part_headers(body[pstart..sep_pos])?
+        let raw_body = body[body_start..pend]
+
+        let ct: Option<str> = .None
+        let cr: Option<ContentRange> = .None
+        let cd: Option<ContentDisposition> = .None
+        let cte = ""
+        for hi in 0..headers.len() {
+            let k = headers[hi].0
+            let v = headers[hi].1
+            if k == "content-type" {
+                ct = .Some(v.clone())
+            } else if k == "content-range" {
+                cr = .Some(parse_content_range(v)?)
+            } else if k == "content-disposition" {
+                cd = .Some(parse_content_disposition(v)?)
+            } else if k == "content-transfer-encoding" {
+                cte = ascii_lower_str(v)
+            }
+        }
+
+        let rem = if total_bytes < max_total_bytes { max_total_bytes - total_bytes } else { 0 }
+        let decoded_body = if cte == "base64" {
+            decode_base64_mime(raw_body, rem)?
+        } else if cte == "quoted-printable" {
+            decode_quoted_printable(raw_body, false, rem)?
+        } else {
+            if raw_body.len() > rem {
+                return .Err(MimeError.OutputLimitExceeded { limit: max_total_bytes })
+            }
+            raw_body.to_vec()
+        }
+        total_bytes += decoded_body.len()
+        parts.push(MultipartPart {
+            headers
+            content_type: ct
+            content_range: cr
+            disposition: cd
+            body: decoded_body
+        })
+    }
+    .Ok(parts)
+}
+
+pub fn parse_multipart(body: [u8], boundary: str) -> Result<Vec<MultipartPart>, MimeError> {
+    parse_multipart_with_limits(body, boundary, MIME_MAX_PARTS, MIME_MAX_TOTAL_BYTES)
+}
