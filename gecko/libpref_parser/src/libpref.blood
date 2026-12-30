@@ -1,0 +1,625 @@
+namespace fireblood_gecko_libpref_parser
+
+// Pure-Blood port of Mozilla Gecko's modules/libpref/parser/src/lib.rs.
+// Parses prefs.js / user.js / all.js / firefox.js with zero unsafe, exact line/col
+// diagnostics, UTF-16 surrogate pair decoding, i32 overflow checks, and canonical writer.
+
+pub const MAX_PREF_FILE_BYTES: u64 = 16777216u64 // 16 MiB
+pub const MAX_PREF_ENTRIES: u64 = 131072u64
+
+@derive(Copy, Eq)
+pub enum PrefFileKind {
+    Default
+    User
+}
+
+@derive(Copy, Eq)
+pub enum PrefSpec {
+    Pref
+    UserPref
+    StickyPref
+    LockPref
+}
+
+pub enum PrefVal {
+    Bool { v: bool }
+    Int { v: i32 }
+    Str { v: str }
+}
+
+pub struct PrefEntry {
+    pub spec: PrefSpec
+    pub name: str
+    pub value: PrefVal
+    pub is_sticky: bool
+    pub is_locked: bool
+}
+
+pub struct PrefParseError {
+    pub line: u64
+    pub col: u64
+    pub msg: str
+}
+
+pub struct PrefParseResult {
+    pub entries: Vec<PrefEntry>
+    pub errors: Vec<PrefParseError>
+}
+
+@derive(Copy)
+priv struct Cursor {
+    pos: u64
+    line: u64
+    col: u64
+}
+
+priv fn is_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn hex_val(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u32() }
+    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u32() }
+    else { (b - 87u8).to_u32() }
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) -> bool {
+    if cp <= 0x7fu32 {
+        out.push_byte(cp.to_u8())
+        true
+    } else if cp <= 0x7ffu32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+        true
+    } else if cp <= 0xffffu32 {
+        if cp >= 0xd800u32 && cp <= 0xdfffu32 { return false }
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+        true
+    } else if cp <= 0x10ffffu32 {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+        true
+    } else {
+        false
+    }
+}
+
+priv fn skip_ws_and_comments(src: str, mut cur: Cursor, mut errors: Vec<PrefParseError>) -> bool {
+    let n = src.len()
+    while cur.pos < n {
+        let b = src.byte(cur.pos)
+        if b == 0u8 {
+            // '\0' marks EOF in libpref grammar.
+            cur.pos = n
+            return true
+        }
+        if b == 32u8 || b == 9u8 || b == 11u8 || b == 12u8 {
+            cur.pos += 1u64
+            cur.col += 1u64
+        } else if b == 10u8 {
+            cur.pos += 1u64
+            cur.line += 1u64
+            cur.col = 1u64
+        } else if b == 13u8 {
+            cur.pos += 1u64
+            if cur.pos < n && src.byte(cur.pos) == 10u8 { cur.pos += 1u64 }
+            cur.line += 1u64
+            cur.col = 1u64
+        } else if b == 35u8 {
+            // '#' line comment (also skips Gecko preprocessor directives).
+            while cur.pos < n {
+                let cb = src.byte(cur.pos)
+                if cb == 0u8 { cur.pos = n; return true }
+                if cb == 10u8 || cb == 13u8 { break }
+                cur.pos += 1u64
+                cur.col += 1u64
+            }
+        } else if b == 47u8 && cur.pos + 1u64 < n {
+            let nb = src.byte(cur.pos + 1u64)
+            if nb == 47u8 {
+                // '//' line comment
+                cur.pos += 2u64
+                cur.col += 2u64
+                while cur.pos < n {
+                    let cb = src.byte(cur.pos)
+                    if cb == 0u8 { cur.pos = n; return true }
+                    if cb == 10u8 || cb == 13u8 { break }
+                    cur.pos += 1u64
+                    cur.col += 1u64
+                }
+            } else if nb == 42u8 {
+                // '/* ... */' non-nested block comment
+                let start_line = cur.line
+                let start_col = cur.col
+                cur.pos += 2u64
+                cur.col += 2u64
+                let closed = false
+                while cur.pos < n {
+                    let cb = src.byte(cur.pos)
+                    if cb == 0u8 { cur.pos = n; break }
+                    if cb == 42u8 && cur.pos + 1u64 < n && src.byte(cur.pos + 1u64) == 47u8 {
+                        cur.pos += 2u64
+                        cur.col += 2u64
+                        closed = true
+                        break
+                    }
+                    if cb == 10u8 {
+                        cur.pos += 1u64
+                        cur.line += 1u64
+                        cur.col = 1u64
+                    } else if cb == 13u8 {
+                        cur.pos += 1u64
+                        if cur.pos < n && src.byte(cur.pos) == 10u8 { cur.pos += 1u64 }
+                        cur.line += 1u64
+                        cur.col = 1u64
+                    } else {
+                        cur.pos += 1u64
+                        cur.col += 1u64
+                    }
+                }
+                if !closed {
+                    errors.push(PrefParseError { line: start_line, col: start_col, msg: "unterminated block comment" })
+                    return false
+                }
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    true
+}
+
+priv fn parse_hex4(src: str, pos: u64) -> Option<u32> {
+    if pos + 4u64 > src.len() { return .None }
+    let v: u32 = 0u32
+    for k in 0u64..4u64 {
+        let b = src.byte(pos + k)
+        if !is_hex(b) { return .None }
+        v = (v << 4u32) | hex_val(b)
+    }
+    .Some(v)
+}
+
+priv fn parse_string_lit(src: str, mut cur: Cursor) -> Result<str, PrefParseError> {
+    let n = src.len()
+    let quote = src.byte(cur.pos)
+    let start_line = cur.line
+    let start_col = cur.col
+    cur.pos += 1u64
+    cur.col += 1u64
+    let buf = std.bytes.Bytes.new()
+
+    while cur.pos < n {
+        let b = src.byte(cur.pos)
+        if b == 0u8 {
+            return .Err(PrefParseError { line: start_line, col: start_col, msg: "unterminated string literal" })
+        }
+        if b == quote {
+            cur.pos += 1u64
+            cur.col += 1u64
+            let decoded = try { std.text.from_utf8_slice(buf.view_of())? }
+            return match decoded {
+                .Ok(s) => .Ok(s),
+                .Err(_) => .Err(PrefParseError { line: start_line, col: start_col, msg: "invalid UTF-8 in string literal" }),
+            }
+        }
+        if b == 92u8 {
+            let esc_line = cur.line
+            let esc_col = cur.col
+            cur.pos += 1u64
+            cur.col += 1u64
+            if cur.pos >= n {
+                return .Err(PrefParseError { line: esc_line, col: esc_col, msg: "unterminated escape sequence" })
+            }
+            let eb = src.byte(cur.pos)
+            cur.pos += 1u64
+            cur.col += 1u64
+            if eb == 34u8 || eb == 39u8 || eb == 92u8 {
+                buf.push_byte(eb)
+            } else if eb == 110u8 {
+                buf.push_byte(10u8)
+            } else if eb == 114u8 {
+                buf.push_byte(13u8)
+            } else if eb == 116u8 {
+                buf.push_byte(9u8)
+            } else if eb == 120u8 {
+                // \xHH (reject \x00 per Mozilla libpref spec)
+                if cur.pos + 2u64 > n || !is_hex(src.byte(cur.pos)) || !is_hex(src.byte(cur.pos + 1u64)) {
+                    return .Err(PrefParseError { line: esc_line, col: esc_col, msg: "malformed \\xHH escape" })
+                }
+                let bv = (hex_val(src.byte(cur.pos)) << 4u32) | hex_val(src.byte(cur.pos + 1u64))
+                cur.pos += 2u64
+                cur.col += 2u64
+                if bv == 0u32 {
+                    return .Err(PrefParseError { line: esc_line, col: esc_col, msg: "\\x00 is disallowed" })
+                }
+                buf.push_byte(bv.to_u8())
+            } else if eb == 117u8 {
+                // \uHHHH (with UTF-16 surrogate pair support; reject \u0000)
+                let .Some(u1) = parse_hex4(src, cur.pos) else {
+                    return .Err(PrefParseError { line: esc_line, col: esc_col, msg: "malformed \\uHHHH escape" })
+                }
+                cur.pos += 4u64
+                cur.col += 4u64
+                if u1 == 0u32 {
+                    return .Err(PrefParseError { line: esc_line, col: esc_col, msg: "\\u0000 is disallowed" })
+                }
+                if u1 >= 0xd800u32 && u1 <= 0xdbffu32 {
+                    // High surrogate must be followed by \uDC00..\uDFFF.
+                    if cur.pos + 2u64 > n || src.byte(cur.pos) != 92u8 || src.byte(cur.pos + 1u64) != 117u8 {
+                        return .Err(PrefParseError { line: esc_line, col: esc_col, msg: "unpaired high surrogate" })
+                    }
+                    let .Some(u2) = parse_hex4(src, cur.pos + 2u64) else {
+                        return .Err(PrefParseError { line: esc_line, col: esc_col, msg: "malformed low surrogate" })
+                    }
+                    if u2 < 0xdc00u32 || u2 > 0xdfffu32 {
+                        return .Err(PrefParseError { line: esc_line, col: esc_col, msg: "invalid low surrogate range" })
+                    }
+                    cur.pos += 6u64
+                    cur.col += 6u64
+                    let cp = 0x10000u32 + (((u1 - 0xd800u32) << 10u32) | (u2 - 0xdc00u32))
+                    if !push_utf8_scalar(mut buf, cp) {
+                        return .Err(PrefParseError { line: esc_line, col: esc_col, msg: "invalid unicode scalar" })
+                    }
+                } else if u1 >= 0xdc00u32 && u1 <= 0xdfffu32 {
+                    return .Err(PrefParseError { line: esc_line, col: esc_col, msg: "unexpected low surrogate" })
+                } else {
+                    if !push_utf8_scalar(mut buf, u1) {
+                        return .Err(PrefParseError { line: esc_line, col: esc_col, msg: "invalid unicode scalar" })
+                    }
+                }
+            } else {
+                return .Err(PrefParseError { line: esc_line, col: esc_col, msg: "unexpected escape sequence" })
+            }
+        } else if b == 10u8 {
+            buf.push_byte(10u8)
+            cur.pos += 1u64
+            cur.line += 1u64
+            cur.col = 1u64
+        } else if b == 13u8 {
+            buf.push_byte(13u8)
+            cur.pos += 1u64
+            if cur.pos < n && src.byte(cur.pos) == 10u8 {
+                buf.push_byte(10u8)
+                cur.pos += 1u64
+            }
+            cur.line += 1u64
+            cur.col = 1u64
+        } else {
+            buf.push_byte(b)
+            cur.pos += 1u64
+            cur.col += 1u64
+        }
+    }
+    .Err(PrefParseError { line: start_line, col: start_col, msg: "unterminated string literal" })
+}
+
+priv fn parse_ident(src: str, mut cur: Cursor) -> str from {} {
+    let n = src.len()
+    let start = cur.pos
+    while cur.pos < n && is_ident_cont(src.byte(cur.pos)) {
+        cur.pos += 1u64
+        cur.col += 1u64
+    }
+    src[start..cur.pos].clone()
+}
+
+priv fn skip_to_semicolon(src: str, mut cur: Cursor) {
+    let n = src.len()
+    while cur.pos < n {
+        let b = src.byte(cur.pos)
+        if b == 0u8 { cur.pos = n; return }
+        if b == 59u8 {
+            cur.pos += 1u64
+            cur.col += 1u64
+            return
+        }
+        if b == 10u8 {
+            cur.pos += 1u64
+            cur.line += 1u64
+            cur.col = 1u64
+        } else if b == 13u8 {
+            cur.pos += 1u64
+            if cur.pos < n && src.byte(cur.pos) == 10u8 { cur.pos += 1u64 }
+            cur.line += 1u64
+            cur.col = 1u64
+        } else {
+            cur.pos += 1u64
+            cur.col += 1u64
+        }
+    }
+}
+
+pub fn parse_prefs(src: str, kind: PrefFileKind) -> PrefParseResult {
+    let entries: Vec<PrefEntry> = []
+    let errors: Vec<PrefParseError> = []
+    let n = src.len()
+    if n > MAX_PREF_FILE_BYTES {
+        errors.push(PrefParseError { line: 1u64, col: 1u64, msg: "pref file exceeds max size" })
+        return PrefParseResult { entries: entries, errors: errors }
+    }
+    let cur = Cursor { pos: 0u64, line: 1u64, col: 1u64 }
+    if n >= 3u64 && src.byte(0u64) == 0xefu8 && src.byte(1u64) == 0xbbu8 && src.byte(2u64) == 0xbfu8 {
+        cur.pos = 3u64
+    }
+
+    while cur.pos < n {
+        if !skip_ws_and_comments(src, mut cur, mut errors) { break }
+        if cur.pos >= n || src.byte(cur.pos) == 0u8 { break }
+
+        let stmt_line = cur.line
+        let stmt_col = cur.col
+        if !is_ident_start(src.byte(cur.pos)) {
+            errors.push(PrefParseError { line: stmt_line, col: stmt_col, msg: "expected pref specifier" })
+            skip_to_semicolon(src, mut cur)
+            continue
+        }
+        let kw = parse_ident(src, mut cur)
+        let spec: PrefSpec = if kw == "pref" {
+            .Pref
+        } else if kw == "user_pref" {
+            .UserPref
+        } else if kw == "sticky_pref" {
+            .StickyPref
+        } else if kw == "lockPref" {
+            .LockPref
+        } else {
+            errors.push(PrefParseError { line: stmt_line, col: stmt_col, msg: "unknown pref specifier" })
+            skip_to_semicolon(src, mut cur)
+            continue
+        }
+        if kind == .User && spec != .UserPref {
+            errors.push(PrefParseError { line: stmt_line, col: stmt_col, msg: "only user_pref allowed in user prefs file" })
+            skip_to_semicolon(src, mut cur)
+            continue
+        }
+
+        if !skip_ws_and_comments(src, mut cur, mut errors) { break }
+        if cur.pos >= n || src.byte(cur.pos) != 40u8 {
+            errors.push(PrefParseError { line: cur.line, col: cur.col, msg: "expected '(' after pref specifier" })
+            skip_to_semicolon(src, mut cur)
+            continue
+        }
+        cur.pos += 1u64
+        cur.col += 1u64
+
+        if !skip_ws_and_comments(src, mut cur, mut errors) { break }
+        if cur.pos >= n || (src.byte(cur.pos) != 34u8 && src.byte(cur.pos) != 39u8) {
+            errors.push(PrefParseError { line: cur.line, col: cur.col, msg: "expected quoted pref name" })
+            skip_to_semicolon(src, mut cur)
+            continue
+        }
+        let name = match parse_string_lit(src, mut cur) {
+            .Ok(s) => s,
+            .Err(e) => {
+                errors.push(e)
+                skip_to_semicolon(src, mut cur)
+                continue
+            },
+        }
+
+        if !skip_ws_and_comments(src, mut cur, mut errors) { break }
+        if cur.pos >= n || src.byte(cur.pos) != 44u8 {
+            errors.push(PrefParseError { line: cur.line, col: cur.col, msg: "expected ',' after pref name" })
+            skip_to_semicolon(src, mut cur)
+            continue
+        }
+        cur.pos += 1u64
+        cur.col += 1u64
+
+        if !skip_ws_and_comments(src, mut cur, mut errors) { break }
+        if cur.pos >= n {
+            errors.push(PrefParseError { line: cur.line, col: cur.col, msg: "expected pref value" })
+            break
+        }
+        let vb = src.byte(cur.pos)
+        let val_line = cur.line
+        let val_col = cur.col
+        let val_opt: Option<PrefVal> = .None
+        if vb == 34u8 || vb == 39u8 {
+            match parse_string_lit(src, mut cur) {
+                .Ok(s) => { val_opt = .Some(.Str { v: s }) },
+                .Err(e) => {
+                    errors.push(e)
+                    skip_to_semicolon(src, mut cur)
+                    continue
+                },
+            }
+        } else if vb == 43u8 || vb == 45u8 || (vb >= 48u8 && vb <= 57u8) {
+            let neg = false
+            if vb == 45u8 {
+                neg = true
+                cur.pos += 1u64
+                cur.col += 1u64
+                if !skip_ws_and_comments(src, mut cur, mut errors) { break }
+            } else if vb == 43u8 {
+                cur.pos += 1u64
+                cur.col += 1u64
+                if !skip_ws_and_comments(src, mut cur, mut errors) { break }
+            }
+            if cur.pos >= n || src.byte(cur.pos) < 48u8 || src.byte(cur.pos) > 57u8 {
+                errors.push(PrefParseError { line: val_line, col: val_col, msg: "expected integer digits" })
+                skip_to_semicolon(src, mut cur)
+                continue
+            }
+            let mag: u64 = 0u64
+            let overflow = false
+            while cur.pos < n && src.byte(cur.pos) >= 48u8 && src.byte(cur.pos) <= 57u8 {
+                let d = (src.byte(cur.pos) - 48u8).to_u64()
+                if mag > 214748364u64 || (mag == 214748364u64 && ((neg && d > 8u64) || (!neg && d > 7u64))) {
+                    overflow = true
+                } else {
+                    mag = mag * 10u64 + d
+                }
+                cur.pos += 1u64
+                cur.col += 1u64
+            }
+            if cur.pos < n && is_ident_start(src.byte(cur.pos)) {
+                errors.push(PrefParseError { line: val_line, col: val_col, msg: "unexpected identifier after integer literal" })
+                skip_to_semicolon(src, mut cur)
+                continue
+            }
+            if overflow {
+                errors.push(PrefParseError { line: val_line, col: val_col, msg: "integer literal overflows i32" })
+                skip_to_semicolon(src, mut cur)
+                continue
+            }
+            let iv: i32 = if neg {
+                if mag == 2147483648u64 { -2147483648i32 } else { -(mag.to_i32()) }
+            } else {
+                mag.to_i32()
+            }
+            val_opt = .Some(.Int { v: iv })
+        } else if is_ident_start(vb) {
+            let bkw = parse_ident(src, mut cur)
+            if bkw == "true" {
+                val_opt = .Some(.Bool { v: true })
+            } else if bkw == "false" {
+                val_opt = .Some(.Bool { v: false })
+            } else {
+                errors.push(PrefParseError { line: val_line, col: val_col, msg: "expected pref value (bool, int, or string)" })
+                skip_to_semicolon(src, mut cur)
+                continue
+            }
+        } else {
+            errors.push(PrefParseError { line: val_line, col: val_col, msg: "unexpected token in pref value" })
+            skip_to_semicolon(src, mut cur)
+            continue
+        }
+
+        let is_sticky = spec == .StickyPref
+        let is_locked = spec == .LockPref
+        let attr_err = false
+        while true {
+            if !skip_ws_and_comments(src, mut cur, mut errors) { attr_err = true; break }
+            if cur.pos < n && src.byte(cur.pos) == 44u8 {
+                if kind == .User {
+                    errors.push(PrefParseError { line: cur.line, col: cur.col, msg: "pref attributes disallowed in user prefs file" })
+                    skip_to_semicolon(src, mut cur)
+                    attr_err = true
+                    break
+                }
+                cur.pos += 1u64
+                cur.col += 1u64
+                if !skip_ws_and_comments(src, mut cur, mut errors) { attr_err = true; break }
+                if cur.pos >= n || !is_ident_start(src.byte(cur.pos)) {
+                    errors.push(PrefParseError { line: cur.line, col: cur.col, msg: "expected pref attribute" })
+                    skip_to_semicolon(src, mut cur)
+                    attr_err = true
+                    break
+                }
+                let attr = parse_ident(src, mut cur)
+                if attr == "sticky" {
+                    is_sticky = true
+                } else if attr == "locked" {
+                    is_locked = true
+                } else {
+                    errors.push(PrefParseError { line: cur.line, col: cur.col, msg: "unknown pref attribute" })
+                    skip_to_semicolon(src, mut cur)
+                    attr_err = true
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        if attr_err { continue }
+
+        if cur.pos >= n || src.byte(cur.pos) != 41u8 {
+            errors.push(PrefParseError { line: cur.line, col: cur.col, msg: "expected ')'" })
+            skip_to_semicolon(src, mut cur)
+            continue
+        }
+        cur.pos += 1u64
+        cur.col += 1u64
+
+        if !skip_ws_and_comments(src, mut cur, mut errors) { break }
+        if cur.pos >= n || src.byte(cur.pos) != 59u8 {
+            errors.push(PrefParseError { line: cur.line, col: cur.col, msg: "expected ';'" })
+            skip_to_semicolon(src, mut cur)
+            continue
+        }
+        cur.pos += 1u64
+        cur.col += 1u64
+
+        if entries.len() >= MAX_PREF_ENTRIES {
+            errors.push(PrefParseError { line: stmt_line, col: stmt_col, msg: "too many pref entries" })
+            break
+        }
+        if val_opt is .Some(v) {
+            entries.push(PrefEntry {
+                spec: spec,
+                name: name,
+                value: v,
+                is_sticky: is_sticky,
+                is_locked: is_locked,
+            })
+        }
+    }
+    PrefParseResult { entries: entries, errors: errors }
+}
+
+priv fn push_quoted_js_str(mut out: str, s: str) {
+    out.push("\"")
+    let n = s.len()
+    let i: u64 = 0u64
+    let run: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 34u8 || b == 92u8 || b == 10u8 || b == 13u8 || b == 9u8 {
+            if i > run { out.push(s[run..i]) }
+            if b == 34u8 { out.push("\\\"") }
+            else if b == 92u8 { out.push("\\\\") }
+            else if b == 10u8 { out.push("\\n") }
+            else if b == 13u8 { out.push("\\r") }
+            else { out.push("\\t") }
+            run = i + 1u64
+        }
+        i += 1u64
+    }
+    if run < n { out.push(s[run..n]) }
+    out.push("\"")
+}
+
+pub fn serialize_prefs_js(entries: [PrefEntry]) -> str {
+    let out = ""
+    for i in 0u64..entries.len() {
+        let spec_str = match entries[i].spec {
+            .Pref => "pref",
+            .UserPref => "user_pref",
+            .StickyPref => "sticky_pref",
+            .LockPref => "lockPref",
+        }
+        out.push(spec_str)
+        out.push("(")
+        push_quoted_js_str(mut out, entries[i].name)
+        out.push(", ")
+        match entries[i].value {
+            .Bool { v } => { out.push(if v { "true" } else { "false" }) },
+            .Int { v } => { std.text.push_i64(mut out, v.to_i64()) },
+            .Str { v } => { push_quoted_js_str(mut out, v) },
+        }
+        if entries[i].spec != .StickyPref && entries[i].is_sticky {
+            out.push(", sticky")
+        }
+        if entries[i].spec != .LockPref && entries[i].is_locked {
+            out.push(", locked")
+        }
+        out.push(");\n")
+    }
+    out
+}
