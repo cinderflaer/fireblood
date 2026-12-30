@@ -1,0 +1,397 @@
+namespace fireblood_gecko_quick_xml
+
+/// Streaming zero-copy-style XML reader modeled on `quick-xml::Reader`.
+pub struct Reader {
+    priv buf: Vec<u8>
+    priv pos: u64
+    priv config: ReaderConfig
+    priv open_tags: Vec<str>
+    priv pending_end: Option<str>
+}
+
+pub fn Reader.from_bytes(data: [u8]) -> Reader {
+    Reader {
+        buf: bytes_clone(data)
+        pos: 0
+        config: ReaderConfig.default()
+        open_tags: []
+        pending_end: .None
+    }
+}
+
+pub fn Reader.from_str(s: str) -> Reader {
+    Reader {
+        buf: str_to_vec(s)
+        pos: 0
+        config: ReaderConfig.default()
+        open_tags: []
+        pending_end: .None
+    }
+}
+
+pub fn Reader.with_config(move val: Reader, cfg: ReaderConfig) -> Reader {
+    val.config = cfg
+    val
+}
+
+pub fn Reader.config(val: Reader) -> ReaderConfig {
+    val.config
+}
+
+pub fn Reader.buffer_position(val: Reader) -> u64 {
+    val.pos
+}
+
+pub fn Reader.open_depth(val: Reader) -> u64 {
+    val.open_tags.len()
+}
+
+priv fn find_byte_from(buf: [u8], needle: u8, start: u64) -> Option<u64> {
+    let i = start
+    while i < buf.len() {
+        if buf[i] == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_seq_from(buf: [u8], seq: [u8], start: u64) -> Option<u64> {
+    if seq.len() == 0 || start + seq.len() > buf.len() {
+        return .None
+    }
+    let b0 = seq[0]
+    let limit = buf.len() - seq.len() + 1
+    let i = start
+    while i < limit {
+        if buf[i] == b0 {
+            let ok = true
+            for k in 1..seq.len() {
+                if buf[i + k] != seq[k] {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_end_of_tag(buf: [u8], start: u64) -> Result<(u64, bool), XmlError> {
+    // Scans forward from tag start (after `<`) to matching `>`, honoring quotes.
+    let i = start
+    let quote: u8 = 0
+    while i < buf.len() {
+        let b = buf[i]
+        if quote != 0 {
+            if b == quote {
+                quote = 0
+            }
+        } else if b == 34 || b == 39 {
+            quote = b
+        } else if b == 62 { // '>'
+            let is_empty = i > start && buf[i - 1] == 47 // '/'
+            return .Ok((i, is_empty))
+        }
+        i += 1
+    }
+    .Err(XmlError.UnexpectedEof("unterminated tag"))
+}
+
+priv fn parse_doctype_end(buf: [u8], start: u64) -> Result<u64, XmlError> {
+    // Balanced bracket + quote scanner from `quick-xml/src/parser/dtd.rs`.
+    let i = start
+    let bracket_depth: u64 = 0
+    let quote: u8 = 0
+    while i < buf.len() {
+        let b = buf[i]
+        if quote != 0 {
+            if b == quote {
+                quote = 0
+            }
+        } else if b == 34 || b == 39 {
+            quote = b
+        } else if b == 91 { // '['
+            bracket_depth += 1
+        } else if b == 93 { // ']'
+            if bracket_depth > 0 {
+                bracket_depth -= 1
+            }
+        } else if b == 62 && bracket_depth == 0 { // '>'
+            return .Ok(i)
+        }
+        i += 1
+    }
+    .Err(XmlError.UnexpectedEof("unterminated DOCTYPE"))
+}
+
+priv fn starts_with_bytes(buf: [u8], pos: u64, prefix: str) -> bool {
+    let pb = std.bytes.of_str(prefix)
+    if pos + pb.len() > buf.len() {
+        return false
+    }
+    for i in 0..pb.len() {
+        if buf[pos + i] != pb[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Reads the next XML `Event` from the stream.
+pub fn Reader.read_event(mut val: Reader) -> Result<Event, XmlError> {
+    if val.pending_end is .Some(end_name) {
+        let owned_name = end_name.clone()
+        val.pending_end = .None
+        return .Ok(Event.End(owned_name))
+    }
+
+    let buf = val.buf.view_of()
+    loop {
+        if val.pos >= buf.len() {
+            if val.config.check_end_names && val.open_tags.len() > 0 {
+                return .Err(XmlError.UnexpectedEof("unclosed start tag at EOF"))
+            }
+            return .Ok(Event.Eof)
+        }
+
+        if buf[val.pos] != 60 { // '<'
+            let start = val.pos
+            let next_lt = find_byte_from(buf, 60, start) ?? buf.len()
+            val.pos = next_lt
+            let raw = buf[start..next_lt]
+            let slice = if val.config.trim_text { trim_xml_ws(raw) } else { raw }
+            if val.config.trim_text && slice.len() == 0 {
+                continue
+            }
+            let text = std.text.from_utf8_slice(slice) catch { Malformed => return .Err(XmlError.InvalidUtf8) }
+            return .Ok(Event.Text(text))
+        }
+
+        // Markup starting at `<`.
+        let p = val.pos
+        if p + 1 >= buf.len() {
+            return .Err(XmlError.UnexpectedEof("dangling '<'"))
+        }
+        let c1 = buf[p + 1]
+
+        // Comment, CDATA, or DOCTYPE (`<!...`).
+        if c1 == 33 { // '!'
+            if starts_with_bytes(buf, p, "<!--") {
+                let end_opt = find_seq_from(buf, [45u8, 45u8, 62u8], p + 4)
+                let .Some(end_idx) = end_opt else {
+                    return .Err(XmlError.UnexpectedEof("unterminated comment"))
+                }
+                let body = buf[p + 4..end_idx]
+                if val.config.check_comments {
+                    if find_seq_from(body, [45u8, 45u8], 0).is_some() {
+                        return .Err(XmlError.IllFormed("comment body cannot contain '--'"))
+                    }
+                }
+                val.pos = end_idx + 3
+                let txt = std.text.from_utf8_slice(body) catch { Malformed => return .Err(XmlError.InvalidUtf8) }
+                return .Ok(Event.Comment(txt))
+            }
+            if starts_with_bytes(buf, p, "<![CDATA[") {
+                let end_opt = find_seq_from(buf, [93u8, 93u8, 62u8], p + 9)
+                let .Some(end_idx) = end_opt else {
+                    return .Err(XmlError.UnexpectedEof("unterminated CDATA section"))
+                }
+                let body = buf[p + 9..end_idx]
+                val.pos = end_idx + 3
+                let txt = std.text.from_utf8_slice(body) catch { Malformed => return .Err(XmlError.InvalidUtf8) }
+                return .Ok(Event.CData(txt))
+            }
+            if starts_with_bytes(buf, p, "<!DOCTYPE") {
+                let end_idx = parse_doctype_end(buf, p + 9)?
+                let body = trim_xml_ws(buf[p + 9..end_idx])
+                val.pos = end_idx + 1
+                let txt = std.text.from_utf8_slice(body) catch { Malformed => return .Err(XmlError.InvalidUtf8) }
+                return .Ok(Event.DocType(txt))
+            }
+            return .Err(XmlError.UnexpectedBang)
+        }
+
+        // XML declaration or Processing Instruction (`<?...?>`).
+        if c1 == 63 { // '?'
+            let end_opt = find_seq_from(buf, [63u8, 62u8], p + 2)
+            let .Some(end_idx) = end_opt else {
+                return .Err(XmlError.UnexpectedEof("unterminated processing instruction"))
+            }
+            let body = buf[p + 2..end_idx]
+            val.pos = end_idx + 2
+            if starts_with_bytes(body, 0, "xml") && (body.len() == 3 || is_xml_ws(body[3])) {
+                let decl = parse_xml_decl(body[3..body.len()])?
+                return .Ok(Event.Decl(decl))
+            }
+            let txt = std.text.from_utf8_slice(body) catch { Malformed => return .Err(XmlError.InvalidUtf8) }
+            return .Ok(Event.PI(txt))
+        }
+
+        // End tag (`</name>`).
+        if c1 == 47 { // '/'
+            let end_opt = find_byte_from(buf, 62, p + 2)
+            let .Some(end_idx) = end_opt else {
+                return .Err(XmlError.UnexpectedEof("unterminated closing tag"))
+            }
+            let name_bytes = trim_xml_ws(buf[p + 2..end_idx])
+            if name_bytes.len() == 0 {
+                return .Err(XmlError.IllFormed("empty closing tag name"))
+            }
+            let name = std.text.from_utf8_slice(name_bytes) catch { Malformed => return .Err(XmlError.InvalidUtf8) }
+            val.pos = end_idx + 1
+            if val.config.check_end_names {
+                if val.open_tags.len() == 0 {
+                    if !val.config.allow_unmatched_ends {
+                        return .Err(XmlError.EndEventMismatch { expected: "", found: name })
+                    }
+                } else {
+                    let expected = val.open_tags.pop() catch { NotFound => "" }
+                    if expected != name {
+                        return .Err(XmlError.EndEventMismatch { expected, found: name })
+                    }
+                }
+            }
+            return .Ok(Event.End(name))
+        }
+
+        // Start or Empty tag (`<name ...>` / `<name .../>`).
+        let (end_idx, is_empty) = parse_end_of_tag(buf, p + 1)?
+        let inner_end = if is_empty { end_idx - 1 } else { end_idx }
+        let inner = buf[p + 1..inner_end]
+        let name_end: u64 = 0
+        while name_end < inner.len() && !is_xml_ws(inner[name_end]) {
+            name_end += 1
+        }
+        if name_end == 0 {
+            return .Err(XmlError.IllFormed("empty tag name"))
+        }
+        let name = std.text.from_utf8_slice(inner[0..name_end]) catch { Malformed => return .Err(XmlError.InvalidUtf8) }
+        let attrs = parse_attributes(inner[name_end..inner.len()], val.config.max_attributes, val.config.check_duplicate_attrs)?
+        val.pos = end_idx + 1
+
+        if is_empty {
+            if val.config.expand_empty_elements {
+                val.pending_end = .Some(name.clone())
+                return .Ok(Event.Start(StartEvent { name, attrs }))
+            }
+            return .Ok(Event.Empty(StartEvent { name, attrs }))
+        }
+
+        if val.open_tags.len() >= val.config.max_depth {
+            return .Err(XmlError.MaxDepthExceeded { max: val.config.max_depth })
+        }
+        if val.config.check_end_names {
+            val.open_tags.push(name.clone())
+        }
+        return .Ok(Event.Start(StartEvent { name, attrs }))
+    }
+}
+
+/// Reads all remaining events up to (and excluding) `Event.Eof`.
+pub fn Reader.read_all_events(mut val: Reader) -> Result<Vec<Event>, XmlError> {
+    let out: Vec<Event> = []
+    loop {
+        let ev = val.read_event()?
+        if ev.is_eof() {
+            break
+        }
+        out.push(ev)
+    }
+    .Ok(out)
+}
+
+/// Reads concatenated unescaped text up to the matching closing tag `end_name`.
+pub fn Reader.read_text(mut val: Reader, end_name: str) -> Result<str, XmlError> {
+    let out = ""
+    let depth: u64 = 0
+    loop {
+        let ev = val.read_event()?
+        match ev {
+            Event.Start(_) => depth += 1
+            Event.End(n) => {
+                if depth == 0 && n == end_name {
+                    break
+                }
+                if depth > 0 {
+                    depth -= 1
+                }
+            }
+            Event.Text(t) => {
+                match unescape_str(t) {
+                    .Ok(u) => out.push(u)
+                    .Err(e) => return .Err(XmlError.Escape(e))
+                }
+            }
+            Event.CData(c) => out.push(c)
+            Event.Eof => return .Err(XmlError.UnexpectedEof("unexpected EOF inside read_text"))
+            _ => {}
+        }
+    }
+    .Ok(out)
+}
+
+/// Namespace-aware streaming reader modeled on `quick-xml::NsReader`.
+pub struct NsReader {
+    priv reader: Reader
+    priv resolver: NamespaceResolver
+    priv pending_pop: bool
+}
+
+pub fn NsReader.from_str(s: str) -> NsReader {
+    NsReader {
+        reader: Reader.from_str(s)
+        resolver: NamespaceResolver.new()
+        pending_pop: false
+    }
+}
+
+pub fn NsReader.with_config(move val: NsReader, cfg: ReaderConfig) -> NsReader {
+    val.reader = val.reader.with_config(cfg)
+    val
+}
+
+pub fn NsReader.resolver(val: NsReader) -> view NamespaceResolver from { val } {
+    val.resolver
+}
+
+/// Reads the next event together with its resolved XML namespace.
+pub fn NsReader.read_resolved_event(mut val: NsReader) -> Result<(ResolveResult, Event), XmlError> {
+    if val.pending_pop {
+        val.resolver.pop_scope()
+        val.pending_pop = false
+    }
+    let ev = val.reader.read_event()?
+    match ev {
+        Event.Start(st) => {
+            val.resolver.push_scope()
+            for i in 0..st.attrs.len() {
+                let u = st.attrs[i].unescaped_value()?
+                let _ = val.resolver.bind_if_xmlns(st.attrs[i].key, u)
+            }
+            let rr = val.resolver.resolve_element(st.name)
+            .Ok((rr, Event.Start(st)))
+        }
+        Event.Empty(st) => {
+            val.resolver.push_scope()
+            for i in 0..st.attrs.len() {
+                let u = st.attrs[i].unescaped_value()?
+                let _ = val.resolver.bind_if_xmlns(st.attrs[i].key, u)
+            }
+            let rr = val.resolver.resolve_element(st.name)
+            val.resolver.pop_scope()
+            .Ok((rr, Event.Empty(st)))
+        }
+        Event.End(name) => {
+            let rr = val.resolver.resolve_element(name)
+            val.pending_pop = true
+            .Ok((rr, Event.End(name)))
+        }
+        other => .Ok((ResolveResult.Unbound, other))
+    }
+}
