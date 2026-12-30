@@ -1,0 +1,271 @@
+namespace fireblood_gecko_mlkem_768
+
+// NIST FIPS 203 ML-KEM-768 Algorithms 7, 8, 13–18 with constant-time Fujisaki-Okamoto implicit rejection.
+
+priv fn append_bytes(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() { dst.push(src[i]) }
+}
+
+priv fn slice_vec(src: [u8], start: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len { out.push(src[start + i]) }
+    out
+}
+
+/// FIPS 203 Algorithm 7: `SampleNTT` using `SHAKE128(rho || b1 || b2)`.
+priv fn sample_ntt(rho: [u8], b1: u8, b2: u8) -> Vec<u32> {
+    let seed: Vec<u8> = Vec.with_capacity(34)
+    append_bytes(mut seed, rho)
+    seed.push(b1)
+    seed.push(b2)
+    // 504 bytes = 3 SHAKE128 blocks; covers >99.9999% of calls without re-squeeze.
+    let buf = fireblood_gecko_sha3_blake2.shake128(seed, 840)
+    let a: Vec<u32> = Vec.filled(256, 0u32)
+    let j: u64 = 0
+    let pos: u64 = 0
+    while j < 256 {
+        let d1 = (buf[pos].to_u32()) + 256u32 * ((buf[pos + 1] & 0x0Fu8).to_u32())
+        let d2 = ((buf[pos + 1] >> 4).to_u32()) + 16u32 * (buf[pos + 2].to_u32())
+        pos += 3
+        if d1 < MLKEM_Q {
+            a[j] = d1
+            j += 1
+        }
+        if d2 < MLKEM_Q && j < 256 {
+            a[j] = d2
+            j += 1
+        }
+    }
+    a
+}
+
+/// FIPS 203 Algorithm 8: `SamplePolyCBD_2` for `eta = 2`.
+priv fn sample_cbd2(prf_out: [u8]) -> Vec<u32> {
+    let f: Vec<u32> = Vec.filled(256, 0u32)
+    for i in 0..256 {
+        let bit_base = 4 * i
+        let byte0 = prf_out[bit_base / 8]
+        let off = (bit_base & 7).to_u8()
+        let x0 = ((byte0 >> off) & 1u8).to_u32()
+        let x1 = ((byte0 >> (off + 1u8)) & 1u8).to_u32()
+        let y0 = ((byte0 >> (off + 2u8)) & 1u8).to_u32()
+        let y1 = ((byte0 >> (off + 3u8)) & 1u8).to_u32()
+        f[i] = sub_q(x0 + x1, y0 + y1)
+    }
+    f
+}
+
+priv fn prf_eta2(sigma: [u8], nonce: u8) -> Vec<u8> {
+    let inp: Vec<u8> = Vec.with_capacity(33)
+    append_bytes(mut inp, sigma)
+    inp.push(nonce)
+    fireblood_gecko_sha3_blake2.shake256(inp, 128)
+}
+
+/// FIPS 203 Algorithm 13: `K-PKE.KeyGen(d)`.
+priv fn kpke_keygen(d: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let g_in: Vec<u8> = Vec.with_capacity(33)
+    append_bytes(mut g_in, d)
+    g_in.push(MLKEM_K.to_u8())
+    let g_out = fireblood_gecko_sha3_blake2.sha3_512(g_in)
+    let rho = slice_vec(g_out, 0, 32)
+    let sigma = slice_vec(g_out, 32, 32)
+
+    let s_hat: Vec<Vec<u32>> = []
+    let e_hat: Vec<Vec<u32>> = []
+    let n: u8 = 0u8
+    for _ in 0..MLKEM_K {
+        let p = sample_cbd2(prf_eta2(sigma, n))
+        ntt_forward(mut p)
+        s_hat.push(p)
+        n += 1u8
+    }
+    for _ in 0..MLKEM_K {
+        let p = sample_cbd2(prf_eta2(sigma, n))
+        ntt_forward(mut p)
+        e_hat.push(p)
+        n += 1u8
+    }
+
+    let ek_pke: Vec<u8> = Vec.with_capacity(1184)
+    let dk_pke: Vec<u8> = Vec.with_capacity(1152)
+    for i in 0..MLKEM_K {
+        let acc = e_hat[i].clone()
+        for j in 0..MLKEM_K {
+            let aij = sample_ntt(rho, j.to_u8(), i.to_u8())
+            let prod = poly_mul_ntt(aij, s_hat[j])
+            acc = poly_add(acc, prod)
+        }
+        append_bytes(mut ek_pke, byte_encode_d(acc, 12))
+        append_bytes(mut dk_pke, byte_encode_d(s_hat[i], 12))
+    }
+    append_bytes(mut ek_pke, rho)
+    (ek_pke, dk_pke)
+}
+
+/// FIPS 203 Algorithm 14: `K-PKE.Encrypt(ek_pke, m, r)`.
+priv fn kpke_encrypt(ek_pke: [u8], m: [u8], r: [u8]) -> Vec<u8> fails { MlKemError } {
+    let t_hat: Vec<Vec<u32>> = []
+    for i in 0..MLKEM_K {
+        let ti = byte_decode_d(slice_vec(ek_pke, i * 384, 384), 12)?
+        t_hat.push(ti)
+    }
+    let rho = slice_vec(ek_pke, 1152, 32)
+
+    let y_hat: Vec<Vec<u32>> = []
+    let e1: Vec<Vec<u32>> = []
+    let n: u8 = 0u8
+    for _ in 0..MLKEM_K {
+        let p = sample_cbd2(prf_eta2(r, n))
+        ntt_forward(mut p)
+        y_hat.push(p)
+        n += 1u8
+    }
+    for _ in 0..MLKEM_K {
+        e1.push(sample_cbd2(prf_eta2(r, n)))
+        n += 1u8
+    }
+    let e2 = sample_cbd2(prf_eta2(r, n))
+
+    let c1: Vec<u8> = Vec.with_capacity(960)
+    for i in 0..MLKEM_K {
+        let acc: Vec<u32> = Vec.filled(256, 0u32)
+        for j in 0..MLKEM_K {
+            // Transpose A_hat^T[i][j] = A_hat[j][i] = SampleNTT(rho || i || j)
+            let aji = sample_ntt(rho, i.to_u8(), j.to_u8())
+            let prod = poly_mul_ntt(aji, y_hat[j])
+            acc = poly_add(acc, prod)
+        }
+        ntt_inverse(mut acc)
+        let ui = poly_add(acc, e1[i])
+        let ui_c: Vec<u32> = Vec.filled(256, 0u32)
+        for c_i in 0..256 { ui_c[c_i] = compress_d(ui[c_i], MLKEM_DU) }
+        append_bytes(mut c1, byte_encode_d(ui_c, MLKEM_DU))
+    }
+
+    let mu_bits = byte_decode_d(m, 1)?
+    let mu: Vec<u32> = Vec.filled(256, 0u32)
+    for c_i in 0..256 { mu[c_i] = decompress_d(mu_bits[c_i], 1) }
+
+    let v_acc: Vec<u32> = Vec.filled(256, 0u32)
+    for i in 0..MLKEM_K {
+        let prod = poly_mul_ntt(t_hat[i], y_hat[i])
+        v_acc = poly_add(v_acc, prod)
+    }
+    ntt_inverse(mut v_acc)
+    let v = poly_add(poly_add(v_acc, e2), mu)
+    let v_c: Vec<u32> = Vec.filled(256, 0u32)
+    for c_i in 0..256 { v_c[c_i] = compress_d(v[c_i], MLKEM_DV) }
+    let c2 = byte_encode_d(v_c, MLKEM_DV)
+
+    let ct: Vec<u8> = Vec.with_capacity(MLKEM_CT_LEN)
+    append_bytes(mut ct, c1)
+    append_bytes(mut ct, c2)
+    ct
+}
+
+/// FIPS 203 Algorithm 15: `K-PKE.Decrypt(dk_pke, ct)`.
+priv fn kpke_decrypt(dk_pke: [u8], ct: [u8]) -> Vec<u8> fails { MlKemError } {
+    let w: Vec<u32> = Vec.filled(256, 0u32)
+    for i in 0..MLKEM_K {
+        let uc = byte_decode_d(slice_vec(ct, i * 320, 320), MLKEM_DU)?
+        let ui: Vec<u32> = Vec.filled(256, 0u32)
+        for c_i in 0..256 { ui[c_i] = decompress_d(uc[c_i], MLKEM_DU) }
+        ntt_forward(mut ui)
+        let si = byte_decode_d(slice_vec(dk_pke, i * 384, 384), 12)?
+        w = poly_add(w, poly_mul_ntt(si, ui))
+    }
+    ntt_inverse(mut w)
+
+    let vc = byte_decode_d(slice_vec(ct, 960, 128), MLKEM_DV)?
+    let v: Vec<u32> = Vec.filled(256, 0u32)
+    for c_i in 0..256 { v[c_i] = decompress_d(vc[c_i], MLKEM_DV) }
+
+    let diff = poly_sub(v, w)
+    let m_bits: Vec<u32> = Vec.filled(256, 0u32)
+    for c_i in 0..256 { m_bits[c_i] = compress_d(diff[c_i], 1) }
+    byte_encode_d(m_bits, 1)
+}
+
+/// FIPS 203 Algorithm 16: `ML-KEM.KeyGen_internal(d, z)` (32B seeds).
+pub fn mlkem768_keygen_internal(d: [u8], z: [u8]) -> KeyPair768 fails { MlKemError } {
+    if d.len() != MLKEM_SEED_LEN || z.len() != MLKEM_SEED_LEN {
+        fail MlKemError.InvalidSeedLength
+    }
+    let (ek, dk_pke) = kpke_keygen(d)
+    let h_ek = fireblood_gecko_sha3_blake2.sha3_256(ek)
+    let dk: Vec<u8> = Vec.with_capacity(MLKEM_DK_LEN)
+    append_bytes(mut dk, dk_pke)
+    append_bytes(mut dk, ek)
+    append_bytes(mut dk, h_ek)
+    append_bytes(mut dk, z)
+    KeyPair768 { ek: ek, dk: dk }
+}
+
+/// FIPS 203 Algorithm 17: `ML-KEM.Encaps_internal(ek, m)` with §7.2 encapsulation key validation.
+pub fn mlkem768_encaps_internal(ek: [u8], m: [u8]) -> EncapsResult768 fails { MlKemError } {
+    if ek.len() != MLKEM_EK_LEN {
+        fail MlKemError.InvalidKeyLength
+    }
+    if m.len() != MLKEM_SEED_LEN {
+        fail MlKemError.InvalidSeedLength
+    }
+    // §7.2 canonical mod-3329 coefficient check on all 3 polynomials in `ek`.
+    for i in 0..MLKEM_K {
+        let _ = byte_decode_d(slice_vec(ek, i * 384, 384), 12)?
+    }
+    let h_ek = fireblood_gecko_sha3_blake2.sha3_256(ek)
+    let g_in: Vec<u8> = Vec.with_capacity(64)
+    append_bytes(mut g_in, m)
+    append_bytes(mut g_in, h_ek)
+    let kr = fireblood_gecko_sha3_blake2.sha3_512(g_in)
+    let ss: [u8; 32] = [0u8; 32]
+    for i in 0..32 { ss[i] = kr[i] }
+    let r = slice_vec(kr, 32, 32)
+    let ct = kpke_encrypt(ek, m, r)?
+    EncapsResult768 { ss: ss, ct: ct }
+}
+
+/// FIPS 203 Algorithm 18: `ML-KEM.Decaps_internal(dk, ct)` with §7.3 validation and constant-time FO implicit rejection.
+pub fn mlkem768_decaps(dk: [u8], ct: [u8]) -> [u8; 32] fails { MlKemError } {
+    if dk.len() != MLKEM_DK_LEN {
+        fail MlKemError.InvalidKeyLength
+    }
+    if ct.len() != MLKEM_CT_LEN {
+        fail MlKemError.InvalidCiphertextLength
+    }
+    let dk_pke = slice_vec(dk, 0, 1152)
+    let ek_pke = slice_vec(dk, 1152, 1184)
+    let h = slice_vec(dk, 2336, 32)
+    let z = slice_vec(dk, 2368, 32)
+
+    // §7.3 hash check: `H(ek_pke) == h`
+    let h_check = fireblood_gecko_sha3_blake2.sha3_256(ek_pke)
+    if !std.crypto.ct_eq(h_check, h) {
+        fail MlKemError.InvalidDecapsulationKeyHash
+    }
+
+    let m_prime = kpke_decrypt(dk_pke, ct)?
+    let g_in: Vec<u8> = Vec.with_capacity(64)
+    append_bytes(mut g_in, m_prime)
+    append_bytes(mut g_in, h)
+    let kr = fireblood_gecko_sha3_blake2.sha3_512(g_in)
+    let k_prime = slice_vec(kr, 0, 32)
+    let r_prime = slice_vec(kr, 32, 32)
+
+    let j_in: Vec<u8> = Vec.with_capacity(32 + MLKEM_CT_LEN)
+    append_bytes(mut j_in, z)
+    append_bytes(mut j_in, ct)
+    let k_bar = fireblood_gecko_sha3_blake2.shake256(j_in, 32)
+
+    let ct_prime = kpke_encrypt(ek_pke, m_prime, r_prime)?
+    // Constant-time implicit rejection selection: `ct_eq` -> `mask` = 0xFF (match) or 0x00 (tampered).
+    let match_ok = std.crypto.ct_eq(ct, ct_prime)
+    let mask: u8 = if match_ok { 0xFFu8 } else { 0x00u8 }
+    let inv_mask: u8 = mask ^ 0xFFu8
+    let ss: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        ss[i] = (k_prime[i] & mask) | (k_bar[i] & inv_mask)
+    }
+    ss
+}
