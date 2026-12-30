@@ -1,0 +1,620 @@
+namespace fireblood_gecko_mozilla_phf_generator
+
+// Pure-Blood port of Servo/Mozilla `phf_generator` + `phf_shared`
+// (`engine/third_party/rust/phf_generator/` & `phf_shared/`):
+// Portable SipHash-1-3 128-bit hashing, Belazzougui-Botelho-Dietzfelbinger
+// CHD Minimal Perfect Hash Function generator (DEFAULT_LAMBDA = 3),
+// O(1) collision-free evaluator, and bijection verifier. Zero unsafe.
+
+pub const DEFAULT_LAMBDA: u64 = 3u64
+pub const FIXED_SEED: u64 = 1234567890u64
+pub const EMPTY_SLOT: u64 = 0xFFFFFFFFFFFFFFFFu64
+const MAX_SEED_ATTEMPTS: u64 = 1024u64
+
+/// Split 96-bit PHF hash triple matching `phf_shared::Hashes`.
+@derive(Copy, Eq)
+pub struct PhfHash {
+    pub g: u32,
+    pub f1: u32,
+    pub f2: u32,
+}
+
+/// Displacement pair `(d1, d2)` for one CHD bucket.
+@derive(Copy, Eq)
+pub struct PhfDisp {
+    pub d1: u32,
+    pub d2: u32,
+}
+
+/// Errors returned by CHD MPHF generation.
+@derive(Copy, Eq)
+pub enum PhfGenErr {
+    DuplicateKey,
+    SolverExhausted,
+}
+
+/// Generated CHD Minimal Perfect Hash Function table matching `phf_generator::HashState`.
+pub struct PhfTable {
+    pub key: u64,
+    pub disps: Vec<PhfDisp>,
+    pub map: Vec<u64>,
+}
+
+/// 128-bit SipHash-1-3 digest.
+@derive(Copy, Eq)
+pub struct SipHash128 {
+    pub h1: u64,
+    pub h2: u64,
+}
+
+@derive(Copy)
+priv struct Bucket {
+    idx: u64,
+    start: u64,
+    len: u64,
+    cursor: u64,
+}
+
+@overflow(wrap)
+priv fn rotl64(x: u64, r: u32) -> u64 {
+    (x << r) | (x >> (64u32 - r))
+}
+
+@overflow(wrap)
+priv fn sip_round(v0: u64, v1: u64, v2: u64, v3: u64) -> (u64, u64, u64, u64) {
+    let a = v0 + v1
+    let b = rotl64(v1, 13u32) ^ a
+    a = rotl64(a, 32u32)
+    let c = v2 + v3
+    let d = rotl64(v3, 16u32) ^ c
+    a = a + d
+    d = rotl64(d, 21u32) ^ a
+    c = c + b
+    b = rotl64(b, 17u32) ^ c
+    c = rotl64(c, 32u32)
+    (a, b, c, d)
+}
+
+@overflow(wrap)
+priv fn read_u64_le_slice(bytes: [u8], off: u64) -> u64 {
+    bytes[off].to_u64()
+        | (bytes[off + 1u64].to_u64() << 8u32)
+        | (bytes[off + 2u64].to_u64() << 16u32)
+        | (bytes[off + 3u64].to_u64() << 24u32)
+        | (bytes[off + 4u64].to_u64() << 32u32)
+        | (bytes[off + 5u64].to_u64() << 40u32)
+        | (bytes[off + 6u64].to_u64() << 48u32)
+        | (bytes[off + 7u64].to_u64() << 56u32)
+}
+
+/// Exact portable SipHash-1-3 128-bit matching `phf_shared` (`SipHasher13::new_with_keys(0, key)`).
+/// When `len_prefix` is true, prepends `(bytes.len() as u64).to_le_bytes()` matching `u8::phf_hash_slice`.
+@overflow(wrap)
+pub fn siphash13_128(k0: u64, k1: u64, len_prefix: bool, bytes: [u8]) -> SipHash128 {
+    let v0 = k0 ^ 0x736f6d6570736575u64
+    let v1 = k1 ^ 0x646f72616e646f6du64 ^ 0xeeu64
+    let v2 = k0 ^ 0x6c7967656e657261u64
+    let v3 = k1 ^ 0x7465646279746573u64
+
+    let n = bytes.len()
+    let total_len = n
+    if len_prefix {
+        let len_word = n
+        v3 = v3 ^ len_word
+        let (a0, a1, a2, a3) = sip_round(v0, v1, v2, v3)
+        v0 = a0 ^ len_word
+        v1 = a1
+        v2 = a2
+        v3 = a3
+        total_len = total_len + 8u64
+    }
+
+    let blocks = n / 8u64
+    let i = 0u64
+    while i < blocks {
+        let m = read_u64_le_slice(bytes, i * 8u64)
+        v3 = v3 ^ m
+        let (a0, a1, a2, a3) = sip_round(v0, v1, v2, v3)
+        v0 = a0 ^ m
+        v1 = a1
+        v2 = a2
+        v3 = a3
+        i += 1u64
+    }
+
+    let off = blocks * 8u64
+    let rem = n - off
+    let b = (total_len & 0xffu64) << 56u32
+    let j = 0u64
+    while j < rem {
+        b = b | (bytes[off + j].to_u64() << (j.to_u32() * 8u32))
+        j += 1u64
+    }
+
+    v3 = v3 ^ b
+    let (p0, p1, p2, p3) = sip_round(v0, v1, v2, v3)
+    v0 = p0 ^ b
+    v1 = p1
+    v2 = p2
+    v3 = p3
+
+    // Finalization (128-bit SipHash-1-3: d = 3 rounds per 64-bit half)
+    v2 = v2 ^ 0xeeu64
+    let (q0, q1, q2, q3) = sip_round(v0, v1, v2, v3)
+    let (r0, r1, r2, r3) = sip_round(q0, q1, q2, q3)
+    let (s0, s1, s2, s3) = sip_round(r0, r1, r2, r3)
+    let h1 = s0 ^ s1 ^ s2 ^ s3
+
+    let t1 = s1 ^ 0xddu64
+    let (u0, u1, u2, u3) = sip_round(s0, t1, s2, s3)
+    let (w0, w1, w2, w3) = sip_round(u0, u1, u2, u3)
+    let (z0, z1, z2, z3) = sip_round(w0, w1, w2, w3)
+    let h2 = z0 ^ z1 ^ z2 ^ z3
+
+    SipHash128 { h1: h1, h2: h2 }
+}
+
+/// Exact `phf_shared::displace(f1, f2, d1, d2) = d2 + f1 * d1 + f2` (wrapping u32).
+@overflow(wrap)
+pub fn phf_displace(f1: u32, f2: u32, d1: u32, d2: u32) -> u32 {
+    d2 + (f1 * d1) + f2
+}
+
+/// Exact `phf_shared::hash` for byte slices (`&[u8]`).
+pub fn phf_hash_bytes(bytes: [u8], key: u64) -> PhfHash {
+    let h = siphash13_128(0u64, key, true, bytes)
+    PhfHash {
+        g: (h.h1 >> 32u32).to_u32(),
+        f1: h.h1.to_u32(),
+        f2: h.h2.to_u32(),
+    }
+}
+
+/// Exact `phf_shared::hash` for UTF-8 strings (`str::phf_hash` delegates to `as_bytes()`).
+pub fn phf_hash_str(s: str, key: u64) -> PhfHash {
+    let b = std.bytes.of_str(s)
+    phf_hash_bytes(b.view_of(), key)
+}
+
+@overflow(wrap)
+priv fn mul_u64_wide(a: u64, b: u64) -> (u64, u64) {
+    let al = a & 0xFFFFFFFFu64
+    let ah = a >> 32u32
+    let bl = b & 0xFFFFFFFFu64
+    let bh = b >> 32u32
+    let p0 = al * bl
+    let p1 = al * bh
+    let p2 = ah * bl
+    let p3 = ah * bh
+    let mid = (p0 >> 32u32) + (p1 & 0xFFFFFFFFu64) + (p2 & 0xFFFFFFFFu64)
+    let lo = (p0 & 0xFFFFFFFFu64) | (mid << 32u32)
+    let hi = p3 + (p1 >> 32u32) + (p2 >> 32u32) + (mid >> 32u32)
+    (lo, hi)
+}
+
+@overflow(wrap)
+priv fn wyrand_next(state: u64) -> (u64, u64) {
+    let next_state = state + 0xa0761d6478bd642fu64
+    let (lo, hi) = mul_u64_wide(next_state, next_state ^ 0xe7037ed1a0b428dbu64)
+    (next_state, hi ^ lo)
+}
+
+priv fn bytes_eq_slice(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn hash_lt(a: PhfHash, b: PhfHash) -> bool {
+    if a.g != b.g { return a.g < b.g }
+    if a.f1 != b.f1 { return a.f1 < b.f1 }
+    a.f2 < b.f2
+}
+
+priv fn hash_eq(a: PhfHash, b: PhfHash) -> bool {
+    a.g == b.g && a.f1 == b.f1 && a.f2 == b.f2
+}
+
+priv fn has_duplicate_bytes(keys: Vec<Vec<u8>>) -> bool {
+    let n = keys.len()
+    if n <= 1u64 {
+        return false
+    }
+    let hashes: Vec<PhfHash> = Vec.with_capacity(n)
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        hashes.push(phf_hash_bytes(keys[i].view_of(), FIXED_SEED))
+        order.push(i)
+        i += 1u64
+    }
+    // Iterative bottom-up merge sort by hash triple
+    let tmp: Vec<u64> = Vec.with_capacity(n)
+    let k = 0u64
+    while k < n {
+        tmp.push(0u64)
+        k += 1u64
+    }
+    let width = 1u64
+    while width < n {
+        let left = 0u64
+        while left < n {
+            let mid = left + width
+            if mid > n { mid = n }
+            let right = left + width * 2u64
+            if right > n { right = n }
+            let p = left
+            let q = mid
+            let out = left
+            while p < mid && q < right {
+                if hash_lt(hashes[order[q]], hashes[order[p]]) {
+                    tmp[out] = order[q]
+                    q += 1u64
+                } else {
+                    tmp[out] = order[p]
+                    p += 1u64
+                }
+                out += 1u64
+            }
+            while p < mid {
+                tmp[out] = order[p]
+                p += 1u64
+                out += 1u64
+            }
+            while q < right {
+                tmp[out] = order[q]
+                q += 1u64
+                out += 1u64
+            }
+            left = right
+        }
+        let c = 0u64
+        while c < n {
+            order[c] = tmp[c]
+            c += 1u64
+        }
+        width = width * 2u64
+    }
+    let j = 1u64
+    while j < n {
+        let cur_idx = order[j]
+        let cur_h = hashes[cur_idx]
+        let prev = j
+        while prev > 0u64 {
+            let p_idx = order[prev - 1u64]
+            if !hash_eq(hashes[p_idx], cur_h) {
+                break
+            }
+            if bytes_eq_slice(keys[p_idx].view_of(), keys[cur_idx].view_of()) {
+                return true
+            }
+            prev -= 1u64
+        }
+        j += 1u64
+    }
+    false
+}
+
+priv fn sort_bucket_order(buckets: Vec<Bucket>, mut order: Vec<u64>) {
+    let n = order.len()
+    if n <= 1u64 {
+        return
+    }
+    let tmp: Vec<u64> = Vec.with_capacity(n)
+    let k = 0u64
+    while k < n {
+        tmp.push(0u64)
+        k += 1u64
+    }
+    let width = 1u64
+    while width < n {
+        let left = 0u64
+        while left < n {
+            let mid = left + width
+            if mid > n { mid = n }
+            let right = left + width * 2u64
+            if right > n { right = n }
+            let p = left
+            let q = mid
+            let out = left
+            while p < mid && q < right {
+                let a = order[p]
+                let b = order[q]
+                let b_before = (buckets[b].len > buckets[a].len)
+                    || (buckets[b].len == buckets[a].len && b < a)
+                if b_before {
+                    tmp[out] = b
+                    q += 1u64
+                } else {
+                    tmp[out] = a
+                    p += 1u64
+                }
+                out += 1u64
+            }
+            while p < mid {
+                tmp[out] = order[p]
+                p += 1u64
+                out += 1u64
+            }
+            while q < right {
+                tmp[out] = order[q]
+                q += 1u64
+                out += 1u64
+            }
+            left = right
+        }
+        let c = 0u64
+        while c < n {
+            order[c] = tmp[c]
+            c += 1u64
+        }
+        width = width * 2u64
+    }
+}
+
+priv fn try_generate_from_hashes(hashes: Vec<PhfHash>, key: u64) -> Option<PhfTable> {
+    let table_len = hashes.len()
+    let buckets_len = (table_len + DEFAULT_LAMBDA - 1u64) / DEFAULT_LAMBDA
+    let buckets_len_u32 = buckets_len.to_u32()
+    let table_len_u32 = table_len.to_u32()
+
+    let buckets: Vec<Bucket> = Vec.with_capacity(buckets_len)
+    let bucket_order: Vec<u64> = Vec.with_capacity(buckets_len)
+    let disps: Vec<PhfDisp> = Vec.with_capacity(buckets_len)
+    let bi = 0u64
+    while bi < buckets_len {
+        buckets.push(Bucket { idx: bi, start: 0u64, len: 0u64, cursor: 0u64 })
+        bucket_order.push(bi)
+        disps.push(PhfDisp { d1: 0u32, d2: 0u32 })
+        bi += 1u64
+    }
+
+    let key_buckets: Vec<u64> = Vec.with_capacity(table_len)
+    let bucket_keys: Vec<u64> = Vec.with_capacity(table_len)
+    let map: Vec<u64> = Vec.with_capacity(table_len)
+    let try_map: Vec<u64> = Vec.with_capacity(table_len)
+    let ki = 0u64
+    while ki < table_len {
+        let b = (hashes[ki].g % buckets_len_u32).to_u64()
+        key_buckets.push(b)
+        buckets[b].len += 1u64
+        bucket_keys.push(0u64)
+        map.push(EMPTY_SLOT)
+        try_map.push(0u64)
+        ki += 1u64
+    }
+
+    let start = 0u64
+    let bj = 0u64
+    while bj < buckets_len {
+        buckets[bj].start = start
+        buckets[bj].cursor = start
+        start += buckets[bj].len
+        bj += 1u64
+    }
+
+    let kj = 0u64
+    while kj < table_len {
+        let b = key_buckets[kj]
+        let cur = buckets[b].cursor
+        bucket_keys[cur] = kj
+        buckets[b].cursor = cur + 1u64
+        kj += 1u64
+    }
+
+    sort_bucket_order(buckets, mut bucket_order)
+
+    let generation = 0u64
+    let pending_idx: Vec<u64> = Vec.new()
+    let pending_key: Vec<u64> = Vec.new()
+
+    let oi = 0u64
+    while oi < buckets_len {
+        let b_idx = bucket_order[oi]
+        let b_start = buckets[b_idx].start
+        let b_end = b_start + buckets[b_idx].len
+        if b_start == b_end {
+            oi += 1u64
+            continue
+        }
+        let placed = false
+        let d1 = 0u32
+        while d1 < table_len_u32 && !placed {
+            let d2 = 0u32
+            while d2 < table_len_u32 {
+                pending_idx.clear()
+                pending_key.clear()
+                generation += 1u64
+                let ok = true
+                let p = b_start
+                while p < b_end {
+                    let elem = bucket_keys[p]
+                    let h = hashes[elem]
+                    let slot = (phf_displace(h.f1, h.f2, d1, d2) % table_len_u32).to_u64()
+                    if map[slot] != EMPTY_SLOT || try_map[slot] == generation {
+                        ok = false
+                        break
+                    }
+                    try_map[slot] = generation
+                    pending_idx.push(slot)
+                    pending_key.push(elem)
+                    p += 1u64
+                }
+                if ok {
+                    disps[b_idx] = PhfDisp { d1: d1, d2: d2 }
+                    let m = 0u64
+                    while m < pending_idx.len() {
+                        map[pending_idx[m]] = pending_key[m]
+                        m += 1u64
+                    }
+                    placed = true
+                    break
+                }
+                d2 += 1u32
+            }
+            d1 += 1u32
+        }
+        if !placed {
+            return .None
+        }
+        oi += 1u64
+    }
+
+    .Some(PhfTable {
+        key: key,
+        disps: disps,
+        map: map,
+    })
+}
+
+/// Generate a CHD Minimal Perfect Hash Function table over arbitrary byte-slice keys.
+/// Rejects duplicate keys with `PhfGenErr.DuplicateKey`.
+pub fn generate_phf_bytes(keys: Vec<Vec<u8>>) -> Result<PhfTable, PhfGenErr> {
+    let n = keys.len()
+    if n == 0u64 {
+        return .Ok(PhfTable {
+            key: FIXED_SEED,
+            disps: Vec.new(),
+            map: Vec.new(),
+        })
+    }
+    if has_duplicate_bytes(keys) {
+        return .Err(.DuplicateKey)
+    }
+    let rng = FIXED_SEED
+    let hashes: Vec<PhfHash> = Vec.with_capacity(n)
+    let attempt = 0u64
+    while attempt < MAX_SEED_ATTEMPTS {
+        let (next_rng, key) = wyrand_next(rng)
+        rng = next_rng
+        hashes.clear()
+        let i = 0u64
+        while i < n {
+            hashes.push(phf_hash_bytes(keys[i].view_of(), key))
+            i += 1u64
+        }
+        match try_generate_from_hashes(hashes, key) {
+            .Some(tbl) => return .Ok(tbl),
+            .None => {},
+        }
+        attempt += 1u64
+    }
+    .Err(.SolverExhausted)
+}
+
+/// Generate a CHD Minimal Perfect Hash Function table over UTF-8 string keys.
+pub fn generate_phf_strs(keys: Vec<str>) -> Result<PhfTable, PhfGenErr> {
+    let byte_keys: Vec<Vec<u8>> = Vec.with_capacity(keys.len())
+    let i = 0u64
+    while i < keys.len() {
+        byte_keys.push(std.bytes.of_str(keys[i]))
+        i += 1u64
+    }
+    generate_phf_bytes(byte_keys)
+}
+
+/// O(1) slot index lookup matching `phf_shared::get_index`.
+pub fn phf_lookup_index_hash(table: PhfTable, h: PhfHash) -> u64 {
+    let len = table.map.len()
+    if len == 0u64 || table.disps.len() == 0u64 {
+        return 0u64
+    }
+    let d_idx = (h.g % table.disps.len().to_u32()).to_u64()
+    let d = table.disps[d_idx]
+    (phf_displace(h.f1, h.f2, d.d1, d.d2) % len.to_u32()).to_u64()
+}
+
+/// O(1) slot index lookup for a byte-slice key.
+pub fn phf_lookup_index_bytes(table: PhfTable, key: [u8]) -> u64 {
+    phf_lookup_index_hash(table, phf_hash_bytes(key, table.key))
+}
+
+/// O(1) slot index lookup for a UTF-8 string key.
+pub fn phf_lookup_index_str(table: PhfTable, key: str) -> u64 {
+    phf_lookup_index_hash(table, phf_hash_str(key, table.key))
+}
+
+/// O(1) lookup returning the original input index mapped at the key's slot.
+pub fn phf_mapped_value_bytes(table: PhfTable, key: [u8]) -> u64 {
+    if table.map.len() == 0u64 {
+        return 0u64
+    }
+    table.map[phf_lookup_index_bytes(table, key)]
+}
+
+/// O(1) lookup returning the original input index mapped at the string key's slot.
+pub fn phf_mapped_value_str(table: PhfTable, key: str) -> u64 {
+    if table.map.len() == 0u64 {
+        return 0u64
+    }
+    table.map[phf_lookup_index_str(table, key)]
+}
+
+/// Verify that `table` is a collision-free bijection over `keys` with `map[slot] == original_idx`.
+pub fn verify_phf_bijection_bytes(table: PhfTable, keys: Vec<Vec<u8>>) -> bool {
+    let n = keys.len()
+    if table.map.len() != n {
+        return false
+    }
+    if n == 0u64 {
+        return table.disps.len() == 0u64
+    }
+    let seen: Vec<bool> = Vec.with_capacity(n)
+    let k = 0u64
+    while k < n {
+        seen.push(false)
+        k += 1u64
+    }
+    let i = 0u64
+    while i < n {
+        let slot = phf_lookup_index_bytes(table, keys[i].view_of())
+        if slot >= n || seen[slot] {
+            return false
+        }
+        seen[slot] = true
+        if table.map[slot] != i {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Verify that `table` is a collision-free bijection over string `keys`.
+pub fn verify_phf_bijection_strs(table: PhfTable, keys: Vec<str>) -> bool {
+    let n = keys.len()
+    if table.map.len() != n {
+        return false
+    }
+    if n == 0u64 {
+        return table.disps.len() == 0u64
+    }
+    let seen: Vec<bool> = Vec.with_capacity(n)
+    let k = 0u64
+    while k < n {
+        seen.push(false)
+        k += 1u64
+    }
+    let i = 0u64
+    while i < n {
+        let slot = phf_lookup_index_str(table, keys[i])
+        if slot >= n || seen[slot] {
+            return false
+        }
+        seen[slot] = true
+        if table.map[slot] != i {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
