@@ -1,0 +1,383 @@
+namespace fireblood_gecko_mozilla_macho_unwind_info
+
+// Pure-Blood port of Mozilla `macho-unwind-info`
+// (`engine/third_party/rust/macho-unwind-info/`): macOS `__unwind_info`
+// compact unwind header, 2-level index binary search (regular & compressed
+// second-level pages + LSDA index lookup), and ARM64 / x86_64 compact opcode
+// decoders. Zero unsafe.
+
+pub const UNWIND_SECTION_VERSION: u32 = 1u32
+pub const UNWIND_SECOND_LEVEL_REGULAR: u32 = 2u32
+pub const UNWIND_SECOND_LEVEL_COMPRESSED: u32 = 3u32
+
+// ARM64 compact unwind modes (bits 24..28)
+pub const ARM64_MODE_FRAMELESS: u32 = 2u32
+pub const ARM64_MODE_DWARF: u32 = 3u32
+pub const ARM64_MODE_FRAME: u32 = 4u32
+
+// x86_64 compact unwind modes (bits 24..28)
+pub const X86_64_MODE_RBP_FRAME: u32 = 1u32
+pub const X86_64_MODE_STACK_IMMD: u32 = 2u32
+pub const X86_64_MODE_STACK_IND: u32 = 3u32
+pub const X86_64_MODE_DWARF: u32 = 4u32
+
+@derive(Copy, Eq)
+pub enum UnwindInfoErr {
+    Truncated,
+    UnsupportedVersion,
+    UnsupportedPageKind,
+    InvalidOffset,
+    InvalidEncodingIndex,
+    NotFound,
+}
+
+@derive(Copy, Eq)
+pub struct UnwindHeader {
+    pub version: u32,
+    pub common_encodings_offset: u32,
+    pub common_encodings_count: u32,
+    pub personality_offset: u32,
+    pub personality_count: u32,
+    pub index_offset: u32,
+    pub index_count: u32,
+}
+
+@derive(Copy, Eq)
+pub struct FirstLevelEntry {
+    pub function_offset: u32,
+    pub second_level_offset: u32,
+    pub lsda_index_offset: u32,
+}
+
+@derive(Copy, Eq)
+pub struct UnwindMatch {
+    pub function_start: u32,
+    pub function_end: u32,
+    pub encoding: u32,
+    pub lsda_offset: Option<u32>,
+}
+
+@derive(Copy, Eq)
+pub struct Arm64Opcode {
+    pub mode: u32,
+    pub stack_size: u32,
+    pub dwarf_offset: u32,
+    pub saved_x_pairs_mask: u8, // bits 0..4 => x19_x20 .. x27_x28
+    pub saved_d_pairs_mask: u8, // bits 0..3 => d8_d9 .. d14_d15
+    pub has_lsda: bool,
+    pub personality_index: u8,
+}
+
+@derive(Copy, Eq)
+pub struct X86_64Opcode {
+    pub mode: u32,
+    pub stack_size: u32,
+    pub dwarf_offset: u32,
+    pub saved_reg_count: u8,
+    pub saved_rbp_regs_raw: u16,
+    pub has_lsda: bool,
+    pub personality_index: u8,
+}
+
+priv fn read_u16_le(buf: [u8], off: u64) -> Result<u16, UnwindInfoErr> {
+    if off > buf.len() || buf.len() - off < 2u64 {
+        return .Err(.Truncated)
+    }
+    .Ok(buf[off].to_u16() | (buf[off + 1u64].to_u16() << 8u16))
+}
+
+priv fn read_u32_le(buf: [u8], off: u64) -> Result<u32, UnwindInfoErr> {
+    if off > buf.len() || buf.len() - off < 4u64 {
+        return .Err(.Truncated)
+    }
+    .Ok(
+        buf[off].to_u32()
+            | (buf[off + 1u64].to_u32() << 8u32)
+            | (buf[off + 2u64].to_u32() << 16u32)
+            | (buf[off + 3u64].to_u32() << 24u32)
+    )
+}
+
+priv fn push_u16_le(mut buf: Vec<u8>, v: u16) {
+    buf.push((v & 0xFFu16).to_u8())
+    buf.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xFFu32).to_u8())
+    buf.push(((v >> 8u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 16u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+pub fn parse_unwind_header(section: [u8]) -> Result<UnwindHeader, UnwindInfoErr> {
+    if section.len() < 28u64 {
+        return .Err(.Truncated)
+    }
+    let ver = read_u32_le(section, 0u64)?
+    if ver != UNWIND_SECTION_VERSION {
+        return .Err(.UnsupportedVersion)
+    }
+    .Ok(UnwindHeader {
+        version: ver,
+        common_encodings_offset: read_u32_le(section, 4u64)?,
+        common_encodings_count: read_u32_le(section, 8u64)?,
+        personality_offset: read_u32_le(section, 12u64)?,
+        personality_count: read_u32_le(section, 16u64)?,
+        index_offset: read_u32_le(section, 20u64)?,
+        index_count: read_u32_le(section, 24u64)?,
+    })
+}
+
+pub fn read_first_level_entry(section: [u8], hdr: UnwindHeader, idx: u32) -> Result<FirstLevelEntry, UnwindInfoErr> {
+    if idx >= hdr.index_count {
+        return .Err(.InvalidOffset)
+    }
+    let off = hdr.index_offset.to_u64() + idx.to_u64() * 12u64
+    .Ok(FirstLevelEntry {
+        function_offset: read_u32_le(section, off)?,
+        second_level_offset: read_u32_le(section, off + 4u64)?,
+        lsda_index_offset: read_u32_le(section, off + 8u64)?,
+    })
+}
+
+priv fn lookup_lsda(section: [u8], start_off: u32, end_off: u32, fn_start: u32) -> Option<u32> {
+    if end_off <= start_off || ((end_off - start_off) % 8u32) != 0u32 {
+        return .None
+    }
+    let count = (end_off - start_off) / 8u32
+    let lo: u32 = 0u32
+    let hi: u32 = count
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u32)
+        let e_off = start_off.to_u64() + mid.to_u64() * 8u64
+        let foff = (read_u32_le(section, e_off)).ok() ?? 0xFFFFFFFFu32
+        if foff == fn_start {
+            return (read_u32_le(section, e_off + 4u64)).ok()
+        } else if foff < fn_start {
+            lo = mid + 1u32
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// O(log N) binary-search lookup across 1st-level index and regular or compressed 2nd-level page.
+pub fn lookup_unwind_opcode(section: [u8], pc_rva: u32) -> Result<UnwindMatch, UnwindInfoErr> {
+    let hdr = parse_unwind_header(section)?
+    if hdr.index_count < 2u32 {
+        return .Err(.NotFound)
+    }
+    let real_count = hdr.index_count - 1u32
+    let first0 = read_first_level_entry(section, hdr, 0u32)?
+    let sentinel = read_first_level_entry(section, hdr, real_count)?
+    if pc_rva < first0.function_offset || pc_rva >= sentinel.function_offset {
+        return .Err(.NotFound)
+    }
+
+    // Binary search 1st-level table for largest i with entry[i].function_offset <= pc_rva
+    let lo: u32 = 0u32
+    let hi: u32 = real_count
+    while lo + 1u32 < hi {
+        let mid = lo + ((hi - lo) >> 1u32)
+        let e = read_first_level_entry(section, hdr, mid)?
+        if e.function_offset <= pc_rva {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let page_entry = read_first_level_entry(section, hdr, lo)?
+    let next_entry = read_first_level_entry(section, hdr, lo + 1u32)?
+    let page_off = page_entry.second_level_offset.to_u64()
+    if page_off >= section.len() {
+        return .Err(.InvalidOffset)
+    }
+    let kind = read_u32_le(section, page_off)?
+
+    if kind == UNWIND_SECOND_LEVEL_REGULAR {
+        let entries_rel = read_u16_le(section, page_off + 4u64)?.to_u64()
+        let entry_count = read_u16_le(section, page_off + 6u64)?.to_u32()
+        if entry_count == 0u32 {
+            return .Err(.NotFound)
+        }
+        let table_off = page_off + entries_rel
+        let plo: u32 = 0u32
+        let phi: u32 = entry_count
+        while plo + 1u32 < phi {
+            let mid = plo + ((phi - plo) >> 1u32)
+            let foff = read_u32_le(section, table_off + mid.to_u64() * 8u64)?
+            if foff <= pc_rva {
+                plo = mid
+            } else {
+                phi = mid
+            }
+        }
+        let rec_off = table_off + plo.to_u64() * 8u64
+        let fn_start = read_u32_le(section, rec_off)?
+        let enc = read_u32_le(section, rec_off + 4u64)?
+        if pc_rva < fn_start {
+            return .Err(.NotFound)
+        }
+        let fn_end = if plo + 1u32 < entry_count {
+            read_u32_le(section, rec_off + 8u64)?
+        } else {
+            next_entry.function_offset
+        }
+        let lsda = lookup_lsda(section, page_entry.lsda_index_offset, next_entry.lsda_index_offset, fn_start)
+        return .Ok(UnwindMatch {
+            function_start: fn_start,
+            function_end: fn_end,
+            encoding: enc,
+            lsda_offset: lsda,
+        })
+    }
+
+    if kind == UNWIND_SECOND_LEVEL_COMPRESSED {
+        let entries_rel = read_u16_le(section, page_off + 4u64)?.to_u64()
+        let entry_count = read_u16_le(section, page_off + 6u64)?.to_u32()
+        let encs_rel = read_u16_le(section, page_off + 8u64)?.to_u64()
+        let encs_count = read_u16_le(section, page_off + 10u64)?.to_u32()
+        if entry_count == 0u32 {
+            return .Err(.NotFound)
+        }
+        let table_off = page_off + entries_rel
+        let base_fn = page_entry.function_offset
+        let rel_pc = pc_rva - base_fn
+
+        let plo: u32 = 0u32
+        let phi: u32 = entry_count
+        while plo + 1u32 < phi {
+            let mid = plo + ((phi - plo) >> 1u32)
+            let packed = read_u32_le(section, table_off + mid.to_u64() * 4u64)?
+            let delta = packed & 0x00FFFFFFu32
+            if delta <= rel_pc {
+                plo = mid
+            } else {
+                phi = mid
+            }
+        }
+        let packed = read_u32_le(section, table_off + plo.to_u64() * 4u64)?
+        let delta = packed & 0x00FFFFFFu32
+        if rel_pc < delta {
+            return .Err(.NotFound)
+        }
+        let fn_start = base_fn + delta
+        let fn_end = if plo + 1u32 < entry_count {
+            let nxt_packed = read_u32_le(section, table_off + (plo + 1u32).to_u64() * 4u64)?
+            base_fn + (nxt_packed & 0x00FFFFFFu32)
+        } else {
+            next_entry.function_offset
+        }
+        let enc_idx = packed >> 24u32
+        let enc: u32 = if enc_idx < hdr.common_encodings_count {
+            read_u32_le(section, hdr.common_encodings_offset.to_u64() + enc_idx.to_u64() * 4u64)?
+        } else {
+            let local_idx = enc_idx - hdr.common_encodings_count
+            if local_idx >= encs_count {
+                return .Err(.InvalidEncodingIndex)
+            }
+            read_u32_le(section, page_off + encs_rel + local_idx.to_u64() * 4u64)?
+        }
+        let lsda = lookup_lsda(section, page_entry.lsda_index_offset, next_entry.lsda_index_offset, fn_start)
+        return .Ok(UnwindMatch {
+            function_start: fn_start,
+            function_end: fn_end,
+            encoding: enc,
+            lsda_offset: lsda,
+        })
+    }
+
+    .Err(.UnsupportedPageKind)
+}
+
+pub fn decode_arm64_opcode(enc: u32) -> Arm64Opcode {
+    let mode = (enc >> 24u32) & 0xFu32
+    let has_lsda = (enc & 0x40000000u32) != 0u32
+    let pers = ((enc >> 28u32) & 0x3u32).to_u8()
+    let stack_size: u32 = if mode == ARM64_MODE_FRAMELESS { ((enc >> 12u32) & 0xFFFu32) * 16u32 } else { 0u32 }
+    let dwarf_off: u32 = if mode == ARM64_MODE_DWARF { enc & 0x00FFFFFFu32 } else { 0u32 }
+    let x_mask: u8 = if mode == ARM64_MODE_FRAME { (enc & 0x1Fu32).to_u8() } else { 0u8 }
+    let d_mask: u8 = if mode == ARM64_MODE_FRAME { ((enc >> 8u32) & 0xFu32).to_u8() } else { 0u8 }
+    Arm64Opcode {
+        mode: mode,
+        stack_size: stack_size,
+        dwarf_offset: dwarf_off,
+        saved_x_pairs_mask: x_mask,
+        saved_d_pairs_mask: d_mask,
+        has_lsda: has_lsda,
+        personality_index: pers,
+    }
+}
+
+pub fn decode_x86_64_opcode(enc: u32) -> X86_64Opcode {
+    let mode = (enc >> 24u32) & 0xFu32
+    let has_lsda = (enc & 0x40000000u32) != 0u32
+    let pers = ((enc >> 28u32) & 0x3u32).to_u8()
+    let stack_size: u32 = if mode == X86_64_MODE_STACK_IMMD {
+        ((enc >> 16u32) & 0xFFu32) * 8u32
+    } else if mode == X86_64_MODE_STACK_IND {
+        (enc >> 16u32) & 0xFFu32
+    } else {
+        0u32
+    }
+    let dwarf_off: u32 = if mode == X86_64_MODE_DWARF { enc & 0x00FFFFFFu32 } else { 0u32 }
+    let reg_cnt: u8 = if mode == X86_64_MODE_STACK_IMMD || mode == X86_64_MODE_STACK_IND {
+        ((enc >> 10u32) & 0x7u32).to_u8()
+    } else {
+        0u8
+    }
+    let rbp_raw: u16 = if mode == X86_64_MODE_RBP_FRAME { (enc & 0x7FFFu32).to_u16() } else { 0u16 }
+    X86_64Opcode {
+        mode: mode,
+        stack_size: stack_size,
+        dwarf_offset: dwarf_off,
+        saved_reg_count: reg_cnt,
+        saved_rbp_regs_raw: rbp_raw,
+        has_lsda: has_lsda,
+        personality_index: pers,
+    }
+}
+
+/// Build a valid single-page regular `__unwind_info` section for deterministic testing & tooling.
+pub fn build_regular_unwind_section(fn_offsets: [u32], encodings: [u32], lsda_fns: [u32], lsda_vals: [u32], sentinel_end_rva: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let n = fn_offsets.len()
+    let ln = lsda_fns.len()
+    // Layout: header (28) + first_level (24) + lsda (ln*8) + regular_page (8 + n*8)
+    let index_off: u32 = 28u32
+    let lsda_off: u32 = 28u32 + 24u32
+    let page_off: u32 = lsda_off + (ln * 8u64).to_u32()
+
+    push_u32_le(mut out, UNWIND_SECTION_VERSION)
+    push_u32_le(mut out, 28u32) // common encodings offset
+    push_u32_le(mut out, 0u32)  // common encodings count
+    push_u32_le(mut out, 28u32) // personality offset
+    push_u32_le(mut out, 0u32)  // personality count
+    push_u32_le(mut out, index_off)
+    push_u32_le(mut out, 2u32)  // 1 page + 1 sentinel
+
+    let first_fn: u32 = if n > 0u64 { fn_offsets[0u64] } else { sentinel_end_rva }
+    push_u32_le(mut out, first_fn)
+    push_u32_le(mut out, page_off)
+    push_u32_le(mut out, lsda_off)
+
+    push_u32_le(mut out, sentinel_end_rva)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, page_off) // end of lsda array
+
+    for i in 0u64..ln {
+        push_u32_le(mut out, lsda_fns[i])
+        push_u32_le(mut out, lsda_vals[i])
+    }
+
+    push_u32_le(mut out, UNWIND_SECOND_LEVEL_REGULAR)
+    push_u16_le(mut out, 8u16)
+    push_u16_le(mut out, n.to_u16())
+    for i in 0u64..n {
+        push_u32_le(mut out, fn_offsets[i])
+        push_u32_le(mut out, encodings[i])
+    }
+    out
+}
