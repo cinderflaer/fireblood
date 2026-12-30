@@ -1,0 +1,553 @@
+// Pure-Blood port of `humantime`: overflow-safe human-friendly duration parser/formatter
+// (incl. fractional units & `µs`) and strict RFC 3339 nanosecond UTC timestamp parser/formatter.
+// Zero unsafe.
+
+@derive(Copy, Eq)
+pub struct HumantimeDuration {
+    pub secs: u64,
+    pub nanos: u32,
+}
+
+@derive(Copy, Eq)
+pub enum HumantimeError {
+    Empty,
+    InvalidCharacter(u64),
+    NumberExpected(u64),
+    UnknownUnit,
+    NumberOverflow,
+    OutOfRange,
+    InvalidDigit,
+    InvalidFormat,
+}
+
+const MAX_U64: u64 = 0xffffffffffffffffu64;
+const MAX_RFC3339_SECS: u64 = 253402300799u64; // 9999-12-31T23:59:59Z
+const NS_PER_SEC: u64 = 1000000000u64;
+
+fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if b > MAX_U64 - a { .None } else { .Some(a + b) }
+}
+
+fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 {
+        .Some(0u64)
+    } else if a > MAX_U64 / b {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+fn exact_div_u64(a: u64, b: u64) -> Option<u64> {
+    if b == 0u64 || a % b != 0u64 {
+        .None
+    } else {
+        .Some(a / b)
+    }
+}
+
+fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn ht_slice_str(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() {
+        return "";
+    }
+    let hi = if end > s.len() { s.len() } else { end };
+    let out: Vec<u8> = Vec.with_capacity(hi - start);
+    let i = start;
+    while i < hi {
+        out.push(s.byte(i));
+        i += 1u64;
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+fn ht_push_str(mut out: Vec<u8>, s: str) {
+    let i: u64 = 0u64;
+    while i < s.len() {
+        out.push(s.byte(i));
+        i += 1u64;
+    }
+}
+
+fn ht_push_u64(mut out: Vec<u8>, v: u64) {
+    if v == 0u64 {
+        out.push(48u8);
+        return;
+    }
+    let rev: Vec<u8> = Vec.with_capacity(20u64);
+    let x = v;
+    while x > 0u64 {
+        rev.push(48u8 + (x % 10u64).to_u8());
+        x /= 10u64;
+    }
+    let i = rev.len();
+    while i > 0u64 {
+        i -= 1u64;
+        out.push(rev[i]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Duration parser & formatter
+// ---------------------------------------------------------------------------
+
+// unit ids: 0=ns, 1=us, 2=ms, 3=s, 4=m, 5=h, 6=d, 7=w, 8=M, 9=y
+fn unit_id(u: str) -> Option<u8> {
+    if u == "nanos" || u == "nsec" || u == "ns" { .Some(0u8) }
+    else if u == "usec" || u == "us" || u == "µs" { .Some(1u8) }
+    else if u == "millis" || u == "msec" || u == "ms" { .Some(2u8) }
+    else if u == "seconds" || u == "second" || u == "secs" || u == "sec" || u == "s" { .Some(3u8) }
+    else if u == "minutes" || u == "minute" || u == "min" || u == "mins" || u == "m" { .Some(4u8) }
+    else if u == "hours" || u == "hour" || u == "hr" || u == "hrs" || u == "h" { .Some(5u8) }
+    else if u == "days" || u == "day" || u == "d" { .Some(6u8) }
+    else if u == "weeks" || u == "week" || u == "wk" || u == "wks" || u == "w" { .Some(7u8) }
+    else if u == "months" || u == "month" || u == "M" { .Some(8u8) }
+    else if u == "years" || u == "year" || u == "yr" || u == "yrs" || u == "y" { .Some(9u8) }
+    else { .None }
+}
+
+fn add_dur(mut acc: HumantimeDuration, add_sec: u64, add_nsec: u64) -> Option<HumantimeDuration> {
+    let nsec = match checked_add_u64(acc.nanos.to_u64(), add_nsec) {
+        .Some(v) => v,
+        .None => return .None,
+    };
+    let sec = add_sec;
+    if nsec >= NS_PER_SEC {
+        sec = match checked_add_u64(sec, nsec / NS_PER_SEC) {
+            .Some(v) => v,
+            .None => return .None,
+        };
+        nsec = nsec % NS_PER_SEC;
+    }
+    let total_sec = match checked_add_u64(acc.secs, sec) {
+        .Some(v) => v,
+        .None => return .None,
+    };
+    acc.secs = total_sec;
+    acc.nanos = nsec.to_u32();
+    .Some(acc)
+}
+
+fn apply_unit(
+    mut acc: HumantimeDuration,
+    n: u64,
+    has_frac: bool,
+    frac_num: u64,
+    frac_den: u64,
+    unit_str: str,
+) -> Result<HumantimeDuration, HumantimeError> {
+    let uid = match unit_id(unit_str) {
+        .Some(u) => u,
+        .None => return .Err(.UnknownUnit),
+    };
+    let sec: u64 = 0u64;
+    let nsec: u64 = 0u64;
+    if uid == 0u8 {
+        nsec = n;
+    } else if uid == 1u8 {
+        nsec = match checked_mul_u64(n, 1000u64) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+    } else if uid == 2u8 {
+        nsec = match checked_mul_u64(n, 1000000u64) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+    } else if uid == 3u8 {
+        sec = n;
+    } else if uid == 4u8 {
+        sec = match checked_mul_u64(n, 60u64) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+    } else if uid == 5u8 {
+        sec = match checked_mul_u64(n, 3600u64) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+    } else if uid == 6u8 {
+        sec = match checked_mul_u64(n, 86400u64) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+    } else if uid == 7u8 {
+        sec = match checked_mul_u64(n, 604800u64) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+    } else if uid == 8u8 {
+        sec = match checked_mul_u64(n, 2630016u64) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+    } else {
+        sec = match checked_mul_u64(n, 31557600u64) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+    }
+    acc = match add_dur(mut acc, sec, nsec) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+
+    if has_frac {
+        let fsec: u64 = 0u64;
+        let fnsec: u64 = 0u64;
+        if uid == 0u8 {
+            return .Err(.NumberOverflow); // sub-nanosecond unsupported
+        } else if uid == 1u8 {
+            let m = match checked_mul_u64(frac_num, 1000u64) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+            fnsec = match exact_div_u64(m, frac_den) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+        } else if uid == 2u8 {
+            let m = match checked_mul_u64(frac_num, 1000000u64) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+            fnsec = match exact_div_u64(m, frac_den) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+        } else if uid == 3u8 {
+            let m = match checked_mul_u64(frac_num, 1000000000u64) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+            fnsec = match exact_div_u64(m, frac_den) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+        } else if uid == 4u8 {
+            let m = match checked_mul_u64(frac_num, 60000000000u64) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+            fnsec = match exact_div_u64(m, frac_den) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+        } else if uid == 5u8 {
+            let m = match checked_mul_u64(frac_num, 3600u64) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+            fsec = match exact_div_u64(m, frac_den) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+        } else if uid == 6u8 {
+            let m = match checked_mul_u64(frac_num, 86400u64) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+            fsec = match exact_div_u64(m, frac_den) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+        } else if uid == 7u8 {
+            let m = match checked_mul_u64(frac_num, 604800u64) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+            fsec = match exact_div_u64(m, frac_den) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+        } else if uid == 8u8 {
+            let m = match checked_mul_u64(frac_num, 2630016u64) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+            fsec = match exact_div_u64(m, frac_den) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+        } else {
+            let m = match checked_mul_u64(frac_num, 31557600u64) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+            fsec = match exact_div_u64(m, frac_den) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+        }
+        acc = match add_dur(mut acc, fsec, fnsec) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+    }
+    .Ok(acc)
+}
+
+fn is_mu_at(s: str, i: u64) -> bool {
+    i + 1u64 < s.len() && s.byte(i) == 0xc2u8 && s.byte(i + 1u64) == 0xb5u8
+}
+
+/// Parse a human-readable duration string (e.g. `"2h 37min"`, `"4.2s"`, `"163µs"`, `"0"`).
+pub fn parse_duration(s: str) -> Result<HumantimeDuration, HumantimeError> {
+    if s == "0" {
+        return .Ok(HumantimeDuration { secs: 0u64, nanos: 0u32 });
+    }
+    let len = s.len();
+    let i: u64 = 0u64;
+    let out = HumantimeDuration { secs: 0u64, nanos: 0u32 };
+
+    // Skip leading whitespace
+    while i < len && is_ws(s.byte(i)) { i += 1u64; }
+    if i >= len { return .Err(.Empty); }
+
+    while i < len {
+        // Expect integer digit
+        if !is_digit(s.byte(i)) {
+            return .Err(.NumberExpected(i));
+        }
+        let n: u64 = (s.byte(i) - 48u8).to_u64();
+        i += 1u64;
+        while i < len && is_digit(s.byte(i)) {
+            let m = match checked_mul_u64(n, 10u64) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+            n = match checked_add_u64(m, (s.byte(i) - 48u8).to_u64()) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+            i += 1u64;
+        }
+        // Optional fractional part
+        let has_frac = false;
+        let frac_num: u64 = 0u64;
+        let frac_den: u64 = 1u64;
+        while i < len && is_ws(s.byte(i)) { i += 1u64; }
+        if i < len && s.byte(i) == 46u8 {
+            has_frac = true;
+            i += 1u64;
+            let any_digit = false;
+            while i < len && is_digit(s.byte(i)) {
+                any_digit = true;
+                frac_den = match checked_mul_u64(frac_den, 10u64) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+                let fm = match checked_mul_u64(frac_num, 10u64) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+                frac_num = match checked_add_u64(fm, (s.byte(i) - 48u8).to_u64()) { .Some(v) => v, .None => return .Err(.NumberOverflow) };
+                i += 1u64;
+            }
+            if !any_digit {
+                return .Err(.InvalidCharacter(i));
+            }
+            while i < len && is_ws(s.byte(i)) { i += 1u64; }
+        }
+        // Unit identifier (ASCII letters or UTF-8 'µ')
+        let u_start = i;
+        while i < len {
+            let b = s.byte(i);
+            if is_alpha(b) {
+                i += 1u64;
+            } else if is_mu_at(s, i) {
+                i += 2u64;
+            } else if is_digit(b) || is_ws(b) {
+                break;
+            } else {
+                return .Err(.InvalidCharacter(i));
+            }
+        }
+        let unit_str = ht_slice_str(s, u_start, i);
+        out = apply_unit(mut out, n, has_frac, frac_num, frac_den, unit_str)?;
+        while i < len && is_ws(s.byte(i)) { i += 1u64; }
+    }
+    .Ok(out)
+}
+
+fn push_plural_item(mut out: Vec<u8>, started: bool, name: str, value: u64) -> bool {
+    if value > 0u64 {
+        if started { out.push(32u8); }
+        ht_push_u64(mut out, value);
+        ht_push_str(mut out, name);
+        if value > 1u64 { out.push(115u8); }
+        true
+    } else {
+        started
+    }
+}
+
+fn push_unit_item(mut out: Vec<u8>, started: bool, name: str, value: u64) -> bool {
+    if value > 0u64 {
+        if started { out.push(32u8); }
+        ht_push_u64(mut out, value);
+        ht_push_str(mut out, name);
+        true
+    } else {
+        started
+    }
+}
+
+/// Format a duration into canonical roundtrip-exact human-readable text.
+pub fn format_duration(d: HumantimeDuration) -> str {
+    if d.secs == 0u64 && d.nanos == 0u32 {
+        return "0s";
+    }
+    let years = d.secs / 31557600u64;
+    let ydays = d.secs % 31557600u64;
+    let months = ydays / 2630016u64;
+    let mdays = ydays % 2630016u64;
+    let days = mdays / 86400u64;
+    let day_secs = mdays % 86400u64;
+    let hours = day_secs / 3600u64;
+    let minutes = (day_secs % 3600u64) / 60u64;
+    let seconds = day_secs % 60u64;
+
+    let n = d.nanos.to_u64();
+    let millis = n / 1000000u64;
+    let micros = (n / 1000u64) % 1000u64;
+    let nanosec = n % 1000u64;
+
+    let out: Vec<u8> = Vec.with_capacity(48u64);
+    let started = false;
+    started = push_plural_item(mut out, started, "year", years);
+    started = push_plural_item(mut out, started, "month", months);
+    started = push_plural_item(mut out, started, "day", days);
+    started = push_unit_item(mut out, started, "h", hours);
+    started = push_unit_item(mut out, started, "m", minutes);
+    started = push_unit_item(mut out, started, "s", seconds);
+    started = push_unit_item(mut out, started, "ms", millis);
+    started = push_unit_item(mut out, started, "us", micros);
+    let _end = push_unit_item(mut out, started, "ns", nanosec);
+    std.text.from_utf8(out) ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Strict RFC 3339 & Weak UTC timestamp parser & formatter
+// ---------------------------------------------------------------------------
+
+fn is_leap_year(y: u64) -> bool {
+    y % 4u64 == 0u64 && (y % 100u64 != 0u64 || y % 400u64 == 0u64)
+}
+
+fn two_digits(b1: u8, b2: u8) -> Result<u64, HumantimeError> {
+    if !is_digit(b1) || !is_digit(b2) {
+        return .Err(.InvalidDigit);
+    }
+    .Ok((b1 - 48u8).to_u64() * 10u64 + (b2 - 48u8).to_u64())
+}
+
+fn month_info(month: u64, leap: bool) -> Option<(u64, u64)> {
+    if month == 1u64 { .Some((0u64, 31u64)) }
+    else if month == 2u64 { .Some((31u64, if leap { 29u64 } else { 28u64 })) }
+    else if month == 3u64 { .Some((59u64, 31u64)) }
+    else if month == 4u64 { .Some((90u64, 30u64)) }
+    else if month == 5u64 { .Some((120u64, 31u64)) }
+    else if month == 6u64 { .Some((151u64, 30u64)) }
+    else if month == 7u64 { .Some((181u64, 31u64)) }
+    else if month == 8u64 { .Some((212u64, 31u64)) }
+    else if month == 9u64 { .Some((243u64, 30u64)) }
+    else if month == 10u64 { .Some((273u64, 31u64)) }
+    else if month == 11u64 { .Some((304u64, 30u64)) }
+    else if month == 12u64 { .Some((334u64, 31u64)) }
+    else { .None }
+}
+
+fn ends_with_plus_0000(s: str) -> bool {
+    let n = s.len();
+    n >= 6u64
+        && s.byte(n - 6u64) == 43u8 // '+'
+        && s.byte(n - 5u64) == 48u8
+        && s.byte(n - 4u64) == 48u8
+        && s.byte(n - 3u64) == 58u8 // ':'
+        && s.byte(n - 2u64) == 48u8
+        && s.byte(n - 1u64) == 48u8
+}
+
+/// Parse RFC 3339-like UTC timestamp (`YYYY-MM-DD[T| ]HH:MM:SS[.frac][Z|+00:00]`).
+pub fn parse_rfc3339_weak(s: str) -> Result<HumantimeDuration, HumantimeError> {
+    let n = s.len();
+    if n < 19u64 { return .Err(.InvalidFormat); }
+    if s.byte(4u64) != 45u8
+        || s.byte(7u64) != 45u8
+        || (s.byte(10u64) != 84u8 && s.byte(10u64) != 32u8)
+        || s.byte(13u64) != 58u8
+        || s.byte(16u64) != 58u8
+    {
+        return .Err(.InvalidFormat);
+    }
+    let year = two_digits(s.byte(0u64), s.byte(1u64))? * 100u64 + two_digits(s.byte(2u64), s.byte(3u64))?;
+    let month = two_digits(s.byte(5u64), s.byte(6u64))?;
+    let day = two_digits(s.byte(8u64), s.byte(9u64))?;
+    let hour = two_digits(s.byte(11u64), s.byte(12u64))?;
+    let minute = two_digits(s.byte(14u64), s.byte(15u64))?;
+    let second = two_digits(s.byte(17u64), s.byte(18u64))?;
+
+    if year < 1970u64 || hour > 23u64 || minute > 59u64 || second > 60u64 {
+        return .Err(.OutOfRange);
+    }
+    if second == 60u64 { second = 59u64; }
+    let leap = is_leap_year(year);
+    let (ydays, mdays) = match month_info(month, leap) {
+        .Some(pair) => pair,
+        .None => return .Err(.OutOfRange),
+    };
+    if day == 0u64 || day > mdays { return .Err(.OutOfRange); }
+    ydays += day - 1u64;
+    if leap && month > 2u64 { ydays += 1u64; }
+
+    let leap_years = ((year - 1u64) - 1968u64) / 4u64
+        - ((year - 1u64) - 1900u64) / 100u64
+        + ((year - 1u64) - 1600u64) / 400u64;
+    let days = (year - 1970u64) * 365u64 + leap_years + ydays;
+    let time_secs = second + minute * 60u64 + hour * 3600u64;
+
+    let nanos: u64 = 0u64;
+    let mult: u64 = 100000000u64;
+    if n > 19u64 && s.byte(19u64) == 46u8 {
+        let idx: u64 = 20u64;
+        while idx < n {
+            let b = s.byte(idx);
+            if b == 90u8 { // 'Z'
+                if idx == n - 1u64 { break; }
+                return .Err(.InvalidDigit);
+            } else if b == 43u8 { // '+'
+                if idx == n - 6u64 && ends_with_plus_0000(s) { break; }
+                return .Err(.InvalidDigit);
+            } else if !is_digit(b) {
+                return .Err(.InvalidDigit);
+            }
+            nanos += mult * (b - 48u8).to_u64();
+            mult /= 10u64;
+            idx += 1u64;
+        }
+    } else if n != 19u64 {
+        let ok_z = n == 20u64 && s.byte(19u64) == 90u8;
+        let ok_off = n == 25u64 && ends_with_plus_0000(s);
+        if !ok_z && !ok_off {
+            return .Err(.InvalidFormat);
+        }
+    }
+
+    let total = time_secs + days * 86400u64;
+    if total > MAX_RFC3339_SECS { return .Err(.OutOfRange); }
+    .Ok(HumantimeDuration { secs: total, nanos: nanos.to_u32() })
+}
+
+/// Strict RFC 3339 UTC timestamp parser (requires `'T'` and trailing `'Z'` or `"+00:00"`).
+pub fn parse_rfc3339(s: str) -> Result<HumantimeDuration, HumantimeError> {
+    let n = s.len();
+    if n < 20u64 || s.byte(10u64) != 84u8 {
+        return .Err(.InvalidFormat);
+    }
+    if s.byte(n - 1u64) != 90u8 && !ends_with_plus_0000(s) {
+        return .Err(.InvalidFormat);
+    }
+    parse_rfc3339_weak(s)
+}
+
+fn format_rfc3339_prec(ts: HumantimeDuration, mode: u8) -> Result<str, HumantimeError> {
+    // mode: 0=smart, 1=seconds, 2=millis, 3=micros, 4=nanos
+    if ts.secs > MAX_RFC3339_SECS { return .Err(.OutOfRange); }
+    let days: i64 = (ts.secs / 86400u64).to_i64() - 11017i64;
+    let sod = ts.secs % 86400u64;
+
+    let qc = days / 146097i64;
+    let rem = days % 146097i64;
+    if rem < 0i64 { rem += 146097i64; qc -= 1i64; }
+    let cc = rem / 36524i64;
+    if cc == 4i64 { cc -= 1i64; }
+    rem -= cc * 36524i64;
+    let qy = rem / 1461i64;
+    if qy == 25i64 { qy -= 1i64; }
+    rem -= qy * 1461i64;
+    let ry = rem / 365i64;
+    if ry == 4i64 { ry -= 1i64; }
+    rem -= ry * 365i64;
+
+    let year = 2000i64 + ry + 4i64 * qy + 100i64 * cc + 400i64 * qc;
+    let mlens: [i64; 12] = [31i64, 30i64, 31i64, 30i64, 31i64, 31i64, 30i64, 31i64, 30i64, 31i64, 31i64, 29i64];
+    let mon: i64 = 0i64;
+    let mi: u64 = 0u64;
+    while mi < 12u64 {
+        mon += 1i64;
+        if rem < mlens[mi] { break; }
+        rem -= mlens[mi];
+        mi += 1u64;
+    }
+    let mday = (rem + 1i64).to_u64();
+    let final_mon: u64 = if mon + 2i64 > 12i64 {
+        year += 1i64;
+        (mon - 10i64).to_u64()
+    } else {
+        (mon + 2i64).to_u64()
+    };
+    let y = year.to_u64();
+    let hr = sod / 3600u64;
+    let mn = (sod % 3600u64) / 60u64;
+    let sc = sod % 60u64;
+
+    let out: Vec<u8> = Vec.with_capacity(30u64);
+    out.push(48u8 + (y / 1000u64).to_u8());
+    out.push(48u8 + ((y / 100u64) % 10u64).to_u8());
+    out.push(48u8 + ((y / 10u64) % 10u64).to_u8());
+    out.push(48u8 + (y % 10u64).to_u8());
+    out.push(45u8);
+    out.push(48u8 + (final_mon / 10u64).to_u8());
+    out.push(48u8 + (final_mon % 10u64).to_u8());
+    out.push(45u8);
+    out.push(48u8 + (mday / 10u64).to_u8());
+    out.push(48u8 + (mday % 10u64).to_u8());
+    out.push(84u8);
+    out.push(48u8 + (hr / 10u64).to_u8());
+    out.push(48u8 + (hr % 10u64).to_u8());
+    out.push(58u8);
+    out.push(48u8 + (mn / 10u64).to_u8());
+    out.push(48u8 + (mn % 10u64).to_u8());
+    out.push(58u8);
+    out.push(48u8 + (sc / 10u64).to_u8());
+    out.push(48u8 + (sc % 10u64).to_u8());
+
+    let n = ts.nanos.to_u64();
+    if mode == 1u8 || (mode == 0u8 && n == 0u64) {
+        out.push(90u8);
+    } else {
+        out.push(46u8);
+        let digits: u64 = if mode == 2u8 { 3u64 } else if mode == 3u8 { 6u64 } else { 9u64 };
+        let div: u64 = 100000000u64;
+        let k: u64 = 0u64;
+        while k < digits {
+            out.push(48u8 + ((n / div) % 10u64).to_u8());
+            div /= 10u64;
+            k += 1u64;
+        }
+        out.push(90u8);
+    }
+    .Ok(std.text.from_utf8(out) ?? "")
+}
+
+pub fn format_rfc3339(ts: HumantimeDuration) -> Result<str, HumantimeError> { format_rfc3339_prec(ts, 0u8) }
+pub fn format_rfc3339_seconds(ts: HumantimeDuration) -> Result<str, HumantimeError> { format_rfc3339_prec(ts, 1u8) }
+pub fn format_rfc3339_millis(ts: HumantimeDuration) -> Result<str, HumantimeError> { format_rfc3339_prec(ts, 2u8) }
+pub fn format_rfc3339_micros(ts: HumantimeDuration) -> Result<str, HumantimeError> { format_rfc3339_prec(ts, 3u8) }
+pub fn format_rfc3339_nanos(ts: HumantimeDuration) -> Result<str, HumantimeError> { format_rfc3339_prec(ts, 4u8) }
