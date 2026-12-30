@@ -1,0 +1,427 @@
+// Pure-Blood port of `parking_lot` + `parking_lot_core` bit-level lock state
+// machines (`engine/third_party/rust/parking_lot/`):
+// compact single-word `RawMutexState`, `RawRwLockState`, `OnceState`/`OnceCell`,
+// and fair FIFO address-keyed `ParkQueue` (`park_key`, `unpark_one`,
+// `unpark_all`, `unpark_requeue`). Pure deterministic, zero unsafe.
+
+// ---- RawMutexState ----
+
+pub const PL_MUTEX_LOCKED_BIT: u8 = 1u8;
+pub const PL_MUTEX_PARKED_BIT: u8 = 2u8;
+pub const PL_TOKEN_NORMAL: u8 = 0u8;
+pub const PL_TOKEN_HANDOFF: u8 = 1u8;
+
+@derive(Copy, Eq)
+pub struct RawMutexState {
+    state: u8,
+}
+
+pub fn pl_mutex_new() -> RawMutexState {
+    RawMutexState { state: 0u8 }
+}
+
+pub fn pl_mutex_raw_state(m: RawMutexState) -> u8 { m.state }
+pub fn pl_mutex_is_locked(m: RawMutexState) -> bool { (m.state & PL_MUTEX_LOCKED_BIT) != 0u8 }
+pub fn pl_mutex_has_parked(m: RawMutexState) -> bool { (m.state & PL_MUTEX_PARKED_BIT) != 0u8 }
+
+pub fn pl_mutex_try_lock(mut m: RawMutexState) -> bool {
+    if (m.state & PL_MUTEX_LOCKED_BIT) != 0u8 {
+        return false;
+    }
+    m.state = m.state | PL_MUTEX_LOCKED_BIT;
+    true
+}
+
+pub fn pl_mutex_try_lock_fair(mut m: RawMutexState) -> bool {
+    if m.state != 0u8 {
+        return false;
+    }
+    m.state = PL_MUTEX_LOCKED_BIT;
+    true
+}
+
+pub fn pl_mutex_mark_parked(mut m: RawMutexState) -> bool {
+    if (m.state & PL_MUTEX_LOCKED_BIT) == 0u8 {
+        return false;
+    }
+    m.state = m.state | PL_MUTEX_PARKED_BIT;
+    true
+}
+
+pub fn pl_mutex_clear_parked(mut m: RawMutexState) {
+    m.state = m.state & (PL_MUTEX_PARKED_BIT ^ 0xffu8);
+}
+
+// Returns true if PARKED_BIT was set (caller must wake a waiter).
+pub fn pl_mutex_unlock(mut m: RawMutexState) -> bool {
+    let had_parked = (m.state & PL_MUTEX_PARKED_BIT) != 0u8;
+    m.state = m.state & (PL_MUTEX_LOCKED_BIT ^ 0xffu8);
+    had_parked
+}
+
+// Fair unlock: if waiters are parked, keeps LOCKED_BIT set for direct handoff
+// and returns PL_TOKEN_HANDOFF; otherwise clears LOCKED_BIT and returns PL_TOKEN_NORMAL.
+pub fn pl_mutex_unlock_fair(mut m: RawMutexState) -> u8 {
+    if (m.state & PL_MUTEX_PARKED_BIT) != 0u8 {
+        PL_TOKEN_HANDOFF
+    } else {
+        m.state = 0u8;
+        PL_TOKEN_NORMAL
+    }
+}
+
+// Complete a handoff by clearing PARKED_BIT when the queue drains.
+pub fn pl_mutex_finish_handoff(mut m: RawMutexState, more_parked: bool) {
+    if more_parked {
+        m.state = PL_MUTEX_LOCKED_BIT | PL_MUTEX_PARKED_BIT;
+    } else {
+        m.state = PL_MUTEX_LOCKED_BIT;
+    }
+}
+
+// ---- RawRwLockState ----
+
+pub const PL_RW_SHARED_PARKED_BIT: u64 = 1u64;
+pub const PL_RW_WRITER_PARKED_BIT: u64 = 2u64;
+pub const PL_RW_UPGRADABLE_BIT: u64 = 4u64;
+pub const PL_RW_WRITER_BIT: u64 = 8u64;
+pub const PL_RW_ONE_READER: u64 = 16u64;
+pub const PL_RW_READERS_MASK: u64 = 0xfffffffffffffff0u64;
+const PL_RW_MAX_READERS: u64 = 0x0ffffffffffffffeu64;
+
+@derive(Copy, Eq)
+pub struct RawRwLockState {
+    state: u64,
+}
+
+pub fn pl_rw_new() -> RawRwLockState {
+    RawRwLockState { state: 0u64 }
+}
+
+pub fn pl_rw_raw_state(l: RawRwLockState) -> u64 { l.state }
+
+pub fn pl_rw_reader_count(l: RawRwLockState) -> u64 {
+    l.state >> 4u64
+}
+
+pub fn pl_rw_is_locked_exclusive(l: RawRwLockState) -> bool {
+    (l.state & PL_RW_WRITER_BIT) != 0u64 && (l.state & PL_RW_READERS_MASK) == 0u64
+}
+
+pub fn pl_rw_is_writer_waiting(l: RawRwLockState) -> bool {
+    (l.state & PL_RW_WRITER_BIT) != 0u64 && (l.state & PL_RW_READERS_MASK) != 0u64
+}
+
+pub fn pl_rw_is_locked_upgradable(l: RawRwLockState) -> bool {
+    (l.state & PL_RW_UPGRADABLE_BIT) != 0u64
+}
+
+pub fn pl_rw_has_parked(l: RawRwLockState) -> bool {
+    (l.state & PL_RW_SHARED_PARKED_BIT) != 0u64
+}
+
+pub fn pl_rw_has_writer_parked(l: RawRwLockState) -> bool {
+    (l.state & PL_RW_WRITER_PARKED_BIT) != 0u64
+}
+
+pub fn pl_rw_try_lock_shared(mut l: RawRwLockState) -> bool {
+    // Reject if a writer holds or waits for the lock, or if shared queue is parked.
+    if (l.state & (PL_RW_WRITER_BIT | PL_RW_SHARED_PARKED_BIT)) != 0u64 {
+        return false;
+    }
+    if pl_rw_reader_count(l) >= PL_RW_MAX_READERS {
+        return false;
+    }
+    l.state = l.state + PL_RW_ONE_READER;
+    true
+}
+
+pub fn pl_rw_try_lock_exclusive(mut l: RawRwLockState) -> bool {
+    // Only uncontended free lock (ignoring parked bits only if none set).
+    if l.state != 0u64 {
+        return false;
+    }
+    l.state = PL_RW_WRITER_BIT;
+    true
+}
+
+pub fn pl_rw_try_lock_upgradable(mut l: RawRwLockState) -> bool {
+    if (l.state & (PL_RW_WRITER_BIT | PL_RW_UPGRADABLE_BIT | PL_RW_SHARED_PARKED_BIT)) != 0u64 {
+        return false;
+    }
+    if pl_rw_reader_count(l) >= PL_RW_MAX_READERS {
+        return false;
+    }
+    l.state = (l.state + PL_RW_ONE_READER) | PL_RW_UPGRADABLE_BIT;
+    true
+}
+
+// Upgrade succeeds iff caller holds UPGRADABLE_BIT and is the SOLE reader.
+pub fn pl_rw_try_upgrade(mut l: RawRwLockState) -> bool {
+    if (l.state & PL_RW_UPGRADABLE_BIT) == 0u64 {
+        return false;
+    }
+    if (l.state & PL_RW_WRITER_BIT) != 0u64 {
+        return false;
+    }
+    if pl_rw_reader_count(l) != 1u64 {
+        return false;
+    }
+    let parked = l.state & (PL_RW_SHARED_PARKED_BIT | PL_RW_WRITER_PARKED_BIT);
+    l.state = parked | PL_RW_WRITER_BIT;
+    true
+}
+
+// Downgrade exclusive lock -> 1 shared reader (atomically preserves parked bits).
+pub fn pl_rw_downgrade(mut l: RawRwLockState) -> bool {
+    if !pl_rw_is_locked_exclusive(l) {
+        return false;
+    }
+    let parked = l.state & PL_RW_SHARED_PARKED_BIT;
+    l.state = parked | PL_RW_ONE_READER;
+    true
+}
+
+// Downgrade exclusive lock -> upgradable reader (1 reader + UPGRADABLE_BIT).
+pub fn pl_rw_downgrade_to_upgradable(mut l: RawRwLockState) -> bool {
+    if !pl_rw_is_locked_exclusive(l) {
+        return false;
+    }
+    let parked = l.state & PL_RW_SHARED_PARKED_BIT;
+    l.state = parked | PL_RW_UPGRADABLE_BIT | PL_RW_ONE_READER;
+    true
+}
+
+// Returns true if the caller must wake a waiter (either waiting writer or parked queue).
+pub fn pl_rw_unlock_shared(mut l: RawRwLockState) -> bool {
+    let rc = pl_rw_reader_count(l);
+    if rc == 0u64 {
+        return false;
+    }
+    // If holding only a normal shared lock, don't drop below 1 while UPGRADABLE is held by someone else.
+    if (l.state & PL_RW_UPGRADABLE_BIT) != 0u64 && rc == 1u64 {
+        return false;
+    }
+    l.state = l.state - PL_RW_ONE_READER;
+    let remaining = pl_rw_reader_count(l);
+    if remaining == 0u64 {
+        (l.state & (PL_RW_WRITER_PARKED_BIT | PL_RW_SHARED_PARKED_BIT)) != 0u64
+    } else {
+        false
+    }
+}
+
+pub fn pl_rw_unlock_exclusive(mut l: RawRwLockState) -> bool {
+    if !pl_rw_is_locked_exclusive(l) {
+        return false;
+    }
+    let had_parked = (l.state & (PL_RW_SHARED_PARKED_BIT | PL_RW_WRITER_PARKED_BIT)) != 0u64;
+    l.state = l.state & ((PL_RW_WRITER_BIT | PL_RW_WRITER_PARKED_BIT) ^ 0xffffffffffffffffu64);
+    had_parked
+}
+
+pub fn pl_rw_unlock_upgradable(mut l: RawRwLockState) -> bool {
+    if (l.state & PL_RW_UPGRADABLE_BIT) == 0u64 || pl_rw_reader_count(l) == 0u64 {
+        return false;
+    }
+    l.state = (l.state - PL_RW_ONE_READER) & (PL_RW_UPGRADABLE_BIT ^ 0xffffffffffffffffu64);
+    let remaining = pl_rw_reader_count(l);
+    if remaining == 0u64 {
+        (l.state & (PL_RW_WRITER_PARKED_BIT | PL_RW_SHARED_PARKED_BIT)) != 0u64
+    } else {
+        false
+    }
+}
+
+pub fn pl_rw_mark_parked(mut l: RawRwLockState) {
+    l.state = l.state | PL_RW_SHARED_PARKED_BIT;
+}
+
+pub fn pl_rw_mark_writer_parked(mut l: RawRwLockState) -> bool {
+    if pl_rw_reader_count(l) == 0u64 && (l.state & PL_RW_WRITER_BIT) == 0u64 {
+        return false;
+    }
+    l.state = l.state | PL_RW_WRITER_BIT | PL_RW_WRITER_PARKED_BIT;
+    true
+}
+
+pub fn pl_rw_clear_parked(mut l: RawRwLockState) {
+    l.state = l.state & (PL_RW_SHARED_PARKED_BIT ^ 0xffffffffffffffffu64);
+}
+
+// ---- OnceState & OnceCell ----
+
+pub const PL_ONCE_DONE_BIT: u8 = 1u8;
+pub const PL_ONCE_POISON_BIT: u8 = 2u8;
+pub const PL_ONCE_LOCKED_BIT: u8 = 4u8;
+pub const PL_ONCE_PARKED_BIT: u8 = 8u8;
+
+@derive(Copy, Eq)
+pub enum OnceState {
+    New,
+    InProgress,
+    Done,
+    Poisoned,
+}
+
+pub fn pl_once_state_is_done(s: OnceState) -> bool { s is .Done }
+pub fn pl_once_state_is_poisoned(s: OnceState) -> bool { s is .Poisoned }
+
+@derive(Copy, Eq)
+pub struct OnceCell {
+    state: u8,
+}
+
+pub fn pl_once_new() -> OnceCell {
+    OnceCell { state: 0u8 }
+}
+
+pub fn pl_once_state(o: OnceCell) -> OnceState {
+    if (o.state & PL_ONCE_DONE_BIT) != 0u8 {
+        .Done
+    } else if (o.state & PL_ONCE_LOCKED_BIT) != 0u8 {
+        .InProgress
+    } else if (o.state & PL_ONCE_POISON_BIT) != 0u8 {
+        .Poisoned
+    } else {
+        .New
+    }
+}
+
+pub fn pl_once_is_completed(o: OnceCell) -> bool {
+    (o.state & PL_ONCE_DONE_BIT) != 0u8
+}
+
+// Attempt to enter initialization. Returns the PREVIOUS state:
+// - .New -> caller now holds InProgress lock and must call finish/poison.
+// - .Done -> already completed.
+// - .InProgress -> another caller holds the lock.
+// - .Poisoned -> poisoned; caller may call pl_once_begin_force to recover.
+pub fn pl_once_begin(mut o: OnceCell) -> OnceState {
+    let cur = pl_once_state(o);
+    if cur is .New {
+        o.state = PL_ONCE_LOCKED_BIT;
+    }
+    cur
+}
+
+// Force entry from .New or .Poisoned. Returns true if caller acquired InProgress.
+pub fn pl_once_begin_force(mut o: OnceCell) -> bool {
+    let cur = pl_once_state(o);
+    if cur is .New || cur is .Poisoned {
+        o.state = PL_ONCE_LOCKED_BIT;
+        true
+    } else {
+        false
+    }
+}
+
+pub fn pl_once_finish(mut o: OnceCell) {
+    o.state = PL_ONCE_DONE_BIT;
+}
+
+pub fn pl_once_poison(mut o: OnceCell) {
+    o.state = PL_ONCE_POISON_BIT;
+}
+
+// ---- Fair FIFO Address-Keyed ParkQueue (`parking_lot_core`) ----
+
+@derive(Copy, Eq)
+pub struct ParkWaiter {
+    pub addr: u64,
+    pub thread_id: u64,
+    pub token: u64,
+}
+
+pub struct ParkQueue {
+    waiters: Vec<ParkWaiter>,
+}
+
+pub fn pl_pq_new() -> ParkQueue {
+    ParkQueue { waiters: Vec.new() }
+}
+
+pub fn pl_pq_len(q: ParkQueue) -> u64 {
+    q.waiters.len()
+}
+
+pub fn pl_pq_count_for(q: ParkQueue, addr: u64) -> u64 {
+    let count: u64 = 0u64;
+    let i: u64 = 0u64;
+    while i < q.waiters.len() {
+        if q.waiters[i].addr == addr {
+            count = count + 1u64;
+        }
+        i = i + 1u64;
+    }
+    count
+}
+
+pub fn pl_pq_park_key(mut q: ParkQueue, addr: u64, thread_id: u64, token: u64) {
+    q.waiters.push(ParkWaiter { addr, thread_id, token });
+}
+
+pub fn pl_pq_unpark_one(mut q: ParkQueue, addr: u64) -> Option<ParkWaiter> {
+    let n = q.waiters.len();
+    let i: u64 = 0u64;
+    while i < n {
+        if q.waiters[i].addr == addr {
+            let found = q.waiters[i];
+            let j = i;
+            while j + 1u64 < n {
+                q.waiters[j] = q.waiters[j + 1u64];
+                j = j + 1u64;
+            }
+            let _ = q.waiters.pop() catch { NotFound => return .Some(found) };
+            return .Some(found);
+        }
+        i = i + 1u64;
+    }
+    .None
+}
+
+pub fn pl_pq_unpark_all(mut q: ParkQueue, addr: u64) -> Vec<ParkWaiter> {
+    let out: Vec<ParkWaiter> = Vec.new();
+    let kept: Vec<ParkWaiter> = Vec.new();
+    let i: u64 = 0u64;
+    while i < q.waiters.len() {
+        let w = q.waiters[i];
+        if w.addr == addr {
+            out.push(w);
+        } else {
+            kept.push(w);
+        }
+        i = i + 1u64;
+    }
+    q.waiters = kept;
+    out
+}
+
+// Unparks the earliest waiter on `from_addr` and requeues all remaining waiters
+// from `from_addr` to the tail of `to_addr` while preserving FIFO order.
+pub fn pl_pq_unpark_requeue(mut q: ParkQueue, from_addr: u64, to_addr: u64) -> Option<ParkWaiter> {
+    let unparked: Option<ParkWaiter> = .None;
+    let kept: Vec<ParkWaiter> = Vec.new();
+    let moved: Vec<ParkWaiter> = Vec.new();
+    let i: u64 = 0u64;
+    while i < q.waiters.len() {
+        let w = q.waiters[i];
+        if w.addr == from_addr {
+            if unparked.is_none() {
+                unparked = .Some(w);
+            } else {
+                moved.push(ParkWaiter { addr: to_addr, thread_id: w.thread_id, token: w.token });
+            }
+        } else {
+            kept.push(w);
+        }
+        i = i + 1u64;
+    }
+    let m: u64 = 0u64;
+    while m < moved.len() {
+        kept.push(moved[m]);
+        m = m + 1u64;
+    }
+    q.waiters = kept;
+    unparked
+}
