@@ -1,0 +1,454 @@
+namespace fireblood_gecko_json_fast
+
+// Clean-room Pure-Blood strict RFC 8259 JSON validator & flat structural tape tokenizer.
+// Replaces Gecko's hot JSON validation/scanning paths with zero C dependencies,
+// iterative depth-guarded stack (no OS stack overflow), fast ASCII string scan,
+// strict number grammar, and UTF-16 surrogate pair validation.
+
+pub const MAX_JSON_DEPTH: u64 = 128u64
+pub const MAX_JSON_BYTES: u64 = 67_108_864u64 // 64 MiB
+
+@derive(Copy, Eq)
+pub enum JsonErrorKind {
+    UnexpectedEof,
+    UnexpectedByte,
+    InvalidLiteral,
+    InvalidNumber,
+    InvalidString,
+    InvalidEscape,
+    InvalidSurrogate,
+    TrailingData,
+    MaxDepthExceeded,
+    TooLarge,
+}
+
+@derive(Copy, Eq)
+pub struct JsonError {
+    pub kind: JsonErrorKind
+    pub offset: u64
+}
+
+@derive(Copy, Eq)
+pub enum JsonTokenKind {
+    ObjStart,
+    ObjEnd,
+    ArrStart,
+    ArrEnd,
+    Key,
+    Str,
+    Num,
+    BoolTrue,
+    BoolFalse,
+    Null,
+}
+
+// Compact 12-byte structural tape token referencing byte spans in the caller's input.
+@derive(Copy, Eq)
+pub struct JsonToken {
+    pub kind: JsonTokenKind
+    pub start: u32
+    pub len: u32
+}
+
+priv const CTX_OBJ_EXPECT_KEY_OR_END: u8 = 0u8
+priv const CTX_OBJ_EXPECT_COLON: u8 = 1u8
+priv const CTX_OBJ_EXPECT_VAL: u8 = 2u8
+priv const CTX_OBJ_EXPECT_COMMA_OR_END: u8 = 3u8
+priv const CTX_ARR_EXPECT_VAL_OR_END: u8 = 4u8
+priv const CTX_ARR_EXPECT_COMMA_OR_END: u8 = 5u8
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn hex_digit(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_i32() }
+    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_i32() }
+    else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_i32() }
+    else { -1i32 }
+}
+
+priv fn parse_hex4(bytes: [u8], pos: u64) -> Option<u32> {
+    if pos + 4u64 > bytes.len() {
+        return .None
+    }
+    let h0 = hex_digit(bytes[pos])
+    let h1 = hex_digit(bytes[pos + 1u64])
+    let h2 = hex_digit(bytes[pos + 2u64])
+    let h3 = hex_digit(bytes[pos + 3u64])
+    if h0 < 0i32 || h1 < 0i32 || h2 < 0i32 || h3 < 0i32 {
+        return .None
+    }
+    .Some(((h0 << 12i32) | (h1 << 8i32) | (h2 << 4i32) | h3).to_u32())
+}
+
+// Validates one UTF-8 multibyte sequence starting at `pos` (where `bytes[pos] >= 0x80`).
+priv fn step_utf8(bytes: [u8], pos: u64) -> Option<u64> {
+    let n = bytes.len()
+    let b0 = bytes[pos]
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+        if pos + 1u64 >= n { return .None }
+        let b1 = bytes[pos + 1u64]
+        if (b1 & 0xC0u8) != 0x80u8 { return .None }
+        return .Some(pos + 2u64)
+    }
+    if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+        if pos + 2u64 >= n { return .None }
+        let b1 = bytes[pos + 1u64]
+        let b2 = bytes[pos + 2u64]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return .None }
+        if b0 == 0xE0u8 && b1 < 0xA0u8 { return .None }
+        if b0 == 0xEDu8 && b1 >= 0xA0u8 { return .None } // UTF-16 surrogate
+        return .Some(pos + 3u64)
+    }
+    if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+        if pos + 3u64 >= n { return .None }
+        let b1 = bytes[pos + 1u64]
+        let b2 = bytes[pos + 2u64]
+        let b3 = bytes[pos + 3u64]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+            return .None
+        }
+        if b0 == 0xF0u8 && b1 < 0x90u8 { return .None }
+        if b0 == 0xF4u8 && b1 > 0x8Fu8 { return .None }
+        return .Some(pos + 4u64)
+    }
+    .None
+}
+
+// Scans a JSON string starting at the opening `"` byte.
+// Returns the byte offset immediately after the closing `"`.
+priv fn scan_string(bytes: [u8], start: u64) -> Result<u64, JsonError> {
+    let n = bytes.len()
+    let i = start + 1u64
+    while i < n {
+        let b = bytes[i]
+        // Fast ASCII path: printable bytes except `"` (34) and `\` (92).
+        if b >= 0x20u8 && b < 0x80u8 {
+            if b == 34u8 {
+                return .Ok(i + 1u64)
+            }
+            if b == 92u8 {
+                i += 1u64
+                if i >= n {
+                    return .Err(JsonError { kind: .UnexpectedEof, offset: i })
+                }
+                let esc = bytes[i]
+                if esc == 34u8 || esc == 92u8 || esc == 47u8 || esc == 98u8
+                    || esc == 102u8 || esc == 110u8 || esc == 114u8 || esc == 116u8 {
+                    i += 1u64
+                    continue
+                }
+                if esc == 117u8 { // 'u'
+                    let .Some(cu) = parse_hex4(bytes, i + 1u64) else {
+                        return .Err(JsonError { kind: .InvalidEscape, offset: i })
+                    }
+                    i += 5u64
+                    if cu >= 0xD800u32 && cu <= 0xDBFFu32 {
+                        // High surrogate must be paired with `\uDC00..\uDFFF`.
+                        if i + 6u64 > n || bytes[i] != 92u8 || bytes[i + 1u64] != 117u8 {
+                            return .Err(JsonError { kind: .InvalidSurrogate, offset: i - 6u64 })
+                        }
+                        let .Some(low) = parse_hex4(bytes, i + 2u64) else {
+                            return .Err(JsonError { kind: .InvalidEscape, offset: i + 1u64 })
+                        }
+                        if low < 0xDC00u32 || low > 0xDFFFu32 {
+                            return .Err(JsonError { kind: .InvalidSurrogate, offset: i })
+                        }
+                        i += 6u64
+                    } else if cu >= 0xDC00u32 && cu <= 0xDFFFu32 {
+                        return .Err(JsonError { kind: .InvalidSurrogate, offset: i - 6u64 })
+                    }
+                    continue
+                }
+                return .Err(JsonError { kind: .InvalidEscape, offset: i })
+            }
+            i += 1u64
+            continue
+        }
+        if b < 0x20u8 {
+            return .Err(JsonError { kind: .InvalidString, offset: i })
+        }
+        let .Some(next_i) = step_utf8(bytes, i) else {
+            return .Err(JsonError { kind: .InvalidString, offset: i })
+        }
+        i = next_i
+    }
+    .Err(JsonError { kind: .UnexpectedEof, offset: n })
+}
+
+// Strict RFC 8259 §6 number scanner.
+priv fn scan_number(bytes: [u8], start: u64) -> Result<u64, JsonError> {
+    let n = bytes.len()
+    let i = start
+    if i < n && bytes[i] == 45u8 { // '-'
+        i += 1u64
+    }
+    if i >= n {
+        return .Err(JsonError { kind: .InvalidNumber, offset: start })
+    }
+    if bytes[i] == 48u8 { // '0'
+        i += 1u64
+        if i < n && is_digit(bytes[i]) {
+            return .Err(JsonError { kind: .InvalidNumber, offset: i })
+        }
+    } else if is_digit(bytes[i]) {
+        i += 1u64
+        while i < n && is_digit(bytes[i]) {
+            i += 1u64
+        }
+    } else {
+        return .Err(JsonError { kind: .InvalidNumber, offset: i })
+    }
+    if i < n && bytes[i] == 46u8 { // '.'
+        i += 1u64
+        if i >= n || !is_digit(bytes[i]) {
+            return .Err(JsonError { kind: .InvalidNumber, offset: i })
+        }
+        while i < n && is_digit(bytes[i]) {
+            i += 1u64
+        }
+    }
+    if i < n && (bytes[i] == 101u8 || bytes[i] == 69u8) { // 'e' or 'E'
+        i += 1u64
+        if i < n && (bytes[i] == 43u8 || bytes[i] == 45u8) {
+            i += 1u64
+        }
+        if i >= n || !is_digit(bytes[i]) {
+            return .Err(JsonError { kind: .InvalidNumber, offset: i })
+        }
+        while i < n && is_digit(bytes[i]) {
+            i += 1u64
+        }
+    }
+    .Ok(i)
+}
+
+priv fn match_lit(bytes: [u8], pos: u64, lit: [u8]) -> bool {
+    if pos + lit.len() > bytes.len() {
+        return false
+    }
+    for i in 0..lit.len() {
+        if bytes[pos + i] != lit[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn finish_container(mut stack: Vec<u8>) -> bool {
+    let _ = stack.pop() catch { NotFound { .. } => 0u8 }
+    if stack.is_empty() {
+        return true
+    }
+    let di = stack.len() - 1u64
+    if stack[di] == CTX_OBJ_EXPECT_VAL {
+        stack[di] = CTX_OBJ_EXPECT_COMMA_OR_END
+    } else if stack[di] == CTX_ARR_EXPECT_VAL_OR_END {
+        stack[di] = CTX_ARR_EXPECT_COMMA_OR_END
+    }
+    false
+}
+
+priv fn run_json_scan(bytes: [u8], emit: bool, mut out: Vec<JsonToken>) -> Result<(), JsonError> {
+    let n = bytes.len()
+    if n > MAX_JSON_BYTES {
+        return .Err(JsonError { kind: .TooLarge, offset: 0u64 })
+    }
+    if emit {
+        out.clear()
+    }
+    let true_lit: [u8] = [116u8, 114u8, 117u8, 101u8]
+    let false_lit: [u8] = [102u8, 97u8, 108u8, 115u8, 101u8]
+    let null_lit: [u8] = [110u8, 117u8, 108u8, 108u8]
+
+    let stack: Vec<u8> = []
+    let pos: u64 = 0u64
+    let expect_value = true
+    let done = false
+
+    loop {
+        while pos < n && is_ws(bytes[pos]) {
+            pos += 1u64
+        }
+        if done {
+            if pos != n {
+                return .Err(JsonError { kind: .TrailingData, offset: pos })
+            }
+            return .Ok(())
+        }
+        if pos >= n {
+            return .Err(JsonError { kind: .UnexpectedEof, offset: pos })
+        }
+
+        let b = bytes[pos]
+        if !expect_value {
+            let depth = stack.len()
+            if depth == 0u64 {
+                done = true
+                continue
+            }
+            let top = stack[depth - 1u64]
+            if top == CTX_OBJ_EXPECT_KEY_OR_END {
+                if b == 125u8 { // '}'
+                    if emit { out.push(JsonToken { kind: .ObjEnd, start: pos.to_u32(), len: 1u32 }) }
+                    pos += 1u64
+                    if finish_container(mut stack) { done = true }
+                    continue
+                }
+                if b != 34u8 {
+                    return .Err(JsonError { kind: .UnexpectedByte, offset: pos })
+                }
+                let end_s = scan_string(bytes, pos)?
+                if emit { out.push(JsonToken { kind: .Key, start: pos.to_u32(), len: (end_s - pos).to_u32() }) }
+                pos = end_s
+                stack[depth - 1u64] = CTX_OBJ_EXPECT_COLON
+                continue
+            }
+            if top == CTX_OBJ_EXPECT_COLON {
+                if b != 58u8 { // ':'
+                    return .Err(JsonError { kind: .UnexpectedByte, offset: pos })
+                }
+                pos += 1u64
+                stack[depth - 1u64] = CTX_OBJ_EXPECT_VAL
+                expect_value = true
+                continue
+            }
+            if top == CTX_OBJ_EXPECT_COMMA_OR_END {
+                if b == 44u8 { // ','
+                    pos += 1u64
+                    // Must be followed by a string key (rejects trailing `,}`).
+                    while pos < n && is_ws(bytes[pos]) { pos += 1u64 }
+                    if pos >= n { return .Err(JsonError { kind: .UnexpectedEof, offset: pos }) }
+                    if bytes[pos] != 34u8 { return .Err(JsonError { kind: .UnexpectedByte, offset: pos }) }
+                    let end_s = scan_string(bytes, pos)?
+                    if emit { out.push(JsonToken { kind: .Key, start: pos.to_u32(), len: (end_s - pos).to_u32() }) }
+                    pos = end_s
+                    stack[depth - 1u64] = CTX_OBJ_EXPECT_COLON
+                    continue
+                }
+                if b == 125u8 { // '}'
+                    if emit { out.push(JsonToken { kind: .ObjEnd, start: pos.to_u32(), len: 1u32 }) }
+                    pos += 1u64
+                    if finish_container(mut stack) { done = true }
+                    continue
+                }
+                return .Err(JsonError { kind: .UnexpectedByte, offset: pos })
+            }
+            if top == CTX_ARR_EXPECT_COMMA_OR_END {
+                if b == 44u8 { // ','
+                    pos += 1u64
+                    expect_value = true
+                    continue
+                }
+                if b == 93u8 { // ']'
+                    if emit { out.push(JsonToken { kind: .ArrEnd, start: pos.to_u32(), len: 1u32 }) }
+                    pos += 1u64
+                    if finish_container(mut stack) { done = true }
+                    continue
+                }
+                return .Err(JsonError { kind: .UnexpectedByte, offset: pos })
+            }
+            return .Err(JsonError { kind: .UnexpectedByte, offset: pos })
+        }
+
+        // Expecting a JSON value.
+        if b == 93u8 && stack.len() > 0u64 && stack[stack.len() - 1u64] == CTX_ARR_EXPECT_VAL_OR_END {
+            if emit { out.push(JsonToken { kind: .ArrEnd, start: pos.to_u32(), len: 1u32 }) }
+            pos += 1u64
+            if finish_container(mut stack) { done = true }
+            expect_value = false
+            continue
+        }
+
+        if b == 123u8 { // '{'
+            if stack.len() >= MAX_JSON_DEPTH {
+                return .Err(JsonError { kind: .MaxDepthExceeded, offset: pos })
+            }
+            if emit { out.push(JsonToken { kind: .ObjStart, start: pos.to_u32(), len: 1u32 }) }
+            stack.push(CTX_OBJ_EXPECT_KEY_OR_END)
+            pos += 1u64
+            expect_value = false
+            continue
+        }
+        if b == 91u8 { // '['
+            if stack.len() >= MAX_JSON_DEPTH {
+                return .Err(JsonError { kind: .MaxDepthExceeded, offset: pos })
+            }
+            if emit { out.push(JsonToken { kind: .ArrStart, start: pos.to_u32(), len: 1u32 }) }
+            stack.push(CTX_ARR_EXPECT_VAL_OR_END)
+            pos += 1u64
+            expect_value = true
+            continue
+        }
+        if b == 34u8 { // '"'
+            let end_s = scan_string(bytes, pos)?
+            if emit { out.push(JsonToken { kind: .Str, start: pos.to_u32(), len: (end_s - pos).to_u32() }) }
+            pos = end_s
+        } else if b == 45u8 || is_digit(b) {
+            let end_n = scan_number(bytes, pos)?
+            if emit { out.push(JsonToken { kind: .Num, start: pos.to_u32(), len: (end_n - pos).to_u32() }) }
+            pos = end_n
+        } else if b == 116u8 { // 't'
+            if !match_lit(bytes, pos, true_lit) {
+                return .Err(JsonError { kind: .InvalidLiteral, offset: pos })
+            }
+            if emit { out.push(JsonToken { kind: .BoolTrue, start: pos.to_u32(), len: 4u32 }) }
+            pos += 4u64
+        } else if b == 102u8 { // 'f'
+            if !match_lit(bytes, pos, false_lit) {
+                return .Err(JsonError { kind: .InvalidLiteral, offset: pos })
+            }
+            if emit { out.push(JsonToken { kind: .BoolFalse, start: pos.to_u32(), len: 5u32 }) }
+            pos += 5u64
+        } else if b == 110u8 { // 'n'
+            if !match_lit(bytes, pos, null_lit) {
+                return .Err(JsonError { kind: .InvalidLiteral, offset: pos })
+            }
+            if emit { out.push(JsonToken { kind: .Null, start: pos.to_u32(), len: 4u32 }) }
+            pos += 4u64
+        } else {
+            return .Err(JsonError { kind: .UnexpectedByte, offset: pos })
+        }
+
+        if stack.is_empty() {
+            done = true
+        } else {
+            let di = stack.len() - 1u64
+            if stack[di] == CTX_OBJ_EXPECT_VAL {
+                stack[di] = CTX_OBJ_EXPECT_COMMA_OR_END
+            } else if stack[di] == CTX_ARR_EXPECT_VAL_OR_END {
+                stack[di] = CTX_ARR_EXPECT_COMMA_OR_END
+            }
+        }
+        expect_value = false
+    }
+}
+
+/// Strictly validates UTF-8 bytes as RFC 8259 JSON with zero token allocation.
+pub fn validate_json(bytes: [u8]) -> Result<(), JsonError> {
+    let dummy: Vec<JsonToken> = []
+    run_json_scan(bytes, false, mut dummy)
+}
+
+/// Strictly validates a string slice as RFC 8259 JSON.
+pub fn validate_json_str(s: str) -> Result<(), JsonError> {
+    let bs = std.bytes.of_str(s)
+    validate_json(bs.view_of())
+}
+
+/// Tokenizes RFC 8259 JSON bytes into a reusable flat structural tape `out`.
+pub fn tokenize_json_into(bytes: [u8], mut out: Vec<JsonToken>) -> Result<(), JsonError> {
+    run_json_scan(bytes, true, mut out)
+}
+
+/// Tokenizes RFC 8259 JSON bytes into a newly allocated flat structural tape.
+pub fn tokenize_json(bytes: [u8]) -> Result<Vec<JsonToken>, JsonError> {
+    let out: Vec<JsonToken> = []
+    tokenize_json_into(bytes, mut out)?
+    .Ok(move out)
+}
