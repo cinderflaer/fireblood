@@ -1,0 +1,534 @@
+namespace fireblood_gecko_mozilla_dogear_merge
+
+// Pure-Blood clean-room port of Mozilla Firefox Sync's Dogear 3-way bookmark tree merger.
+// Zero unsafe. Ensures strict tree invariants (unique GUIDs, acyclic, no dangling parents).
+
+pub const ROOT_GUID: str = "root________"
+pub const UNFILED_GUID: str = "unfiled_____"
+
+@derive(Copy, Eq)
+pub enum NodeKind {
+    Bookmark
+    Folder
+    Separator
+}
+
+@derive(Copy, Eq)
+pub enum TreeError {
+    MissingRoot
+    DuplicateGuid
+    DanglingParent
+    CycleDetected
+    MissingChild
+    SelfParent
+}
+
+pub struct TreeNode {
+    pub guid: str
+    pub kind: NodeKind
+    pub parent_guid: str
+    pub title: str
+    pub url: str
+    pub modified_ms: u64
+    pub child_guids: Vec<str>
+}
+
+pub struct BookmarkTree {
+    pub root_guid: str
+    pub nodes: Vec<TreeNode>
+}
+
+pub struct MergeReport {
+    pub tree: BookmarkTree
+    pub added: u64
+    pub deleted: u64
+    pub updated: u64
+    pub moved: u64
+    pub deduped: u64
+    pub rescued_orphans: u64
+    pub cycles_broken: u64
+}
+
+pub fn make_folder(guid: str, parent_guid: str, title: str, modified_ms: u64, child_guids: Vec<str>) -> TreeNode {
+    TreeNode {
+        guid: guid.clone(),
+        kind: .Folder,
+        parent_guid: parent_guid.clone(),
+        title: title.clone(),
+        url: "",
+        modified_ms: modified_ms,
+        child_guids: child_guids.clone(),
+    }
+}
+
+pub fn make_bookmark(guid: str, parent_guid: str, modified_ms: u64, title: str, url: str) -> TreeNode {
+    TreeNode {
+        guid: guid.clone(),
+        kind: .Bookmark,
+        parent_guid: parent_guid.clone(),
+        title: title.clone(),
+        url: url.clone(),
+        modified_ms: modified_ms,
+        child_guids: [],
+    }
+}
+
+pub fn make_separator(guid: str, parent_guid: str, modified_ms: u64) -> TreeNode {
+    TreeNode {
+        guid: guid.clone(),
+        kind: .Separator,
+        parent_guid: parent_guid.clone(),
+        title: "",
+        url: "",
+        modified_ms: modified_ms,
+        child_guids: [],
+    }
+}
+
+priv fn clone_node_no_children(n: TreeNode) -> TreeNode {
+    TreeNode {
+        guid: n.guid.clone(),
+        kind: n.kind,
+        parent_guid: n.parent_guid.clone(),
+        title: n.title.clone(),
+        url: n.url.clone(),
+        modified_ms: n.modified_ms,
+        child_guids: [],
+    }
+}
+
+priv fn index_tree(tree: BookmarkTree) -> Result<Map<str, u64>, TreeError> {
+    let idx: Map<str, u64> = Map.new()
+    for i in 0u64..tree.nodes.len() {
+        let g = tree.nodes[i].guid.clone()
+        if idx.contains(g) {
+            return .Err(.DuplicateGuid)
+        }
+        idx.insert(move g, i)
+    }
+    .Ok(move idx)
+}
+
+/// Validates root presence, GUID uniqueness, parent/child integrity, and acyclicity.
+pub fn validate_tree(tree: BookmarkTree) -> Result<(), TreeError> {
+    let idx = index_tree(tree)?
+    if !idx.contains(tree.root_guid) {
+        return .Err(.MissingRoot)
+    }
+    let n = tree.nodes.len()
+    for i in 0u64..n {
+        let node = tree.nodes[i]
+        if node.guid == tree.root_guid {
+            if !node.parent_guid.is_empty() {
+                return .Err(.SelfParent)
+            }
+        } else {
+            if node.parent_guid == node.guid {
+                return .Err(.SelfParent)
+            }
+            if !idx.contains(node.parent_guid) {
+                return .Err(.DanglingParent)
+            }
+        }
+        for c in 0u64..node.child_guids.len() {
+            if !idx.contains(node.child_guids[c]) {
+                return .Err(.MissingChild)
+            }
+        }
+    }
+    // Check acyclicity by walking parent links from every node.
+    for i in 0u64..n {
+        let cur_idx = i
+        let steps: u64 = 0u64
+        loop {
+            let cur = tree.nodes[cur_idx]
+            if cur.guid == tree.root_guid {
+                break
+            }
+            if steps >= n {
+                return .Err(.CycleDetected)
+            }
+            let .Some(p_idx) = idx.get_cloned(cur.parent_guid) else {
+                return .Err(.DanglingParent)
+            }
+            cur_idx = p_idx
+            steps += 1u64
+        }
+    }
+    .Ok(())
+}
+
+priv fn node_content_changed(cur: TreeNode, base: TreeNode) -> bool {
+    cur.title != base.title || cur.url != base.url || cur.kind != base.kind
+}
+
+priv fn node_moved(cur: TreeNode, base: TreeNode) -> bool {
+    cur.parent_guid != base.parent_guid
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+priv fn map_index_opt(m: Map<str, u64>, key: str) -> Option<u64> {
+    m.get_cloned(key)
+}
+
+priv fn push_unique_guid(mut order: Vec<str>, mut seen: Map<str, bool>, guid: str) {
+    if !seen.contains(guid) {
+        seen.insert(guid.clone(), true)
+        order.push(guid.clone())
+    }
+}
+
+priv fn collect_union_guids(base: BookmarkTree, local: BookmarkTree, remote: BookmarkTree) -> Vec<str> {
+    let order: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for i in 0u64..base.nodes.len() {
+        push_unique_guid(mut order, mut seen, base.nodes[i].guid)
+    }
+    for i in 0u64..local.nodes.len() {
+        push_unique_guid(mut order, mut seen, local.nodes[i].guid)
+    }
+    for i in 0u64..remote.nodes.len() {
+        push_unique_guid(mut order, mut seen, remote.nodes[i].guid)
+    }
+    order
+}
+
+priv fn build_merged_node_two_sides(
+    b_opt: Option<TreeNode>,
+    l: TreeNode,
+    r: TreeNode,
+) -> (TreeNode, bool, bool) {
+    let out = clone_node_no_children(l)
+    let did_update = false
+    let did_move = false
+    out.modified_ms = max_u64(l.modified_ms, r.modified_ms)
+
+    match b_opt {
+        .Some(b) => {
+            let l_cont = node_content_changed(l, b)
+            let r_cont = node_content_changed(r, b)
+            if r_cont && !l_cont {
+                out.title = r.title.clone()
+                out.url = r.url.clone()
+                out.kind = r.kind
+                did_update = true
+            } else if r_cont && l_cont {
+                if r.modified_ms > l.modified_ms {
+                    out.title = r.title.clone()
+                    out.url = r.url.clone()
+                    out.kind = r.kind
+                    did_update = true
+                }
+            }
+            let l_mv = node_moved(l, b)
+            let r_mv = node_moved(r, b)
+            if r_mv && !l_mv {
+                out.parent_guid = r.parent_guid.clone()
+                did_move = true
+            } else if r_mv && l_mv {
+                if r.modified_ms > l.modified_ms {
+                    out.parent_guid = r.parent_guid.clone()
+                    did_move = true
+                }
+            }
+        }
+        .None => {
+            if r.title != l.title || r.url != l.url {
+                if r.modified_ms > l.modified_ms {
+                    out.title = r.title.clone()
+                    out.url = r.url.clone()
+                    out.kind = r.kind
+                    did_update = true
+                }
+            }
+            if r.parent_guid != l.parent_guid {
+                if r.modified_ms > l.modified_ms {
+                    out.parent_guid = r.parent_guid.clone()
+                    did_move = true
+                }
+            }
+        }
+    }
+    (move out, did_update, did_move)
+}
+
+priv fn dedup_bookmarks_in_place(mut nodes: Vec<TreeNode>) -> u64 {
+    let seen_key: Map<str, u64> = Map.new()
+    let drop_flags: Vec<bool> = Vec.filled(nodes.len(), false)
+    let deduped: u64 = 0u64
+
+    for i in 0u64..nodes.len() {
+        let cur = nodes[i]
+        if cur.kind != .Bookmark {
+            continue
+        }
+        let key = "${cur.parent_guid}\x01${cur.title}\x01${cur.url}"
+        if seen_key.get_cloned(key) is .Some(prev_i) {
+            if cur.modified_ms > nodes[prev_i].modified_ms {
+                drop_flags[prev_i] = true
+                seen_key.insert(move key, i)
+            } else {
+                drop_flags[i] = true
+            }
+            deduped += 1u64
+        } else {
+            seen_key.insert(move key, i)
+        }
+    }
+    if deduped == 0u64 {
+        return 0u64
+    }
+    let kept: Vec<TreeNode> = Vec.with_capacity<TreeNode>(nodes.len() - deduped)
+    for i in 0u64..nodes.len() {
+        if !drop_flags[i] {
+            kept.push(nodes[i].clone())
+        }
+    }
+    nodes = move kept
+    deduped
+}
+
+priv fn rebuild_idx_map(nodes: [TreeNode]) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.new()
+    for i in 0u64..nodes.len() {
+        m.insert(nodes[i].guid.clone(), i)
+    }
+    m
+}
+
+priv fn append_unique_child(mut children: Vec<str>, mut seen: Map<str, bool>, guid: str) {
+    if !seen.contains(guid) {
+        seen.insert(guid.clone(), true)
+        children.push(guid.clone())
+    }
+}
+
+priv fn rebuild_folder_children(
+    mut nodes: Vec<TreeNode>,
+    idx_map: Map<str, u64>,
+    local: BookmarkTree,
+    l_idx: Map<str, u64>,
+    remote: BookmarkTree,
+    r_idx: Map<str, u64>,
+) {
+    for i in 0u64..nodes.len() {
+        if nodes[i].kind != .Folder {
+            nodes[i].child_guids = []
+            continue
+        }
+        let fguid = nodes[i].guid.clone()
+        let out_ch: Vec<str> = []
+        let seen_ch: Map<str, bool> = Map.new()
+        if map_index_opt(l_idx, fguid) is .Some(li) {
+            let lch = local.nodes[li].child_guids.view_of()
+            for k in 0u64..lch.len() {
+                let cg = lch[k]
+                if map_index_opt(idx_map, cg) is .Some(mi) {
+                    if nodes[mi].parent_guid == fguid {
+                        append_unique_child(mut out_ch, mut seen_ch, cg)
+                    }
+                }
+            }
+        }
+        if map_index_opt(r_idx, fguid) is .Some(ri) {
+            let rch = remote.nodes[ri].child_guids.view_of()
+            for k in 0u64..rch.len() {
+                let cg = rch[k]
+                if map_index_opt(idx_map, cg) is .Some(mi) {
+                    if nodes[mi].parent_guid == fguid {
+                        append_unique_child(mut out_ch, mut seen_ch, cg)
+                    }
+                }
+            }
+        }
+        nodes[i].child_guids = move out_ch
+    }
+    // Catch any remaining nodes whose parent_guid points to a folder (e.g. rescued orphans or broken cycles).
+    for i in 0u64..nodes.len() {
+        let pguid = nodes[i].parent_guid.clone()
+        if pguid.is_empty() {
+            continue
+        }
+        if map_index_opt(idx_map, pguid) is .Some(pi) {
+            if nodes[pi].kind == .Folder {
+                let g = nodes[i].guid.clone()
+                let already = for k in 0u64..nodes[pi].child_guids.len() {
+                    if nodes[pi].child_guids[k] == g { break true }
+                } else {
+                    false
+                }
+                if !already {
+                    nodes[pi].child_guids.push(move g)
+                }
+            }
+        }
+    }
+}
+
+/// Performs a 3-way Firefox Sync bookmark tree merge producing a guaranteed-valid tree.
+pub fn merge_bookmark_trees(base: BookmarkTree, local: BookmarkTree, remote: BookmarkTree) -> MergeReport {
+    let b_idx = rebuild_idx_map(base.nodes.view_of())
+    let l_idx = rebuild_idx_map(local.nodes.view_of())
+    let r_idx = rebuild_idx_map(remote.nodes.view_of())
+    let root_guid = if !local.root_guid.is_empty() { local.root_guid.clone() } else { ROOT_GUID.clone() }
+    let all_guids = collect_union_guids(base, local, remote)
+
+    let merged_nodes: Vec<TreeNode> = []
+    let added: u64 = 0u64
+    let deleted: u64 = 0u64
+    let updated: u64 = 0u64
+    let moved: u64 = 0u64
+
+    for gi in 0u64..all_guids.len() {
+        let g = all_guids[gi]
+        let b_pos = map_index_opt(b_idx, g)
+        let l_pos = map_index_opt(l_idx, g)
+        let r_pos = map_index_opt(r_idx, g)
+
+        match (l_pos, r_pos) {
+            (.Some(li), .Some(ri)) => {
+                let b_opt: Option<TreeNode> = match b_pos {
+                    .Some(bi) => .Some(base.nodes[bi].clone()),
+                    .None => .None,
+                }
+                let (mnode, upd, mv) = build_merged_node_two_sides(b_opt, local.nodes[li], remote.nodes[ri])
+                if upd { updated += 1u64 }
+                if mv { moved += 1u64 }
+                merged_nodes.push(move mnode)
+            }
+            (.Some(li), .None) => {
+                let lnode = local.nodes[li]
+                if b_pos is .Some(bi) {
+                    let bnode = base.nodes[bi]
+                    let keep = g == root_guid || node_content_changed(lnode, bnode) || node_moved(lnode, bnode)
+                    if keep {
+                        merged_nodes.push(clone_node_no_children(lnode))
+                    } else {
+                        deleted += 1u64
+                    }
+                } else {
+                    merged_nodes.push(clone_node_no_children(lnode))
+                    added += 1u64
+                }
+            }
+            (.None, .Some(ri)) => {
+                let rnode = remote.nodes[ri]
+                if b_pos is .Some(bi) {
+                    let bnode = base.nodes[bi]
+                    let keep = g == root_guid || node_content_changed(rnode, bnode) || node_moved(rnode, bnode)
+                    if keep {
+                        merged_nodes.push(clone_node_no_children(rnode))
+                    } else {
+                        deleted += 1u64
+                    }
+                } else {
+                    merged_nodes.push(clone_node_no_children(rnode))
+                    added += 1u64
+                }
+            }
+            (.None, .None) => {
+                deleted += 1u64
+            }
+        }
+    }
+
+    let idx_map = rebuild_idx_map(merged_nodes.view_of())
+    if !idx_map.contains(root_guid) {
+        merged_nodes.push(make_folder(root_guid, "", "Root", 0u64, []))
+        idx_map.insert(root_guid.clone(), merged_nodes.len() - 1u64)
+    }
+
+    let deduped = dedup_bookmarks_in_place(mut merged_nodes)
+    idx_map = rebuild_idx_map(merged_nodes.view_of())
+
+    // Ensure root has empty parent_guid; rescue orphans whose parent disappeared or is non-folder.
+    let rescued: u64 = 0u64
+    let need_unfiled = false
+    for i in 0u64..merged_nodes.len() {
+        if merged_nodes[i].guid == root_guid {
+            merged_nodes[i].parent_guid = ""
+            merged_nodes[i].kind = .Folder
+            continue
+        }
+        let pg = merged_nodes[i].parent_guid.clone()
+        let parent_ok = match map_index_opt(idx_map, pg) {
+            .Some(pi) => pg != merged_nodes[i].guid && merged_nodes[pi].kind == .Folder,
+            .None => false,
+        }
+        if !parent_ok {
+            need_unfiled = true
+        }
+    }
+    if need_unfiled && !idx_map.contains(UNFILED_GUID) {
+        merged_nodes.push(make_folder(UNFILED_GUID, root_guid, "Unfiled Bookmarks", 0u64, []))
+        idx_map.insert(UNFILED_GUID.clone(), merged_nodes.len() - 1u64)
+    }
+    for i in 0u64..merged_nodes.len() {
+        if merged_nodes[i].guid == root_guid {
+            continue
+        }
+        let pg = merged_nodes[i].parent_guid.clone()
+        let parent_ok = match map_index_opt(idx_map, pg) {
+            .Some(pi) => pg != merged_nodes[i].guid && merged_nodes[pi].kind == .Folder,
+            .None => false,
+        }
+        if !parent_ok {
+            let fallback = if merged_nodes[i].guid == UNFILED_GUID { root_guid.clone() } else { UNFILED_GUID.clone() }
+            merged_nodes[i].parent_guid = move fallback
+            rescued += 1u64
+        }
+    }
+
+    // Break any parent-pointer cycles created by concurrent moves (e.g. A->B locally, B->A remotely).
+    let cycles_broken: u64 = 0u64
+    let n_total = merged_nodes.len()
+    for i in 0u64..n_total {
+        let cur = i
+        let steps: u64 = 0u64
+        let is_cyclic = false
+        loop {
+            if merged_nodes[cur].guid == root_guid {
+                break
+            }
+            if steps >= n_total {
+                is_cyclic = true
+                break
+            }
+            let .Some(p_i) = map_index_opt(idx_map, merged_nodes[cur].parent_guid) else {
+                is_cyclic = true
+                break
+            }
+            cur = p_i
+            steps += 1u64
+        }
+        if is_cyclic {
+            if !idx_map.contains(UNFILED_GUID) {
+                merged_nodes.push(make_folder(UNFILED_GUID, root_guid, "Unfiled Bookmarks", 0u64, []))
+                idx_map.insert(UNFILED_GUID.clone(), merged_nodes.len() - 1u64)
+                n_total = merged_nodes.len()
+            }
+            let fallback = if merged_nodes[i].guid == UNFILED_GUID { root_guid.clone() } else { UNFILED_GUID.clone() }
+            merged_nodes[i].parent_guid = move fallback
+            cycles_broken += 1u64
+        }
+    }
+
+    rebuild_folder_children(mut merged_nodes, idx_map, local, l_idx, remote, r_idx)
+
+    MergeReport {
+        tree: BookmarkTree {
+            root_guid: move root_guid,
+            nodes: move merged_nodes,
+        },
+        added: added,
+        deleted: deleted,
+        updated: updated,
+        moved: moved,
+        deduped: deduped,
+        rescued_orphans: rescued,
+        cycles_broken: cycles_broken,
+    }
+}
