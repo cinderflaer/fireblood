@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/cinderflaer/fireblood.svg)](https://bloodpkg.org/pkg/cinderflaer/fireblood/)
+
 <p align="center">
   <img src="docs/assets/fireblood-header.svg" alt="Octopus" width="100%">
 </p>
