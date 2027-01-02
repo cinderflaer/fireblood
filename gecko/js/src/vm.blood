@@ -4241,10 +4241,23 @@ priv fn js_json_push_escaped(mut out: std.bytes.Bytes, s: str) {
     out.push_byte(34u8)
 }
 
-priv fn js_stringify_into(vm: JsVm, val: JsVal, mut out: std.bytes.Bytes, depth: u32) {
-    if depth > 16u32 {
-        out.push_str("null")
-        return
+priv fn vec_contains_u32(xs: [u32], needle: u32) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+priv fn js_stringify_into(
+    vm: JsVm,
+    val: JsVal,
+    mut out: std.bytes.Bytes,
+    mut seen_objs: Vec<u32>,
+    mut seen_arrs: Vec<u32>,
+    depth: u32,
+) -> Result<(), str> {
+    if depth > 64u32 {
+        return .Err("RangeError: Maximum JSON stringify depth exceeded")
     }
     match val {
         .Undefined | .Func(_) | .NativeFn(_) | .Noop | .Null => out.push_str("null"),
@@ -4256,37 +4269,53 @@ priv fn js_stringify_into(vm: JsVm, val: JsVal, mut out: std.bytes.Bytes, depth:
         },
         .Str(s) => js_json_push_escaped(mut out, s),
         .Arr(aid) => {
+            if vec_contains_u32(seen_arrs.view_of(), aid) {
+                return .Err("TypeError: Converting circular structure to JSON")
+            }
             let ai = aid.to_u64()
             if ai >= vm.arrs.len() {
                 out.push_str("[]")
-                return
+                return .Ok(())
             }
+            seen_arrs.push(aid)
             out.push_byte(91u8)
             let n = vm.arrs[ai].items.len()
             for i in 0u64..n {
                 if i > 0u64 { out.push_byte(44u8) }
-                js_stringify_into(vm, vm.arrs[ai].items[i].clone(), mut out, depth + 1u32)
+                if js_stringify_into(vm, vm.arrs[ai].items[i].clone(), mut out, mut seen_objs, mut seen_arrs, depth + 1u32) is .Err(e) {
+                    let _ = seen_arrs.pop() catch { NotFound { .. } => 0u32 }
+                    return .Err(e.clone())
+                }
             }
             out.push_byte(93u8)
+            let _ = seen_arrs.pop() catch { NotFound { .. } => 0u32 }
         }
         .Obj(oid) => {
+            if obj_get_own(vm, oid, "__is_bigint").is_some() {
+                return .Err("TypeError: Do not know how to serialize a BigInt")
+            }
+            if vec_contains_u32(seen_objs.view_of(), oid) {
+                return .Err("TypeError: Converting circular structure to JSON")
+            }
             let oi = oid.to_u64()
             if oi >= vm.objs.len() {
                 out.push_str("{}")
-                return
+                return .Ok(())
             }
             if obj_get_own(vm, oid, "__is_raw_json").is_some() {
                 if obj_get_own(vm, oid, "rawJSON") is .Some(.Str(raw_j)) {
                     out.push_str(raw_j)
-                    return
+                    return .Ok(())
                 }
             }
+            seen_objs.push(oid)
+            let hide_cause = obj_get_own(vm, oid, "__non_enum_cause").is_some()
             out.push_byte(123u8)
             let wrote = false
             let n = vm.objs[oi].keys.len()
             for i in 0u64..n {
                 let k = vm.objs[oi].keys[i]
-                if k.starts_with("__") {
+                if !obj_key_is_enumerable(vm, oid, hide_cause, k) {
                     continue
                 }
                 let v = vm.objs[oi].vals[i].clone()
@@ -4296,18 +4325,25 @@ priv fn js_stringify_into(vm: JsVm, val: JsVal, mut out: std.bytes.Bytes, depth:
                 if wrote { out.push_byte(44u8) }
                 js_json_push_escaped(mut out, k)
                 out.push_byte(58u8)
-                js_stringify_into(vm, v, mut out, depth + 1u32)
+                if js_stringify_into(vm, v, mut out, mut seen_objs, mut seen_arrs, depth + 1u32) is .Err(e) {
+                    let _ = seen_objs.pop() catch { NotFound { .. } => 0u32 }
+                    return .Err(e.clone())
+                }
                 wrote = true
             }
             out.push_byte(125u8)
+            let _ = seen_objs.pop() catch { NotFound { .. } => 0u32 }
         }
         _ => out.push_str("{}"),
     }
+    .Ok(())
 }
 
 priv fn js_stringify_val(vm: JsVm, val: JsVal, depth: u32) -> str {
     let out = std.bytes.Bytes.with_capacity(64u64)
-    js_stringify_into(vm, val, mut out, depth)
+    let seen_objs: Vec<u32> = []
+    let seen_arrs: Vec<u32> = []
+    let _ = js_stringify_into(vm, val, mut out, mut seen_objs, mut seen_arrs, depth)
     out.to_str() catch { Malformed { .. } => "null" }
 }
 
@@ -4343,12 +4379,13 @@ priv fn js_stringify_full_into(
     has_allow: bool,
     allow_keys: [str],
     indent: str,
+    mut seen_objs: Vec<u32>,
+    mut seen_arrs: Vec<u32>,
     depth: u32,
     mut out: std.bytes.Bytes,
-) -> bool needs { std.sys.Random } {
-    if depth > 16u32 {
-        out.push_str("null")
-        return true
+) -> Result<bool, str> needs { std.sys.Random } {
+    if depth > 64u32 {
+        return .Err("RangeError: Maximum JSON stringify depth exceeded")
     }
     let val = val_in.clone()
     if val is .Obj(oid) {
@@ -4360,29 +4397,33 @@ priv fn js_stringify_full_into(
         val = vm_call_closure_sync_this(mut vm, mut doc, rcid, [.Str(key.clone()), val.clone()], holder)
     }
     match val {
-        .Undefined | .Func(_) | .NativeFn(_) | .Noop => false,
-        .Null => { out.push_str("null"); true }
-        .Bool(b) => { out.push_str(if b { "true" } else { "false" }); true }
+        .Undefined | .Func(_) | .NativeFn(_) | .Noop => .Ok(false),
+        .Null => { out.push_str("null"); .Ok(true) }
+        .Bool(b) => { out.push_str(if b { "true" } else { "false" }); .Ok(true) }
         .Num(n) => {
             if n != n || n == 1.0 / 0.0 || n == -1.0 / 0.0 {
                 out.push_str("null")
             } else {
                 out.push_str(format_js_num(n))
             }
-            true
+            .Ok(true)
         }
-        .Str(s) => { js_json_push_escaped(mut out, s); true }
+        .Str(s) => { js_json_push_escaped(mut out, s); .Ok(true) }
         .Arr(aid) => {
+            if vec_contains_u32(seen_arrs.view_of(), aid) {
+                return .Err("TypeError: Converting circular structure to JSON")
+            }
             let ai = aid.to_u64()
             if ai >= vm.arrs.len() {
                 out.push_str("[]")
-                return true
+                return .Ok(true)
             }
             let n = vm.arrs[ai].items.len()
             if n == 0u64 {
                 out.push_str("[]")
-                return true
+                return .Ok(true)
             }
+            seen_arrs.push(aid)
             let snap = vm.arrs[ai].items.clone()
             out.push_byte(91u8)
             for i in 0u64..n {
@@ -4390,10 +4431,16 @@ priv fn js_stringify_full_into(
                 if !indent.is_empty() {
                     js_json_push_nl_indent(mut out, indent, depth + 1u32)
                 }
-                let wrote_item = js_stringify_full_into(
+                let wrote_item = match js_stringify_full_into(
                     mut vm, mut doc, .Arr(aid), "$i", snap[i].clone(),
-                    repl_fn, has_allow, allow_keys, indent, depth + 1u32, mut out,
-                )
+                    repl_fn, has_allow, allow_keys, indent, mut seen_objs, mut seen_arrs, depth + 1u32, mut out,
+                ) {
+                    .Ok(w) => w,
+                    .Err(e) => {
+                        let _ = seen_arrs.pop() catch { NotFound { .. } => 0u32 }
+                        return .Err(e.clone())
+                    }
+                }
                 if !wrote_item {
                     out.push_str("null")
                 }
@@ -4402,20 +4449,29 @@ priv fn js_stringify_full_into(
                 js_json_push_nl_indent(mut out, indent, depth)
             }
             out.push_byte(93u8)
-            true
+            let _ = seen_arrs.pop() catch { NotFound { .. } => 0u32 }
+            .Ok(true)
         }
         .Obj(oid) => {
+            if obj_get_own(vm, oid, "__is_bigint").is_some() {
+                return .Err("TypeError: Do not know how to serialize a BigInt")
+            }
+            if vec_contains_u32(seen_objs.view_of(), oid) {
+                return .Err("TypeError: Converting circular structure to JSON")
+            }
             let oi = oid.to_u64()
             if oi >= vm.objs.len() {
                 out.push_str("{}")
-                return true
+                return .Ok(true)
             }
             if obj_get_own(vm, oid, "__is_raw_json").is_some() {
                 if obj_get_own(vm, oid, "rawJSON") is .Some(.Str(raw_j)) {
                     out.push_str(raw_j)
-                    return true
+                    return .Ok(true)
                 }
             }
+            seen_objs.push(oid)
+            let hide_cause = obj_get_own(vm, oid, "__non_enum_cause").is_some()
             let ks: Vec<str> = if has_allow {
                 let tmp: Vec<str> = Vec.with_capacity(allow_keys.len())
                 for ai in 0u64..allow_keys.len() {
@@ -4429,17 +4485,23 @@ priv fn js_stringify_full_into(
             let wrote = false
             for i in 0u64..ks.len() {
                 let k = ks[i]
-                if k.starts_with("__") {
+                if !obj_key_is_enumerable(vm, oid, hide_cause, k) {
                     continue
                 }
                 let .Some(fv) = obj_get_own(vm, oid, k) else {
                     continue
                 }
                 let entry_buf = std.bytes.Bytes.with_capacity(32u64)
-                let ok_v = js_stringify_full_into(
+                let ok_v = match js_stringify_full_into(
                     mut vm, mut doc, .Obj(oid), k, fv,
-                    repl_fn, has_allow, allow_keys, indent, depth + 1u32, mut entry_buf,
-                )
+                    repl_fn, has_allow, allow_keys, indent, mut seen_objs, mut seen_arrs, depth + 1u32, mut entry_buf,
+                ) {
+                    .Ok(w) => w,
+                    .Err(e) => {
+                        let _ = seen_objs.pop() catch { NotFound { .. } => 0u32 }
+                        return .Err(e.clone())
+                    }
+                }
                 if !ok_v {
                     continue
                 }
@@ -4453,6 +4515,7 @@ priv fn js_stringify_full_into(
                 body.push_bytes(entry_buf.view_of())
                 wrote = true
             }
+            let _ = seen_objs.pop() catch { NotFound { .. } => 0u32 }
             if !wrote {
                 out.push_str("{}")
             } else {
@@ -4463,9 +4526,9 @@ priv fn js_stringify_full_into(
                 }
                 out.push_byte(125u8)
             }
-            true
+            .Ok(true)
         }
-        _ => { out.push_str("{}"); true }
+        _ => { out.push_str("{}"); .Ok(true) }
     }
 }
 
@@ -4592,6 +4655,9 @@ priv fn vm_call_obj_prim_str(
     val: JsVal,
 ) -> Result<str, str> needs { std.sys.Random } {
     if val is .Obj(oid) {
+        if bigint_get_i64(vm, val) is .Some(bi) {
+            return .Ok(fmt_i64_radix(bi, 10u64))
+        }
         if obj_get_own(vm, oid, "__is_error").is_some() {
             let nm = match obj_get_own(vm, oid, "name") { .Some(.Str(s)) => s, _ => "Error" }
             let msg = match obj_get_own(vm, oid, "message") { .Some(.Str(s)) => s, _ => "" }
@@ -7717,23 +7783,19 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                 if !charge_bulk_fuel(mut vm, 4u64) {
                     return .Err("FuelExhausted")
                 }
-                let has_tojson = v is .Obj(void_id) && obj_get_own(vm, void_id, "toJSON") is .Some(.Func(_))
-                if repl_fn.is_none() && !has_allow && indent.is_empty() && !has_tojson {
-                    if v is .Undefined || v is .Func(_) || v is .NativeFn(_) {
-                        .Ok(.Undefined)
-                    } else {
-                        .Ok(.Str(js_stringify_val(vm, v, 0u32)))
-                    }
+                let root_holder = alloc_obj(mut vm)
+                obj_set(mut vm, root_holder, "", v.clone())
+                let out = std.bytes.Bytes.with_capacity(64u64)
+                let seen_objs: Vec<u32> = []
+                let seen_arrs: Vec<u32> = []
+                let ok = match js_stringify_full_into(mut vm, mut doc, .Obj(root_holder), "", v, repl_fn, has_allow, allow_keys.view_of(), indent, mut seen_objs, mut seen_arrs, 0u32, mut out) {
+                    .Ok(w) => w,
+                    .Err(e) => return .Err(e.clone()),
+                }
+                if !ok {
+                    .Ok(.Undefined)
                 } else {
-                    let root_holder = alloc_obj(mut vm)
-                    obj_set(mut vm, root_holder, "", v.clone())
-                    let out = std.bytes.Bytes.with_capacity(64u64)
-                    let ok = js_stringify_full_into(mut vm, mut doc, .Obj(root_holder), "", v, repl_fn, has_allow, allow_keys.view_of(), indent, 0u32, mut out)
-                    if !ok {
-                        .Ok(.Undefined)
-                    } else {
-                        .Ok(.Str(out.to_str() catch { Malformed { .. } => "null" }))
-                    }
+                    .Ok(.Str(out.to_str() catch { Malformed { .. } => "null" }))
                 }
             } else if method == "parse" {
                 let raw = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
@@ -10512,6 +10574,13 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                             if !vm_throw_val(mut vm, .Str(move msg)) { return false }
                         }
                     }
+                } else if bigint_get_i64(vm, lhs).is_some() || bigint_get_i64(vm, rhs).is_some() {
+                    match bigint_mixed_binop(bop, lhs, rhs, bigint_get_i64(vm, lhs), bigint_get_i64(vm, rhs)) {
+                        .Ok(res) => vm.stack.push(move res)
+                        .Err(msg) => {
+                            if !vm_throw_val(mut vm, .Str(move msg)) { return false }
+                        }
+                    }
                 } else if bop == .In {
                     if rhs is .Obj(poid) && obj_get_own(vm, poid, "__is_proxy").is_some() {
                         match proxy_has_trap(mut vm, mut doc, poid, js_val_to_str(lhs)) {
@@ -10812,6 +10881,80 @@ priv struct SetLikeRec {
     oid: u32,
     has_fn: JsVal,
     keys_fn: JsVal,
+}
+
+priv fn bigint_cmp_f64(bi: i64, nf: f64) -> Option<i32> {
+    if nf != nf { return .None }
+    if nf == 1.0 / 0.0 { return .Some(-1) }
+    if nf == -1.0 / 0.0 { return .Some(1) }
+    let bi_f = bi.to_f64()
+    if nf < bi_f - 1.0 { return .Some(1) }
+    if nf > bi_f + 1.0 { return .Some(-1) }
+    let fl = if nf < 0.0 && nf.to_i64().to_f64() != nf { nf.to_i64() - 1i64 } else { nf.to_i64() }
+    if bi < fl { .Some(-1) }
+    else if bi > fl { .Some(1) }
+    else if nf > fl.to_f64() { .Some(-1) }
+    else { .Some(0) }
+}
+
+priv fn bigint_mixed_binop(bop: BinOpKind, lhs: JsVal, rhs: JsVal, ba_opt: Option<i64>, bb_opt: Option<i64>) -> Result<JsVal, str> {
+    let bi_left = ba_opt.is_some()
+    let bi = ba_opt ?? (bb_opt ?? 0i64)
+    let other: JsVal = if bi_left { rhs.clone() } else { lhs.clone() }
+    match bop {
+        .StrictEq => .Ok(.Bool(false)),
+        .StrictNeq => .Ok(.Bool(true)),
+        .Add => {
+            if lhs is .Str(_) || rhs is .Str(_) {
+                let ls = if ba_opt.is_some() { fmt_i64_radix(bi, 10u64) } else { js_val_to_str(lhs) }
+                let rs = if bb_opt.is_some() { fmt_i64_radix(bi, 10u64) } else { js_val_to_str(rhs) }
+                .Ok(.Str("${ls}${rs}"))
+            } else {
+                .Err("TypeError: Cannot mix BigInt and other types, use explicit conversions")
+            }
+        }
+        .Eq | .Neq => {
+            let eq = match other {
+                .Num(nf) => bigint_cmp_f64(bi, nf) is .Some(0),
+                .Bool(b) => bi == (if b { 1i64 } else { 0i64 }),
+                .Str(s) => match parse_bigint_str(s) { .Ok(sv) => bi == sv, .Err(_) => false },
+                _ => false,
+            }
+            .Ok(.Bool(if bop == .Eq { eq } else { !eq }))
+        }
+        .Lt | .Lte | .Gt | .Gte => {
+            let ord_opt: Option<i32> = match other {
+                .Num(nf) => match bigint_cmp_f64(bi, nf) {
+                    .Some(o) => .Some(if bi_left { o } else { -o }),
+                    .None => .None,
+                },
+                .Bool(b) => {
+                    let bv: i64 = if b { 1i64 } else { 0i64 }
+                    let o: i32 = if bi < bv { -1 } else if bi > bv { 1 } else { 0 }
+                    .Some(if bi_left { o } else { -o })
+                }
+                .Str(s) => match parse_bigint_str(s) {
+                    .Ok(sv) => {
+                        let o: i32 = if bi < sv { -1 } else if bi > sv { 1 } else { 0 }
+                        .Some(if bi_left { o } else { -o })
+                    }
+                    .Err(_) => .None,
+                },
+                _ => .None,
+            }
+            let ok = match ord_opt {
+                .None => false,
+                .Some(o) => match bop {
+                    .Lt => o < 0,
+                    .Lte => o <= 0,
+                    .Gt => o > 0,
+                    _ => o >= 0,
+                },
+            }
+            .Ok(.Bool(ok))
+        }
+        _ => .Err("TypeError: Cannot mix BigInt and other types, use explicit conversions"),
+    }
 }
 
 priv fn text_sel_clamp(raw: f64, max_len: u64) -> u64 {
