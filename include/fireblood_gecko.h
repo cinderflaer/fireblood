@@ -1,4 +1,3 @@
-
 #ifndef FIREBLOOD_GECKO_H
 #define FIREBLOOD_GECKO_H
 
@@ -12296,6 +12295,48 @@ uint8_t fb_http_wt_err_from_nsresult(
     uint32_t ns_err,
     uint32_t base,
     uint32_t end);
+
+/* ---------- GARGO Wave 4: PLDHashTable / nsTArray / Props / WildCard ---------- */
+
+uint32_t fb_xpcom_pld_hash1(
+    uint32_t hash0,
+    uint32_t hash_shift);
+
+uint32_t fb_xpcom_pld_hash2(
+    uint32_t hash0,
+    uint32_t hash_shift,
+    uint32_t *out_mask);
+
+uint32_t fb_xpcom_pld_max_load(
+    uint32_t cap);
+
+uint32_t fb_xpcom_pld_max_load_growth_fail(
+    uint32_t cap);
+
+uint32_t fb_xpcom_pld_min_load(
+    uint32_t cap);
+
+uint32_t fb_xpcom_pld_compute_key_hash(
+    uint32_t scrambled);
+
+int32_t fb_xpcom_tarray_twice_fits_u32(
+    uint64_t capacity,
+    uint64_t elem_size);
+
+int32_t fb_xpcom_props_is_eol_u16(
+    uint16_t ch);
+
+int32_t fb_xpcom_wildcard_alpha(
+    uint32_t ch);
+
+int32_t fb_xpcom_wildcard_alnum(
+    uint32_t ch);
+
+uint32_t fb_xpcom_wildcard_lower(
+    uint32_t ch);
+
+uint32_t fb_xpcom_wildcard_upper(
+    uint32_t ch);
 
 #if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
 static_assert(sizeof(FbSurfaceStats) == 80 && alignof(FbSurfaceStats) == 8, "FbSurfaceStats ABI mismatch");
