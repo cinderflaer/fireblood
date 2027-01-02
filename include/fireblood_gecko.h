@@ -41781,6 +41781,58 @@ int32_t fb_mod_vacm_is_singleton(uint64_t mgr_ptr, uint64_t self_ptr);
 int32_t fb_mod_tqu_unreg_and_empty(int32_t registered, int32_t empty);
 int32_t fb_mod_tqu_shutdown_not_running(int32_t is_shutdown, int32_t is_running);
 
+/* Wave 111: +50 fb_mod_* exports (2201 -> 2251) */
+int32_t fb_mod_iswu_is_begin_node(uint64_t a, uint64_t b);
+int32_t fb_mod_iswu_is_end_node(uint64_t a, uint64_t b);
+int32_t fb_mod_iswu_left_or_break(int32_t code);
+int32_t fb_mod_iswu_same_map_node(uint64_t a, uint64_t b);
+int32_t fb_mod_tmgr3_disallow_or_no_bg_a(int32_t code);
+int32_t fb_mod_tmgr3_disallow_or_no_bg_b(int32_t code);
+int32_t fb_mod_tmgr3_disallow_or_main(int32_t code);
+int32_t fb_mod_xpcin_result_null_a(uint64_t ptr);
+int32_t fb_mod_xpcin_result_null_b(uint64_t ptr);
+int32_t fb_mod_xpcin_nss_shutdown_fail(int32_t rc, int32_t ok);
+int32_t fb_mod_pioib_invalid_handle(int64_t h);
+int32_t fb_mod_pioib_is_std_fd_a(int32_t fd);
+int32_t fb_mod_pioib_is_std_fd_b(int32_t fd);
+int32_t fb_mod_floc_is_zip_with_base(int32_t code);
+int32_t fb_mod_floc_path_mismatch(int32_t ne);
+int32_t fb_mod_floc_both_base_files(int32_t has_a, int32_t has_b);
+int32_t fb_mod_aom_fd_invalid(int32_t fd);
+int32_t fb_mod_aom_bad_stat_range(int32_t err, uint64_t sz, uint64_t off);
+int32_t fb_mod_aom_map_failed(uint64_t img, uint64_t failed);
+int32_t fb_mod_nprof2_self_mismatch(uint64_t a, uint64_t b);
+int32_t fb_mod_nprof2_child_pid_match(int64_t a, int64_t b);
+int32_t fb_mod_nprof2_result_not_ok(uint32_t rc, uint32_t ok);
+int32_t fb_mod_ptrd_getattr_fail(int32_t rc);
+int32_t fb_mod_ptrd_no_wake_or_cpu(uint64_t wake, uint64_t cpu);
+int32_t fb_mod_ptrd_len_mismatch(uint64_t a, uint64_t b);
+int32_t fb_mod_ronl_not_readonly(uint32_t flags, uint32_t ro);
+int32_t fb_mod_ronl_rc_not_ok(int32_t rc, int32_t ok);
+int32_t fb_mod_ronl_vfs_found(uint64_t ptr);
+int32_t fb_mod_jaris_zerr_bad(int32_t zerr, int32_t z_ok, int32_t z_end);
+int32_t fb_mod_jaris_is_inflate(int32_t mode, int32_t inflate);
+int32_t fb_mod_jaris_zerr_not_ok(int32_t zerr, int32_t z_ok);
+int32_t fb_mod_wfct_not_wn_or_global(int32_t code);
+int32_t fb_mod_wfct_chrome_to_content(int32_t orig_c, int32_t tgt_c);
+int32_t fb_mod_wfct_no_subsume_no_dd(int32_t sub, int32_t dd);
+int32_t fb_mod_ewu_prev_is_alpha(int32_t code);
+int32_t fb_mod_ewu_both_pos_valid(int32_t sp, int32_t ep);
+int32_t fb_mod_ewu_at_endbuf(uint64_t a, uint64_t b);
+int32_t fb_mod_exprin_idx_nonzero(uint64_t idx);
+int32_t fb_mod_exprin_ver_mismatch(uint32_t ver, uint32_t exp);
+int32_t fb_mod_exprin_has_suffix(uint64_t len);
+int32_t fb_mod_thr4_canary_pos_imp(int32_t code);
+int32_t fb_mod_thr4_canary_nz_imp(int32_t code);
+int32_t fb_mod_teq3_doomed_or_shut_a(int32_t doomed, int32_t shut);
+int32_t fb_mod_teq3_doomed_or_shut_b(int32_t doomed, int32_t shut);
+int32_t fb_mod_catm_simple_done(uint64_t cur, uint64_t cnt);
+int32_t fb_mod_catm_string_done(uint64_t cur, uint64_t cnt);
+int32_t fb_mod_cpuw_num_cpus_nonpos(int32_t n);
+int32_t fb_mod_cpuw_ratio_over_thresh(double ratio, double thresh);
+int32_t fb_mod_lwc_fd_invalid_win(int32_t fd);
+int32_t fb_mod_lwc_fd_invalid_posix(int32_t fd);
+
 #ifdef __cplusplus
 }
 #endif
