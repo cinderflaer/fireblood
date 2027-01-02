@@ -30989,6 +30989,57 @@ int32_t fb_net_cf2_doom_already_gone(uint32_t mem_only, uint32_t has_handle, uin
 uint32_t fb_net_cf2_throw_mem_guard(uint32_t mem_only, uint32_t opening_file);
 int32_t fb_net_cf2_set_elem_write_timer(uint32_t is_dirty);
 int32_t fb_net_cf2_doom_need_listener(uint32_t has_cb, uint32_t has_handle);
+/* ---------- Wave 116: CacheFileIOManager6 / HttpBaseChannel2 / nsSocketTransport3 / CacheFile3 / CacheStorageService2 (50 exports) ---------- */
+int32_t fb_net_cfio6_idx_state_changed_skip(uint32_t shutting_down, uint32_t has_evictor);
+uint32_t fb_net_cfio6_trash_start_guard(uint32_t shutting_down, uint32_t has_dir, uint32_t has_timer, uint32_t removing);
+int32_t fb_net_cfio6_trash_should_delay(uint32_t elapsed, uint32_t delay_ms);
+int32_t fb_net_cfio6_trash_tries_exhausted(int32_t tries, int32_t max_tries);
+int32_t fb_net_cfio6_trash_leaf_prefix_len_ok(uint64_t leaf_len, uint64_t prefix_len);
+int32_t fb_net_cfio6_trash_is_not_avail(uint32_t rv, uint32_t not_avail_rv);
+int32_t fb_net_cfio6_trash_remove_exists_ok(uint32_t rv_ok, uint32_t exists);
+uint32_t fb_net_cfio6_init_idx_guard(uint32_t is_closed, uint32_t is_special);
+uint32_t fb_net_cfio6_update_idx_guard(uint32_t is_closed, uint32_t is_special);
+int32_t fb_net_cfio6_create_file_warn_exists(uint32_t rv_ok, uint32_t exists);
+int32_t fb_net_hbc2_conv_dcb_dcz_invalid(uint32_t rv_ok, uint32_t is_dcb, uint32_t is_dcz);
+uint32_t fb_net_hbc2_conv_skip_state(uint32_t apply_conv, uint32_t has_applied, uint32_t delivering_alt);
+int32_t fb_net_hbc2_conv_too_many(uint32_t count, uint32_t limit);
+uint32_t fb_net_hbc2_enc_telemetry_mode(uint32_t is_gzip, uint32_t is_deflate, uint32_t is_br, uint32_t is_zstd, uint32_t is_dcb, uint32_t is_dcz);
+uint32_t fb_net_hbc2_class_flags_select(uint32_t third_party_flags, uint32_t first_party_flags);
+int32_t fb_net_hbc2_enc_skip_empty(uint32_t rv_failed, uint32_t is_empty);
+int32_t fb_net_hbc2_enc_is_delim(uint32_t ch, uint32_t is_ascii_space);
+int32_t fb_net_hbc2_enc_has_response(uint32_t has_resp_head);
+int32_t fb_net_hbc2_win_id_cached(uint64_t win_id);
+int32_t fb_net_hbc2_referrer_has_info(uint32_t has_info);
+int32_t fb_net_st3_recover_ip_hint(uint32_t conn_flags, uint32_t ip_hint_flag, uint32_t cond_unknown, uint32_t state_ok);
+int32_t fb_net_st3_recover_state_ok(uint32_t is_resolving, uint32_t is_connecting);
+int32_t fb_net_st3_recover_report_dns(uint32_t is_connecting, uint32_t has_dns, uint32_t not_closed);
+int32_t fb_net_st3_recover_retry_family(uint32_t has_flag, uint32_t cond_unknown, uint32_t is_resolving, uint32_t proxy_resolves);
+int32_t fb_net_st3_trr_zero_addr_block(uint32_t trr_enabled, uint32_t fallback_pref, uint32_t is_zero_addr);
+uint32_t fb_net_st3_msg_closed_action(uint32_t reason_failed, uint32_t is_stream_closed, uint32_t other_closed);
+int32_t fb_net_st3_release_fd_should_leak(uint32_t tearing_down, uint32_t elapsed, uint32_t max_time);
+int32_t fb_net_st3_dns_unknown_proxy_fixup(uint32_t is_unknown_host, uint32_t proxy_transparent, uint32_t proxy_host_empty);
+int32_t fb_net_st3_event_clear_except(uint32_t poll_flags, uint32_t except_flag);
+int32_t fb_net_st3_ready_is_timeout(int32_t out_flags);
+int32_t fb_net_cf3_frecency_update_idx(uint32_t has_handle, uint32_t is_doomed);
+int32_t fb_net_cf3_ctype_update_idx(uint32_t has_handle, uint32_t is_doomed);
+int32_t fb_net_cf3_alt_meta_update_idx(uint32_t has_handle, uint32_t is_doomed);
+int32_t fb_net_cf3_fetched_update_idx(uint32_t has_handle, uint32_t is_doomed);
+int32_t fb_net_cf3_chunk_preload_eligible(uint32_t mem_only, uint32_t is_reader);
+int32_t fb_net_cf3_chunk_ready_or_writer(uint32_t is_ready, uint32_t is_writer);
+int64_t fb_net_cf3_chunk_read_len_min(int64_t remaining, int64_t chunk_size);
+int32_t fb_net_cf3_chunk_past_eof(int64_t off, int64_t data_size);
+int32_t fb_net_cf3_chunk_is_loaded(uint32_t in_chunks, uint32_t in_cached);
+int32_t fb_net_cf3_disk_size_has_handle(uint32_t has_handle);
+int32_t fb_net_css2_shutdown_skip(uint32_t is_shutdown);
+int32_t fb_net_css2_walk_mem_is_running(uint32_t is_running);
+int32_t fb_net_css2_walk_mem_not_memory_only(uint32_t table_type, uint32_t mem_only_type);
+int32_t fb_net_css2_walk_mem_visit_entries(uint32_t visit_entries);
+int32_t fb_net_css2_walk_disk_visit_entries(uint32_t visit_entries);
+int32_t fb_net_css2_walk_disk_yield(uint32_t should_yield);
+int32_t fb_net_css2_drop_pb_is_private(uint32_t has_info, uint32_t is_private);
+int32_t fb_net_css2_mgmt_has_service(uint32_t has_service);
+int32_t fb_net_css2_mgmt_has_target(uint32_t has_target);
+int32_t fb_net_css2_dispatch_has_thread(uint32_t has_thread);
 /* ---------- GARGO Wave 4: PLDHashTable / nsTArray / Props / WildCard ---------- */
 
 
