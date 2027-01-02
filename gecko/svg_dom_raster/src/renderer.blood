@@ -15,6 +15,179 @@ priv struct SvgDef {
     attrs: Vec<fireblood_gecko_expat.XmlAttr>,
 }
 
+@derive(Copy)
+priv struct ClipShape {
+    is_ellipse: bool,
+    a: f64, // x or cx
+    b: f64, // y or cy
+    c: f64, // w or rx
+    d: f64, // h or ry
+}
+
+priv struct ClipDef {
+    id: str,
+    shape: ClipShape,
+}
+
+priv fn grad_average_color(g: GradientRef) -> fireblood_gecko_css_blend_compositing.Rgba8 {
+    let n = g.stops.len()
+    if n == 0u64 {
+        return g.color
+    }
+    if n == 1u64 {
+        return g.stops[0u64].color
+    }
+    // Trapezoidal integral over sorted stops [0..1] for accurate multi-stop mid-tone.
+    let rs = 0.0
+    let gs = 0.0
+    let bs = 0.0
+    let as_ = 0.0
+    let tw = 0.0
+    for i in 0u64..(n - 1u64) {
+        let s0 = g.stops[i]
+        let s1 = g.stops[i + 1u64]
+        let dt = s1.offset - s0.offset
+        if dt > 0.0 {
+            rs += (s0.color.r.to_f64() + s1.color.r.to_f64()) * 0.5 * dt
+            gs += (s0.color.g.to_f64() + s1.color.g.to_f64()) * 0.5 * dt
+            bs += (s0.color.b.to_f64() + s1.color.b.to_f64()) * 0.5 * dt
+            as_ += (s0.color.a.to_f64() + s1.color.a.to_f64()) * 0.5 * dt
+            tw += dt
+        }
+    }
+    if tw <= 0.0 {
+        return g.stops[0u64].color
+    }
+    fireblood_gecko_css_blend_compositing.Rgba8 {
+        r: (rs / tw + 0.5).to_u8(),
+        g: (gs / tw + 0.5).to_u8(),
+        b: (bs / tw + 0.5).to_u8(),
+        a: (as_ / tw + 0.5).to_u8(),
+    }
+}
+
+priv fn build_dashed_path(
+    path: fireblood_gecko_canvas2d_raster.Path2D,
+    dash: [f64],
+    dash_offset: f64,
+) -> Option<fireblood_gecko_canvas2d_raster.Path2D> {
+    let subs = fireblood_gecko_canvas2d_raster.flatten_path(path, fireblood_gecko_canvas2d_raster.affine_identity(), 0.5)
+    let period = 0.0
+    for i in 0u64..dash.len() {
+        period += dash[i]
+    }
+    if period <= 0.0 { return .None }
+    let out = fireblood_gecko_canvas2d_raster.path_new()
+    for si in 0u64..subs.len() {
+        let pts = subs[si].pts
+        let pn = pts.len()
+        if pn < 2u64 { continue }
+        let off = dash_offset
+        while off < 0.0 { off += period }
+        while off >= period { off -= period }
+        let di: u64 = 0u64
+        let rem = dash[0u64]
+        while off > 0.0 {
+            if off < rem {
+                rem -= off
+                off = 0.0
+            } else {
+                off -= rem
+                di = (di + 1u64) % dash.len()
+                rem = dash[di]
+            }
+        }
+        let seg_count = if subs[si].closed { pn } else { pn - 1u64 }
+        for pi in 0u64..seg_count {
+            let p0 = pts[pi]
+            let p1 = pts[(pi + 1u64) % pn]
+            let dx = p1.x - p0.x
+            let dy = p1.y - p0.y
+            let seg_len = fireblood_gecko_canvas2d_raster.c2d_sqrt(dx * dx + dy * dy)
+            if seg_len <= 1e-6 { continue }
+            let pos = 0.0
+            while pos < seg_len {
+                let left = seg_len - pos
+                let step = if rem < left { rem } else { left }
+                if (di & 1u64) == 0u64 && step > 0.0 {
+                    let t0 = pos / seg_len
+                    let t1 = (pos + step) / seg_len
+                    let ok = try {
+                        fireblood_gecko_canvas2d_raster.path_move_to(mut out, p0.x + dx * t0, p0.y + dy * t0)?
+                        fireblood_gecko_canvas2d_raster.path_line_to(mut out, p0.x + dx * t1, p0.y + dy * t1)?
+                        true
+                    } catch {
+                        fireblood_gecko_canvas2d_raster.CanvasError.InvalidDimensions
+                        | fireblood_gecko_canvas2d_raster.CanvasError.TooManyCommands
+                        | fireblood_gecko_canvas2d_raster.CanvasError.StackOverflow
+                        | fireblood_gecko_canvas2d_raster.CanvasError.StackUnderflow
+                        | fireblood_gecko_canvas2d_raster.CanvasError.InvalidArgument => false
+                    }
+                    if !ok { return .Some(out) }
+                }
+                pos += step
+                rem -= step
+                if rem <= 1e-6 {
+                    di = (di + 1u64) % dash.len()
+                    rem = dash[di]
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn point_in_clip(shape: ClipShape, x: f64, y: f64) -> bool {
+    if shape.is_ellipse {
+        if shape.c <= 0.0 || shape.d <= 0.0 { return false }
+        let nx = (x - shape.a) / shape.c
+        let ny = (y - shape.b) / shape.d
+        nx * nx + ny * ny <= 1.0
+    } else {
+        x >= shape.a && x <= shape.a + shape.c && y >= shape.b && y <= shape.b + shape.d
+    }
+}
+
+priv fn find_clip_shape(clips: [ClipDef], clip_id: str) -> Option<ClipShape> {
+    if clip_id.is_empty() { return .None }
+    for i in 0u64..clips.len() {
+        if clips[i].id == clip_id {
+            return .Some(clips[i].shape)
+        }
+    }
+    .None
+}
+
+priv fn apply_clip_restore(
+    mut canvas: fireblood_gecko_canvas2d_raster.CanvasSurface,
+    snapshot: [u8],
+    shape: ClipShape,
+    ctm: fireblood_gecko_canvas2d_raster.Affine2D,
+) {
+    let det = ctm.a * ctm.d - ctm.b * ctm.c
+    if det > -1e-12 && det < 1e-12 { return }
+    let inv_det = 1.0 / det
+    let w = canvas.width
+    let h = canvas.height
+    for py in 0u64..h {
+        let cy = py.to_f64() + 0.5
+        for px in 0u64..w {
+            let cx = px.to_f64() + 0.5
+            let tx = cx - ctm.e
+            let ty = cy - ctm.f
+            let lx = (ctm.d * tx - ctm.c * ty) * inv_det
+            let ly = (-ctm.b * tx + ctm.a * ty) * inv_det
+            if !point_in_clip(shape, lx, ly) {
+                let idx = (py * w + px) * 4u64
+                canvas.pixels[idx] = snapshot[idx]
+                canvas.pixels[idx + 1u64] = snapshot[idx + 1u64]
+                canvas.pixels[idx + 2u64] = snapshot[idx + 2u64]
+                canvas.pixels[idx + 3u64] = snapshot[idx + 3u64]
+            }
+        }
+    }
+}
+
 priv fn clone_xml_attrs(attrs: [fireblood_gecko_expat.XmlAttr]) -> Vec<fireblood_gecko_expat.XmlAttr> {
     let out: Vec<fireblood_gecko_expat.XmlAttr> = Vec.with_capacity<fireblood_gecko_expat.XmlAttr>(attrs.len())
     for i in 0u64..attrs.len() {
@@ -40,7 +213,7 @@ priv fn resolve_paint(
         .Url { id } => {
             for i in 0u64..grads.len() {
                 if grads[i].id == id && grads[i].has_stop {
-                    return .Some(grads[i].color)
+                    return .Some(grad_average_color(grads[i]))
                 }
             }
             .None
@@ -53,8 +226,15 @@ priv fn paint_shape(
     path: fireblood_gecko_canvas2d_raster.Path2D,
     st: SvgStyle,
     grads: [GradientRef],
+    clips: [ClipDef],
 ) {
     if st.display_none { return }
+    let active_clip = find_clip_shape(clips, st.clip_id)
+    let snap: Vec<u8> = if active_clip.is_some() {
+        canvas.pixels.clone()
+    } else {
+        []
+    }
     canvas.state.ctm = st.ctm
     canvas.state.blend_mode = fireblood_gecko_css_blend_compositing.BlendMode.Normal
 
@@ -78,8 +258,18 @@ priv fn paint_shape(
             fireblood_gecko_canvas2d_raster.set_line_cap(mut canvas, st.stroke_linecap)
             fireblood_gecko_canvas2d_raster.set_line_join(mut canvas, st.stroke_linejoin)
             fireblood_gecko_canvas2d_raster.set_miter_limit(mut canvas, st.miter_limit)
-            fireblood_gecko_canvas2d_raster.stroke_path(mut canvas, path)
+            if st.dash_array.len() > 0u64 {
+                if build_dashed_path(path, st.dash_array.view_of(), st.dash_offset) is .Some(dp) {
+                    fireblood_gecko_canvas2d_raster.stroke_path(mut canvas, dp)
+                }
+            } else {
+                fireblood_gecko_canvas2d_raster.stroke_path(mut canvas, path)
+            }
         }
+    }
+
+    if active_clip is .Some(cshape) {
+        apply_clip_restore(mut canvas, snap.view_of(), cshape, st.ctm)
     }
 }
 
@@ -237,12 +427,13 @@ priv fn render_primitive(
     attrs: [fireblood_gecko_expat.XmlAttr],
     st_in: SvgStyle,
     grads: [GradientRef],
+    clips: [ClipDef],
 ) {
     let st = clone_svg_style(st_in)
     if tag == "path" {
         if attr_value(attrs, "d") is .Some(d) {
             if svg_path_to_path2d(d) is .Some(p) {
-                paint_shape(mut canvas, p, st, grads)
+                paint_shape(mut canvas, p, st, grads, clips)
             }
         }
     } else if tag == "rect" {
@@ -270,7 +461,7 @@ priv fn render_primitive(
                 | fireblood_gecko_canvas2d_raster.CanvasError.InvalidArgument => false
             }
             if ok {
-                paint_shape(mut canvas, p, st, grads)
+                paint_shape(mut canvas, p, st, grads, clips)
             }
         }
     } else if tag == "circle" {
@@ -278,7 +469,7 @@ priv fn render_primitive(
         let cy = attr_f64(attrs, "cy", 0.0)
         let r = attr_f64(attrs, "r", 0.0)
         if make_ellipse_path(cx, cy, r, r) is .Some(p) {
-            paint_shape(mut canvas, p, st, grads)
+            paint_shape(mut canvas, p, st, grads, clips)
         }
     } else if tag == "ellipse" {
         let cx = attr_f64(attrs, "cx", 0.0)
@@ -286,7 +477,7 @@ priv fn render_primitive(
         let rx = attr_f64(attrs, "rx", 0.0)
         let ry = attr_f64(attrs, "ry", 0.0)
         if make_ellipse_path(cx, cy, rx, ry) is .Some(p) {
-            paint_shape(mut canvas, p, st, grads)
+            paint_shape(mut canvas, p, st, grads, clips)
         }
     } else if tag == "line" {
         let x1 = attr_f64(attrs, "x1", 0.0)
@@ -307,7 +498,7 @@ priv fn render_primitive(
         }
         if ok {
             st.fill = .None
-            paint_shape(mut canvas, p, st, grads)
+            paint_shape(mut canvas, p, st, grads, clips)
         }
     } else if tag == "polygon" || tag == "polyline" {
         if attr_value(attrs, "points") is .Some(pts) {
@@ -315,7 +506,7 @@ priv fn render_primitive(
                 if tag == "polyline" {
                     st.fill = .None
                 }
-                paint_shape(mut canvas, p, st, grads)
+                paint_shape(mut canvas, p, st, grads, clips)
             }
         }
     }
@@ -368,6 +559,8 @@ pub fn render_svg_to_rgba(
     let style_stack: Vec<SvgStyle> = []
     let grads: Vec<GradientRef> = []
     let defs: Vec<SvgDef> = []
+    let clips: Vec<ClipDef> = []
+    let cur_clip_id = ""
     let seen_svg = false
     let in_defs_depth: u64 = 0u64
     let cur_grad_idx: i64 = -1i64
@@ -413,7 +606,44 @@ pub fn render_svg_to_rgba(
                     }
                 }
 
-                if tag == "defs" || tag == "clippath" || tag == "mask" || tag == "symbol" {
+                if tag == "clippath" {
+                    in_defs_depth += 1u64
+                    cur_clip_id = match attr_value(attrs.view_of(), "id") {
+                        .Some(cid) => cid
+                        .None => ""
+                    }
+                    style_stack.push(st)
+                    continue
+                }
+                if !cur_clip_id.is_empty() && in_defs_depth > 0u64 {
+                    if tag == "rect" {
+                        let cx = attr_f64(attrs.view_of(), "x", 0.0)
+                        let cy = attr_f64(attrs.view_of(), "y", 0.0)
+                        let cw = attr_f64(attrs.view_of(), "width", 0.0)
+                        let ch = attr_f64(attrs.view_of(), "height", 0.0)
+                        if cw > 0.0 && ch > 0.0 {
+                            clips.push(ClipDef { id: cur_clip_id.clone(), shape: ClipShape { is_ellipse: false, a: cx, b: cy, c: cw, d: ch } })
+                        }
+                    } else if tag == "circle" {
+                        let cx = attr_f64(attrs.view_of(), "cx", 0.0)
+                        let cy = attr_f64(attrs.view_of(), "cy", 0.0)
+                        let r = attr_f64(attrs.view_of(), "r", 0.0)
+                        if r > 0.0 {
+                            clips.push(ClipDef { id: cur_clip_id.clone(), shape: ClipShape { is_ellipse: true, a: cx, b: cy, c: r, d: r } })
+                        }
+                    } else if tag == "ellipse" {
+                        let cx = attr_f64(attrs.view_of(), "cx", 0.0)
+                        let cy = attr_f64(attrs.view_of(), "cy", 0.0)
+                        let rx = attr_f64(attrs.view_of(), "rx", 0.0)
+                        let ry = attr_f64(attrs.view_of(), "ry", 0.0)
+                        if rx > 0.0 && ry > 0.0 {
+                            clips.push(ClipDef { id: cur_clip_id.clone(), shape: ClipShape { is_ellipse: true, a: cx, b: cy, c: rx, d: ry } })
+                        }
+                    }
+                    style_stack.push(st)
+                    continue
+                }
+                if tag == "defs" || tag == "mask" || tag == "symbol" {
                     in_defs_depth += 1u64
                     style_stack.push(st)
                     continue
@@ -421,9 +651,18 @@ pub fn render_svg_to_rgba(
                 if tag == "lineargradient" || tag == "radialgradient" {
                     in_defs_depth += 1u64
                     if attr_value(attrs.view_of(), "id") is .Some(gid) {
+                        let gt = fireblood_gecko_canvas2d_raster.affine_identity()
+                        if attr_value(attrs.view_of(), "gradienttransform") is .Some(gt_str) {
+                            if fireblood_gecko_svg_path.parse_svg_transform(gt_str) is .Ok(m) {
+                                gt = fireblood_gecko_canvas2d_raster.Affine2D { a: m.a, b: m.b, c: m.c, d: m.d, e: m.e, f: m.f }
+                            }
+                        }
                         cur_grad_idx = grads.len().to_i64()
                         grads.push(GradientRef {
                             id: gid,
+                            is_radial: tag == "radialgradient",
+                            transform: gt,
+                            stops: [],
                             color: fireblood_gecko_css_blend_compositing.Rgba8 { r: 0u8, g: 0u8, b: 0u8, a: 0u8 },
                             has_stop: false,
                         })
@@ -433,7 +672,7 @@ pub fn render_svg_to_rgba(
                 }
                 if tag == "stop" && cur_grad_idx >= 0i64 {
                     let gi = cur_grad_idx.to_u64()
-                    if gi < grads.len() && !grads[gi].has_stop {
+                    if gi < grads.len() {
                         if attr_value(attrs.view_of(), "stop-color") is .Some(sc) {
                             let sclo = ascii_lower_str(sc.trim())
                             let stop_col: Option<fireblood_gecko_css_blend_compositing.Rgba8> = if sclo == "currentcolor" {
@@ -444,8 +683,26 @@ pub fn render_svg_to_rgba(
                             if stop_col is .Some(col) {
                                 let sop = fireblood_gecko_canvas2d_raster.c2d_clamp01(attr_f64(attrs.view_of(), "stop-opacity", 1.0))
                                 let a_scaled = (col.a.to_f64() * sop + 0.5).to_u8()
-                                grads[gi].color = fireblood_gecko_css_blend_compositing.Rgba8 { r: col.r, g: col.g, b: col.b, a: a_scaled }
-                                grads[gi].has_stop = true
+                                let raw_off = match attr_value(attrs.view_of(), "offset") {
+                                    .Some(os) => {
+                                        let ot = os.trim()
+                                        let parsed = svg_parse_f64(ot) ?? 0.0
+                                        if ot.ends_with("%") { parsed * 0.01 } else { parsed }
+                                    }
+                                    .None => 0.0
+                                }
+                                let off = fireblood_gecko_canvas2d_raster.c2d_clamp01(raw_off)
+                                let sc_n = grads[gi].stops.len()
+                                if sc_n > 0u64 {
+                                    let prev_off = grads[gi].stops[sc_n - 1u64].offset
+                                    if off < prev_off { off = prev_off }
+                                }
+                                let sc_final = fireblood_gecko_css_blend_compositing.Rgba8 { r: col.r, g: col.g, b: col.b, a: a_scaled }
+                                grads[gi].stops.push(GradStop { offset: off, color: sc_final })
+                                if !grads[gi].has_stop {
+                                    grads[gi].color = sc_final
+                                    grads[gi].has_stop = true
+                                }
                             }
                         }
                     }
@@ -466,20 +723,23 @@ pub fn render_svg_to_rgba(
                                         ust.ctm = fireblood_gecko_canvas2d_raster.affine_multiply(ust.ctm, tr)
                                     }
                                     apply_attrs_to_style(mut ust, defs[di].attrs.view_of())
-                                    render_primitive(mut canvas, defs[di].tag, defs[di].attrs.view_of(), ust, grads.view_of())
+                                    render_primitive(mut canvas, defs[di].tag, defs[di].attrs.view_of(), ust, grads.view_of(), clips.view_of())
                                     break
                                 }
                             }
                         }
                     } else if is_primitive_tag(tag) {
-                        render_primitive(mut canvas, tag, attrs.view_of(), st, grads.view_of())
+                        render_primitive(mut canvas, tag, attrs.view_of(), st, grads.view_of(), clips.view_of())
                     }
                 }
                 style_stack.push(st)
             }
             .EndElement { local_name, .. } => {
                 let tag = ascii_lower_str(local_name)
-                if tag == "defs" || tag == "clippath" || tag == "mask" || tag == "symbol" {
+                if tag == "clippath" {
+                    if in_defs_depth > 0u64 { in_defs_depth -= 1u64 }
+                    cur_clip_id = ""
+                } else if tag == "defs" || tag == "mask" || tag == "symbol" {
                     if in_defs_depth > 0u64 { in_defs_depth -= 1u64 }
                 } else if tag == "lineargradient" || tag == "radialgradient" {
                     if in_defs_depth > 0u64 { in_defs_depth -= 1u64 }
