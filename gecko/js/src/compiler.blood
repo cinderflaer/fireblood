@@ -34,6 +34,9 @@ pub struct Compiler {
     priv in_gen: bool
     priv super_var: str
     priv param_inits: Vec<ParamInit>
+    priv cur_class_id: u32
+    priv next_class_id: u32
+    priv class_id_stack: Vec<u32>
 }
 
 pub fn Compiler.new(move tokens: Vec<Token>, base_func_id: u32) -> Compiler {
@@ -51,7 +54,14 @@ pub fn Compiler.new(move tokens: Vec<Token>, base_func_id: u32) -> Compiler {
         in_gen: false,
         super_var: "",
         param_inits: [],
+        cur_class_id: 0u32,
+        next_class_id: 1u32,
+        class_id_stack: [],
     }
+}
+
+priv fn mangle_priv(c: Compiler, name: str) -> str {
+    "__priv_c${c.cur_class_id}_${name}"
 }
 
 priv fn next_tmp_name(mut c: Compiler, prefix: str) -> str {
@@ -740,6 +750,11 @@ priv fn compile_class_body(mut c: Compiler, mut chunk: Chunk, is_decl: bool) -> 
     if has_super {
         c.super_var = sup_tmp.clone()
     }
+    let inst_fields_chunk = Chunk.new()
+    let has_inst_fields = false
+    c.class_id_stack.push(c.cur_class_id)
+    c.cur_class_id = c.next_class_id
+    c.next_class_id += 1u32
     if c_expect(mut c, .LBrace, "Expected '{' before class body") {
         while !c_is(c, .RBrace) && !c_is(c, .Eof) && !c.has_err {
             if c_match(mut c, .Semi) {
@@ -770,8 +785,10 @@ priv fn compile_class_body(mut c: Compiler, mut chunk: Chunk, is_decl: bool) -> 
                 }
             }
             let is_gen_m = c_match(mut c, .Star)
+            let is_priv = false
             let mname_opt: Option<str> = match c_peek(c) {
                 .Num(nv) => { c.pos += 1u64; .Some(std.text.show(nv)) }
+                .PrivateIdent(pv) => { c.pos += 1u64; is_priv = true; .Some(mangle_priv(c, pv)) }
                 _ => parse_prop_name(mut c),
             }
             let .Some(mname) = mname_opt else {
@@ -781,12 +798,12 @@ priv fn compile_class_body(mut c: Compiler, mut chunk: Chunk, is_decl: bool) -> 
             if c_is(c, .LParen) {
                 let params = parse_param_list(mut c)
                 let fid = compile_func_body_full(mut c, mname, params.view_of(), false, false, is_async, is_gen_m)
-                let target_ni = if is_static || mname == "constructor" { cls_ni } else { proto_ni }
+                let target_ni = if is_static || (!is_priv && mname == "constructor") { cls_ni } else { proto_ni }
                 let key_s = if accessor_kind == 1u8 {
                     "__get_$mname"
                 } else if accessor_kind == 2u8 {
                     "__set_$mname"
-                } else if !is_static && mname == "constructor" {
+                } else if !is_static && !is_priv && mname == "constructor" {
                     "__ctor"
                 } else {
                     mname
@@ -798,23 +815,69 @@ priv fn compile_class_body(mut c: Compiler, mut chunk: Chunk, is_decl: bool) -> 
                 chunk.emit(.ObjSet)
                 chunk.emit(.Pop)
             } else {
-                if c_match(mut c, .Eq) {
-                    if is_static {
-                        let kci = chunk.add_const(.Str(mname))
-                        chunk.emit(.LoadVar(cls_ni))
-                        chunk.emit(.PushConst(kci))
+                if is_static {
+                    let kci = chunk.add_const(.Str(mname))
+                    chunk.emit(.LoadVar(cls_ni))
+                    chunk.emit(.PushConst(kci))
+                    if c_match(mut c, .Eq) {
+                        let f_async = c.in_async
+                        let f_gen = c.in_gen
+                        c.in_async = false
+                        c.in_gen = false
                         compile_assignment(mut c, mut chunk)
-                        chunk.emit(.ObjSet)
-                        chunk.emit(.Pop)
+                        c.in_async = f_async
+                        c.in_gen = f_gen
                     } else {
-                        let dummy = Chunk.new()
-                        compile_assignment(mut c, mut dummy)
+                        chunk.emit(.PushUndefined)
                     }
+                    chunk.emit(.ObjSet)
+                    chunk.emit(.Pop)
+                } else {
+                    has_inst_fields = true
+                    let f_this_ni = inst_fields_chunk.add_name("this")
+                    let f_kci = inst_fields_chunk.add_const(.Str(mname))
+                    inst_fields_chunk.emit(.LoadVar(f_this_ni))
+                    inst_fields_chunk.emit(.PushConst(f_kci))
+                    if c_match(mut c, .Eq) {
+                        let f_async = c.in_async
+                        let f_gen = c.in_gen
+                        c.in_async = false
+                        c.in_gen = false
+                        compile_assignment(mut c, mut inst_fields_chunk)
+                        c.in_async = f_async
+                        c.in_gen = f_gen
+                    } else {
+                        inst_fields_chunk.emit(.PushUndefined)
+                    }
+                    inst_fields_chunk.emit(.ObjSet)
+                    inst_fields_chunk.emit(.Pop)
                 }
                 c_expect_semi(mut c)
             }
         }
         c_expect(mut c, .RBrace, "Expected '}' after class body")
+    }
+    if has_inst_fields {
+        inst_fields_chunk.emit(.PushUndefined)
+        inst_fields_chunk.emit(.Return)
+        let ifid = c.base_func_id + c.funcs.len().to_u32()
+        c.funcs.push(FuncProto {
+            name: "__init_fields",
+            params: [],
+            chunk: move inst_fields_chunk,
+            is_arrow: false,
+            is_gen: false,
+            is_async: false,
+        })
+        let ikci = chunk.add_const(.Str("__init_fields"))
+        chunk.emit(.LoadVar(cls_ni))
+        chunk.emit(.PushConst(ikci))
+        chunk.emit(.MakeClosure(ifid))
+        chunk.emit(.ObjSet)
+        chunk.emit(.Pop)
+    }
+    c.cur_class_id = c.class_id_stack.pop() catch {
+        NotFound { .. } => 0u32
     }
     c.super_var = saved_super
     chunk.emit(.LoadVar(cls_ni))
@@ -921,6 +984,18 @@ priv fn compile_primary(mut c: Compiler, mut chunk: Chunk) {
         .Ident(name) => {
             let ni = chunk.add_name(name)
             chunk.emit(.LoadVar(ni))
+        }
+        .PrivateIdent(pname) => {
+            if c.cur_class_id == 0u32 {
+                c_fail(mut c, "SyntaxError: Private field '#$pname' must be declared in an enclosing class")
+                chunk.emit(.PushUndefined)
+            } else if c_is(c, .KwIn) {
+                let ci = chunk.add_const(.Str(mangle_priv(c, pname)))
+                chunk.emit(.PushConst(ci))
+            } else {
+                c_fail(mut c, "SyntaxError: Unexpected private identifier '#$pname'")
+                chunk.emit(.PushUndefined)
+            }
         }
         .LParen => {
             c.depth += 1u32
@@ -1115,6 +1190,7 @@ priv fn compile_primary(mut c: Compiler, mut chunk: Chunk) {
                     let ctor_ni = chunk.add_name("__ctor")
                     chunk.emit(.LoadVar(sup_ni))
                     chunk.emit(.GetProp(ctor_ni))
+                    let j_no_ctor = chunk.emit(.JumpIfNullishKeep(0u32))
                     chunk.emit(.MakeArr(0u32))
                     chunk.emit(.LoadVar(this_ni))
                     chunk.emit(.ArrPush)
@@ -1137,6 +1213,7 @@ priv fn compile_primary(mut c: Compiler, mut chunk: Chunk) {
                     }
                     let _ = c_expect(mut c, .RParen, "Expected ')' after super arguments")
                     chunk.emit(.CallMethodSpread(call_ni))
+                    patch_jump(mut chunk, j_no_ctor, chunk.code.len().to_u32())
                 } else {
                     chunk.emit(.LoadVar(sup_ni))
                 }
@@ -1178,8 +1255,22 @@ priv fn compile_postfix(mut c: Compiler, mut chunk: Chunk) {
     let opt_jumps: Vec<u32> = []
     while !c.has_err {
         if c_match(mut c, .Dot) {
-            let .Some(pname) = parse_prop_name(mut c) else {
-                c_fail(mut c, "Expected property name after '.'")
+            let pname_opt: Option<str> = match c_peek(c) {
+                .PrivateIdent(pv) => {
+                    c.pos += 1u64
+                    if c.cur_class_id == 0u32 {
+                        c_fail(mut c, "SyntaxError: Private field '#$pv' must be declared in an enclosing class")
+                        .None
+                    } else {
+                        .Some(mangle_priv(c, pv))
+                    }
+                }
+                _ => parse_prop_name(mut c),
+            }
+            let .Some(pname) = pname_opt else {
+                if !c.has_err {
+                    c_fail(mut c, "Expected property name after '.'")
+                }
                 break
             }
             let ni = chunk.add_name(pname)
@@ -1209,8 +1300,22 @@ priv fn compile_postfix(mut c: Compiler, mut chunk: Chunk) {
                     chunk.emit(.Call(argc))
                 }
             } else {
-                let .Some(pname) = parse_prop_name(mut c) else {
-                    c_fail(mut c, "Expected property name after '?.'")
+                let pname_opt: Option<str> = match c_peek(c) {
+                    .PrivateIdent(pv) => {
+                        c.pos += 1u64
+                        if c.cur_class_id == 0u32 {
+                            c_fail(mut c, "SyntaxError: Private field '#$pv' must be declared in an enclosing class")
+                            .None
+                        } else {
+                            .Some(mangle_priv(c, pv))
+                        }
+                    }
+                    _ => parse_prop_name(mut c),
+                }
+                let .Some(pname) = pname_opt else {
+                    if !c.has_err {
+                        c_fail(mut c, "Expected property name after '?.'")
+                    }
                     break
                 }
                 let ni = chunk.add_name(pname)
