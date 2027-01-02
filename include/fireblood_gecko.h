@@ -26587,6 +26587,58 @@ int32_t fb_sec_pk11_should_use_utility_proc(uint32_t utility_enabled, uint32_t i
 int32_t fb_sec_pk11_can_dispatch_task(uint32_t has_nss, uint32_t rv_succeeded);
 int32_t fb_sec_pk11_add_module_result(uint32_t is_resolve, uint32_t rv_succeeded);
 
+/* Wave 94: Dashboard, BackgroundFileSaver, nsFileStreams, TLSTransportLayer, CacheFileChunk, Http2WebTransportSession, NSSSocketControl, CookieJarSettings */
+int32_t fb_net_dash_is_connected_status(uint32_t status, uint32_t connected_status);
+uint32_t fb_net_dash_timeout_ms(uint32_t timeout_sec);
+int32_t fb_net_dash_should_cancel_timer(uint32_t has_timer);
+int32_t fb_net_dash_should_close_socket(uint32_t has_socket);
+int32_t fb_net_dash_should_cancel_lookup(uint32_t has_cancel);
+int32_t fb_net_dash_is_https_rr(uint32_t has_https_record);
+uint32_t fb_net_bfs_max_thread_count(uint32_t thread_count, uint32_t prev_max);
+int32_t fb_net_bfs_should_use_initial_target(uint32_t has_initial_target);
+int32_t fb_net_bfs_should_update_status(uint32_t prev_succeeded);
+int32_t fb_net_bfs_can_get_signature(uint32_t complete, uint32_t sig_enabled);
+int32_t fb_net_bfs_attention_action(uint32_t requested, uint32_t has_copy_ctx, uint32_t has_bg_et, uint32_t should_interrupt);
+int32_t fb_net_bfs_sha256_available(uint32_t is_empty);
+int32_t fb_net_fstr_tell_deferred(uint32_t is_deferred, uint32_t io_flags, uint32_t append_flag);
+int32_t fb_net_fstr_seek_failed(int64_t cnt);
+uint32_t fb_net_fstr_clamp_io_count(uint32_t count, uint32_t max_i32);
+int32_t fb_net_fstr_read_open_outcome(uint32_t is_closed_err, uint32_t is_failed);
+int32_t fb_net_fstr_can_close(uint32_t is_closed, uint32_t has_fd);
+uint32_t fb_net_fstr_clear_reopen_flag(uint32_t flags, uint32_t reopen_flag);
+int32_t fb_http_tlsl_failed_status_return(uint32_t status_failed, uint32_t is_closed);
+int32_t fb_http_tlsl_rw_sign(int32_t n);
+int32_t fb_http_tlsl_is_would_block(int32_t code, int32_t would_block);
+int32_t fb_http_tlsl_use_transport_status(uint32_t transport_failed, uint32_t is_would_block);
+int32_t fb_http_tlsl_read_eof(uint32_t status_ok, int32_t bytes_read);
+int32_t fb_http_tlsl_has_async_callback(uint32_t has_cb);
+int32_t fb_net_cfc_buf_sufficient(uint32_t cur_size, uint32_t needed_size);
+uint32_t fb_net_cfc_buf_delta(uint32_t new_size, uint32_t cur_size);
+int32_t fb_net_cfc_remove_old_buf(uint32_t read_handles, uint32_t is_current_buf);
+uint32_t fb_net_cfc_updated_data_size(uint32_t offset, uint32_t len, uint32_t cur_data_size);
+int32_t fb_net_cfc_release_should_delete(uint32_t new_refcnt);
+int32_t fb_net_cfc_should_deactivate(uint32_t is_active, uint32_t new_refcnt);
+uint64_t fb_http_h2w2_dgram_queue_inc(uint64_t queued_bytes, uint64_t add_len);
+uint64_t fb_http_h2w2_dgram_queue_dec(uint64_t queued_bytes, uint64_t sent_size);
+int32_t fb_http_h2w2_priority_bucket(int32_t prio, int32_t crit, int32_t imp, int32_t high, int32_t norm);
+int32_t fb_http_h2w2_has_listener(uint32_t has_listener);
+int32_t fb_http_h2w2_can_create_stream(uint32_t init_ok);
+int32_t fb_http_h2w2_should_queue_callback(uint32_t has_stream_id);
+int32_t fb_sec_nssc_is_first_try(uint32_t provider_flags, uint32_t retry_flag);
+int32_t fb_sec_nssc_is_conservative(uint32_t provider_flags, uint32_t conservative_flag);
+int32_t fb_sec_nssc_is_claimed(uint32_t provider_flags, uint32_t speculative_flag);
+int32_t fb_sec_nssc_handshake_type(uint32_t is_full, uint32_t false_started, uint32_t false_start_cb);
+int32_t fb_sec_nssc_early_data_avail(uint32_t sec_ok, uint32_t can_send_early);
+int32_t fb_sec_nssc_drive_guard(uint32_t has_fd, uint32_t is_canceled);
+int32_t fb_sec_nssc_normalize_nss_err(int32_t err_code, int32_t fallback_err);
+int32_t fb_net_cjs_limit_foreign(uint32_t behavior, uint32_t limit_val, uint32_t part_val, uint32_t pref_enabled);
+int32_t fb_net_cjs_block_all_third_party(uint32_t behavior, uint32_t limit_val, uint32_t reject_foreign_val);
+int32_t fb_net_cjs_block_all(uint32_t behavior, uint32_t reject_val);
+int32_t fb_net_cjs_partition_foreign(uint32_t behavior, uint32_t part_val);
+int32_t fb_net_cjs_should_deserialize_perms(uint32_t perms_empty, uint32_t ipc_empty);
+int32_t fb_net_cjs_should_proxy_release_perms(uint32_t is_main_thread, uint32_t perms_empty);
+int32_t fb_net_cjs_is_private_principal(uint32_t has_principal, uint32_t is_private);
+
 /* ---------- GARGO Wave 4: PLDHashTable / nsTArray / Props / WildCard ---------- */
 
 
