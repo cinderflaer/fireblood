@@ -251,11 +251,10 @@ pub fn SurfacePool.create_at(
 
     std.sync.Shared.with_mutex(shard_ref(pool, shard_idx)) { mut s =>
         SurfaceShard.insert_hot(mut s, handle, width, height, eff_stride, format, buf, now_ms, lru)
+        c_add_total(pool, 1u64)
+        c_add_hot(pool, 1u64)
+        c_add_raw(pool, byte_len)
     }
-
-    c_add_total(pool, 1u64)
-    c_add_hot(pool, 1u64)
-    c_add_raw(pool, byte_len)
 
     let _ = SurfacePool.enforce_budgets(pool)
     .Ok(handle)
@@ -289,11 +288,10 @@ pub fn SurfacePool.create_from_raw_at(
 
     std.sync.Shared.with_mutex(shard_ref(pool, shard_idx)) { mut s =>
         SurfaceShard.insert_hot(mut s, handle, width, height, eff_stride, format, buf, now_ms, lru)
+        c_add_total(pool, 1u64)
+        c_add_hot(pool, 1u64)
+        c_add_raw(pool, byte_len)
     }
-
-    c_add_total(pool, 1u64)
-    c_add_hot(pool, 1u64)
-    c_add_raw(pool, byte_len)
 
     let _ = SurfacePool.enforce_budgets(pool)
     .Ok(handle)
@@ -311,21 +309,24 @@ pub fn SurfacePool.lock_pixels_at(pool: view SurfacePool, handle: u64, now_ms: u
     }
     let lru = c_next_lru(pool)
     let shard_idx = shard_of_handle(handle)
-    let (st, lp, raw_added, comp_freed, newly_pinned) = std.sync.Shared.with_mutex(shard_ref(pool, shard_idx)) { mut s =>
-        SurfaceShard.lock_handle(mut s, handle, now_ms, lru)
+    let (st, lp) = std.sync.Shared.with_mutex(shard_ref(pool, shard_idx)) { mut s =>
+        let (lst, llp, raw_added, comp_freed, newly_pinned) = SurfaceShard.lock_handle(mut s, handle, now_ms, lru)
+        if lst == FB_OK {
+            if raw_added > 0u64 {
+                c_add_raw(pool, raw_added)
+                c_sub_comp(pool, comp_freed)
+                c_sub_cold(pool, 1u64)
+                c_add_hot(pool, 1u64)
+                c_add_thaw(pool, 1u64)
+            }
+            if newly_pinned {
+                c_add_pin(pool, 1u64)
+            }
+        }
+        (lst, llp)
     }
     if st != FB_OK {
         return .Err(st)
-    }
-    if raw_added > 0u64 {
-        c_add_raw(pool, raw_added)
-        c_sub_comp(pool, comp_freed)
-        c_sub_cold(pool, 1u64)
-        c_add_hot(pool, 1u64)
-        c_add_thaw(pool, 1u64)
-    }
-    if newly_pinned {
-        c_add_pin(pool, 1u64)
     }
     .Ok(lp)
 }
@@ -342,13 +343,13 @@ pub fn SurfacePool.unlock_at(pool: view SurfacePool, handle: u64, now_ms: u64) -
     }
     let lru = c_next_lru(pool)
     let shard_idx = shard_of_handle(handle)
-    let (st, to_zero) = std.sync.Shared.with_mutex(shard_ref(pool, shard_idx)) { mut s =>
-        SurfaceShard.unlock_handle(mut s, handle, now_ms, lru)
+    std.sync.Shared.with_mutex(shard_ref(pool, shard_idx)) { mut s =>
+        let (st, to_zero) = SurfaceShard.unlock_handle(mut s, handle, now_ms, lru)
+        if st == FB_OK && to_zero {
+            c_sub_pin(pool, 1u64)
+        }
+        st
     }
-    if st == FB_OK && to_zero {
-        c_sub_pin(pool, 1u64)
-    }
-    st
 }
 
 /// Destroys an unpinned surface and immediately frees its backing memory.
@@ -357,38 +358,38 @@ pub fn SurfacePool.destroy(pool: view SurfacePool, handle: u64) -> i32 needs { M
         return FB_ERR_INVALID
     }
     let shard_idx = shard_of_handle(handle)
-    let (st, was_cold, raw_freed, comp_freed) = std.sync.Shared.with_mutex(shard_ref(pool, shard_idx)) { mut s =>
-        SurfaceShard.destroy_handle(mut s, handle)
+    std.sync.Shared.with_mutex(shard_ref(pool, shard_idx)) { mut s =>
+        let (st, was_cold, raw_freed, comp_freed) = SurfaceShard.destroy_handle(mut s, handle)
+        if st == FB_OK {
+            c_sub_total(pool, 1u64)
+            if was_cold {
+                c_sub_cold(pool, 1u64)
+                c_sub_comp(pool, comp_freed)
+            } else {
+                c_sub_hot(pool, 1u64)
+                c_sub_raw(pool, raw_freed)
+            }
+        }
+        st
     }
-    if st != FB_OK {
-        return st
-    }
-    c_sub_total(pool, 1u64)
-    if was_cold {
-        c_sub_cold(pool, 1u64)
-        c_sub_comp(pool, comp_freed)
-    } else {
-        c_sub_hot(pool, 1u64)
-        c_sub_raw(pool, raw_freed)
-    }
-    FB_OK
 }
 
 /// Compresses all unpinned hot surfaces idle >= `idle_threshold_ms`, then enforces budgets.
 pub fn SurfacePool.evict_idle(pool: view SurfacePool, now_ms: u64, idle_threshold_ms: u64) -> u64 needs { MmapSys } {
     let actions: u64 = 0u64
     for i in 0..NUM_SHARDS {
-        let (cnt, rf, ca) = std.sync.Shared.with_mutex(shard_ref(pool, i)) { mut s =>
-            SurfaceShard.compress_idle(mut s, now_ms, idle_threshold_ms)
+        let cnt = std.sync.Shared.with_mutex(shard_ref(pool, i)) { mut s =>
+            let (n, rf, ca) = SurfaceShard.compress_idle(mut s, now_ms, idle_threshold_ms)
+            if n > 0u64 {
+                c_sub_hot(pool, n)
+                c_add_cold(pool, n)
+                c_sub_raw(pool, rf)
+                c_add_comp(pool, ca)
+                c_add_compress(pool, n)
+            }
+            n
         }
-        if cnt > 0u64 {
-            actions += cnt
-            c_sub_hot(pool, cnt)
-            c_add_cold(pool, cnt)
-            c_sub_raw(pool, rf)
-            c_add_comp(pool, ca)
-            c_add_compress(pool, cnt)
-        }
+        actions += cnt
     }
     actions + SurfacePool.enforce_budgets(pool)
 }
@@ -408,21 +409,21 @@ priv fn compress_one_oldest_hot(pool: view SurfacePool) -> bool needs { MmapSys 
         return false
     }
     let shard_idx = shard_of_handle(best.handle)
-    let (ok, rf, ca) = std.sync.Shared.with_mutex(shard_ref(pool, shard_idx)) { mut s =>
+    std.sync.Shared.with_mutex(shard_ref(pool, shard_idx)) { mut s =>
         let pos_opt = s.index.lookup(best.handle)
         let .Some(pos) = pos_opt else {
-            return (false, 0u64, 0u64)
+            return false
         }
-        SurfaceShard.compress_at(mut s, pos)
+        let (ok, rf, ca) = SurfaceShard.compress_at(mut s, pos)
+        if ok {
+            c_sub_hot(pool, 1u64)
+            c_add_cold(pool, 1u64)
+            c_sub_raw(pool, rf)
+            c_add_comp(pool, ca)
+            c_add_compress(pool, 1u64)
+        }
+        ok
     }
-    if ok {
-        c_sub_hot(pool, 1u64)
-        c_add_cold(pool, 1u64)
-        c_sub_raw(pool, rf)
-        c_add_comp(pool, ca)
-        c_add_compress(pool, 1u64)
-    }
-    ok
 }
 
 /// Evicts oldest unpinned surface matching `want_cold` across all shards.
@@ -440,22 +441,22 @@ priv fn evict_one_oldest(pool: view SurfacePool, want_cold: bool) -> bool needs 
         return false
     }
     let shard_idx = shard_of_handle(best.handle)
-    let (st, was_cold, rf, cf) = std.sync.Shared.with_mutex(shard_ref(pool, shard_idx)) { mut s =>
-        SurfaceShard.destroy_handle(mut s, best.handle)
+    std.sync.Shared.with_mutex(shard_ref(pool, shard_idx)) { mut s =>
+        let (st, was_cold, rf, cf) = SurfaceShard.destroy_handle(mut s, best.handle)
+        if st != FB_OK {
+            return false
+        }
+        c_sub_total(pool, 1u64)
+        if was_cold {
+            c_sub_cold(pool, 1u64)
+            c_sub_comp(pool, cf)
+        } else {
+            c_sub_hot(pool, 1u64)
+            c_sub_raw(pool, rf)
+        }
+        c_add_evict(pool, 1u64)
+        true
     }
-    if st != FB_OK {
-        return false
-    }
-    c_sub_total(pool, 1u64)
-    if was_cold {
-        c_sub_cold(pool, 1u64)
-        c_sub_comp(pool, cf)
-    } else {
-        c_sub_hot(pool, 1u64)
-        c_sub_raw(pool, rf)
-    }
-    c_add_evict(pool, 1u64)
-    true
 }
 
 /// Enforces `hot_budget_bytes` (by compressing oldest unpinned hot surfaces)
