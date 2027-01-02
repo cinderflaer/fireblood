@@ -374,6 +374,246 @@ pub fn read_font_face_bytes_quiet(path: str, face_index: u32) -> Vec<u8> needs {
     raw
 }
 
+// ---------------------------------------------------------------------------
+// Persistent SystemFontIndex disk cache (`~/.cache/octopus/font_index_v1.octf`)
+// Avoids re-reading every system .ttf/.otf/.ttc file + `/etc/fonts/conf.d/*.conf`
+// and spawning `fc-match :charset=26a1` on every CLI render and daemon startup.
+// ---------------------------------------------------------------------------
+
+pub const FONT_INDEX_CACHE_MAX_BYTES: u64 = 4_194_304u64
+priv const FONT_INDEX_CACHE_VERSION: u32 = 1u32
+priv const FONT_INDEX_MAX_ENTRIES: u64 = 32_768u64
+priv const FONT_INDEX_MAX_ALIASES: u64 = 8_192u64
+priv const FONT_INDEX_MAX_TARGETS: u64 = 256u64
+
+pub struct CachedFontIndex {
+    pub index: fireblood_gecko_render.SystemFontIndex
+    pub fallback_path: str
+}
+
+pub fn default_font_index_cache_path() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var("XDG_CACHE_HOME") {
+        .Some(v) if !v.is_empty() => v
+        _ => {
+            let home = std.sys.Env.var("HOME") ?? "/tmp"
+            std.path.join(home, ".cache")
+        }
+    }
+    std.path.join(base, "octopus/font_index_v1.octf")
+}
+
+priv fn fi_hash_dir(mut h: u64, dir: str) needs { std.sys.Fs } {
+    h = fireblood_gecko_render.fnv1a64_str(h, dir)
+    let exists = std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false }
+    if (!exists) {
+        h = fireblood_gecko_render.fnv1a64_byte(h, 0u8)
+        return
+    }
+    h = fireblood_gecko_render.fnv1a64_byte(h, 1u8)
+    let resolved = std.sys.Fs.resolve(dir) catch { std.sys.IoError { .. } => dir.clone() }
+    h = fireblood_gecko_render.fnv1a64_str(h, resolved)
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(dir)?) } catch { std.sys.IoError { .. } => .None }
+    if (st_opt is .Some(st)) {
+        h = fireblood_gecko_render.fnv1a64_u64(h, st.len)
+        h = fireblood_gecko_render.fnv1a64_str(h, std.time.format_rfc3339(st.modified))
+    }
+    let listing = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
+    h = fireblood_gecko_render.fnv1a64_u64(h, listing.len())
+}
+
+pub fn compute_system_fonts_fingerprint(home: str) -> u64 needs { std.sys.Fs } {
+    let h = 0xcbf29ce484222325u64
+    fi_hash_dir(mut h, "C:\\Windows\\Fonts")
+    fi_hash_dir(mut h, "/run/current-system/sw/share/X11/fonts")
+    fi_hash_dir(mut h, "/run/current-system/sw/share/fonts")
+    fi_hash_dir(mut h, "/usr/share/fonts")
+    fi_hash_dir(mut h, "/usr/local/share/fonts")
+    fi_hash_dir(mut h, "/System/Library/Fonts")
+    fi_hash_dir(mut h, "/System/Library/Fonts/Supplemental")
+    fi_hash_dir(mut h, "/Library/Fonts")
+    if (!home.is_empty()) {
+        fi_hash_dir(mut h, std.path.join(home, "Library/Fonts"))
+        fi_hash_dir(mut h, std.path.join(home, ".local/share/fonts"))
+    }
+    fi_hash_dir(mut h, "/etc/fonts/conf.d")
+    h
+}
+
+priv fn fi_push_u32_le(mut out: std.bytes.Bytes, v: u32) {
+    out.push_u32_le(v)
+}
+
+priv fn fi_push_u64_le(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u64_le(v)
+}
+
+priv fn fi_push_str(mut out: std.bytes.Bytes, s: str) {
+    let bs = std.bytes.of_str(s)
+    fi_push_u32_le(mut out, bs.len().to_u32())
+    out.push_bytes(bs.view_of())
+}
+
+priv fn fi_read_u32_le(bs: [u8], mut off: u64) -> Option<u32> {
+    if (off + 4u64 > bs.len()) { return .None }
+    let v = bs[off].to_u32()
+        | (bs[off + 1u64].to_u32() << 8u32)
+        | (bs[off + 2u64].to_u32() << 16u32)
+        | (bs[off + 3u64].to_u32() << 24u32)
+    off += 4u64
+    .Some(v)
+}
+
+priv fn fi_read_u64_le(bs: [u8], mut off: u64) -> Option<u64> {
+    let lo = fi_read_u32_le(bs, mut off)?
+    let hi = fi_read_u32_le(bs, mut off)?
+    .Some(lo.to_u64() | (hi.to_u64() << 32u64))
+}
+
+priv fn fi_read_str(bs: [u8], mut off: u64) -> Option<str> {
+    let len = fi_read_u32_le(bs, mut off)?.to_u64()
+    if (len > 4096u64 || off + len > bs.len()) { return .None }
+    let v: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        v.push(bs[off + i])
+    }
+    off += len
+    let s = std.text.from_utf8(v) catch { std.Malformed { .. } => return .None }
+    .Some(move s)
+}
+
+pub fn encode_font_index_cache(
+    fp: u64,
+    fallback_path: str,
+    idx: fireblood_gecko_render.SystemFontIndex,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(idx.entries.len() * 128u64 + idx.aliases.len() * 64u64 + 64u64)
+    out.push_byte('O')
+    out.push_byte('C')
+    out.push_byte('T')
+    out.push_byte('F')
+    fi_push_u32_le(mut out, FONT_INDEX_CACHE_VERSION)
+    fi_push_u64_le(mut out, fp)
+    fi_push_str(mut out, fallback_path)
+    fi_push_u32_le(mut out, idx.entries.len().to_u32())
+    for i in 0u64..idx.entries.len() {
+        let e = idx.entries[i]
+        fi_push_str(mut out, e.path)
+        fi_push_str(mut out, e.family)
+        fi_push_str(mut out, e.subfamily)
+        fi_push_u64_le(mut out, e.weight.to_u64())
+        out.push_byte(if (e.italic) { 1u8 } else { 0u8 })
+        out.push_byte(if (e.is_truetype) { 1u8 } else { 0u8 })
+        fi_push_u64_le(mut out, e.stretch_pct.to_u64())
+        fi_push_u32_le(mut out, e.face_index)
+    }
+    fi_push_u32_le(mut out, idx.aliases.len().to_u32())
+    for i in 0u64..idx.aliases.len() {
+        let a = idx.aliases[i]
+        fi_push_str(mut out, a.family)
+        out.push_byte(if (a.is_prefer) { 1u8 } else { 0u8 })
+        fi_push_u32_le(mut out, a.targets.len().to_u32())
+        for j in 0u64..a.targets.len() {
+            fi_push_str(mut out, a.targets[j])
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_font_index_cache(bs: [u8], expected_fp: u64) -> Option<CachedFontIndex> {
+    if (bs.len() < 20u64) { return .None }
+    if (bs[0u64] != 'O' || bs[1u64] != 'C' || bs[2u64] != 'T' || bs[3u64] != 'F') {
+        return .None
+    }
+    let off: u64 = 4u64
+    let ver = fi_read_u32_le(bs, mut off)?
+    if (ver != FONT_INDEX_CACHE_VERSION) { return .None }
+    let fp = fi_read_u64_le(bs, mut off)?
+    if (fp != expected_fp) { return .None }
+    let fallback_path = fi_read_str(bs, mut off)?
+    let n_entries = fi_read_u32_le(bs, mut off)?.to_u64()
+    if (n_entries > FONT_INDEX_MAX_ENTRIES) { return .None }
+    let entries: Vec<fireblood_gecko_render.SystemFontEntry> = Vec.with_capacity(n_entries)
+    for _ in 0u64..n_entries {
+        let path = fi_read_str(bs, mut off)?
+        let family = fi_read_str(bs, mut off)?
+        let subfamily = fi_read_str(bs, mut off)?
+        let weight = fi_read_u64_le(bs, mut off)?.to_i64()
+        if (off + 2u64 > bs.len()) { return .None }
+        let italic = bs[off] != 0u8
+        let is_truetype = bs[off + 1u64] != 0u8
+        off += 2u64
+        let stretch_pct = fi_read_u64_le(bs, mut off)?.to_i64()
+        let face_index = fi_read_u32_le(bs, mut off)?
+        entries.push(fireblood_gecko_render.SystemFontEntry {
+            path: move path,
+            family: move family,
+            subfamily: move subfamily,
+            weight: weight,
+            italic: italic,
+            stretch_pct: stretch_pct,
+            is_truetype: is_truetype,
+            face_index: face_index,
+        })
+    }
+    let n_aliases = fi_read_u32_le(bs, mut off)?.to_u64()
+    if (n_aliases > FONT_INDEX_MAX_ALIASES) { return .None }
+    let aliases: Vec<fireblood_gecko_render.FontAliasRule> = Vec.with_capacity(n_aliases)
+    for _ in 0u64..n_aliases {
+        let family = fi_read_str(bs, mut off)?
+        if (off + 1u64 > bs.len()) { return .None }
+        let is_prefer = bs[off] != 0u8
+        off += 1u64
+        let n_targets = fi_read_u32_le(bs, mut off)?.to_u64()
+        if (n_targets > FONT_INDEX_MAX_TARGETS) { return .None }
+        let targets: Vec<str> = Vec.with_capacity(n_targets)
+        for _ in 0u64..n_targets {
+            targets.push(fi_read_str(bs, mut off)?)
+        }
+        aliases.push(fireblood_gecko_render.FontAliasRule {
+            family: move family,
+            targets: move targets,
+            is_prefer: is_prefer,
+        })
+    }
+    if (off != bs.len()) { return .None }
+    .Some(CachedFontIndex {
+        index: fireblood_gecko_render.SystemFontIndex {
+            entries: move entries,
+            aliases: move aliases,
+        },
+        fallback_path: move fallback_path,
+    })
+}
+
+pub fn load_system_font_index_cached(cache_path: str) -> CachedFontIndex needs { std.sys.Fs, std.sys.Process } {
+    let fp = compute_system_fonts_fingerprint("")
+    if (!cache_path.is_empty()) {
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(cache_path)?) } catch { std.sys.IoError { .. } => .None }
+        if (st_opt is .Some(st) && st.len >= 20u64 && st.len <= FONT_INDEX_CACHE_MAX_BYTES) {
+            let raw = std.sys.Fs.read(cache_path) catch { std.sys.IoError { .. } => [] }
+            if (decode_font_index_cache(raw.view_of(), fp) is .Some(hit)) {
+                return hit
+            }
+        }
+    }
+    let idx = fireblood_gecko_render.load_system_font_index()
+    let fb = discover_ttf_via_fc_match(":charset=26a1")
+    if (!cache_path.is_empty() && !idx.entries.is_empty()) {
+        let enc = encode_font_index_cache(fp, fb, idx)
+        if (enc.len() <= FONT_INDEX_CACHE_MAX_BYTES) {
+            let parent = std.path.parent(cache_path) catch { NotFound { .. } => "." }
+            if (!parent.is_empty() && parent != ".") {
+                let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            let _ = try { std.sys.Fs.write_atomic(cache_path, enc.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+    CachedFontIndex {
+        index: move idx,
+        fallback_path: move fb,
+    }
+}
+
 pub fn resolve_via_index(
     idx: fireblood_gecko_render.SystemFontIndex,
     raw_stack: str,
@@ -600,7 +840,7 @@ pub fn load_html_file_decoded(path: str, content_type: str, tld_hint: str) -> Re
     .Ok(decode_html_payload(raw.view_of(), content_type, tld_hint))
 }
 
-pub fn run_render_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+pub fn run_render_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     for i in 0u64..args.len() {
         if (args[i] == "-h" || args[i] == "--help") {
             writeln_stdout("Usage: fireblood-tool render <input.html> <output.png> [--width 1280] [--height 900] [--dark|--light] [--font PATH] [--bold-font PATH] [--mono-font PATH] [--fallback-font PATH] [--no-js] [--verbose]")?
@@ -656,7 +896,9 @@ pub fn run_render_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, st
     let t_css = std.sys.Clock.now()
 
     let t_fc0 = std.sys.Clock.now()
-    let font_idx = fireblood_gecko_render.load_system_font_index()
+    let cached_fi = load_system_font_index_cached(default_font_index_cache_path())
+    let font_idx = cached_fi.index
+    let cached_fb_path = cached_fi.fallback_path
     let use_pure_resolve = !font_idx.entries.is_empty()
     let (def_sans_fam, def_sans_file, _def_sans_face) = if (!opts.font_path.is_empty()) {
         ("", "", 0u32)
@@ -777,6 +1019,8 @@ pub fn run_render_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, st
     }
     let fallback_path = if (!opts.fallback_font_path.is_empty()) {
         opts.fallback_font_path.clone()
+    } else if (!cached_fb_path.is_empty()) {
+        cached_fb_path
     } else {
         discover_ttf_via_fc_match(":charset=26a1")
     }
@@ -1153,4 +1397,51 @@ test "render_cmd writes valid PNG end-to-end" {
         td.close_quiet()
         assert(ok)
     }
+}
+
+test "font_index cache round-trips and rejects bad fingerprint or truncation" {
+    let entries: Vec<fireblood_gecko_render.SystemFontEntry> = [
+        fireblood_gecko_render.SystemFontEntry {
+            path: "/nix/store/demo/DejaVuSans.ttf",
+            family: "DejaVu Sans",
+            subfamily: "Book",
+            weight: 400,
+            italic: false,
+            stretch_pct: 100,
+            is_truetype: true,
+            face_index: 0u32,
+        },
+        fireblood_gecko_render.SystemFontEntry {
+            path: "/nix/store/demo/Inter.ttc",
+            family: "Inter",
+            subfamily: "Bold Italic",
+            weight: 700,
+            italic: true,
+            stretch_pct: 100,
+            is_truetype: false,
+            face_index: 2u32,
+        },
+    ]
+    let aliases: Vec<fireblood_gecko_render.FontAliasRule> = [
+        fireblood_gecko_render.FontAliasRule {
+            family: "sans-serif",
+            targets: ["DejaVu Sans", "Liberation Sans"],
+            is_prefer: true,
+        },
+    ]
+    let idx = fireblood_gecko_render.SystemFontIndex { entries: move entries, aliases: move aliases }
+    let fp = 0x1234_5678_9ABC_DEF0u64
+    let enc = encode_font_index_cache(fp, "/nix/store/fb.ttf", idx)
+    let .Some(dec) = decode_font_index_cache(enc.view_of(), fp) else {
+        assert(false)
+        return
+    }
+    assert(dec.fallback_path == "/nix/store/fb.ttf")
+    assert(dec.index.entries.len() == 2u64)
+    assert(dec.index.entries[0u64].family == "DejaVu Sans" && dec.index.entries[0u64].is_truetype)
+    assert(dec.index.entries[1u64].italic && dec.index.entries[1u64].face_index == 2u32 && !dec.index.entries[1u64].is_truetype)
+    assert(dec.index.aliases.len() == 1u64 && dec.index.aliases[0u64].targets.len() == 2u64)
+    assert(decode_font_index_cache(enc.view_of(), fp + 1u64).is_none())
+    let trunc = enc.slice(0u64, enc.len() - 1u64)
+    assert(decode_font_index_cache(trunc.view_of(), fp).is_none())
 }

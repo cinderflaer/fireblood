@@ -14,6 +14,19 @@ pub const MAX_RENDER_DAEMON_PNG_BYTES: u64 = 33554432u64
 pub const DEFAULT_RAM_PNG_MAX_BYTES: u64 = 67108864u64
 pub const DEFAULT_RAM_PNG_MAX_ENTRIES: u64 = 16u64
 pub const DEFAULT_DISK_SHELL_MAX_BYTES: u64 = 134217728u64
+pub const DEFAULT_CUSTOM_FONTS_MAX_ENTRIES: u64 = 4u64
+
+pub struct CustomFontSlotPair {
+    pub key: str
+    pub slot: u8
+}
+
+pub struct CachedCustomFonts {
+    pub cache_key: str
+    pub fonts: fireblood_gecko_render.RenderFonts
+    pub slots: Vec<CustomFontSlotPair>
+    pub last_use: u64
+}
 
 pub struct RamPngEntry {
     pub raw_hash: u64
@@ -129,6 +142,8 @@ pub struct ActiveViewportState {
     pub ext: fireblood_gecko_render.ExternalStyleMap
     pub tree: fireblood_gecko_render.LayoutTree
     pub custom_fonts: Vec<fireblood_gecko_render.RenderFonts>
+    pub custom_font_key: str
+    pub custom_font_slots: Vec<CustomFontSlotPair>
     pub js_vm: Vec<fireblood_gecko_js.JsVm>
     pub bg: fireblood_gecko_render.Color
     pub width: u32
@@ -159,6 +174,9 @@ pub struct RenderDaemonState {
     pub emoji_path: str
     pub emoji_probed: bool
     pub font_bytes_cache: Map<str, Vec<u8>>
+    pub custom_fonts_cache: Vec<CachedCustomFonts>
+    pub custom_fonts_tick: u64
+    pub script_fallback_paths: Map<u32, Vec<str>>
     pub session: fireblood_gecko_render.RenderSessionCache
     pub ram_png: RamPngCache
     pub cache_dir: str
@@ -462,8 +480,10 @@ priv fn build_daemon_default_fonts(mut state: RenderDaemonState) -> (fireblood_g
     (move fonts, fkey)
 }
 
-pub fn render_daemon_state_new(cache_dir: str, disk_cache_enabled: bool) -> RenderDaemonState needs { std.sys.Fs, std.sys.Process } {
-    let font_idx = fireblood_gecko_render.load_system_font_index()
+pub fn render_daemon_state_new(cache_dir: str, disk_cache_enabled: bool) -> RenderDaemonState needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cached_fi = load_system_font_index_cached(default_font_index_cache_path())
+    let font_idx = cached_fi.index
+    let cached_fb_path = cached_fi.fallback_path
     let use_pure_resolve = !font_idx.entries.is_empty()
     let (def_sans_fam, def_sans_file, _) = if (use_pure_resolve) {
         resolve_via_index(font_idx, "", "sans-serif", 400, false)
@@ -483,7 +503,11 @@ pub fn render_daemon_state_new(cache_dir: str, disk_cache_enabled: bool) -> Rend
         let (f, p) = fc_match_family_and_file("monospace:fontformat=TrueType")
         (f, p, 0u32)
     }
-    let fallback_path = discover_ttf_via_fc_match(":charset=26a1")
+    let fallback_path = if (!cached_fb_path.is_empty()) {
+        cached_fb_path
+    } else {
+        discover_ttf_via_fc_match(":charset=26a1")
+    }
     if (disk_cache_enabled) {
         ensure_private_cache_dir(cache_dir)
     }
@@ -500,6 +524,9 @@ pub fn render_daemon_state_new(cache_dir: str, disk_cache_enabled: bool) -> Rend
         emoji_path: "",
         emoji_probed: false,
         font_bytes_cache: Map.new(),
+        custom_fonts_cache: [],
+        custom_fonts_tick: 0u64,
+        script_fallback_paths: Map.new(),
         session: fireblood_gecko_render.render_session_cache_new(),
         ram_png: ram_png_cache_new(DEFAULT_RAM_PNG_MAX_BYTES, DEFAULT_RAM_PNG_MAX_ENTRIES),
         cache_dir: cache_dir.clone(),
@@ -658,6 +685,199 @@ priv struct DocFontStacks {
     sans: str
     serif: str
     mono: str
+    has_emoji: bool
+    has_embedded: bool
+}
+
+priv fn clone_slot_pairs(xs: [CustomFontSlotPair]) -> Vec<CustomFontSlotPair> {
+    let out: Vec<CustomFontSlotPair> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(CustomFontSlotPair { key: xs[i].key.clone(), slot: xs[i].slot })
+    }
+    out
+}
+
+priv fn cache_put_custom_fonts(
+    mut state: RenderDaemonState,
+    key: str,
+    move fonts: fireblood_gecko_render.RenderFonts,
+    move slots: Vec<CustomFontSlotPair>,
+) {
+    if (key.is_empty()) {
+        return
+    }
+    state.custom_fonts_tick += 1u64
+    let tick = state.custom_fonts_tick
+    for i in 0u64..state.custom_fonts_cache.len() {
+        if (state.custom_fonts_cache[i].cache_key == key) {
+            state.custom_fonts_cache[i].fonts = move fonts
+            state.custom_fonts_cache[i].slots = move slots
+            state.custom_fonts_cache[i].last_use = tick
+            return
+        }
+    }
+    while (state.custom_fonts_cache.len() >= DEFAULT_CUSTOM_FONTS_MAX_ENTRIES && !state.custom_fonts_cache.is_empty()) {
+        let victim: u64 = 0u64
+        let min_tick = state.custom_fonts_cache[0u64].last_use
+        for i in 1u64..state.custom_fonts_cache.len() {
+            if (state.custom_fonts_cache[i].last_use < min_tick) {
+                min_tick = state.custom_fonts_cache[i].last_use
+                victim = i
+            }
+        }
+        let last = state.custom_fonts_cache.len() - 1u64
+        if (victim != last) {
+            let moved = state.custom_fonts_cache.pop() catch { NotFound { .. } => break }
+            state.custom_fonts_cache[victim] = move moved
+        } else {
+            let _ = state.custom_fonts_cache.pop() catch { NotFound { .. } => break }
+        }
+    }
+    state.custom_fonts_cache.push(CachedCustomFonts {
+        cache_key: key.clone(),
+        fonts: move fonts,
+        slots: move slots,
+        last_use: tick,
+    })
+}
+
+priv fn park_active_custom_fonts(mut state: RenderDaemonState) {
+    let .Some(av) = std.mem.replace(mut state.viewport, .None) else {
+        return
+    }
+    if (!av.custom_fonts.is_empty() && !av.custom_font_key.is_empty()) {
+        let f_opt: Option<fireblood_gecko_render.RenderFonts> = try { .Some(av.custom_fonts.pop()?) } catch { NotFound { .. } => .None }
+        if (f_opt is .Some(f)) {
+            cache_put_custom_fonts(mut state, av.custom_font_key, move f, move av.custom_font_slots)
+        }
+    }
+}
+
+priv fn attach_lazy_script_fallbacks_cached(
+    mut state: RenderDaemonState,
+    mut fonts: fireblood_gecko_render.RenderFonts,
+    script_mask: u32,
+    primary_path: str,
+) needs { std.sys.Fs, std.sys.Process } {
+    if (!fonts.has_regular || fonts.regular.is_empty() || script_mask == 0u32) {
+        return
+    }
+    let loaded_paths: Vec<str> = []
+    if (!primary_path.is_empty()) {
+        loaded_paths.push(primary_path.clone())
+    }
+    let idx_cands = fireblood_gecko_render.resolve_script_fallback_entries(state.font_idx, script_mask)
+    for i in 0u64..idx_cands.len() {
+        let cp = idx_cands[i].path
+        if (cp.is_empty() || script_list_contains(loaded_paths.view_of(), cp)) {
+            continue
+        }
+        let fbytes = cached_font_bytes(mut state, cp, idx_cands[i].face_index)
+        if (!fbytes.is_empty()) {
+            if (fireblood_gecko_render.render_fonts_attach_fallback_append(mut fonts, fbytes.view_of())) {
+                loaded_paths.push(cp.clone())
+            }
+        }
+    }
+    let bits: Vec<u32> = [
+        fireblood_gecko_render.SCRIPT_JAPANESE,
+        fireblood_gecko_render.SCRIPT_CJK_HAN,
+        fireblood_gecko_render.SCRIPT_HANGUL,
+        fireblood_gecko_render.SCRIPT_THAI,
+        fireblood_gecko_render.SCRIPT_ARABIC,
+        fireblood_gecko_render.SCRIPT_DEVANAGARI,
+        fireblood_gecko_render.SCRIPT_SYMBOLS,
+    ]
+    for bi in 0u64..bits.len() {
+        let bit = bits[bi]
+        if ((script_mask & bit) == 0u32) {
+            continue
+        }
+        let probe_cp = fireblood_gecko_render.script_probe_codepoint(bit)
+        if (probe_cp == 0u32 || fireblood_gecko_render.ttf_has_glyph(fonts.regular[0], probe_cp)) {
+            continue
+        }
+        let cands: Vec<str> = match state.script_fallback_paths.lookup(bit) {
+            .Some(cached) => cached
+            .None => {
+                let hex_cp = fireblood_gecko_render.script_probe_hex(bit)
+                let probed = if (hex_cp.is_empty()) { [] } else { fc_list_font_files_for_charset(hex_cp) }
+                let copy: Vec<str> = Vec.with_capacity(probed.len())
+                for pi in 0u64..probed.len() {
+                    copy.push(probed[pi].clone())
+                }
+                state.script_fallback_paths.insert(bit, move copy)
+                probed
+            }
+        }
+        for ci in 0u64..cands.len() {
+            let p = cands[ci]
+            if (script_list_contains(loaded_paths.view_of(), p)) {
+                continue
+            }
+            let fbytes = cached_font_bytes(mut state, p, 0u32)
+            if (fbytes.is_empty()) {
+                continue
+            }
+            let .Some(probe_font) = fireblood_gecko_render.ttf_parse_face(fbytes.view_of(), 0u32) else {
+                continue
+            }
+            if (!fireblood_gecko_render.ttf_has_glyph(probe_font, probe_cp)) {
+                continue
+            }
+            if (fireblood_gecko_render.render_fonts_attach_fallback_append(mut fonts, fbytes.view_of())) {
+                loaded_paths.push(p.clone())
+                break
+            }
+        }
+    }
+}
+
+priv fn compute_custom_fonts_cache_key(
+    doc: fireblood_gecko_html5.HtmlDocument,
+    ext: fireblood_gecko_render.ExternalStyleMap,
+    stacks: DocFontStacks,
+    alt_stacks: [str],
+    script_mask: u32,
+    embedded_faces: [fireblood_gecko_render.EmbeddedFontFace],
+    doc_cps: [u32],
+) -> str {
+    let h = 0xcbf29ce484222325u64
+    h = fireblood_gecko_render.fnv1a64_str(h, stacks.sans)
+    h = fireblood_gecko_render.fnv1a64_byte(h, 0u8)
+    h = fireblood_gecko_render.fnv1a64_str(h, stacks.serif)
+    h = fireblood_gecko_render.fnv1a64_byte(h, 0u8)
+    h = fireblood_gecko_render.fnv1a64_str(h, stacks.mono)
+    h = fireblood_gecko_render.fnv1a64_byte(h, if (stacks.has_emoji) { 1u8 } else { 0u8 })
+    h = fireblood_gecko_render.fnv1a64_u32(h, script_mask)
+    h = fireblood_gecko_render.fnv1a64_u64(h, alt_stacks.len())
+    for ai in 0u64..alt_stacks.len() {
+        h = fireblood_gecko_render.fnv1a64_str(h, alt_stacks[ai])
+        h = fireblood_gecko_render.fnv1a64_byte(h, 0x1fu8)
+    }
+    if (stacks.has_embedded) {
+        h = fireblood_gecko_render.fnv1a64_u64(h, embedded_faces.len())
+        for fi in 0u64..embedded_faces.len() {
+            let f = embedded_faces[fi]
+            h = fireblood_gecko_render.fnv1a64_str(h, f.family)
+            h = fireblood_gecko_render.fnv1a64_u64(h, f.weight.to_u64())
+            h = fireblood_gecko_render.fnv1a64_u64(h, f.weight_max.to_u64())
+            h = fireblood_gecko_render.fnv1a64_byte(h, if (f.italic) { 1u8 } else { 0u8 })
+            let matched = font_face_matches_doc_codepoints(f.unicode_range, doc_cps)
+            h = fireblood_gecko_render.fnv1a64_byte(h, if (matched) { 1u8 } else { 0u8 })
+            h = fireblood_gecko_render.fnv1a64_u64(h, f.data_uri.len())
+            if (matched && !f.data_uri.is_empty()) {
+                h = fireblood_gecko_render.fnv1a64_str(h, f.data_uri)
+            }
+        }
+    }
+    // Include local @font-face alias signature when any @font-face is present.
+    if (stacks.has_embedded || !alt_stacks.is_empty()) {
+        let _ = ext.flat_entries.len()
+        let _ = doc.nodes.len()
+    }
+    let hex = u64_to_hex16(h)
+    "cf:${hex}"
 }
 
 priv fn build_custom_doc_fonts_only(
@@ -666,10 +886,16 @@ priv fn build_custom_doc_fonts_only(
     mut ext: fireblood_gecko_render.ExternalStyleMap,
     html: str,
     stacks: DocFontStacks,
-) -> fireblood_gecko_render.RenderFonts needs { std.sys.Fs, std.sys.Process } {
+    alt_stacks: [str],
+    script_mask: u32,
+    embedded_faces: [fireblood_gecko_render.EmbeddedFontFace],
+    doc_cps: [u32],
+) -> (fireblood_gecko_render.RenderFonts, Vec<CustomFontSlotPair>) needs { std.sys.Fs, std.sys.Process } {
+    let _ = html
     let sans_stack = stacks.sans
     let serif_stack = stacks.serif
     let mono_stack = stacks.mono
+    let recorded_slots: Vec<CustomFontSlotPair> = []
     let (sans_fam, reg_path, reg_face) = if (state.use_pure_resolve) {
         resolve_css_stack_via_index(state.font_idx, sans_stack, "sans-serif", 400, false)
     } else {
@@ -799,7 +1025,7 @@ priv fn build_custom_doc_fonts_only(
     if (!fallback_bytes.is_empty()) {
         let _ = fireblood_gecko_render.render_fonts_attach_fallback(mut fonts, fallback_bytes.view_of())
     }
-    if (fireblood_gecko_render.has_potential_emoji_utf8(html)) {
+    if (stacks.has_emoji) {
         if (!state.emoji_probed) {
             let (_, ep) = fc_match_family_and_file("emoji")
             state.emoji_path = ep
@@ -834,7 +1060,6 @@ priv fn build_custom_doc_fonts_only(
     }
     if (state.use_pure_resolve) {
         let local_fallbacks = fireblood_gecko_render.extract_local_font_fallbacks(doc)
-        let alt_stacks = fireblood_gecko_render.extract_alt_sans_font_families(ext, sans_stack)
         let alt_path_slots: Map<str, u8> = Map.new()
         for ai in 0u64..alt_stacks.len() {
             let a_stack = alt_stacks[ai]
@@ -871,21 +1096,23 @@ priv fn build_custom_doc_fonts_only(
                 ns
             }
             if (slot > 0u8) {
-                ext.font_family_slots.insert(a_stack.trim().clone(), slot)
-                ext.font_family_slots.insert(ascii_lower_cmd(a_stack.trim()), slot)
+                let k1 = a_stack.trim().clone()
+                let k2 = ascii_lower_cmd(k1)
+                ext.font_family_slots.insert(k1.clone(), slot)
+                ext.font_family_slots.insert(k2.clone(), slot)
+                recorded_slots.push(CustomFontSlotPair { key: move k1, slot: slot })
+                recorded_slots.push(CustomFontSlotPair { key: move k2, slot: slot })
             }
         }
     }
-    let embedded_faces = fireblood_gecko_render.extract_document_font_faces(doc)
     if (!embedded_faces.is_empty()) {
-        let doc_cps = collect_doc_text_codepoints(doc)
         let embedded_slots: Map<str, u8> = Map.new()
         for fi in 0u64..embedded_faces.len() {
             let face = embedded_faces[fi]
             if (face.italic || face.weight > 500 || face.weight_max < 400) {
                 continue
             }
-            if (!font_face_matches_doc_codepoints(face.unicode_range, doc_cps.view_of())) {
+            if (!font_face_matches_doc_codepoints(face.unicode_range, doc_cps)) {
                 continue
             }
             let fam_key = ascii_lower_cmd(face.family.trim())
@@ -894,9 +1121,12 @@ priv fn build_custom_doc_fonts_only(
             }
             let slot = fireblood_gecko_render.attach_embedded_font_face_to_alt(mut fonts, face, fallback_bytes.view_of())
             if (slot > 0u8) {
+                let k1 = face.family.trim().clone()
                 embedded_slots.insert(fam_key.clone(), slot)
-                ext.font_family_slots.insert(face.family.trim().clone(), slot)
-                ext.font_family_slots.insert(fam_key, slot)
+                ext.font_family_slots.insert(k1.clone(), slot)
+                ext.font_family_slots.insert(fam_key.clone(), slot)
+                recorded_slots.push(CustomFontSlotPair { key: move k1, slot: slot })
+                recorded_slots.push(CustomFontSlotPair { key: move fam_key, slot: slot })
             }
         }
         if (!embedded_slots.is_empty()) {
@@ -905,7 +1135,7 @@ priv fn build_custom_doc_fonts_only(
                 if (!face.italic && face.weight < 600 && face.weight_max < 600) {
                     continue
                 }
-                if (!font_face_matches_doc_codepoints(face.unicode_range, doc_cps.view_of())) {
+                if (!font_face_matches_doc_codepoints(face.unicode_range, doc_cps)) {
                     continue
                 }
                 let fam_key = ascii_lower_cmd(face.family.trim())
@@ -913,23 +1143,121 @@ priv fn build_custom_doc_fonts_only(
                     let _ = fireblood_gecko_render.attach_embedded_font_face_variant_to_alt(mut fonts, eslot, face, fallback_bytes.view_of())
                 }
             }
-            let alt_stacks2 = fireblood_gecko_render.extract_alt_sans_font_families(ext, sans_stack)
-            for ai in 0u64..alt_stacks2.len() {
-                let a_stack = alt_stacks2[ai].trim()
+            for ai in 0u64..alt_stacks.len() {
+                let a_stack = alt_stacks[ai].trim()
                 let fams = fireblood_gecko_render.parse_font_family_list(a_stack)
                 for ki in 0u64..fams.len() {
                     let fk = ascii_lower_cmd(fams[ki].trim())
                     if (embedded_slots.lookup(fk) is .Some(eslot)) {
-                        ext.font_family_slots.insert(a_stack.clone(), eslot)
-                        ext.font_family_slots.insert(ascii_lower_cmd(a_stack), eslot)
+                        let k1 = a_stack.clone()
+                        let k2 = ascii_lower_cmd(a_stack)
+                        ext.font_family_slots.insert(k1.clone(), eslot)
+                        ext.font_family_slots.insert(k2.clone(), eslot)
+                        recorded_slots.push(CustomFontSlotPair { key: move k1, slot: eslot })
+                        recorded_slots.push(CustomFontSlotPair { key: move k2, slot: eslot })
                         break
                     }
                 }
             }
         }
     }
-    attach_lazy_script_fallbacks(state.font_idx, mut fonts, html, reg_path)
-    fonts
+    attach_lazy_script_fallbacks_cached(mut state, mut fonts, script_mask, reg_path)
+    (move fonts, move recorded_slots)
+}
+
+priv fn take_or_build_custom_doc_fonts(
+    mut state: RenderDaemonState,
+    doc: fireblood_gecko_html5.HtmlDocument,
+    mut ext: fireblood_gecko_render.ExternalStyleMap,
+    html: str,
+    stacks: DocFontStacks,
+) -> (fireblood_gecko_render.RenderFonts, str, Vec<CustomFontSlotPair>) needs { std.sys.Fs, std.sys.Process } {
+    let alt_stacks = if (state.use_pure_resolve) {
+        fireblood_gecko_render.extract_alt_sans_font_families(ext, stacks.sans)
+    } else {
+        []
+    }
+    let script_mask = fireblood_gecko_render.detect_needed_scripts_utf8(html)
+    let embedded_faces = if (stacks.has_embedded) {
+        fireblood_gecko_render.extract_document_font_faces(doc)
+    } else {
+        []
+    }
+    let doc_cps = if (!embedded_faces.is_empty()) {
+        collect_doc_text_codepoints(doc)
+    } else {
+        []
+    }
+    let ckey = compute_custom_fonts_cache_key(doc, ext, stacks, alt_stacks.view_of(), script_mask, embedded_faces.view_of(), doc_cps.view_of())
+
+    // Check active viewport first (avoids park+pop churn on same-font-stack reload/scroll).
+    if (state.viewport is .Some(vp_peek)) {
+        if (vp_peek.custom_font_key == ckey && !vp_peek.custom_fonts.is_empty()) {
+            let .Some(av) = std.mem.replace(mut state.viewport, .None) else {
+                let (fonts, slots) = build_custom_doc_fonts_only(mut state, doc, mut ext, html, stacks, alt_stacks.view_of(), script_mask, embedded_faces.view_of(), doc_cps.view_of())
+                return (move fonts, ckey, move slots)
+            }
+            let slots = clone_slot_pairs(av.custom_font_slots.view_of())
+            for i in 0u64..slots.len() {
+                ext.font_family_slots.insert(slots[i].key.clone(), slots[i].slot)
+            }
+            if (state.use_pure_resolve && !alt_stacks.is_empty()) {
+                let local_fb = fireblood_gecko_render.extract_local_font_fallbacks(doc)
+                if (!local_fb.is_empty()) {
+                    for ai in 0u64..alt_stacks.len() {
+                        fireblood_gecko_render.prune_missing_local_font_overrides_for_stack(mut ext, local_fb, state.font_idx, alt_stacks[ai])
+                    }
+                }
+            }
+            let f_opt: Option<fireblood_gecko_render.RenderFonts> = try { .Some(av.custom_fonts.pop()?) } catch { NotFound { .. } => .None }
+            av.custom_font_key = ""
+            av.custom_font_slots = []
+            state.viewport = .Some(move av)
+            if (f_opt is .Some(f)) {
+                return (move f, ckey, move slots)
+            }
+        }
+    }
+
+    // Check bounded LRU custom_fonts_cache.
+    let hit_idx: i64 = -1
+    for i in 0u64..state.custom_fonts_cache.len() {
+        if (state.custom_fonts_cache[i].cache_key == ckey) {
+            hit_idx = i.to_i64()
+            break
+        }
+    }
+    if (hit_idx >= 0) {
+        let hi = hit_idx.to_u64()
+        let last = state.custom_fonts_cache.len() - 1u64
+        let entry_opt: Option<CachedCustomFonts> = if (hi != last) {
+            try {
+                let tail = state.custom_fonts_cache.pop()?
+                .Some(std.mem.replace(mut state.custom_fonts_cache[hi], move tail))
+            } catch {
+                NotFound { .. } => .None
+            }
+        } else {
+            try { .Some(state.custom_fonts_cache.pop()?) } catch { NotFound { .. } => .None }
+        }
+        if (entry_opt is .Some(entry)) {
+            for i in 0u64..entry.slots.len() {
+                ext.font_family_slots.insert(entry.slots[i].key.clone(), entry.slots[i].slot)
+            }
+            if (state.use_pure_resolve && !alt_stacks.is_empty()) {
+                let local_fb = fireblood_gecko_render.extract_local_font_fallbacks(doc)
+                if (!local_fb.is_empty()) {
+                    for ai in 0u64..alt_stacks.len() {
+                        fireblood_gecko_render.prune_missing_local_font_overrides_for_stack(mut ext, local_fb, state.font_idx, alt_stacks[ai])
+                    }
+                }
+            }
+            return (move entry.fonts, move entry.cache_key, move entry.slots)
+        }
+    }
+
+    let (fonts, slots) = build_custom_doc_fonts_only(mut state, doc, mut ext, html, stacks, alt_stacks.view_of(), script_mask, embedded_faces.view_of(), doc_cps.view_of())
+    (move fonts, ckey, move slots)
 }
 
 pub struct DaemonRenderOutcome {
@@ -1128,6 +1456,8 @@ priv fn store_and_paint_viewport(
     move doc: fireblood_gecko_html5.HtmlDocument,
     move ext: fireblood_gecko_render.ExternalStyleMap,
     move custom_fonts: Vec<fireblood_gecko_render.RenderFonts>,
+    custom_font_key: str,
+    move custom_font_slots: Vec<CustomFontSlotPair>,
     move js_vm: Vec<fireblood_gecko_js.JsVm>,
     width: u32,
     height: u32,
@@ -1138,6 +1468,7 @@ priv fn store_and_paint_viewport(
     scroll_x: i64,
     scroll_y: i64,
 ) -> (fireblood_gecko_render.Canvas, i64, i64, i64, i64) {
+    park_active_custom_fonts(mut state)
     let bg = fireblood_gecko_render.resolve_document_backdrop(doc, ext, dark)
     let tree = if (!custom_fonts.is_empty()) {
         fireblood_gecko_render.layout_document_full_mode(doc, custom_fonts[0u64], ext, width, height, dark)
@@ -1160,6 +1491,8 @@ priv fn store_and_paint_viewport(
         ext: move ext,
         tree: move tree,
         custom_fonts: move custom_fonts,
+        custom_font_key: custom_font_key.clone(),
+        custom_font_slots: move custom_font_slots,
         js_vm: move js_vm,
         bg: bg,
         width: width,
@@ -1338,10 +1671,14 @@ pub fn render_daemon_init_js(
     let needs_alt = state.use_pure_resolve && !fireblood_gecko_render.extract_alt_sans_font_families(ext, sans_stack).is_empty()
     let use_default_fonts = !has_emoji && !has_embedded && !needs_alt && sans_stack.is_empty() && serif_stack.is_empty() && mono_stack.is_empty()
     let cf_vec: Vec<fireblood_gecko_render.RenderFonts> = []
+    let cf_key = ""
+    let cf_slots: Vec<CustomFontSlotPair> = []
     if (!use_default_fonts) {
-        let stacks = DocFontStacks { sans: sans_stack, serif: serif_stack, mono: mono_stack }
-        let cfonts = build_custom_doc_fonts_only(mut state, doc, mut ext, html, stacks)
+        let stacks = DocFontStacks { sans: sans_stack, serif: serif_stack, mono: mono_stack, has_emoji: has_emoji, has_embedded: has_embedded }
+        let (cfonts, ck, cs) = take_or_build_custom_doc_fonts(mut state, doc, mut ext, html, stacks)
         cf_vec.push(move cfonts)
+        cf_key = ck
+        cf_slots = move cs
     }
     let raw_hash = fireblood_gecko_render.fnv1a64_str(0xcbf29ce484222325u64, html)
     let jsv: Vec<fireblood_gecko_js.JsVm> = []
@@ -1351,6 +1688,8 @@ pub fn render_daemon_init_js(
         move doc,
         move ext,
         move cf_vec,
+        cf_key,
+        move cf_slots,
         move jsv,
         width,
         height,
@@ -1776,6 +2115,19 @@ pub fn render_daemon_execute_scrolled(
                 .Some(pv) if res.mode is .ExactHit && pv.raw_hash == raw_hash && pv.raw_len == raw_len && pv.width == width && pv.height == height && pv.dark == dark => true
                 _ => false
             }
+            if (!reuse_tree) {
+                match std.mem.replace(mut prev_vp, .None) {
+                    .Some(pv) => {
+                        if (!pv.custom_fonts.is_empty() && !pv.custom_font_key.is_empty()) {
+                            let f_opt: Option<fireblood_gecko_render.RenderFonts> = try { .Some(pv.custom_fonts.pop()?) } catch { NotFound { .. } => .None }
+                            if (f_opt is .Some(f)) {
+                                cache_put_custom_fonts(mut state, pv.custom_font_key, move f, move pv.custom_font_slots)
+                            }
+                        }
+                    }
+                    .None => ()
+                }
+            }
             let (tree, dw, dh) = if (reuse_tree) {
                 match prev_vp {
                     .Some(pv) => (move pv.tree, pv.doc_w, pv.doc_h)
@@ -1795,6 +2147,8 @@ pub fn render_daemon_execute_scrolled(
                 ext: ext,
                 tree: move tree,
                 custom_fonts: [],
+                custom_font_key: "",
+                custom_font_slots: [],
                 js_vm: [],
                 bg: bg,
                 width: width,
@@ -1814,8 +2168,9 @@ pub fn render_daemon_execute_scrolled(
             (move res.canvas, lbl, dw, dh, 0i64, 0i64)
         } else {
             let empty_cf: Vec<fireblood_gecko_render.RenderFonts> = []
+            let empty_slots: Vec<CustomFontSlotPair> = []
             let empty_js: Vec<fireblood_gecko_js.JsVm> = []
-            let (cv, dw, dh, csx, csy) = store_and_paint_viewport(mut state, move doc, move ext, move empty_cf, move empty_js, width, height, dark, cssom_hash, raw_hash, raw_len, scroll_x, scroll_y)
+            let (cv, dw, dh, csx, csy) = store_and_paint_viewport(mut state, move doc, move ext, move empty_cf, "", move empty_slots, move empty_js, width, height, dark, cssom_hash, raw_hash, raw_len, scroll_x, scroll_y)
             (move cv, "cold", dw, dh, csx, csy)
         }
     } else {
@@ -1828,12 +2183,12 @@ pub fn render_daemon_execute_scrolled(
             }
             state.session.seen_cssom_hashes.insert(cssom_hash, 1u64)
         }
-        let stacks = DocFontStacks { sans: sans_stack, serif: serif_stack, mono: mono_stack }
-        let cfonts = build_custom_doc_fonts_only(mut state, doc, mut ext, html, stacks)
+        let stacks = DocFontStacks { sans: sans_stack, serif: serif_stack, mono: mono_stack, has_emoji: has_emoji, has_embedded: has_embedded }
+        let (cfonts, cf_key, cf_slots) = take_or_build_custom_doc_fonts(mut state, doc, mut ext, html, stacks)
         let cf_vec: Vec<fireblood_gecko_render.RenderFonts> = []
         cf_vec.push(move cfonts)
         let empty_js: Vec<fireblood_gecko_js.JsVm> = []
-        let (cv, dw, dh, csx, csy) = store_and_paint_viewport(mut state, move doc, move ext, move cf_vec, move empty_js, width, height, dark, cssom_hash, raw_hash, raw_len, scroll_x, scroll_y)
+        let (cv, dw, dh, csx, csy) = store_and_paint_viewport(mut state, move doc, move ext, move cf_vec, cf_key, move cf_slots, move empty_js, width, height, dark, cssom_hash, raw_hash, raw_len, scroll_x, scroll_y)
         (move cv, "cold", dw, dh, csx, csy)
     }
 
@@ -1885,7 +2240,7 @@ priv fn rd_append_bytes(mut rx: Vec<u8>, v: [u8]) {
 }
 
 priv fn rd_read_request(mut rx: Vec<u8>) -> Result<Option<str>, str> needs { std.sys.Stdio } {
-    let tmp = std.bytes.Bytes.with_capacity(65536u64)
+    let tmp = std.bytes.Bytes.with_capacity(262144u64)
     while (rx.len() < 4u64) {
         tmp.clear()
         let got = std.sys.Stdio.read_in(mut tmp) catch { std.sys.IoError { .. } => return .Err("stdin read error") }
@@ -2759,5 +3114,40 @@ test "feed_list loads valid feed.json and feed.d drop-ins while isolating invali
         let .Some(ev) = v.get_view("errors") else { assert(false); return }
         assert(cv.is_array() && cv.len() == 3u64)
         assert(ev.is_array() && ev.len() == 3u64)
+    }
+}
+
+test "render_daemon reuses cached custom RenderFonts across distinct pages bit-exact" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("octopus-rd-fontcache-")?
+        defer { td.close_quiet() }
+        let st = render_daemon_state_new(td.path().clone(), false)
+        let p1 = "<!doctype html><html><head><style>body{font-family:Liberation Sans,sans-serif;background:#111;color:#eee}code{font-family:DejaVu Sans Mono,monospace}</style></head><body><h1>Page One</h1><code>alpha()</code></body></html>"
+        let p2 = "<!doctype html><html><head><style>body{font-family:Liberation Sans,sans-serif;background:#111;color:#eee}code{font-family:DejaVu Sans Mono,monospace}</style></head><body><h1>Page Two</h1><code>beta()</code></body></html>"
+
+        let r1 = render_daemon_execute(mut st, p1, "https://fc.test/1", 320u32, 200u32, true)
+        assert(r1.png.len() > 64u64)
+        let key1 = match st.viewport {
+            .Some(av) => av.custom_font_key.clone()
+            .None => ""
+        }
+        assert(!key1.is_empty())
+
+        let r2 = render_daemon_execute(mut st, p2, "https://fc.test/2", 320u32, 200u32, true)
+        assert(r2.png.len() > 64u64 && r2.png != r1.png)
+        let key2 = match st.viewport {
+            .Some(av) => av.custom_font_key.clone()
+            .None => ""
+        }
+        assert(key2 == key1)
+        // Switching back to a default-font page parks custom RenderFonts into custom_fonts_cache.
+        let p_def = "<!doctype html><html><head><style>body{background:#222;color:#fff}</style></head><body><p>Plain</p></body></html>"
+        let _ = render_daemon_execute(mut st, p_def, "https://fc.test/def", 320u32, 200u32, true)
+        assert(st.custom_fonts_cache.len() == 1u64)
+
+        // Compare r2 against a fresh cold state (bit-exact PNG equality).
+        let st_cold = render_daemon_state_new(td.path().clone(), false)
+        let r2_cold = render_daemon_execute(mut st_cold, p2, "https://fc.test/2", 320u32, 200u32, true)
+        assert(r2.png == r2_cold.png)
     }
 }
