@@ -55,12 +55,14 @@ priv const DR_FLAGS: u64 = 20u64
 //   0..4   resource_mask (u32)
 //   4..8   rule_flags (u32)
 //   8..12  pat_len (u32)
-//  12..140 pattern bytes (max 128)
+//  12..140 lowercased pattern bytes (max 128)
+// 140..144 folded 32-bit ASCII char-presence mask (u32; 0 false negatives)
 priv const PR_SIZE: u64 = 144u64
 priv const PR_MASK: u64 = 0u64
 priv const PR_FLAGS: u64 = 4u64
 priv const PR_LEN: u64 = 8u64
 priv const PR_BYTES: u64 = 12u64
+priv const PR_CHAR_MASK: u64 = 140u64
 
 priv fn filter_slot_addr(handle: u64) -> u64 needs { RtSys } {
     RtSys.state_ptr() + BSS_FILTERS_OFF + handle * FILTER_SLOT_SIZE
@@ -122,16 +124,24 @@ priv fn f_raw_eq_ci(addr: u64, len: u64, s: [u8]) -> bool needs { std.Unsafe } {
     true
 }
 
-priv fn f_raw_contains_ci(haystack: [u8], needle_addr: u64, needle_len: u64) -> bool needs { std.Unsafe } {
+priv fn char_mask_bit(lc: u8) -> u32 {
+    1u32 << (lc & 31u8).to_u32()
+}
+
+priv fn f_raw_contains_lower_ci(haystack: [u8], needle_addr: u64, needle_len: u64) -> bool needs { std.Unsafe } {
     let hn = haystack.len()
     if needle_len == 0u64 || needle_len > hn {
         return false
     }
+    let nb0 = fireblood_gecko_cache2_slab.read_u8(needle_addr)
     let limit = hn - needle_len + 1u64
     for i in 0..limit {
-        let ok = for j in 0..needle_len {
+        if fireblood_gecko_url_filter.lower_ascii(haystack[i]) != nb0 {
+            continue
+        }
+        let ok = for j in 1..needle_len {
             let hb = fireblood_gecko_url_filter.lower_ascii(haystack[i + j])
-            let nb = fireblood_gecko_url_filter.lower_ascii(fireblood_gecko_cache2_slab.read_u8(needle_addr + j))
+            let nb = fireblood_gecko_cache2_slab.read_u8(needle_addr + j)
             if hb != nb {
                 break false
             }
@@ -332,9 +342,13 @@ pub fn cabi_filter_add_pattern(
             RtSys.write_u32(e + PR_MASK, resource_mask)
             RtSys.write_u32(e + PR_FLAGS, rule_flags)
             RtSys.write_u32(e + PR_LEN, pat.len().to_u32())
+            let pmask = 0u32
             for j in 0..pat.len() {
-                fireblood_gecko_cache2_slab.write_u8(e + PR_BYTES + j, pat[j])
+                let lc = fireblood_gecko_url_filter.lower_ascii(pat[j])
+                fireblood_gecko_cache2_slab.write_u8(e + PR_BYTES + j, lc)
+                pmask = pmask | char_mask_bit(lc)
             }
+            RtSys.write_u32(e + PR_CHAR_MASK, pmask)
             RtSys.store_u64(slot + FS_PAT_LEN, cur + 1u64)
             if (rule_flags & fireblood_gecko_url_filter.RULE_FLAG_ALLOW) != 0u32 {
                 let _ = RtSys.xadd_u64(slot + FS_PAT_ALLOW, 1u64)
@@ -414,22 +428,32 @@ pub fn cabi_filter_match(
                 }
             }
 
-            // 2. Bounded pattern rules (allow overrides block).
+            // 2. Bounded pattern rules (allow overrides block) with 32-bit char-mask prefilter.
             let p_base = RtSys.read_u64(slot + FS_PAT_ADDR)
             let p_len = RtSys.load_u64(slot + FS_PAT_LEN)
-            for i in 0..p_len {
-                let e = p_base + i * PR_SIZE
-                let rmask = RtSys.read_u32(e + PR_MASK)
-                let rflags = RtSys.read_u32(e + PR_FLAGS)
-                if fireblood_gecko_url_filter.rule_applies(rmask, rflags, resource_type, req_flags) {
-                    let plen = RtSys.read_u32(e + PR_LEN).to_u64()
-                    if f_raw_contains_ci(url, e + PR_BYTES, plen) {
-                        if (rflags & fireblood_gecko_url_filter.RULE_FLAG_ALLOW) != 0u32 {
-                            let _ = RtSys.xadd_u64(slot + FS_ALLOWED, 1u64)
-                            lock_release(lock)
-                            return fireblood_gecko_url_filter.FB_FILTER_ALLOW
+            if p_len > 0u64 && url.len() > 0u64 {
+                let url_mask = 0u32
+                for k in 0..url.len() {
+                    url_mask = url_mask | char_mask_bit(fireblood_gecko_url_filter.lower_ascii(url[k]))
+                }
+                for i in 0..p_len {
+                    let e = p_base + i * PR_SIZE
+                    let pmask = RtSys.read_u32(e + PR_CHAR_MASK)
+                    if (url_mask & pmask) != pmask {
+                        continue
+                    }
+                    let rmask = RtSys.read_u32(e + PR_MASK)
+                    let rflags = RtSys.read_u32(e + PR_FLAGS)
+                    if fireblood_gecko_url_filter.rule_applies(rmask, rflags, resource_type, req_flags) {
+                        let plen = RtSys.read_u32(e + PR_LEN).to_u64()
+                        if f_raw_contains_lower_ci(url, e + PR_BYTES, plen) {
+                            if (rflags & fireblood_gecko_url_filter.RULE_FLAG_ALLOW) != 0u32 {
+                                let _ = RtSys.xadd_u64(slot + FS_ALLOWED, 1u64)
+                                lock_release(lock)
+                                return fireblood_gecko_url_filter.FB_FILTER_ALLOW
+                            }
+                            saw_block = true
                         }
-                        saw_block = true
                     }
                 }
             }

@@ -1,6 +1,257 @@
 namespace fireblood_gecko_cabi
 
-// Hardened C-ABI exports for fireblood_gecko_public_suffix (Mozilla PSL 10,637 rules / eTLD+1).
+// Cached zero-alloc-lookup C-ABI exports for fireblood_gecko_public_suffix
+// (Mozilla PSL 10,637 rules / eTLD+1).
+//
+// Builds an open-addressed mmap hash table + string arena ONCE per process
+// (guarded by BSS_PSL_OFF spinlock + acquire/release init flag at @fb_rt_bss
+// offset 90,112 — well inside the 131,072-byte BSS block).
+//
+// Slot layout (24 bytes each, 32,768 slots = 786,432 B):
+//   0..8   hash (u64, forced non-zero; 0 = empty slot)
+//   8..12  str_off (u32, byte offset in string arena)
+//  12..16  str_len (u32, rule byte length)
+//  16      exact_flags (u8: RULE_ICANN | RULE_PRIVATE | RULE_EXACT)
+//  17      wildcard_flags (u8: RULE_ICANN | RULE_PRIVATE | RULE_WILDCARD)
+//  18      exception_flags (u8: RULE_ICANN | RULE_PRIVATE | RULE_EXCEPTION)
+//  19..24  reserved
+
+priv const BSS_PSL_OFF: u64 = 90112u64
+priv const PSL_OFF_INIT: u64 = 0u64       // u64: 0=uninit, 1=ready (acq/rel)
+priv const PSL_OFF_LOCK: u64 = 8u64       // u64: init spinlock
+priv const PSL_OFF_TBL: u64 = 16u64       // u64: mmap base of table
+priv const PSL_OFF_ARENA: u64 = 24u64     // u64: mmap base of string arena
+
+priv const PSL_CAP: u64 = 32768u64
+priv const PSL_MASK: u64 = 32767u64
+priv const PSL_SLOT_SIZE: u64 = 24u64
+priv const PSL_TBL_BYTES: u64 = 786432u64     // 32768 * 24 B
+priv const PSL_ARENA_BYTES: u64 = 262144u64   // 256 KiB (rules total ~165 KiB)
+priv const PSL_MAP_BYTES: u64 = 1048576u64    // 1 MiB combined anonymous mmap
+
+priv const PR_OFF_HASH: u64 = 0u64
+priv const PR_OFF_SOFF: u64 = 8u64
+priv const PR_OFF_SLEN: u64 = 12u64
+priv const PR_OFF_EXACT: u64 = 16u64
+priv const PR_OFF_WILD: u64 = 17u64
+priv const PR_OFF_EXC: u64 = 18u64
+
+priv fn psl_base() -> u64 needs { RtSys } {
+    RtSys.state_ptr() + BSS_PSL_OFF
+}
+
+@overflow(wrap)
+priv fn psl_hash_bytes(b: [u8]) -> u64 {
+    let h = 14695981039346656037u64
+    for i in 0u64..b.len() {
+        h = (h ^ b[i].to_u64()) * 1099511628211u64
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+priv fn psl_eq_raw(arena: u64, off: u64, len: u64, key: [u8]) -> bool needs { std.Unsafe } {
+    if len != key.len() {
+        return false
+    }
+    for i in 0u64..len {
+        if fireblood_gecko_cache2_slab.read_u8(arena + off + i) != key[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn psl_insert_map(tbl: u64, arena: u64, arena_used: u64, key_str: str, flag_off: u64, flag_bit: u8) -> u64 needs { RtSys, std.Unsafe } {
+    let kb = std.bytes.of_str(key_str)
+    let klen = kb.len()
+    if klen == 0u64 {
+        return arena_used
+    }
+    let h = psl_hash_bytes(kb)
+    let start = h & PSL_MASK
+    for step in 0u64..PSL_CAP {
+        let pos = (start + step) & PSL_MASK
+        let e = tbl + pos * PSL_SLOT_SIZE
+        let eh = RtSys.read_u64(e + PR_OFF_HASH)
+        if eh == 0u64 {
+            if arena_used + klen > PSL_ARENA_BYTES {
+                return arena_used
+            }
+            for j in 0u64..klen {
+                fireblood_gecko_cache2_slab.write_u8(arena + arena_used + j, kb[j])
+            }
+            RtSys.write_u64(e + PR_OFF_HASH, h)
+            RtSys.write_u32(e + PR_OFF_SOFF, arena_used.to_u32())
+            RtSys.write_u32(e + PR_OFF_SLEN, klen.to_u32())
+            fireblood_gecko_cache2_slab.write_u8(e + flag_off, flag_bit)
+            return arena_used + klen
+        }
+        let eoff = RtSys.read_u32(e + PR_OFF_SOFF).to_u64()
+        let elen = RtSys.read_u32(e + PR_OFF_SLEN).to_u64()
+        if eh == h && psl_eq_raw(arena, eoff, elen, kb) {
+            let prev = fireblood_gecko_cache2_slab.read_u8(e + flag_off)
+            fireblood_gecko_cache2_slab.write_u8(e + flag_off, prev | flag_bit)
+            return arena_used
+        }
+    }
+    arena_used
+}
+
+priv fn psl_lookup_flags(tbl: u64, arena: u64, key: [u8], flag_off: u64) -> u8 needs { RtSys, std.Unsafe } {
+    if key.len() == 0u64 {
+        return 0u8
+    }
+    let h = psl_hash_bytes(key)
+    let start = h & PSL_MASK
+    for step in 0u64..PSL_CAP {
+        let pos = (start + step) & PSL_MASK
+        let e = tbl + pos * PSL_SLOT_SIZE
+        let eh = RtSys.read_u64(e + PR_OFF_HASH)
+        if eh == 0u64 {
+            return 0u8
+        }
+        let eoff = RtSys.read_u32(e + PR_OFF_SOFF).to_u64()
+        let elen = RtSys.read_u32(e + PR_OFF_SLEN).to_u64()
+        if eh == h && psl_eq_raw(arena, eoff, elen, key) {
+            return fireblood_gecko_cache2_slab.read_u8(e + flag_off)
+        }
+    }
+    0u8
+}
+
+priv fn ensure_psl_table() -> bool needs { RtSys, fireblood_gecko_surface_cache.MmapSys, std.Unsafe } {
+    let b = psl_base()
+    if RtSys.load_u64(b + PSL_OFF_INIT) == 1u64 {
+        return true
+    }
+    let lock = b + PSL_OFF_LOCK
+    lock_acquire(lock)
+    if RtSys.load_u64(b + PSL_OFF_INIT) == 0u64 {
+        let addr_i = fireblood_gecko_surface_cache.MmapSys.sys_mmap(
+            0u64,
+            PSL_MAP_BYTES,
+            fireblood_gecko_surface_cache.PROT_READ_WRITE,
+            fireblood_gecko_surface_cache.MAP_PRIVATE_ANON,
+            -1i32,
+            0i64,
+        )
+        if addr_i != fireblood_gecko_surface_cache.MAP_FAILED_ADDR && addr_i != 0i64 {
+            let tbl = addr_i.to_u64()
+            let arena = tbl + PSL_TBL_BYTES
+            let used = 0u64
+            let psl = fireblood_gecko_public_suffix.PublicSuffixList.default_mozilla()
+            psl.exact_flags.for_each { k, v =>
+                used = psl_insert_map(tbl, arena, used, k, PR_OFF_EXACT, v)
+            }
+            psl.wildcard_flags.for_each { k, v =>
+                used = psl_insert_map(tbl, arena, used, k, PR_OFF_WILD, v)
+            }
+            psl.exception_flags.for_each { k, v =>
+                used = psl_insert_map(tbl, arena, used, k, PR_OFF_EXC, v)
+            }
+            RtSys.write_u64(b + PSL_OFF_TBL, tbl)
+            RtSys.write_u64(b + PSL_OFF_ARENA, arena)
+            RtSys.store_u64(b + PSL_OFF_INIT, 1u64)
+        }
+    }
+    lock_release(lock)
+    RtSys.load_u64(b + PSL_OFF_INIT) == 1u64
+}
+
+priv fn psl_flag_allowed(flags: u8, include_private: bool) -> bool {
+    if (flags & fireblood_gecko_public_suffix.RULE_ICANN) != 0u8 {
+        return true
+    }
+    include_private && ((flags & fireblood_gecko_public_suffix.RULE_PRIVATE) != 0u8)
+}
+
+// Returns byte offset of the matched public suffix inside normalized ASCII host `norm`.
+priv fn psl_match_start(tbl: u64, arena: u64, norm: [u8], include_private: bool) -> u64 needs { RtSys, std.Unsafe } {
+    let n = norm.len()
+    let starts: Vec<u64> = Vec.with_capacity(6u64)
+    starts.push(0u64)
+    for i in 0u64..n {
+        if norm[i] == 46u8 && i + 1u64 < n {
+            starts.push(i + 1u64)
+        }
+    }
+    let nlabels = starts.len()
+
+    // 1. Exception rules (longest match = smallest label index).
+    for i in 0u64..nlabels {
+        let s = starts[i]
+        let flags = psl_lookup_flags(tbl, arena, norm[s..n], PR_OFF_EXC)
+        if flags != 0u8 && psl_flag_allowed(flags, include_private) {
+            let ps_idx = if i + 1u64 < nlabels { i + 1u64 } else { i }
+            return starts[ps_idx]
+        }
+    }
+
+    // 2. Exact and wildcard rules (longest label count wins).
+    let best_found = false
+    let best_start = starts[nlabels - 1u64]
+    let best_label_count = 0u64
+    for i in 0u64..nlabels {
+        let s = starts[i]
+        let cur_len = nlabels - i
+        if cur_len > best_label_count {
+            let ef = psl_lookup_flags(tbl, arena, norm[s..n], PR_OFF_EXACT)
+            if ef != 0u8 && psl_flag_allowed(ef, include_private) {
+                best_found = true
+                best_start = s
+                best_label_count = cur_len
+            }
+        }
+        if i > 0u64 {
+            let wild_len = (nlabels - i) + 1u64
+            if wild_len > best_label_count {
+                let wf = psl_lookup_flags(tbl, arena, norm[s..n], PR_OFF_WILD)
+                if wf != 0u8 && psl_flag_allowed(wf, include_private) {
+                    best_found = true
+                    best_start = starts[i - 1u64]
+                    best_label_count = wild_len
+                }
+            }
+        }
+    }
+    if best_found {
+        return best_start
+    }
+    // 3. Prevailing `*` rule: rightmost single label.
+    starts[nlabels - 1u64]
+}
+
+priv fn write_psl_out(slice: [u8], add_dot: bool, dst_raw: u64, out_cap: u64, lp: std.ffi.MutPtr<u64>) -> i32 needs { std.Unsafe } {
+    let n = slice.len()
+    let total = if add_dot { n + 1u64 } else { n }
+    if total > out_cap {
+        return FB_HTML5_ERR_TOO_LARGE
+    }
+    for i in 0u64..n {
+        std.ffi.MutPtr.write(std.ffi.MutPtr.from_raw<u8>(dst_raw + i), slice[i])
+    }
+    if add_dot {
+        std.ffi.MutPtr.write(std.ffi.MutPtr.from_raw<u8>(dst_raw + n), 46u8)
+    }
+    std.ffi.MutPtr.write(lp, total)
+    1i32
+}
+
+priv fn psl_reg_start(norm: [u8], ps_start: u64) -> Option<u64> {
+    if ps_start == 0u64 {
+        return .None
+    }
+    let p = ps_start - 1u64
+    let reg_start = 0u64
+    while p > 0u64 {
+        p -= 1u64
+        if norm[p] == 46u8 {
+            reg_start = p + 1u64
+            break
+        }
+    }
+    .Some(reg_start)
+}
 
 @export("fb_psl_public_suffix")
 pub fn cabi_psl_public_suffix(
@@ -17,22 +268,26 @@ pub fn cabi_psl_public_suffix(
     if dst_raw == 0u64 || std.ffi.MutPtr.raw(lp) == 0u64 {
         return FB_HTML5_ERR_INVALID
     }
-    provide { std.Unsafe } {
-        let (rc, host) = read_cabi_utf8(host_ptr, host_len, false)
-        if rc != FB_HTML5_OK { return rc }
-        let psl = fireblood_gecko_public_suffix.PublicSuffixList.default_mozilla()
-        let .Some(sfx) = fireblood_gecko_public_suffix.public_suffix(psl, host, include_private != 0u8) else {
-            return 0i32
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            provide { std.Unsafe } {
+                let (rc, host) = read_cabi_utf8(host_ptr, host_len, false)
+                if rc != FB_HTML5_OK { return rc }
+                let .Some((norm, had_dot)) = fireblood_gecko_public_suffix.normalize_host(host) else {
+                    return 0i32
+                }
+                if !ensure_psl_table() {
+                    return FB_HTML5_ERR_INVALID
+                }
+                let b = psl_base()
+                let tbl = RtSys.read_u64(b + PSL_OFF_TBL)
+                let arena = RtSys.read_u64(b + PSL_OFF_ARENA)
+                let nb = std.bytes.of_str(norm)
+                let ps_start = psl_match_start(tbl, arena, nb, include_private != 0u8)
+                write_psl_out(nb[ps_start..nb.len()], had_dot, dst_raw, out_cap, lp)
+            }
         }
-        let sb = std.bytes.of_str(sfx)
-        let n = sb.len()
-        if n > out_cap { return FB_HTML5_ERR_TOO_LARGE }
-        for i in 0u64..n {
-            std.ffi.MutPtr.write(std.ffi.MutPtr.from_raw<u8>(dst_raw + i), sb[i])
-        }
-        std.ffi.MutPtr.write(lp, n)
     }
-    1i32
 }
 
 @export("fb_psl_registrable_domain")
@@ -50,22 +305,29 @@ pub fn cabi_psl_registrable_domain(
     if dst_raw == 0u64 || std.ffi.MutPtr.raw(lp) == 0u64 {
         return FB_HTML5_ERR_INVALID
     }
-    provide { std.Unsafe } {
-        let (rc, host) = read_cabi_utf8(host_ptr, host_len, false)
-        if rc != FB_HTML5_OK { return rc }
-        let psl = fireblood_gecko_public_suffix.PublicSuffixList.default_mozilla()
-        let .Some(dom) = fireblood_gecko_public_suffix.registrable_domain(psl, host, include_private != 0u8) else {
-            return 0i32
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            provide { std.Unsafe } {
+                let (rc, host) = read_cabi_utf8(host_ptr, host_len, false)
+                if rc != FB_HTML5_OK { return rc }
+                let .Some((norm, had_dot)) = fireblood_gecko_public_suffix.normalize_host(host) else {
+                    return 0i32
+                }
+                if !ensure_psl_table() {
+                    return FB_HTML5_ERR_INVALID
+                }
+                let b = psl_base()
+                let tbl = RtSys.read_u64(b + PSL_OFF_TBL)
+                let arena = RtSys.read_u64(b + PSL_OFF_ARENA)
+                let nb = std.bytes.of_str(norm)
+                let ps_start = psl_match_start(tbl, arena, nb, include_private != 0u8)
+                let .Some(reg_start) = psl_reg_start(nb, ps_start) else {
+                    return 0i32
+                }
+                write_psl_out(nb[reg_start..nb.len()], had_dot, dst_raw, out_cap, lp)
+            }
         }
-        let db = std.bytes.of_str(dom)
-        let n = db.len()
-        if n > out_cap { return FB_HTML5_ERR_TOO_LARGE }
-        for i in 0u64..n {
-            std.ffi.MutPtr.write(std.ffi.MutPtr.from_raw<u8>(dst_raw + i), db[i])
-        }
-        std.ffi.MutPtr.write(lp, n)
     }
-    1i32
 }
 
 @export("fb_psl_is_public_suffix")
@@ -74,11 +336,25 @@ pub fn cabi_psl_is_public_suffix(
     host_len: u64,
     include_private: u8,
 ) -> i32 {
-    provide { std.Unsafe } {
-        let (rc, host) = read_cabi_utf8(host_ptr, host_len, false)
-        if rc != FB_HTML5_OK { return rc }
-        let psl = fireblood_gecko_public_suffix.PublicSuffixList.default_mozilla()
-        if fireblood_gecko_public_suffix.is_public_suffix(psl, host, include_private != 0u8) { 1i32 } else { 0i32 }
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            provide { std.Unsafe } {
+                let (rc, host) = read_cabi_utf8(host_ptr, host_len, false)
+                if rc != FB_HTML5_OK { return rc }
+                let .Some((norm, _)) = fireblood_gecko_public_suffix.normalize_host(host) else {
+                    return 0i32
+                }
+                if !ensure_psl_table() {
+                    return FB_HTML5_ERR_INVALID
+                }
+                let b = psl_base()
+                let tbl = RtSys.read_u64(b + PSL_OFF_TBL)
+                let arena = RtSys.read_u64(b + PSL_OFF_ARENA)
+                let nb = std.bytes.of_str(norm)
+                let ps_start = psl_match_start(tbl, arena, nb, include_private != 0u8)
+                if ps_start == 0u64 { 1i32 } else { 0i32 }
+            }
+        }
     }
 }
 
@@ -90,12 +366,44 @@ pub fn cabi_psl_same_site(
     b_len: u64,
     include_private: u8,
 ) -> i32 {
-    provide { std.Unsafe } {
-        let (r1, a) = read_cabi_utf8(a_ptr, a_len, false)
-        if r1 != FB_HTML5_OK { return r1 }
-        let (r2, b) = read_cabi_utf8(b_ptr, b_len, false)
-        if r2 != FB_HTML5_OK { return r2 }
-        let psl = fireblood_gecko_public_suffix.PublicSuffixList.default_mozilla()
-        if fireblood_gecko_public_suffix.same_site(psl, a, b, include_private != 0u8) { 1i32 } else { 0i32 }
+    provide { RtSys } {
+        provide { fireblood_gecko_surface_cache.MmapSys } {
+            provide { std.Unsafe } {
+                let (r1, a) = read_cabi_utf8(a_ptr, a_len, false)
+                if r1 != FB_HTML5_OK { return r1 }
+                let (r2, b_str) = read_cabi_utf8(b_ptr, b_len, false)
+                if r2 != FB_HTML5_OK { return r2 }
+                let .Some((na, _)) = fireblood_gecko_public_suffix.normalize_host(a) else {
+                    return 0i32
+                }
+                let .Some((nb_str, _)) = fireblood_gecko_public_suffix.normalize_host(b_str) else {
+                    return 0i32
+                }
+                if !ensure_psl_table() {
+                    return FB_HTML5_ERR_INVALID
+                }
+                let base = psl_base()
+                let tbl = RtSys.read_u64(base + PSL_OFF_TBL)
+                let arena = RtSys.read_u64(base + PSL_OFF_ARENA)
+                let ba = std.bytes.of_str(na)
+                let bb = std.bytes.of_str(nb_str)
+                let inc_priv = include_private != 0u8
+                let psa = psl_match_start(tbl, arena, ba, inc_priv)
+                let psb = psl_match_start(tbl, arena, bb, inc_priv)
+                let .Some(ra) = psl_reg_start(ba, psa) else { return 0i32 }
+                let .Some(rb) = psl_reg_start(bb, psb) else { return 0i32 }
+                let sa = ba[ra..ba.len()]
+                let sb = bb[rb..bb.len()]
+                if sa.len() != sb.len() {
+                    return 0i32
+                }
+                for i in 0u64..sa.len() {
+                    if sa[i] != sb[i] {
+                        return 0i32
+                    }
+                }
+                1i32
+            }
+        }
     }
 }

@@ -66,4 +66,12 @@ define hidden ccc void @fb_rt_zero_mem(i64 %addr, i64 %len) alwaysinline nounwin
   ret void
 }
 
+define hidden ccc void @fb_rt_copy_mem(i64 %dst, i64 %src, i64 %len) alwaysinline nounwind {
+  %dp = inttoptr i64 %dst to ptr
+  %sp = inttoptr i64 %src to ptr
+  call void @llvm.memcpy.p0.p0.i64(ptr nocapture writeonly %dp, ptr nocapture readonly %sp, i64 %len, i1 false)
+  ret void
+}
+
 declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare void @llvm.memcpy.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)
