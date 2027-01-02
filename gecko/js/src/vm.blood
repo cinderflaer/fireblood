@@ -230,6 +230,8 @@ pub struct EnvFrame {
 priv const NO_ENV: u32 = 0xFFFF_FFFFu32
 priv const NO_PROTO: u32 = 0xFFFF_FFFFu32
 priv const MAX_CALL_DEPTH: u64 = 64u64
+priv const MAX_ARRAY_LEN: u64 = 1_048_576u64
+priv const MAX_REPEAT_BYTES: u64 = 1_048_576u64
 
 @derive(Copy)
 pub struct CallFrame {
@@ -3562,16 +3564,21 @@ priv fn call_string_method(s: str, method: str, args: [JsVal]) -> JsVal {
         "trimStart" | "trimLeft" => .Str(s.trim_start().clone()),
         "trimEnd" | "trimRight" => .Str(s.trim_end().clone()),
         "repeat" => {
-            let cnt = if args.len() > 0u64 { js_to_int_clamped(js_val_to_num(args[0u64].clone())) } else { 0 }
+            let nf = if args.len() > 0u64 { js_val_to_num(args[0u64].clone()) } else { 0.0 }
+            let cnt = js_to_int_clamped(nf)
             if cnt <= 0 || s.is_empty() {
                 .Str("")
             } else {
                 let capped = if cnt > 4096 { 4096 } else { cnt }
-                let parts: Vec<str> = []
-                for _i in 0..capped {
-                    parts.push(s.clone())
+                if capped.to_u64() > MAX_REPEAT_BYTES / s.len() {
+                    .Str("")
+                } else {
+                    let parts: Vec<str> = []
+                    for _i in 0..capped {
+                        parts.push(s.clone())
+                    }
+                    .Str(std.text.join(parts, ""))
                 }
-                .Str(std.text.join(parts, ""))
             }
         }
         "padStart" | "padEnd" => {
@@ -4287,11 +4294,21 @@ priv fn vm_call_closure_sync_this(mut vm: JsVm, mut doc: fireblood_gecko_html5.H
     if vm_is_gen_closure(vm, closure_id) {
         return .Obj(vm_alloc_gen_obj(mut vm, closure_id, args, this_val))
     }
+    if vm.frames.len() >= MAX_CALL_DEPTH {
+        let _ = vm_throw_val(mut vm, .Str("RangeError: Maximum call stack size exceeded"))
+        return .Undefined
+    }
     let saved_depth = vm.frames.len()
+    let saved_pc: u32 = if saved_depth > 0u64 { vm.frames[saved_depth - 1u64].pc } else { 0u32 }
+    let saved_tries = vm.tries.len()
     if !vm_push_closure_call_this(mut vm, closure_id, args, true, this_val) {
         return .Undefined
     }
-    if vm_run_loop(mut vm, mut doc, saved_depth) {
+    let ok = vm_run_loop(mut vm, mut doc, saved_depth)
+    let frame_intact = vm.frames.len() == saved_depth
+        && (saved_depth == 0u64 || vm.frames[saved_depth - 1u64].pc == saved_pc)
+        && vm.tries.len() == saved_tries
+    if ok && frame_intact {
         pop_val(mut vm)
     } else {
         .Undefined
@@ -4997,16 +5014,20 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                 vm_string_replace_all(mut vm, mut doc, s, a0, a1)
             } else if method == "repeat" {
                 let nf = if args.len() > 0u64 { js_val_to_num(args[0u64].clone()) } else { 0.0 }
-                if nf < 0.0 || nf == 1.0 / 0.0 {
+                if nf != nf {
+                    nf = 0.0
+                }
+                if nf < 0.0 || nf == 1.0 / 0.0 || nf > 4096.0 {
                     return .Err("RangeError: Invalid count value")
                 }
                 let cnt = js_to_int_clamped(nf)
                 if cnt == 0i64 || s.is_empty() {
                     .Ok(.Str(""))
+                } else if cnt.to_u64() > MAX_REPEAT_BYTES / s.len() {
+                    .Err("RangeError: Invalid count value")
                 } else {
-                    let capped = if cnt > 4096i64 { 4096i64 } else { cnt }
                     let parts: Vec<str> = []
-                    for _i in 0..capped {
+                    for _i in 0..cnt {
                         parts.push(s.clone())
                     }
                     .Ok(.Str(std.text.join(parts, "")))
@@ -5114,6 +5135,8 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                             if !charge_bulk_fuel(mut vm, len) {
                                 return .Err("FuelExhausted")
                             }
+                            let pre_frames = vm.frames.len()
+                            let pre_tries = vm.tries.len()
                             for i in 0..len {
                                 let item = vm.arrs[ai].items[i].clone()
                                 let cb_args: Vec<JsVal> = []
@@ -5121,7 +5144,7 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                                 cb_args.push(.Num(i.to_f64()))
                                 cb_args.push(.Arr(aid))
                                 let mapped = vm_call_closure_sync(mut vm, mut doc, cid, cb_args.view_of())
-                                if vm.fuel_hit || vm.uncaught_err.is_some() {
+                                if vm.fuel_hit || vm.uncaught_err.is_some() || vm.frames.len() < pre_frames || vm.tries.len() < pre_tries {
                                     break
                                 }
                                 out_items.push(move mapped)
@@ -9613,12 +9636,12 @@ priv fn vm_construct(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, 
             obj_set(mut vm, oid, "__date_ms", .Num(ms))
             .Obj(oid)
         }
-        .ArrayCtor => {
-            let items: Vec<JsVal> = []
-            for i in 0u64..args.len() {
-                items.push(args[i].clone())
+        .ArrayCtor => match vm_array_construct(mut vm, args) {
+            .Ok(v) => move v,
+            .Err(msg) => {
+                let _ = vm_throw_val(mut vm, .Str(move msg))
+                .Undefined
             }
-            .Arr(alloc_arr(mut vm, move items))
         },
         .RegExpCtor => {
             let pat = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
@@ -9842,20 +9865,47 @@ priv fn vm_construct(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, 
     }
 }
 
+priv fn vm_array_construct(mut vm: JsVm, args: [JsVal]) -> Result<JsVal, str> {
+    if args.len() == 1u64 && args[0u64] is .Num(nf) {
+        if nf != nf || nf < 0.0 || nf > 4294967295.0 || nf.floor() != nf {
+            return .Err("RangeError: Invalid array length")
+        }
+        if nf > MAX_ARRAY_LEN.to_f64() {
+            return .Err("RangeError: Invalid array length")
+        }
+        let n = nf.to_u64()
+        let items: Vec<JsVal> = Vec.filled(n, .Undefined)
+        return .Ok(.Arr(alloc_arr(mut vm, move items)))
+    }
+    let items: Vec<JsVal> = []
+    for i in 0u64..args.len() {
+        items.push(args[i].clone())
+    }
+    .Ok(.Arr(alloc_arr(mut vm, move items)))
+}
+
 priv fn vm_invoke_callee(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, callee: JsVal, args: [JsVal])  needs { std.sys.Random }{
     match callee {
         .Func(cid) => {
             if vm_is_gen_closure(vm, cid) {
                 vm.stack.push(.Obj(vm_alloc_gen_obj(mut vm, cid, args, .Undefined)))
+            } else if vm.frames.len() >= MAX_CALL_DEPTH {
+                let _ = vm_throw_val(mut vm, .Str("RangeError: Maximum call stack size exceeded"))
             } else if !vm_push_closure_call(mut vm, cid, args, false) {
                 vm.stack.push(.Undefined)
             }
         }
         .BoundFunc(bid) => {
-            if !vm_push_bound_call(mut vm, bid, args, false) {
+            if vm.frames.len() >= MAX_CALL_DEPTH {
+                let _ = vm_throw_val(mut vm, .Str("RangeError: Maximum call stack size exceeded"))
+            } else if !vm_push_bound_call(mut vm, bid, args, false) {
                 vm.stack.push(.Undefined)
             }
         }
+        .ArrayCtor => match vm_array_construct(mut vm, args) {
+            .Ok(v) => vm.stack.push(move v),
+            .Err(msg) => { let _ = vm_throw_val(mut vm, .Str(move msg)) }
+        },
         .Obj(poid) => {
             if obj_get_own(vm, poid, "__is_proxy").is_some() {
                 match proxy_apply_trap(mut vm, mut doc, poid, .Undefined, args) {
@@ -10776,6 +10826,9 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                 }
                 let callee = pop_val(mut vm)
                 vm_invoke_callee(mut vm, mut doc, callee, args.view_of())
+                if vm.uncaught_err.is_some() {
+                    return false
+                }
             }
             .CallSpread => {
                 let args_val = pop_val(mut vm)
@@ -10793,6 +10846,9 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                     }
                 }
                 vm_invoke_callee(mut vm, mut doc, callee, args.view_of())
+                if vm.uncaught_err.is_some() {
+                    return false
+                }
             }
             .CallMethod { name: ni, argc } => {
                 let method = if is_top { vm.top_chunk.names[ni.to_u64()].clone() } else { vm.funcs[fid].chunk.names[ni.to_u64()].clone() }
@@ -10829,7 +10885,14 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                     continue
                 }
                 match vm_call_method(mut vm, mut doc, recv, method, args.view_of()) {
-                    .Ok(res) => { vm.stack.push(move res) }
+                    .Ok(res) => {
+                        if vm.uncaught_err.is_some() {
+                            return false
+                        }
+                        if vm.frames.len() > fi && vm.frames[fi].pc == (pc + 1u64).to_u32() {
+                            vm.stack.push(move res)
+                        }
+                    }
                     .Err(msg) => {
                         if !vm_throw_val(mut vm, .Str(move msg)) {
                             return false
@@ -10854,7 +10917,14 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                     }
                 }
                 match vm_call_method(mut vm, mut doc, recv, method, args.view_of()) {
-                    .Ok(res) => { vm.stack.push(move res) }
+                    .Ok(res) => {
+                        if vm.uncaught_err.is_some() {
+                            return false
+                        }
+                        if vm.frames.len() > fi && vm.frames[fi].pc == (pc + 1u64).to_u32() {
+                            vm.stack.push(move res)
+                        }
+                    }
                     .Err(msg) => {
                         if !vm_throw_val(mut vm, .Str(move msg)) {
                             return false
