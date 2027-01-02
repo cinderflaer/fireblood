@@ -28916,6 +28916,57 @@ uint32_t fb_net_pps2_reload_net_pac_action(uint32_t is_pac, uint32_t is_wpad_or_
 uint32_t fb_net_pps2_on_async_pac_action(uint32_t system_wpad_setting, uint32_t result_ok, uint32_t uri_empty);
 int32_t fb_net_pps2_normalize_proxy_type(int32_t raw_type, int32_t direct4x, int32_t count, int32_t direct);
 int32_t fb_net_pps2_normalize_socks_version(int32_t raw_ver, int32_t socks_v5, int32_t socks_v4);
+/* ---------- Wave 104: nsIOService2 / InterceptedHttpChannel2 / HttpAuthProvider2 / TRRService2 / TLSClientAuthCertSelection2 (50 exports) ---------- */
+int32_t fb_net_ios2_recheck_portal_allowed(uint32_t has_service, uint32_t pref_enabled);
+int32_t fb_net_ios2_redirect_is_local(uint32_t init_ok, uint32_t is_local);
+int32_t fb_net_ios2_lookup_use_static(uint32_t use_external);
+int32_t fb_net_ios2_hostname_ip_flag(uint32_t init_ok, uint32_t matched);
+int32_t fb_net_ios2_is_valid_host_num_tail(uint32_t is_ipv6, uint32_t norm_ok);
+int32_t fb_net_ios2_exposable_strip_userpass(uint32_t get_ok, uint32_t has_userpass);
+uint32_t fb_net_ios2_redirect_metric_kind(uint32_t is_document);
+int32_t fb_net_ios2_init_proxy_svc_needed(uint32_t is_parent);
+int32_t fb_net_ios2_get_instance_create(uint32_t has_instance);
+int32_t fb_net_ios2_get_handler_ok(uint32_t non_null);
+int32_t fb_http_ihc2_progress_skip(int64_t progress, int64_t reported, uint32_t canceled, uint32_t has_sink, uint32_t is_background);
+int32_t fb_http_ihc2_progress_first_report(int64_t reported);
+int32_t fb_http_ihc2_cancel_record_status(uint32_t status_ok);
+uint32_t fb_http_ihc2_cancel_route(uint32_t has_pump);
+int32_t fb_http_ihc2_clamp_priority(int32_t raw_pri, int32_t min_pri, int32_t max_pri);
+uint32_t fb_http_ihc2_clear_class_flags(uint32_t cur_flags, uint32_t clear_mask);
+uint32_t fb_http_ihc2_add_class_flags(uint32_t cur_flags, uint32_t add_mask);
+int32_t fb_http_ihc2_reset_stream_not_replayable(uint32_t is_streaming, uint32_t has_upload_stream);
+int32_t fb_http_ihc2_reset_set_bypass_sw(uint32_t redirect_mode, uint32_t manual_mode);
+int32_t fb_http_ihc2_async_open_post_sec_ok(uint32_t canceled);
+int32_t fb_http_hcap2_prepare_clear_proxy(uint32_t auth_flags, uint32_t request_based_flag, uint32_t get_challenges_failed);
+int32_t fb_http_hcap2_should_sort_challenges(uint32_t auth_in_progress, uint32_t sort_in_progress_pref);
+int32_t fb_http_hcap2_cmp_challenge(uint32_t lhs_rank, uint32_t rhs_rank, uint32_t digest_rank, uint32_t lhs_alg, uint32_t rhs_alg);
+int32_t fb_http_hcap2_basic_http_disabled(uint32_t is_http, uint32_t basic_enabled, uint32_t first_rank, uint32_t basic_rank);
+int32_t fb_http_hcap2_disabled_mask_hit(uint32_t disabled_mask, uint32_t rank);
+int32_t fb_http_hcap2_skip_anon_non_proxy(uint32_t load_flags, uint32_t anon_flag, uint32_t ident_from_uri);
+int32_t fb_http_hcap2_skip_anon_proxy(uint32_t load_flags, uint32_t anon_flag, uint32_t using_http_proxy);
+int32_t fb_http_hcap2_should_close_sticky(uint32_t conn_based, uint32_t identity_invalid);
+int32_t fb_http_hcap2_retry_without_auth_type(uint32_t got_creds, uint32_t cur_empty);
+int32_t fb_http_hcap2_need_save_origin_suffix(uint32_t proxy_auth);
+int32_t fb_net_trrs2_should_clear_on_read_prefs(uint32_t has_name, uint32_t clear_flag);
+uint32_t fb_net_trrs2_request_timeout_kind(uint32_t mode, uint32_t mode_trronly, uint32_t strict_fallback);
+int32_t fb_net_trrs2_start_ready(uint32_t initialized);
+uint32_t fb_net_trrs2_main_or_trr_target(uint32_t dont_use_trr_thread, uint32_t parse_on_socket);
+int32_t fb_net_trrs2_observe_trigger_confirm(uint32_t confirm_triggered);
+int32_t fb_net_trrs2_captive_need_confirm(uint32_t captive_is_passed);
+int32_t fb_net_trrs2_rebuild_suffix_allowed(uint32_t split_horizon_pref, uint32_t shutdown);
+int32_t fb_net_trrs2_preconnect_allowed(uint32_t pref_enabled, uint32_t trr_enabled, uint32_t use_ohttp);
+uint32_t fb_net_trrs2_confirm_reset_state(uint32_t trr_disabled, uint32_t is_trr_only);
+int32_t fb_net_trrs2_default_ci_preconnect(uint32_t has_ci, uint32_t was_pending);
+int32_t fb_sec_tlsca2_find_remembered_precheck(uint32_t provider_tls_flags);
+uint32_t fb_sec_tlsca2_remembered_dbkey_act(uint32_t found, uint32_t key_empty);
+uint32_t fb_sec_tlsca2_auto_cert_action(uint32_t has_key, uint32_t is_nonrep, uint32_t has_low_prio);
+int32_t fb_sec_tlsca2_is_bad_password(uint32_t pr_err, uint32_t bad_pw_err);
+uint32_t fb_sec_tlsca2_set_https_only_in_prog(uint32_t cur_flags, uint32_t flag_bit);
+int32_t fb_sec_tlsca2_hook_args_valid(uint32_t has_arg, uint32_t has_socket, uint32_t has_ca_names, uint32_t has_ret_cert, uint32_t has_ret_key);
+uint32_t fb_sec_tlsca2_hook_skip_reason(uint32_t deny_client_cert, uint32_t joined, uint32_t cancel_unclaimed);
+int32_t fb_sec_tlsca2_pkix_success(uint32_t is_success);
+int32_t fb_sec_tlsca2_chain_match_head(uint32_t chain_len, uint32_t eq_selected);
+int32_t fb_sec_tlsca2_can_dispatch_continuation(uint32_t has_socket_thread);
 /* ---------- GARGO Wave 4: PLDHashTable / nsTArray / Props / WildCard ---------- */
 
 
