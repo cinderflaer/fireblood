@@ -982,13 +982,16 @@ priv fn rc_has_parent_traversal(path: str) -> bool {
 }
 
 priv const MAX_LOCAL_CSS_BYTES: u64 = 1_048_576u64
+priv const MAX_LOCAL_CSS_TOTAL_BYTES: u64 = 8_388_608u64
+priv const MAX_LOCAL_CSS_IMPORT_DEPTH: u64 = 4u64
+priv const MAX_LOCAL_CSS_IMPORTS: u64 = 32u64
 
-priv fn load_safe_local_asset(
+priv fn load_safe_local_asset_abs(
     raw: str,
     eff_dir: str,
     base_prefix: str,
     max_bytes: u64,
-) -> Option<(str, Vec<u8>)> needs { std.sys.Fs } {
+) -> Option<(str, str, Vec<u8>)> needs { std.sys.Fs } {
     let trimmed = raw.trim()
     if (trimmed.is_empty()
         || trimmed.starts_with("data:")
@@ -1011,7 +1014,19 @@ priv fn load_safe_local_asset(
     let .Some(st) = st_opt else { return .None }
     if (st.kind != .File || st.len == 0u64 || st.len > max_bytes) { return .None }
     let bytes = std.sys.Fs.read(abs) catch { std.sys.IoError { .. } => return .None }
-    .Some((clean, move bytes))
+    .Some((clean, abs, move bytes))
+}
+
+priv fn load_safe_local_asset(
+    raw: str,
+    eff_dir: str,
+    base_prefix: str,
+    max_bytes: u64,
+) -> Option<(str, Vec<u8>)> needs { std.sys.Fs } {
+    match load_safe_local_asset_abs(raw, eff_dir, base_prefix, max_bytes) {
+        .Some((clean, _, bytes)) => .Some((clean, move bytes))
+        .None => .None
+    }
 }
 
 priv fn inline_local_attr_image(
@@ -1084,6 +1099,10 @@ priv fn rc_is_ascii_ident_byte(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
 }
 
+priv fn rc_is_css_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8
+}
+
 priv fn rc_ascii_eq_url_open(css: str, pos: u64) -> bool {
     if (pos + 4u64 > css.len()) { return false }
     let b0 = css.byte(pos)
@@ -1093,62 +1112,199 @@ priv fn rc_ascii_eq_url_open(css: str, pos: u64) -> bool {
     (b0 == 'u' || b0 == 'U') && (b1 == 'r' || b1 == 'R') && (b2 == 'l' || b2 == 'L') && b3 == '('
 }
 
-/// Safely inlines relative or `file://` CSS `url(...)` image/font references inside a local
-/// stylesheet, strictly confined to `base_prefix` (<= 4 MiB per asset, <= 8 MiB total output).
-pub fn inline_local_css_urls(
+priv fn rc_ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 'A' && b <= 'Z') { b + 32u8 } else { b }
+}
+
+priv fn rc_ascii_eq_import(css: str, pos: u64) -> bool {
+    let n = css.len()
+    if (pos + 7u64 > n) { return false }
+    if (css.byte(pos) != '@') { return false }
+    if (rc_ascii_lower_byte(css.byte(pos + 1u64)) != 'i'
+        || rc_ascii_lower_byte(css.byte(pos + 2u64)) != 'm'
+        || rc_ascii_lower_byte(css.byte(pos + 3u64)) != 'p'
+        || rc_ascii_lower_byte(css.byte(pos + 4u64)) != 'o'
+        || rc_ascii_lower_byte(css.byte(pos + 5u64)) != 'r'
+        || rc_ascii_lower_byte(css.byte(pos + 6u64)) != 't') {
+        return false
+    }
+    if (pos + 7u64 < n && rc_is_ascii_ident_byte(css.byte(pos + 7u64))) {
+        return false
+    }
+    true
+}
+
+priv fn rc_parse_css_url_token(css: str, pos: u64) -> Option<(u64, u64, u64)> {
+    let n = css.len()
+    if (!rc_ascii_eq_url_open(css, pos)) { return .None }
+    let cur = pos + 4u64
+    while (cur < n && rc_is_css_ws(css.byte(cur))) { cur += 1u64 }
+    let quote: u8 = if (cur < n && (css.byte(cur) == '"' || css.byte(cur) == '\'')) {
+        let q = css.byte(cur)
+        cur += 1u64
+        q
+    } else {
+        0u8
+    }
+    let val_start = cur
+    let val_end = cur
+    let close_pos = n
+    if (quote != 0u8) {
+        while (cur < n && css.byte(cur) != quote) {
+            if (css.byte(cur) == '\\') { return .None }
+            cur += 1u64
+        }
+        val_end = cur
+        if (cur >= n) { return .None }
+        cur += 1u64
+        while (cur < n && rc_is_css_ws(css.byte(cur))) { cur += 1u64 }
+        if (cur < n && css.byte(cur) == ')') { close_pos = cur }
+    } else {
+        while (cur < n && css.byte(cur) != ')') { cur += 1u64 }
+        val_end = cur
+        if (cur < n && css.byte(cur) == ')') { close_pos = cur }
+    }
+    if (close_pos >= n || val_end <= val_start) { return .None }
+    .Some((val_start, val_end, close_pos))
+}
+
+priv fn rc_parse_local_css_import(css: str, pos: u64) -> Option<(str, u64)> {
+    let n = css.len()
+    if (!rc_ascii_eq_import(css, pos)) { return .None }
+    let cur = pos + 7u64
+    while (cur < n && rc_is_css_ws(css.byte(cur))) { cur += 1u64 }
+    let val_start: u64 = 0u64
+    let val_end: u64 = 0u64
+    if (rc_ascii_eq_url_open(css, cur)) {
+        let .Some((vs, ve, cp)) = rc_parse_css_url_token(css, cur) else { return .None }
+        val_start = vs
+        val_end = ve
+        cur = cp + 1u64
+    } else if (cur < n && (css.byte(cur) == '"' || css.byte(cur) == '\'')) {
+        let q = css.byte(cur)
+        cur += 1u64
+        val_start = cur
+        while (cur < n && css.byte(cur) != q) {
+            if (css.byte(cur) == '\\') { return .None }
+            cur += 1u64
+        }
+        if (cur >= n) { return .None }
+        val_end = cur
+        cur += 1u64
+    } else {
+        return .None
+    }
+    // Only inline unqualified `@import <target>;` so media/layer/supports rules stay intact.
+    while (cur < n && rc_is_css_ws(css.byte(cur))) { cur += 1u64 }
+    if (cur >= n || css.byte(cur) != ';') { return .None }
+    if (val_end <= val_start) { return .None }
+    let raw = css[val_start..val_end].trim()
+    if (raw.is_empty() || raw.starts_with("#") || raw.starts_with("data:")) { return .None }
+    .Some((raw.clone(), cur + 1u64))
+}
+
+priv fn rc_pop_str(mut xs: Vec<str>) -> Option<str> {
+    if (xs.is_empty()) { return .None }
+    try { .Some(xs.pop()?) } catch { NotFound { .. } => .None }
+}
+
+priv fn rc_slice_contains_str(xs: [str], target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if (xs[i] == target) { return true }
+    }
+    false
+}
+
+priv struct CssInlineCtx {
+    base_prefix: str,
+    depth: u64,
+    inlined_bytes: u64,
+    imports_used: u64,
+    active_paths: Vec<str>,
+}
+
+priv fn inline_local_css_inner(
     css: str,
     css_dir: str,
-    base_prefix: str,
+    mut ctx: CssInlineCtx,
 ) -> str needs { std.sys.Fs } {
-    if (css.is_empty() || css_dir.is_empty() || base_prefix.is_empty()) {
+    if (css.is_empty() || css_dir.is_empty() || ctx.base_prefix.is_empty()) {
         return css.clone()
     }
     let n = css.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let pos: u64 = 0u64
-    let inlined_bytes: u64 = 0u64
-    let max_total: u64 = 8_388_608u64
+    let brace_depth: u64 = 0u64
     while (pos < n) {
-        let prev_ident = pos > 0u64 && rc_is_ascii_ident_byte(css.byte(pos - 1u64))
-        if (!prev_ident && inlined_bytes < max_total && rc_ascii_eq_url_open(css, pos)) {
-            let cur = pos + 4u64
-            while (cur < n && (css.byte(cur) == ' ' || css.byte(cur) == '\t' || css.byte(cur) == '\n' || css.byte(cur) == '\r')) {
-                cur += 1u64
-            }
-            let quote: u8 = if (cur < n && (css.byte(cur) == '"' || css.byte(cur) == '\'')) {
-                let q = css.byte(cur)
-                cur += 1u64
-                q
-            } else {
-                0u8
-            }
-            let val_start = cur
-            let val_end = cur
-            let close_pos = n
-            if (quote != 0u8) {
-                while (cur < n && css.byte(cur) != quote) { cur += 1u64 }
-                val_end = cur
-                if (cur < n) { cur += 1u64 }
-                while (cur < n && (css.byte(cur) == ' ' || css.byte(cur) == '\t' || css.byte(cur) == '\n' || css.byte(cur) == '\r')) {
-                    cur += 1u64
+        let b = css.byte(pos)
+        // Preserve CSS comments verbatim so commented-out url()/@import are ignored.
+        if (b == '/' && pos + 1u64 < n && css.byte(pos + 1u64) == '*') {
+            out.push_byte('/')
+            out.push_byte('*')
+            pos += 2u64
+            while (pos < n) {
+                let cb = css.byte(pos)
+                out.push_byte(cb)
+                pos += 1u64
+                if (cb == '*' && pos < n && css.byte(pos) == '/') {
+                    out.push_byte('/')
+                    pos += 1u64
+                    break
                 }
-                if (cur < n && css.byte(cur) == ')') { close_pos = cur }
-            } else {
-                while (cur < n && css.byte(cur) != ')') { cur += 1u64 }
-                val_end = cur
-                if (cur < n && css.byte(cur) == ')') { close_pos = cur }
             }
-            if (close_pos < n && val_end > val_start) {
+            continue
+        }
+        let prev_ident = pos > 0u64 && rc_is_ascii_ident_byte(css.byte(pos - 1u64))
+        // Inline unqualified top-level local `@import` with bounded depth, cycle checks, and byte cap.
+        if (brace_depth == 0u64 && !prev_ident && rc_ascii_eq_import(css, pos)) {
+            if (rc_parse_local_css_import(css, pos) is .Some((imp_target, end_pos))) {
+                if (ctx.depth < MAX_LOCAL_CSS_IMPORT_DEPTH
+                    && ctx.imports_used < MAX_LOCAL_CSS_IMPORTS
+                    && ctx.inlined_bytes < MAX_LOCAL_CSS_TOTAL_BYTES) {
+                    if (load_safe_local_asset_abs(imp_target, css_dir, ctx.base_prefix, MAX_LOCAL_CSS_BYTES) is .Some((clean, imp_abs, imp_bytes))) {
+                        if (ascii_lower_cmd(clean).ends_with(".css")
+                            && !rc_slice_contains_str(ctx.active_paths.view_of(), imp_abs)) {
+                            let imp_raw_opt: Option<str> = try { .Some(std.text.from_utf8(imp_bytes)?) } catch { std.Malformed { .. } => .None }
+                            if (imp_raw_opt is .Some(imp_raw)) {
+                                if (ctx.inlined_bytes + imp_raw.len() <= MAX_LOCAL_CSS_TOTAL_BYTES) {
+                                    let imp_dir_opt: Option<str> = try { .Some(std.path.parent(imp_abs)?) } catch { NotFound { .. } => .None }
+                                    if (imp_dir_opt is .Some(imp_dir)) {
+                                        ctx.inlined_bytes += imp_raw.len()
+                                        ctx.imports_used += 1u64
+                                        ctx.depth += 1u64
+                                        ctx.active_paths.push(move imp_abs)
+                                        let nested = inline_local_css_inner(imp_raw, imp_dir, mut ctx)
+                                        ctx.depth -= 1u64
+                                        let _ = rc_pop_str(mut ctx.active_paths)
+                                        out.push_str(nested)
+                                        if (!nested.is_empty() && !nested.ends_with("\n")) {
+                                            out.push_byte('\n')
+                                        }
+                                        pos = end_pos
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                out.push_str(css[pos..end_pos])
+                pos = end_pos
+                continue
+            }
+        }
+        if (!prev_ident && ctx.inlined_bytes < MAX_LOCAL_CSS_TOTAL_BYTES && rc_ascii_eq_url_open(css, pos)) {
+            if (rc_parse_css_url_token(css, pos) is .Some((val_start, val_end, close_pos))) {
                 let raw_url = css[val_start..val_end].trim()
                 if (!raw_url.starts_with("#") && !raw_url.starts_with("data:")) {
-                    if (load_safe_local_asset(raw_url, css_dir, base_prefix, MAX_LOCAL_POSTER_BYTES) is .Some((clean, bytes))) {
+                    if (load_safe_local_asset_abs(raw_url, css_dir, ctx.base_prefix, MAX_LOCAL_POSTER_BYTES) is .Some((clean, _, bytes))) {
                         let mime = css_asset_mime_for_path(clean)
                         if (!mime.is_empty()) {
                             if (rc_base64_encode(bytes.view_of()) is .Some(b64)) {
                                 let est = b64.len() + mime.len() + 20u64
-                                if (inlined_bytes + est <= max_total) {
+                                if (ctx.inlined_bytes + est <= MAX_LOCAL_CSS_TOTAL_BYTES) {
                                     out.push_str("url(\"data:${mime};base64,${b64}\")")
-                                    inlined_bytes += est
+                                    ctx.inlined_bytes += est
                                     pos = close_pos + 1u64
                                     continue
                                 }
@@ -1161,15 +1317,57 @@ pub fn inline_local_css_urls(
                 continue
             }
         }
-        out.push_byte(css.byte(pos))
+        // Preserve quoted CSS strings verbatim so `content: "url(...)"` is untouched.
+        if (b == '"' || b == '\'') {
+            let q = b
+            out.push_byte(b)
+            pos += 1u64
+            while (pos < n) {
+                let cb = css.byte(pos)
+                out.push_byte(cb)
+                pos += 1u64
+                if (cb == '\\' && pos < n) {
+                    out.push_byte(css.byte(pos))
+                    pos += 1u64
+                } else if (cb == q) {
+                    break
+                }
+            }
+            continue
+        }
+        if (b == '{') {
+            brace_depth += 1u64
+        } else if (b == '}' && brace_depth > 0u64) {
+            brace_depth -= 1u64
+        }
+        out.push_byte(b)
         pos += 1u64
     }
     out.to_str() catch { std.Malformed { .. } => css.clone() }
 }
 
+/// Safely inlines relative or `file://` CSS `url(...)` image/font references and unqualified
+/// local `@import` stylesheets strictly confined to `base_prefix` (depth <= 4, cycle-safe,
+/// <= 32 imports, <= 4 MiB per asset, <= 8 MiB total).
+pub fn inline_local_css_urls(
+    css: str,
+    css_dir: str,
+    base_prefix: str,
+) -> str needs { std.sys.Fs } {
+    let ctx = CssInlineCtx {
+        base_prefix: base_prefix.clone(),
+        depth: 0u64,
+        inlined_bytes: 0u64,
+        imports_used: 0u64,
+        active_paths: [],
+    }
+    inline_local_css_inner(css, css_dir, mut ctx)
+}
+
 /// Safely inlines relative or `file://` non-alternate `<link rel="stylesheet" href="...">`
-/// stylesheets strictly inside `base_dir` (<= 1 MiB, valid UTF-8, `.css` extension), and
-/// inlines safe local CSS `url(...)` image/font assets relative to each stylesheet.
+/// stylesheets (<= 1 MiB, valid UTF-8, `.css` extension), and resolves safe local CSS
+/// `url(...)` image/font assets and unqualified `@import` rules inside both linked
+/// stylesheets and inline `<style>` elements (bounded depth <= 4, cycle-safe, <= 8 MiB total).
 pub fn resolve_local_stylesheets(
     mut doc: fireblood_gecko_html5.HtmlDocument,
     base_dir: str,
@@ -1178,49 +1376,81 @@ pub fn resolve_local_stylesheets(
     let base_abs = std.sys.Fs.resolve(base_dir) catch { std.sys.IoError { .. } => return 0u64 }
     let base_prefix = if (base_abs.ends_with("/")) { base_abs.clone() } else { "${base_abs}/" }
     let eff_dir = resolve_poster_base_dir(doc, base_abs, base_prefix)
+    let ctx = CssInlineCtx {
+        base_prefix: move base_prefix,
+        depth: 0u64,
+        inlined_bytes: 0u64,
+        imports_used: 0u64,
+        active_paths: [],
+    }
     let resolved: u64 = 0u64
     let n = doc.nodes.len()
     for i in 0u64..n {
         if (doc.nodes[i].kind != .Element) { continue }
-        if (ascii_lower_cmd(doc.nodes[i].tag) != "link") { continue }
+        let tag = ascii_lower_cmd(doc.nodes[i].tag)
         let nid = i.to_u32()
-        let rel = fireblood_gecko_html5.node_attr(doc, nid, "rel") ?? ""
-        if (!rd_is_stylesheet_rel(rel)) { continue }
-        if (fireblood_gecko_html5.node_attr(doc, nid, "disabled").is_some()) { continue }
-        let href = fireblood_gecko_html5.node_attr(doc, nid, "href") ?? ""
-        let .Some((clean, bytes)) = load_safe_local_asset(href, eff_dir, base_prefix, MAX_LOCAL_CSS_BYTES) else {
-            continue
-        }
-        if (!ascii_lower_cmd(clean).ends_with(".css")) { continue }
-        let css_raw = std.text.from_utf8(bytes) catch { std.Malformed { .. } => continue }
-        let css_cand = if (clean.starts_with("/")) { clean.clone() } else { std.path.join(eff_dir, clean) }
-        let css_abs = std.sys.Fs.resolve(css_cand) catch { std.sys.IoError { .. } => continue }
-        let css_dir = std.path.parent(css_abs) catch { NotFound { .. } => continue }
-        let css_text = inline_local_css_urls(css_raw, css_dir, base_prefix)
-        let text_id = doc.nodes.len().to_u32()
-        doc.nodes.push(fireblood_gecko_html5.HtmlNode {
-            kind: .Text,
-            tag: "",
-            text: move css_text,
-            attrs: [],
-            parent: nid,
-            first_child: fireblood_gecko_html5.NO_NODE,
-            last_child: fireblood_gecko_html5.NO_NODE,
-            prev_sibling: fireblood_gecko_html5.NO_NODE,
-            next_sibling: fireblood_gecko_html5.NO_NODE,
-            shadow_root: fireblood_gecko_html5.NO_NODE,
-            shadow_mode: 0u8,
-        })
-        doc.nodes[i].tag = "style"
-        doc.nodes[i].first_child = text_id
-        doc.nodes[i].last_child = text_id
-        for a in 0u64..doc.nodes[i].attrs.len() {
-            let an = ascii_lower_cmd(doc.nodes[i].attrs[a].name)
-            if (an == "rel" || an == "href") {
-                doc.nodes[i].attrs[a].value = ""
+        if (tag == "link") {
+            let rel = fireblood_gecko_html5.node_attr(doc, nid, "rel") ?? ""
+            if (!rd_is_stylesheet_rel(rel)) { continue }
+            if (fireblood_gecko_html5.node_attr(doc, nid, "disabled").is_some()) { continue }
+            let href = fireblood_gecko_html5.node_attr(doc, nid, "href") ?? ""
+            let .Some((clean, css_abs, bytes)) = load_safe_local_asset_abs(href, eff_dir, ctx.base_prefix, MAX_LOCAL_CSS_BYTES) else {
+                continue
+            }
+            if (!ascii_lower_cmd(clean).ends_with(".css")) { continue }
+            let css_raw = std.text.from_utf8(bytes) catch { std.Malformed { .. } => continue }
+            if (ctx.inlined_bytes + css_raw.len() > MAX_LOCAL_CSS_TOTAL_BYTES) { continue }
+            let css_dir = std.path.parent(css_abs) catch { NotFound { .. } => continue }
+            ctx.inlined_bytes += css_raw.len()
+            ctx.active_paths.push(move css_abs)
+            let css_text = inline_local_css_inner(css_raw, css_dir, mut ctx)
+            let _ = rc_pop_str(mut ctx.active_paths)
+            let text_id = doc.nodes.len().to_u32()
+            doc.nodes.push(fireblood_gecko_html5.HtmlNode {
+                kind: .Text,
+                tag: "",
+                text: move css_text,
+                attrs: [],
+                parent: nid,
+                first_child: fireblood_gecko_html5.NO_NODE,
+                last_child: fireblood_gecko_html5.NO_NODE,
+                prev_sibling: fireblood_gecko_html5.NO_NODE,
+                next_sibling: fireblood_gecko_html5.NO_NODE,
+                shadow_root: fireblood_gecko_html5.NO_NODE,
+                shadow_mode: 0u8,
+            })
+            doc.nodes[i].tag = "style"
+            doc.nodes[i].first_child = text_id
+            doc.nodes[i].last_child = text_id
+            for a in 0u64..doc.nodes[i].attrs.len() {
+                let an = ascii_lower_cmd(doc.nodes[i].attrs[a].name)
+                if (an == "rel" || an == "href") {
+                    doc.nodes[i].attrs[a].value = ""
+                }
+            }
+            resolved += 1u64
+        } else if (tag == "style") {
+            let cid = doc.nodes[i].first_child
+            let steps: u64 = 0u64
+            let changed = false
+            while (cid != fireblood_gecko_html5.NO_NODE && steps < n) {
+                let idx = cid.to_u64()
+                if (idx >= doc.nodes.len()) { break }
+                if (doc.nodes[idx].kind == .Text) {
+                    let old_css = doc.nodes[idx].text.clone()
+                    let new_css = inline_local_css_inner(old_css, eff_dir, mut ctx)
+                    if (new_css != old_css) {
+                        doc.nodes[idx].text = move new_css
+                        changed = true
+                    }
+                }
+                cid = doc.nodes[idx].next_sibling
+                steps += 1u64
+            }
+            if (changed) {
+                resolved += 1u64
             }
         }
-        resolved += 1u64
     }
     resolved
 }
