@@ -27202,6 +27202,31 @@ int32_t fb_media_uc_host_skip_tld(int32_t cnt);
 int32_t fb_media_uc_is_same_dir(int32_t same);
 int32_t fb_media_uc_can_append_host(int32_t cnt, int32_t max_cnt);
 
+
+/* === GARGO Media/Toolkit/Docshell Wave 41 (fb_media_*, 22 exports -> 651) === */
+int32_t fb_media_pf_stop_cnt_dec(int32_t cnt);
+int32_t fb_media_pf_is_stop_cnt_zero(int32_t cnt);
+int32_t fb_media_pf_can_start_prefetch(int32_t q_empty, uint64_t cur_len, uint32_t max_par);
+int32_t fb_media_pf_should_stop_all(int32_t stop_cnt);
+int32_t fb_media_pf_match_preload(int32_t node_preload, int32_t target_preload);
+int32_t fb_media_pf_clear_queue(int32_t preload);
+int32_t fb_media_pf_need_query_check(int32_t is_explicit);
+int32_t fb_media_pf_query_invalid(int32_t rv_failed, int32_t is_empty);
+int32_t fb_media_pf_is_no_index(uint64_t idx, uint64_t no_idx);
+int32_t fb_media_pf_has_more(uint64_t cur_len, int32_t q_empty);
+int32_t fb_media_uc_path_comp_ok(int32_t cnt, int32_t max_cnt);
+int32_t fb_media_uc_need_full_path(int32_t equals);
+int32_t fb_media_uc_skip_empty_path(int32_t contains);
+int32_t fb_media_uc_file_size_invalid(int64_t sz, int64_t max_u32);
+int32_t fb_media_uc_need_crc_check(int32_t delay_pref);
+int32_t fb_media_uc_should_verify_crc(int32_t need_crc);
+int32_t fb_media_te_is_dynamic(int32_t dyn_flag);
+uint32_t fb_media_te_pick_dataset(int32_t on_release, uint32_t all_ch, uint32_t pre_ch);
+int32_t fb_media_te_cannot_record_base(int32_t can_base);
+int32_t fb_media_te_hit_ping_limit(uint64_t len, uint64_t limit);
+int32_t fb_media_te_has_value(int32_t is_some);
+int32_t fb_media_te_is_expired_check(uint32_t id, uint32_t expired_id);
+
 #if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
 static_assert(sizeof(FbSurfaceStats) == 80 && alignof(FbSurfaceStats) == 8, "FbSurfaceStats ABI mismatch");
 static_assert(sizeof(FbCacheStats) == 64 && alignof(FbCacheStats) == 8, "FbCacheStats ABI mismatch");
