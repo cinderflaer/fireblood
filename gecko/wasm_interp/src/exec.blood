@@ -87,11 +87,35 @@ priv fn default_val(vt: WasmValType) -> Val {
         .I64 => .I64 { v: 0i64 },
         .F32 => .F32 { v: 0.0f32 },
         .F64 => .F64 { v: 0.0f64 },
+        .FuncRef => .FuncRef { idx: .None },
     }
 }
 
-priv fn block_arity(bt: u8) -> u64 {
-    if bt == 0x40u8 { 0u64 } else { 1u64 }
+priv fn read_block_arity(inst: WasmInstance, code: [u8], mut cr: CodeReader, is_loop: bool) -> u64 fails { TrapError } {
+    let raw = c_i64(code, mut cr)?
+    if raw == -64i64 {
+        return 0u64
+    }
+    if raw < 0i64 {
+        return 1u64
+    }
+    let tidx = raw.to_u64()
+    if tidx >= inst.module.types.len() {
+        fail .InvalidModule
+    }
+    if is_loop {
+        inst.module.types[tidx].params.len()
+    } else {
+        inst.module.types[tidx].results.len()
+    }
+}
+
+priv fn val_as_funcref(val: Val) -> Option<u32> fails { TrapError } {
+    match val {
+        .FuncRef { idx } => idx,
+        .I32 { v } => if v < 0i32 { .None } else { .Some(v.to_u32()) },
+        _ => { fail .TypeMismatch },
+    }
 }
 
 @derive(Copy, Eq)
@@ -347,22 +371,22 @@ priv fn exec_func<H: WasmHost>(
             fail .Unreachable
         } else if op == 0x01u8 { // nop
         } else if op == 0x02u8 { // block
-            let bt = c_u8(inst.module.codes[code_idx].code.view_of(), mut cr)?
+            let ar = read_block_arity(inst, inst.module.codes[code_idx].code.view_of(), mut cr, false)?
             let end_pc = inst.module.codes[code_idx].end_targets[op_pc]
-            ctrl.push(CtrlFrame { kind: .Block, start_pc: cr.pos, end_pc: end_pc, stack_height: stack.len(), arity: block_arity(bt) })
+            ctrl.push(CtrlFrame { kind: .Block, start_pc: cr.pos, end_pc: end_pc, stack_height: stack.len(), arity: ar })
         } else if op == 0x03u8 { // loop
-            let bt = c_u8(inst.module.codes[code_idx].code.view_of(), mut cr)?
+            let ar = read_block_arity(inst, inst.module.codes[code_idx].code.view_of(), mut cr, true)?
             let end_pc = inst.module.codes[code_idx].end_targets[op_pc]
-            ctrl.push(CtrlFrame { kind: .Loop, start_pc: cr.pos, end_pc: end_pc, stack_height: stack.len(), arity: block_arity(bt) })
+            ctrl.push(CtrlFrame { kind: .Loop, start_pc: cr.pos, end_pc: end_pc, stack_height: stack.len(), arity: ar })
         } else if op == 0x04u8 { // if
-            let bt = c_u8(inst.module.codes[code_idx].code.view_of(), mut cr)?
+            let ar = read_block_arity(inst, inst.module.codes[code_idx].code.view_of(), mut cr, false)?
             let cond = val_as_i32(pop_val(mut stack)?)?
             let end_pc = inst.module.codes[code_idx].end_targets[op_pc]
             let else_pc = inst.module.codes[code_idx].else_targets[op_pc]
             if cond != 0i32 {
-                ctrl.push(CtrlFrame { kind: .If, start_pc: cr.pos, end_pc: end_pc, stack_height: stack.len(), arity: block_arity(bt) })
+                ctrl.push(CtrlFrame { kind: .If, start_pc: cr.pos, end_pc: end_pc, stack_height: stack.len(), arity: ar })
             } else if else_pc < end_pc {
-                ctrl.push(CtrlFrame { kind: .If, start_pc: else_pc, end_pc: end_pc, stack_height: stack.len(), arity: block_arity(bt) })
+                ctrl.push(CtrlFrame { kind: .If, start_pc: else_pc, end_pc: end_pc, stack_height: stack.len(), arity: ar })
                 cr.pos = else_pc
             } else {
                 cr.pos = end_pc
@@ -396,7 +420,9 @@ priv fn exec_func<H: WasmHost>(
             break
         } else if op == 0x10u8 { // call
             let callee = c_u32(inst.module.codes[code_idx].code.view_of(), mut cr)?
+            if callee.to_u64() >= inst.module.func_type_indices.len() { fail .InvalidModule }
             let ctid = inst.module.func_type_indices[callee.to_u64()].to_u64()
+            if ctid >= inst.module.types.len() { fail .InvalidModule }
             let nparams = inst.module.types[ctid].params.len()
             let rev: Vec<Val> = []
             for _i in 0u64..nparams { rev.push(pop_val(mut stack)?) }
@@ -756,6 +782,15 @@ priv fn exec_func<H: WasmHost>(
         } else if op == 0xc4u8 { // i64.extend32_s
             let x = (val_as_i64(pop_val(mut stack)?)?.to_u64() & 0xffffffffu64).to_u32().to_i32().to_i64()
             stack.push(.I64 { v: x })
+        } else if op == 0xd0u8 { // ref.null
+            let _ht = c_u8(inst.module.codes[code_idx].code.view_of(), mut cr)?
+            stack.push(.FuncRef { idx: .None })
+        } else if op == 0xd1u8 { // ref.is_null
+            let r = val_as_funcref(pop_val(mut stack)?)?
+            stack.push(.I32 { v: if r.is_none() { 1i32 } else { 0i32 } })
+        } else if op == 0xd2u8 { // ref.func
+            let fidx = c_u32(inst.module.codes[code_idx].code.view_of(), mut cr)?
+            stack.push(.FuncRef { idx: .Some(fidx) })
         } else if op == 0xfcu8 {
             let sub = c_u32(inst.module.codes[code_idx].code.view_of(), mut cr)?
             if sub == 0u32 { // i32.trunc_sat_f32_s
@@ -822,6 +857,59 @@ priv fn exec_func<H: WasmHost>(
                 }
                 for i in 0u64..n {
                     inst.memory[dst + i] = fill_b
+                }
+            } else if sub == 14u32 { // table.copy
+                let _dst_t = c_u32(inst.module.codes[code_idx].code.view_of(), mut cr)?
+                let _src_t = c_u32(inst.module.codes[code_idx].code.view_of(), mut cr)?
+                let n = val_as_i32(pop_val(mut stack)?)?.to_u32().to_u64()
+                let src = val_as_i32(pop_val(mut stack)?)?.to_u32().to_u64()
+                let dst = val_as_i32(pop_val(mut stack)?)?.to_u32().to_u64()
+                let tlen = inst.table.len()
+                if dst > tlen || n > tlen - dst || src > tlen || n > tlen - src {
+                    fail .UndefinedElement
+                }
+                if dst <= src {
+                    for i in 0u64..n {
+                        inst.table[dst + i] = inst.table[src + i]
+                    }
+                } else {
+                    let i = n
+                    while i > 0u64 {
+                        i -= 1u64
+                        inst.table[dst + i] = inst.table[src + i]
+                    }
+                }
+            } else if sub == 15u32 { // table.grow
+                let _tidx = c_u32(inst.module.codes[code_idx].code.view_of(), mut cr)?
+                let delta = val_as_i32(pop_val(mut stack)?)?.to_u32().to_u64()
+                let init_r = val_as_funcref(pop_val(mut stack)?)?
+                let old_len = inst.table.len()
+                let max_t = match inst.module.table_max_size {
+                    .Some(mt) => if mt.to_u64() < MAX_TABLE_SIZE { mt.to_u64() } else { MAX_TABLE_SIZE },
+                    .None => MAX_TABLE_SIZE,
+                }
+                if old_len > max_t || delta > max_t - old_len {
+                    stack.push(.I32 { v: -1i32 })
+                } else {
+                    for _i in 0u64..delta {
+                        inst.table.push(init_r)
+                    }
+                    stack.push(.I32 { v: old_len.to_i32() })
+                }
+            } else if sub == 16u32 { // table.size
+                let _tidx = c_u32(inst.module.codes[code_idx].code.view_of(), mut cr)?
+                stack.push(.I32 { v: inst.table.len().to_i32() })
+            } else if sub == 17u32 { // table.fill
+                let _tidx = c_u32(inst.module.codes[code_idx].code.view_of(), mut cr)?
+                let n = val_as_i32(pop_val(mut stack)?)?.to_u32().to_u64()
+                let fill_r = val_as_funcref(pop_val(mut stack)?)?
+                let dst = val_as_i32(pop_val(mut stack)?)?.to_u32().to_u64()
+                let tlen = inst.table.len()
+                if dst > tlen || n > tlen - dst {
+                    fail .UndefinedElement
+                }
+                for i in 0u64..n {
+                    inst.table[dst + i] = fill_r
                 }
             } else {
                 fail .UnsupportedFeature
