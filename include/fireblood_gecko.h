@@ -23128,6 +23128,141 @@ int32_t fb_net_wtstr_should_close(
 int32_t fb_net_wtstr_is_on_sock(
     uint32_t on_sock);
 
+/* ---------- GARGO Wave 83: ParentProcessDocumentChannel, ChannelClassifierService, WebTransportEventService, nsFileProtocolHandler, ConnectionDiagnostics, ChannelEventQueue, UrlClassifierExceptionList ---------- */
+
+int32_t fb_net_ppdc_is_doc_load(
+    uint32_t ctype,
+    uint32_t obj_type);
+
+uint32_t fb_net_ppdc_verify_action(
+    uint32_t failed,
+    uint32_t canceled);
+
+int32_t fb_net_ppdc_should_disconnect(
+    uint32_t cont_nav);
+
+int32_t fb_net_ppdc_already_canceled(
+    uint32_t canceled);
+
+int32_t fb_net_ppdc_skip_observe(
+    uint32_t has_chan,
+    uint32_t same_chan);
+
+int32_t fb_net_ppdc_should_set_sh(
+    uint32_t is_doc,
+    uint32_t has_shell,
+    uint32_t has_sh);
+
+uint64_t fb_net_ccs_chan_id(
+    uint32_t has_chan,
+    uint64_t id);
+
+int32_t fb_net_ccs_no_listener(
+    uint32_t has_svc,
+    uint32_t has_lis);
+
+int32_t fb_net_ccs_has_singleton(
+    uint32_t has_ptr);
+
+int32_t fb_net_ccs_has_feat(
+    uint32_t has_feat);
+
+int32_t fb_net_wtes_has_listeners(
+    uint64_t count);
+
+int32_t fb_net_wtes_should_remove_win(
+    uint32_t is_empty);
+
+uint64_t fb_net_wtes_dec_count(
+    uint64_t count,
+    uint64_t delta);
+
+uint32_t fb_net_wtes_observe_action(
+    uint32_t is_shutdown,
+    uint32_t is_destroyed,
+    uint32_t has_lis);
+
+int32_t fb_net_wtes_need_init_obs(
+    uint32_t on_main);
+
+int32_t fb_net_fph_host_non_empty(
+    uint32_t is_empty);
+
+int32_t fb_net_fph_is_desktop_bad(
+    uint32_t failed,
+    uint32_t ends_desktop);
+
+int32_t fb_net_fph_not_file(
+    uint32_t failed,
+    uint32_t is_file);
+
+int32_t fb_net_fph_url_bad(
+    uint32_t failed,
+    uint32_t is_empty);
+
+int32_t fb_http_cdiag_ping_expired(
+    uint32_t now,
+    uint32_t sent,
+    uint32_t timeout);
+
+int32_t fb_http_cdiag_has_ping(
+    uint32_t sent);
+
+int64_t fb_http_cdiag_h3_metric(
+    uint32_t has_sess,
+    int64_t val);
+
+uint32_t fb_http_cdiag_elapsed_ms(
+    uint32_t now,
+    uint32_t since);
+
+int32_t fb_net_ceq_can_take(
+    uint32_t suspended,
+    uint32_t is_empty);
+
+int32_t fb_net_ceq_suspend_empty(
+    uint32_t suspend_cnt);
+
+int32_t fb_net_ceq_resume_clear(
+    uint32_t is_empty,
+    uint32_t forced_cnt);
+
+int32_t fb_net_ceq_skip_suppress(
+    uint32_t on_main,
+    uint32_t checked,
+    uint32_t for_xhr);
+
+int32_t fb_net_ceq_is_async_xhr(
+    uint32_t ctype,
+    uint32_t async_xhr_type);
+
+int32_t fb_net_ceq_doc_suppressed(
+    uint32_t has_doc,
+    uint32_t suppressed);
+
+int32_t fb_net_ceq_should_resume_other(
+    uint32_t need_resume);
+
+int32_t fb_net_ucel_pattern_site_match(
+    uint32_t pat_empty,
+    uint32_t site_empty);
+
+int32_t fb_net_ucel_is_global(
+    uint32_t top_empty);
+
+uint64_t fb_net_ucel_match_len(
+    uint64_t start,
+    uint64_t end);
+
+int32_t fb_net_ucel_has_exc(
+    uint32_t has_ptr);
+
+int32_t fb_net_ucel_is_empty(
+    uint32_t is_empty);
+
+int32_t fb_net_ucel_has_top_uri(
+    uint32_t has_ptr);
+
 /* ---------- GARGO Wave 4: PLDHashTable / nsTArray / Props / WildCard ---------- */
 
 
