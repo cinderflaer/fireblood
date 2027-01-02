@@ -116,7 +116,7 @@ Download SHA-256-verified releases from [GitHub Releases](https://github.com/cin
 <summary><strong>Build from Source &amp; Disposable <code>vsection</code> Verification</strong></summary>
 <br>
 
-Requires Blood `v0.0.26`, `clang`, `lld`, and `llvm` (`nix develop` or [`vsection`](https://github.com/cinderflaer/Vsection)):
+Requires Blood `v0.0.30`, `clang`, `lld`, and `llvm` (`nix develop` or [`vsection`](https://github.com/cinderflaer/Vsection)):
 
 ```sh
 git clone https://github.com/cinderflaer/octopus.git
@@ -185,7 +185,7 @@ All memory figures come from `/proc/<pid>/smaps_rollup` on Linux `x86_64`. `Tota
 
 | Check | Measured Output |
 | :--- | :--- |
-| Blood `v0.0.26` workspace gates | `blood check` OK · `blood lint --json` **`0` findings** · `blood test --release` **`137/137` passed** |
+| Baseline Blood `v0.0.26` snapshot (pre-Gecko) | `blood check` OK · `blood lint --json` **`0` findings** · `blood test --release` **`137/137` passed** |
 | Microbenchmarks (`%fs:0x10` TCache) | `fixed_64B` `132.07 Mops/s` (`7.6 ns/op`) · `small_mix` `115.28 Mops/s` (`8.7 ns/op`) |
 | Multithread + fork torture (`fireblood-torture`) | 16 threads, 64,235 ops (`16 B .. 8 MiB`), 32 concurrent `fork()`s -> **`failures=0`**, RSS `4820 -> 107220 -> 4820 KiB` (**`100.0%` dropped**) |
 | `100 MiB` spike (`fireblood-tool smoke`) | `2.72 -> 103.10 -> 3.18 MiB` (**`99.93 MiB` RSS / `99.99 MiB` PSS reclaimed**) |
@@ -225,16 +225,16 @@ At `T+75s`, `PSS + SwapPss` sits at `2,156.61 MiB` (`-30.7%` / `-956.41 MiB` bel
 ## Architecture
 
 <p align="center">
-  <img src="docs/assets/fireblood-architecture.svg" alt="Octopus six-package Pure Blood architecture" width="100%">
+  <img src="docs/assets/fireblood-architecture.svg" alt="Octopus Pure Blood architecture" width="100%">
 </p>
 
 | Package | Output | Responsibilities |
 | :--- | :--- | :--- |
 | [`alloc/`](/alloc) (`fireblood_alloc`) | `target/libbloodalloc.so` (`42.8 KiB`) | `x86-64-v3` `LD_PRELOAD` allocator with zero libc/pthread/`__blood_` imports, `%fs:0x10` TCache (`<= 64 KiB`), weak `moz_set_max_dirty_page_modifier` hook, and signal `62` `smart-pageout`. |
-| [`daemon/`](/daemon) (`fireblood_daemon`) | `target/fireblood` (`778 KiB`) | Single-binary launcher, profile importer, and `--target-mb` reaper (`clear_refs=4` -> `SIGRTMAX-2`). Skips real-time `rdd`/`utility`/`socket` processes and playing tabs (`busy_ticks=10`). |
+| [`daemon/`](/daemon) (`fireblood_daemon`) | `target/octopus` (`5.6 MiB`) | Single-binary launcher, profile importer, and `--target-mb` reaper (`clear_refs=4` -> `SIGRTMAX-2`). Skips real-time `rdd`/`utility`/`socket` processes and playing tabs (`busy_ticks=10`). |
 | [`win/`](/win) (`fireblood_win`) | `fireblood.exe` | Win64 launcher, `K32EmptyWorkingSet` working-set trimmer, and Windows Firefox/Waterfox profile importer. |
 | [`tools/`](/tools) (`fireblood_tools`) | `target/fireblood-tool` | Pure-Blood build orchestrator (`build`, `build-alloc`, `gen-assets`, `rewrite-alloc-ir`), embedded Pure-Blood profile prefs & red theme (`profile_assets.blood`), Windows Inno Setup generator (`gen-iss`), startup-ordered `ZIP_STORED` `omni.ja` patcher (`patch-runtime`, `patch-linux-runtime`), smoke suite (`smoke`), AUR `PKGBUILD` generator (`gen-aur`), README Blood stats updater (`repo-stats`), and loopback HTTP + `/proc` benchmarks (`bench-browser`, `bench-youtube20`). |
-| [`mcp/`](/mcp) (`fireblood_mcp`) | `target/fireblood-mcp` (`802 KiB`) | Zero-FFI JSON-RPC 2.0 stdio MCP server speaking Marionette v3 TCP (`browser_session`, `browser_run`, `browser_snapshot`, `browser_cookies`) with WAL cookie snapshotting and dead-PID session sweeping. |
+| [`mcp/`](/mcp) (`fireblood_mcp`) | `target/octopus-mcp` (`577 KiB`) | Zero-FFI JSON-RPC 2.0 stdio MCP server speaking Marionette v3 TCP (`browser_session`, `browser_run`, `browser_snapshot`, `browser_cookies`) with WAL cookie snapshotting and dead-PID session sweeping. |
 | [`tests/torture/`](/tests/torture) (`fireblood_torture`) | `target/fireblood-torture` | 16-thread + 32-fork allocator torture binary with byte-pattern verification and `/proc/self/smaps_rollup` RSS drop assertions. |
 
 ---
