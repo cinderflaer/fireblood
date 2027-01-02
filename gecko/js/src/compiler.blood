@@ -5,10 +5,13 @@ namespace fireblood_gecko_js
 priv const MAX_PARSE_DEPTH: u32 = 128u32
 
 priv struct LoopCtx {
+    pub label: str
     pub breaks: Vec<u32>
     pub continues: Vec<u32>
     pub continue_target: u32
     pub is_switch: bool
+    pub scope_depth: u32
+    pub is_label_block: bool
 }
 
 priv struct ParamInit {
@@ -37,6 +40,8 @@ pub struct Compiler {
     priv cur_class_id: u32
     priv next_class_id: u32
     priv class_id_stack: Vec<u32>
+    priv scope_depth: u32
+    priv pending_label: str
 }
 
 pub fn Compiler.new(move tokens: Vec<Token>, base_func_id: u32) -> Compiler {
@@ -57,6 +62,26 @@ pub fn Compiler.new(move tokens: Vec<Token>, base_func_id: u32) -> Compiler {
         cur_class_id: 0u32,
         next_class_id: 1u32,
         class_id_stack: [],
+        scope_depth: 0u32,
+        pending_label: "",
+    }
+}
+
+priv fn take_pending_label(mut c: Compiler) -> str {
+    let l = c.pending_label.clone()
+    c.pending_label = ""
+    l
+}
+
+priv fn empty_loop_ctx() -> LoopCtx {
+    LoopCtx {
+        label: "",
+        breaks: [],
+        continues: [],
+        continue_target: 0u32,
+        is_switch: false,
+        scope_depth: 0u32,
+        is_label_block: false,
     }
 }
 
@@ -536,10 +561,14 @@ priv fn compile_func_body_full(mut c: Compiler, name: str, params_raw: [str], is
     let saved_loops = std.mem.take(mut c.loops)
     let saved_async = c.in_async
     let saved_gen = c.in_gen
+    let saved_scope_depth = c.scope_depth
+    let saved_pending_label = c.pending_label.clone()
     let p_inits = std.mem.take(mut c.param_inits)
     c.loops = []
     c.in_async = is_async
     c.in_gen = is_gen
+    c.scope_depth = 0u32
+    c.pending_label = ""
     for ii in 0u64..p_inits.len() {
         let kind = p_inits[ii].kind
         if kind == 1u8 {
@@ -592,6 +621,8 @@ priv fn compile_func_body_full(mut c: Compiler, name: str, params_raw: [str], is
     c.loops = move saved_loops
     c.in_async = saved_async
     c.in_gen = saved_gen
+    c.scope_depth = saved_scope_depth
+    c.pending_label = saved_pending_label
     c.depth -= 1u32
     let fid = c.base_func_id + c.funcs.len().to_u32()
     c.funcs.push(FuncProto {
@@ -1853,6 +1884,7 @@ priv fn compile_block(mut c: Compiler, mut chunk: Chunk, scoped: bool) {
     }
     if scoped {
         chunk.emit(.PushScope)
+        c.scope_depth += 1u32
     }
     while !c_is(c, .RBrace) && !c_is(c, .Eof) && !c.has_err {
         compile_stmt(mut c, mut chunk)
@@ -1860,6 +1892,7 @@ priv fn compile_block(mut c: Compiler, mut chunk: Chunk, scoped: bool) {
     c_expect(mut c, .RBrace, "Expected '}'")
     if scoped {
         let _ = chunk.emit(.PopScope)
+        c.scope_depth -= 1u32
     }
 }
 
@@ -1953,9 +1986,34 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
         }
         return
     }
+    if c_peek(c) is .Ident(lbl) && token_is(Token { kind: c_peek_at(c, 1u64), had_newline_before: false, line: 0u32 }, .Colon) {
+        c.pos += 2u64
+        let is_loop_or_sw = match c_peek(c) {
+            .KwFor | .KwWhile | .KwDo | .KwSwitch => true,
+            _ => false,
+        }
+        if is_loop_or_sw {
+            let prev_lbl = c.pending_label.clone()
+            c.pending_label = lbl
+            compile_stmt(mut c, mut chunk)
+            c.pending_label = prev_lbl
+        } else {
+            c.loops.push(LoopCtx { label: lbl, breaks: [], continues: [], continue_target: 0u32, is_switch: false, scope_depth: c.scope_depth, is_label_block: true })
+            c.depth += 1u32
+            compile_stmt(mut c, mut chunk)
+            c.depth -= 1u32
+            let lctx = c.loops.pop() catch { NotFound { .. } => empty_loop_ctx() }
+            let end_pc = chunk.code.len().to_u32()
+            for bi in 0..lctx.breaks.len() {
+                patch_jump(mut chunk, lctx.breaks[bi], end_pc)
+            }
+        }
+        return
+    }
     if c_match(mut c, .KwDo) {
+        let lbl = take_pending_label(mut c)
         let body_pc = chunk.code.len().to_u32()
-        c.loops.push(LoopCtx { breaks: [], continues: [], continue_target: 0u32, is_switch: false })
+        c.loops.push(LoopCtx { label: lbl, breaks: [], continues: [], continue_target: 0u32, is_switch: false, scope_depth: c.scope_depth, is_label_block: false })
         c.depth += 1u32
         compile_stmt(mut c, mut chunk)
         c.depth -= 1u32
@@ -1967,7 +2025,7 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
         c_match(mut c, .Semi)
         chunk.emit(.JumpIfTrue(body_pc))
         let end_pc = chunk.code.len().to_u32()
-        let lctx = c.loops.pop() catch { NotFound { .. } => LoopCtx { breaks: [], continues: [], continue_target: 0u32, is_switch: false } }
+        let lctx = c.loops.pop() catch { NotFound { .. } => empty_loop_ctx() }
         for bi in 0..lctx.breaks.len() {
             patch_jump(mut chunk, lctx.breaks[bi], end_pc)
         }
@@ -1977,19 +2035,20 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
         return
     }
     if c_match(mut c, .KwWhile) {
+        let lbl = take_pending_label(mut c)
         let loop_start = chunk.code.len().to_u32()
         c_expect(mut c, .LParen, "Expected '(' after 'while'")
         compile_expr(mut c, mut chunk)
         c_expect(mut c, .RParen, "Expected ')' after while condition")
         let j_exit = chunk.emit(.JumpIfFalse(0u32))
-        c.loops.push(LoopCtx { breaks: [], continues: [], continue_target: loop_start, is_switch: false })
+        c.loops.push(LoopCtx { label: lbl, breaks: [], continues: [], continue_target: loop_start, is_switch: false, scope_depth: c.scope_depth, is_label_block: false })
         c.depth += 1u32
         compile_stmt(mut c, mut chunk)
         c.depth -= 1u32
         chunk.emit(.Jump(loop_start))
         let end_pc = chunk.code.len().to_u32()
         patch_jump(mut chunk, j_exit, end_pc)
-        let lctx = c.loops.pop() catch { NotFound { .. } => LoopCtx { breaks: [], continues: [], continue_target: 0u32, is_switch: false } }
+        let lctx = c.loops.pop() catch { NotFound { .. } => empty_loop_ctx() }
         for bi in 0..lctx.breaks.len() {
             patch_jump(mut chunk, lctx.breaks[bi], end_pc)
         }
@@ -1999,6 +2058,7 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
         return
     }
     if c_match(mut c, .KwFor) {
+        let lbl = take_pending_label(mut c)
         let is_await_of = false
         if c_peek(c) is .Ident(aw) && aw == "await" && token_is(Token { kind: c_peek_at(c, 1u64), had_newline_before: false, line: 0u32 }, .LParen) {
             c.pos += 1u64
@@ -2006,6 +2066,7 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
         }
         c_expect(mut c, .LParen, "Expected '(' after 'for'")
         chunk.emit(.PushScope)
+        c.scope_depth += 1u32
         if lookahead_is_for_in_of(c) {
             let is_decl = false
             let is_const = false
@@ -2054,6 +2115,7 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
             let iter_scoped = is_decl && is_block
             if iter_scoped {
                 chunk.emit(.PushScope)
+                c.scope_depth += 1u32
             }
             chunk.emit(.LoadVar(iter_ni))
             chunk.emit(.LoadVar(idx_ni))
@@ -2070,13 +2132,14 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
             } else {
                 chunk.emit(.Pop)
             }
-            c.loops.push(LoopCtx { breaks: [], continues: [], continue_target: 0u32, is_switch: false })
+            c.loops.push(LoopCtx { label: lbl, breaks: [], continues: [], continue_target: 0u32, is_switch: false, scope_depth: c.scope_depth, is_label_block: false })
             c.depth += 1u32
             compile_stmt(mut c, mut chunk)
             c.depth -= 1u32
             let cont_pc = chunk.code.len().to_u32()
             if iter_scoped {
                 chunk.emit(.PopScope)
+                c.scope_depth -= 1u32
             }
             chunk.emit(.LoadVar(idx_ni))
             let one_ci = chunk.add_const(.Num(1.0))
@@ -2085,7 +2148,7 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
             chunk.emit(.StoreVar(idx_ni))
             chunk.emit(.Pop)
             chunk.emit(.Jump(cond_pc))
-            let lctx = c.loops.pop() catch { NotFound { .. } => LoopCtx { breaks: [], continues: [], continue_target: 0u32, is_switch: false } }
+            let lctx = c.loops.pop() catch { NotFound { .. } => empty_loop_ctx() }
             let end_pc = chunk.code.len().to_u32()
             if iter_scoped && !lctx.breaks.is_empty() {
                 let break_pop_pc = chunk.code.len().to_u32()
@@ -2104,6 +2167,7 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
                 patch_jump(mut chunk, lctx.continues[ci], cont_pc)
             }
             chunk.emit(.PopScope)
+            c.scope_depth -= 1u32
             return
         }
         let iter_vars: Vec<u32> = []
@@ -2156,13 +2220,14 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
                 chunk.emit(.LoadVar(iter_vars[vi]))
             }
             chunk.emit(.PushScope)
+            c.scope_depth += 1u32
             let vi = iter_vars.len()
             while vi > 0u64 {
                 vi -= 1u64
                 chunk.emit(.DeclVar { name: iter_vars[vi], is_const: false, is_block: true })
             }
         }
-        c.loops.push(LoopCtx { breaks: [], continues: [], continue_target: update_pc, is_switch: false })
+        c.loops.push(LoopCtx { label: lbl, breaks: [], continues: [], continue_target: update_pc, is_switch: false, scope_depth: c.scope_depth, is_label_block: false })
         c.depth += 1u32
         compile_stmt(mut c, mut chunk)
         c.depth -= 1u32
@@ -2172,6 +2237,7 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
                 chunk.emit(.LoadVar(iter_vars[vi]))
             }
             chunk.emit(.PopScope)
+            c.scope_depth -= 1u32
             let vi = iter_vars.len()
             while vi > 0u64 {
                 vi -= 1u64
@@ -2180,7 +2246,7 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
             }
         }
         chunk.emit(.Jump(update_pc))
-        let lctx = c.loops.pop() catch { NotFound { .. } => LoopCtx { breaks: [], continues: [], continue_target: 0u32, is_switch: false } }
+        let lctx = c.loops.pop() catch { NotFound { .. } => empty_loop_ctx() }
         let end_pc = chunk.code.len().to_u32()
         if has_iter_scope && !lctx.breaks.is_empty() {
             let break_pop_pc = chunk.code.len().to_u32()
@@ -2201,14 +2267,16 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
             patch_jump(mut chunk, lctx.continues[ci], cont_pc)
         }
         chunk.emit(.PopScope)
+        c.scope_depth -= 1u32
         return
     }
     if c_match(mut c, .KwSwitch) {
+        let lbl = take_pending_label(mut c)
         c_expect(mut c, .LParen, "Expected '(' after 'switch'")
         compile_expr(mut c, mut chunk)
         c_expect(mut c, .RParen, "Expected ')' after switch value")
         c_expect(mut c, .LBrace, "Expected '{' after switch")
-        c.loops.push(LoopCtx { breaks: [], continues: [], continue_target: 0u32, is_switch: true })
+        c.loops.push(LoopCtx { label: lbl, breaks: [], continues: [], continue_target: 0u32, is_switch: true, scope_depth: c.scope_depth, is_label_block: false })
         let next_test_jumps: Vec<u32> = []
         let body_fallthrough_jumps: Vec<u32> = []
         while !c_is(c, .RBrace) && !c_is(c, .Eof) && !c.has_err {
@@ -2266,7 +2334,7 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
         for j in 0..body_fallthrough_jumps.len() {
             patch_jump(mut chunk, body_fallthrough_jumps[j], end_pc)
         }
-        let lctx = c.loops.pop() catch { NotFound { .. } => LoopCtx { breaks: [], continues: [], continue_target: 0u32, is_switch: false } }
+        let lctx = c.loops.pop() catch { NotFound { .. } => empty_loop_ctx() }
         for bi in 0..lctx.breaks.len() {
             patch_jump(mut chunk, lctx.breaks[bi], end_pc)
         }
@@ -2274,24 +2342,96 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
         return
     }
     if c_match(mut c, .KwBreak) {
+        let want_lbl = if c.pos < c.tokens.len() && !c.tokens[c.pos].had_newline_before {
+            match c_peek(c) {
+                .Ident(s) => { c.pos += 1u64; s }
+                _ => "",
+            }
+        } else {
+            ""
+        }
         c_expect_semi(mut c)
-        let jp = chunk.emit(.Jump(0u32))
-        if c.loops.len() > 0u64 {
-            let li = c.loops.len() - 1u64
-            c.loops[li].breaks.push(jp)
+        let target_opt: Option<u64> = .None
+        let li = c.loops.len()
+        while li > 0u64 {
+            li -= 1u64
+            if want_lbl.is_empty() {
+                if !c.loops[li].is_label_block {
+                    target_opt = .Some(li)
+                    break
+                }
+            } else if c.loops[li].label == want_lbl {
+                target_opt = .Some(li)
+                break
+            }
+        }
+        if !want_lbl.is_empty() && target_opt.is_none() {
+            c_fail(mut c, "SyntaxError: Undefined label '$want_lbl'")
+            return
+        }
+        if target_opt is .Some(tidx) {
+            let k = c.loops.len()
+            while k > tidx + 1u64 {
+                k -= 1u64
+                if c.loops[k].is_switch {
+                    chunk.emit(.Pop)
+                }
+            }
+            let target_sd = c.loops[tidx].scope_depth
+            if c.scope_depth > target_sd {
+                let pops = c.scope_depth - target_sd
+                for _p in 0u32..pops {
+                    chunk.emit(.PopScope)
+                }
+            }
+            let jp = chunk.emit(.Jump(0u32))
+            c.loops[tidx].breaks.push(jp)
         }
         return
     }
     if c_match(mut c, .KwContinue) {
+        let want_lbl = if c.pos < c.tokens.len() && !c.tokens[c.pos].had_newline_before {
+            match c_peek(c) {
+                .Ident(s) => { c.pos += 1u64; s }
+                _ => "",
+            }
+        } else {
+            ""
+        }
         c_expect_semi(mut c)
-        let jp = chunk.emit(.Jump(0u32))
+        let target_opt: Option<u64> = .None
         let li = c.loops.len()
         while li > 0u64 {
             li -= 1u64
-            if !c.loops[li].is_switch {
-                c.loops[li].continues.push(jp)
+            if c.loops[li].is_switch || c.loops[li].is_label_block {
+                continue
+            }
+            if want_lbl.is_empty() || c.loops[li].label == want_lbl {
+                target_opt = .Some(li)
                 break
             }
+        }
+        if !want_lbl.is_empty() && target_opt.is_none() {
+            c_fail(mut c, "SyntaxError: Undefined label '$want_lbl'")
+            return
+        }
+        if target_opt is .Some(tidx) {
+            let k = c.loops.len()
+            while k > tidx + 1u64 {
+                k -= 1u64
+                if c.loops[k].is_switch {
+                    chunk.emit(.Pop)
+                }
+            }
+            let target_sd = c.loops[tidx].scope_depth
+            if c.scope_depth > target_sd {
+                let pops = c.scope_depth - target_sd
+                for _p in 0u32..pops {
+                    chunk.emit(.PopScope)
+                }
+            }
+            let jp = chunk.emit(.Jump(0u32))
+            c.loops[tidx].continues.push(jp)
         }
         return
     }
