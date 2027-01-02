@@ -700,14 +700,56 @@ pub fn perf_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocumen
     .Ok(.Undefined)
 }
 
-// --- TC39 ES2025 Iterator Helpers ---
+// --- TC39 ES2025 Lazy Iterator Helpers (with IteratorClose) ---
 
 priv fn make_iter_obj(mut vm: JsVm, move items: Vec<JsVal>) -> u32 {
     let aid = alloc_arr(mut vm, move items)
     let oid = alloc_obj(mut vm)
     obj_set(mut vm, oid, "__is_iterator", .Bool(true))
+    obj_set(mut vm, oid, "__iter_kind", .Str("arr"))
     obj_set(mut vm, oid, "__iter_items", .Arr(aid))
+    obj_set(mut vm, oid, "__iter_idx", .Num(0.0))
+    obj_set(mut vm, oid, "__iter_done", .Bool(false))
     oid
+}
+
+pub fn make_gen_iter_obj(mut vm: JsVm, gen_oid: u32) -> u32 {
+    let oid = alloc_obj(mut vm)
+    obj_set(mut vm, oid, "__is_iterator", .Bool(true))
+    obj_set(mut vm, oid, "__iter_kind", .Str("gen"))
+    obj_set(mut vm, oid, "__iter_src", .Obj(gen_oid))
+    obj_set(mut vm, oid, "__iter_done", .Bool(false))
+    oid
+}
+
+priv fn make_custom_iter_obj(mut vm: JsVm, src_oid: u32) -> u32 {
+    let oid = alloc_obj(mut vm)
+    obj_set(mut vm, oid, "__is_iterator", .Bool(true))
+    obj_set(mut vm, oid, "__iter_kind", .Str("custom"))
+    obj_set(mut vm, oid, "__iter_src", .Obj(src_oid))
+    obj_set(mut vm, oid, "__iter_done", .Bool(false))
+    oid
+}
+
+priv fn make_iter_stage(mut vm: JsVm, kind: str, src_oid: u32) -> u32 {
+    let oid = alloc_obj(mut vm)
+    obj_set(mut vm, oid, "__is_iterator", .Bool(true))
+    obj_set(mut vm, oid, "__iter_kind", .Str(kind.clone()))
+    obj_set(mut vm, oid, "__iter_src", .Obj(src_oid))
+    obj_set(mut vm, oid, "__iter_idx", .Num(0.0))
+    obj_set(mut vm, oid, "__iter_done", .Bool(false))
+    oid
+}
+
+priv fn iter_is_callable(v: JsVal) -> bool {
+    v is .Func(_) || v is .BoundFunc(_)
+}
+
+priv fn iter_make_result(mut vm: JsVm, move value: JsVal, done: bool) -> JsVal {
+    let oid = alloc_obj(mut vm)
+    obj_set(mut vm, oid, "value", move value)
+    obj_set(mut vm, oid, "done", .Bool(done))
+    .Obj(oid)
 }
 
 priv fn collect_iterable_items(vm: JsVm, val: JsVal) -> Result<Vec<JsVal>, str> {
@@ -762,6 +804,53 @@ priv fn collect_iterable_items(vm: JsVm, val: JsVal) -> Result<Vec<JsVal>, str> 
     }
 }
 
+priv fn iter_from_val_lazy(
+    mut vm: JsVm,
+    mut doc: fireblood_gecko_html5.HtmlDocument,
+    val: JsVal,
+) -> Result<u32, str> needs { std.sys.Random } {
+    match val {
+        .Arr(_) | .Str(_) => {
+            let items = collect_iterable_items(vm, val)?
+            .Ok(make_iter_obj(mut vm, move items))
+        }
+        .Obj(oid) => {
+            if obj_get_own(vm, oid, "__is_iterator").is_some() {
+                return .Ok(oid)
+            }
+            if obj_get_own(vm, oid, "__is_gen").is_some() {
+                return .Ok(make_gen_iter_obj(mut vm, oid))
+            }
+            if obj_get_own(vm, oid, "__set_vals").is_some()
+                || obj_get_own(vm, oid, "__map_keys").is_some()
+                || obj_get_own(vm, oid, "__is_typed_array").is_some()
+                || obj_get_own(vm, oid, "__urlsp_keys").is_some()
+                || obj_get_own(vm, oid, "__hdr_keys").is_some()
+                || obj_get_own(vm, oid, "__fd_keys").is_some() {
+                let .Some(items) = vm_collect_iterable_items(mut vm, mut doc, .Obj(oid)) else {
+                    return .Err("FuelExhausted")
+                }
+                return .Ok(make_iter_obj(mut vm, move items))
+            }
+            let sym_iter = vm_obj_get_with_getter(mut vm, mut doc, oid, "__sym_1")
+            let iter_opt: Option<JsVal> = match sym_iter {
+                .Func(cid) => .Some(vm_call_closure_sync_this(mut vm, mut doc, cid, [], .Obj(oid))),
+                .BoundFunc(bid) => .Some(vm_call_bound_sync(mut vm, mut doc, bid, [])),
+                _ => .None,
+            }
+            if iter_opt is .Some(.Obj(ioid)) {
+                return .Ok(make_custom_iter_obj(mut vm, ioid))
+            }
+            let next_prop = vm_obj_get_with_getter(mut vm, mut doc, oid, "next")
+            if iter_is_callable(next_prop) {
+                return .Ok(make_custom_iter_obj(mut vm, oid))
+            }
+            .Err("TypeError: Iterator.from argument is not iterable")
+        }
+        _ => .Err("TypeError: Iterator.from argument is not iterable"),
+    }
+}
+
 priv fn iter_call_cb(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, cb: JsVal, args: [JsVal]) -> JsVal needs { std.sys.Random } {
     match cb {
         .Func(cid) => vm_call_closure_sync(mut vm, mut doc, cid, args),
@@ -770,133 +859,501 @@ priv fn iter_call_cb(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, 
     }
 }
 
+priv fn iter_close_rec(
+    mut vm: JsVm,
+    mut doc: fireblood_gecko_html5.HtmlDocument,
+    oid: u32,
+    depth: u32,
+) needs { std.sys.Random } {
+    if depth >= 32u32 {
+        return
+    }
+    if obj_get_own(vm, oid, "__iter_done") is .Some(.Bool(true)) {
+        return
+    }
+    obj_set(mut vm, oid, "__iter_done", .Bool(true))
+    let kind = match obj_get_own(vm, oid, "__iter_kind") {
+        .Some(.Str(s)) => s,
+        _ => return,
+    }
+    match kind {
+        "gen" => {
+            if obj_get_own(vm, oid, "__iter_src") is .Some(.Obj(src_oid)) {
+                let _ = gen_step(mut vm, mut doc, src_oid, 1u8, .Undefined)
+            }
+        }
+        "custom" => {
+            if obj_get_own(vm, oid, "__iter_src") is .Some(.Obj(src_oid)) {
+                let ret_fn = vm_obj_get_with_getter(mut vm, mut doc, src_oid, "return")
+                match ret_fn {
+                    .Func(cid) => { let _ = vm_call_closure_sync_this(mut vm, mut doc, cid, [], .Obj(src_oid)) }
+                    .BoundFunc(bid) => { let _ = vm_call_bound_sync(mut vm, mut doc, bid, []) }
+                    _ => {}
+                }
+            }
+        }
+        "flatMap" => {
+            if obj_get_own(vm, oid, "__iter_inner") is .Some(.Obj(inner_oid)) {
+                iter_close_rec(mut vm, mut doc, inner_oid, depth + 1u32)
+            }
+            if obj_get_own(vm, oid, "__iter_src") is .Some(.Obj(src_oid)) {
+                iter_close_rec(mut vm, mut doc, src_oid, depth + 1u32)
+            }
+        }
+        "map" | "filter" | "take" | "drop" => {
+            if obj_get_own(vm, oid, "__iter_src") is .Some(.Obj(src_oid)) {
+                iter_close_rec(mut vm, mut doc, src_oid, depth + 1u32)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn iter_unpack_step(
+    mut vm: JsVm,
+    mut doc: fireblood_gecko_html5.HtmlDocument,
+    res: JsVal,
+) -> Result<(bool, JsVal), str> needs { std.sys.Random } {
+    if res is .Obj(roid) {
+        let done = js_val_is_truthy(vm_obj_get_with_getter(mut vm, mut doc, roid, "done"))
+        let value: JsVal = if done { .Undefined } else { vm_obj_get_with_getter(mut vm, mut doc, roid, "value") }
+        return .Ok((done, move value))
+    }
+    .Err("TypeError: Iterator result is not an object")
+}
+
+priv fn iter_next_rec(
+    mut vm: JsVm,
+    mut doc: fireblood_gecko_html5.HtmlDocument,
+    oid: u32,
+    depth: u32,
+) -> Result<(bool, JsVal), str> needs { std.sys.Random } {
+    if depth >= 32u32 {
+        return .Err("RangeError: iterator chain too deep")
+    }
+    if obj_get_own(vm, oid, "__iter_done") is .Some(.Bool(true)) {
+        return .Ok((true, .Undefined))
+    }
+    let kind = match obj_get_own(vm, oid, "__iter_kind") {
+        .Some(.Str(s)) => s,
+        _ => "arr",
+    }
+    match kind {
+        "arr" => {
+            if !charge_bulk_fuel(mut vm, 1u64) {
+                return .Err("FuelExhausted")
+            }
+            let .Some(.Arr(aid)) = obj_get_own(vm, oid, "__iter_items") else {
+                obj_set(mut vm, oid, "__iter_done", .Bool(true))
+                return .Ok((true, .Undefined))
+            }
+            let ai = aid.to_u64()
+            let idx = match obj_get_own(vm, oid, "__iter_idx") { .Some(.Num(x)) => x.to_u64(), _ => 0u64 }
+            if ai >= vm.arrs.len() || idx >= vm.arrs[ai].items.len() {
+                obj_set(mut vm, oid, "__iter_done", .Bool(true))
+                return .Ok((true, .Undefined))
+            }
+            obj_set(mut vm, oid, "__iter_idx", .Num((idx + 1u64).to_f64()))
+            .Ok((false, vm.arrs[ai].items[idx].clone()))
+        }
+        "gen" => {
+            if !charge_bulk_fuel(mut vm, 1u64) {
+                return .Err("FuelExhausted")
+            }
+            let .Some(.Obj(src_oid)) = obj_get_own(vm, oid, "__iter_src") else {
+                obj_set(mut vm, oid, "__iter_done", .Bool(true))
+                return .Ok((true, .Undefined))
+            }
+            let res = gen_step(mut vm, mut doc, src_oid, 0u8, .Undefined)?
+            let (done, val) = iter_unpack_step(mut vm, mut doc, res)?
+            if done {
+                obj_set(mut vm, oid, "__iter_done", .Bool(true))
+            }
+            .Ok((done, move val))
+        }
+        "custom" => {
+            if !charge_bulk_fuel(mut vm, 1u64) {
+                return .Err("FuelExhausted")
+            }
+            let .Some(.Obj(src_oid)) = obj_get_own(vm, oid, "__iter_src") else {
+                obj_set(mut vm, oid, "__iter_done", .Bool(true))
+                return .Ok((true, .Undefined))
+            }
+            let next_fn = vm_obj_get_with_getter(mut vm, mut doc, src_oid, "next")
+            let res = match next_fn {
+                .Func(ncid) => vm_call_closure_sync_this(mut vm, mut doc, ncid, [], .Obj(src_oid)),
+                .BoundFunc(nbid) => vm_call_bound_sync(mut vm, mut doc, nbid, []),
+                _ => return .Err("TypeError: iterator.next is not a function"),
+            }
+            if vm.fuel_hit {
+                return .Err("FuelExhausted")
+            }
+            if vm.uncaught_err.is_some() {
+                obj_set(mut vm, oid, "__iter_done", .Bool(true))
+                return .Ok((true, .Undefined))
+            }
+            let (done, val) = iter_unpack_step(mut vm, mut doc, res)?
+            if done {
+                obj_set(mut vm, oid, "__iter_done", .Bool(true))
+            }
+            .Ok((done, move val))
+        }
+        "map" => {
+            let .Some(.Obj(src_oid)) = obj_get_own(vm, oid, "__iter_src") else {
+                obj_set(mut vm, oid, "__iter_done", .Bool(true))
+                return .Ok((true, .Undefined))
+            }
+            let cb = obj_get_own(vm, oid, "__iter_cb") ?? .Undefined
+            let (done, val) = iter_next_rec(mut vm, mut doc, src_oid, depth + 1u32)?
+            if done {
+                obj_set(mut vm, oid, "__iter_done", .Bool(true))
+                return .Ok((true, .Undefined))
+            }
+            let idx = match obj_get_own(vm, oid, "__iter_idx") { .Some(.Num(x)) => x, _ => 0.0 }
+            obj_set(mut vm, oid, "__iter_idx", .Num(idx + 1.0))
+            let mapped = iter_call_cb(mut vm, mut doc, cb, [move val, .Num(idx)])
+            if vm.fuel_hit {
+                return .Err("FuelExhausted")
+            }
+            if vm.uncaught_err.is_some() {
+                iter_close_rec(mut vm, mut doc, src_oid, depth + 1u32)
+                obj_set(mut vm, oid, "__iter_done", .Bool(true))
+                return .Ok((true, .Undefined))
+            }
+            .Ok((false, move mapped))
+        }
+        "filter" => {
+            let .Some(.Obj(src_oid)) = obj_get_own(vm, oid, "__iter_src") else {
+                obj_set(mut vm, oid, "__iter_done", .Bool(true))
+                return .Ok((true, .Undefined))
+            }
+            let cb = obj_get_own(vm, oid, "__iter_cb") ?? .Undefined
+            loop {
+                if !charge_bulk_fuel(mut vm, 1u64) {
+                    return .Err("FuelExhausted")
+                }
+                let (done, val) = iter_next_rec(mut vm, mut doc, src_oid, depth + 1u32)?
+                if done {
+                    obj_set(mut vm, oid, "__iter_done", .Bool(true))
+                    return .Ok((true, .Undefined))
+                }
+                let idx = match obj_get_own(vm, oid, "__iter_idx") { .Some(.Num(x)) => x, _ => 0.0 }
+                obj_set(mut vm, oid, "__iter_idx", .Num(idx + 1.0))
+                let keep = iter_call_cb(mut vm, mut doc, cb, [val.clone(), .Num(idx)])
+                if vm.fuel_hit {
+                    return .Err("FuelExhausted")
+                }
+                if vm.uncaught_err.is_some() {
+                    iter_close_rec(mut vm, mut doc, src_oid, depth + 1u32)
+                    obj_set(mut vm, oid, "__iter_done", .Bool(true))
+                    return .Ok((true, .Undefined))
+                }
+                if js_val_is_truthy(keep) {
+                    return .Ok((false, move val))
+                }
+            }
+            .Ok((true, .Undefined))
+        }
+        "flatMap" => {
+            let .Some(.Obj(src_oid)) = obj_get_own(vm, oid, "__iter_src") else {
+                obj_set(mut vm, oid, "__iter_done", .Bool(true))
+                return .Ok((true, .Undefined))
+            }
+            let cb = obj_get_own(vm, oid, "__iter_cb") ?? .Undefined
+            loop {
+                if !charge_bulk_fuel(mut vm, 1u64) {
+                    return .Err("FuelExhausted")
+                }
+                if obj_get_own(vm, oid, "__iter_inner") is .Some(.Obj(inner_oid)) {
+                    let (idone, ival) = iter_next_rec(mut vm, mut doc, inner_oid, depth + 1u32)?
+                    if !idone {
+                        return .Ok((false, move ival))
+                    }
+                    obj_set(mut vm, oid, "__iter_inner", .Undefined)
+                }
+                let (done, val) = iter_next_rec(mut vm, mut doc, src_oid, depth + 1u32)?
+                if done {
+                    obj_set(mut vm, oid, "__iter_done", .Bool(true))
+                    return .Ok((true, .Undefined))
+                }
+                let idx = match obj_get_own(vm, oid, "__iter_idx") { .Some(.Num(x)) => x, _ => 0.0 }
+                obj_set(mut vm, oid, "__iter_idx", .Num(idx + 1.0))
+                let mapped = iter_call_cb(mut vm, mut doc, cb, [move val, .Num(idx)])
+                if vm.fuel_hit {
+                    return .Err("FuelExhausted")
+                }
+                if vm.uncaught_err.is_some() {
+                    iter_close_rec(mut vm, mut doc, src_oid, depth + 1u32)
+                    obj_set(mut vm, oid, "__iter_done", .Bool(true))
+                    return .Ok((true, .Undefined))
+                }
+                match iter_from_val_lazy(mut vm, mut doc, mapped) {
+                    .Ok(inner_oid) => {
+                        obj_set(mut vm, oid, "__iter_inner", .Obj(inner_oid))
+                    }
+                    .Err(msg) => {
+                        iter_close_rec(mut vm, mut doc, src_oid, depth + 1u32)
+                        obj_set(mut vm, oid, "__iter_done", .Bool(true))
+                        return .Err(move msg)
+                    }
+                }
+            }
+            .Ok((true, .Undefined))
+        }
+        "take" => {
+            let .Some(.Obj(src_oid)) = obj_get_own(vm, oid, "__iter_src") else {
+                obj_set(mut vm, oid, "__iter_done", .Bool(true))
+                return .Ok((true, .Undefined))
+            }
+            let rem = match obj_get_own(vm, oid, "__iter_rem") { .Some(.Num(x)) => x, _ => 0.0 }
+            if rem <= 0.0 {
+                obj_set(mut vm, oid, "__iter_done", .Bool(true))
+                iter_close_rec(mut vm, mut doc, src_oid, depth + 1u32)
+                return .Ok((true, .Undefined))
+            }
+            let (done, val) = iter_next_rec(mut vm, mut doc, src_oid, depth + 1u32)?
+            if done {
+                obj_set(mut vm, oid, "__iter_done", .Bool(true))
+                return .Ok((true, .Undefined))
+            }
+            if rem != (1.0 / 0.0) {
+                obj_set(mut vm, oid, "__iter_rem", .Num(rem - 1.0))
+            }
+            .Ok((false, move val))
+        }
+        "drop" => {
+            let .Some(.Obj(src_oid)) = obj_get_own(vm, oid, "__iter_src") else {
+                obj_set(mut vm, oid, "__iter_done", .Bool(true))
+                return .Ok((true, .Undefined))
+            }
+            let skip = match obj_get_own(vm, oid, "__iter_skip") { .Some(.Num(x)) => x, _ => 0.0 }
+            while skip > 0.0 {
+                if !charge_bulk_fuel(mut vm, 1u64) {
+                    return .Err("FuelExhausted")
+                }
+                let (sdone, _) = iter_next_rec(mut vm, mut doc, src_oid, depth + 1u32)?
+                if sdone {
+                    obj_set(mut vm, oid, "__iter_done", .Bool(true))
+                    return .Ok((true, .Undefined))
+                }
+                if skip != (1.0 / 0.0) {
+                    skip -= 1.0
+                    obj_set(mut vm, oid, "__iter_skip", .Num(skip))
+                }
+            }
+            let (done, val) = iter_next_rec(mut vm, mut doc, src_oid, depth + 1u32)?
+            if done {
+                obj_set(mut vm, oid, "__iter_done", .Bool(true))
+            }
+            .Ok((done, move val))
+        }
+        _ => .Ok((true, .Undefined)),
+    }
+}
+
 pub fn iter_static_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, method: str, args: [JsVal]) -> Result<JsVal, str> needs { std.sys.Random } {
     if method == "from" {
         let a0: JsVal = if args.len() > 0u64 { args[0u64].clone() } else { .Undefined }
-        if a0 is .Obj(oid) && obj_get_own(vm, oid, "__is_gen").is_some() {
-            let items: Vec<JsVal> = []
-            if !gen_drain_into(mut vm, mut doc, oid, mut items) {
-                return .Err("FuelExhausted")
-            }
-            return .Ok(.Obj(make_iter_obj(mut vm, move items)))
-        }
-        let items = collect_iterable_items(vm, a0)?
-        return .Ok(.Obj(make_iter_obj(mut vm, move items)))
+        let oid = iter_from_val_lazy(mut vm, mut doc, a0)?
+        return .Ok(.Obj(oid))
     }
     .Ok(.Undefined)
 }
 
 pub fn iter_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, oid: u32, method: str, args: [JsVal]) -> Result<JsVal, str> needs { std.sys.Random } {
-    let items: Vec<JsVal> = []
-    if obj_get_own(vm, oid, "__iter_items") is .Some(.Arr(aid)) {
-        let ai = aid.to_u64()
-        if ai < vm.arrs.len() {
-            for i in 0u64..vm.arrs[ai].items.len() {
-                items.push(vm.arrs[ai].items[i].clone())
-            }
-        }
-    }
     let a0: JsVal = if args.len() > 0u64 { args[0u64].clone() } else { .Undefined }
     match method {
-        "toArray" => .Ok(.Arr(alloc_arr(mut vm, move items))),
-        "map" => {
-            let out: Vec<JsVal> = []
-            for i in 0u64..items.len() {
-                let res = iter_call_cb(mut vm, mut doc, a0, [items[i].clone(), .Num(i.to_f64())])
-                out.push(move res)
-            }
-            .Ok(.Obj(make_iter_obj(mut vm, move out)))
+        "__sym_1" => .Ok(.Obj(oid)),
+        "next" => {
+            let (done, val) = iter_next_rec(mut vm, mut doc, oid, 0u32)?
+            .Ok(iter_make_result(mut vm, move val, done))
         }
-        "filter" => {
-            let out: Vec<JsVal> = []
-            for i in 0u64..items.len() {
-                let keep = iter_call_cb(mut vm, mut doc, a0, [items[i].clone(), .Num(i.to_f64())])
-                if js_val_is_truthy(keep) {
-                    out.push(items[i].clone())
-                }
-            }
-            .Ok(.Obj(make_iter_obj(mut vm, move out)))
+        "return" => {
+            iter_close_rec(mut vm, mut doc, oid, 0u32)
+            .Ok(iter_make_result(mut vm, .Undefined, true))
         }
-        "flatMap" => {
+        "toArray" => {
             let out: Vec<JsVal> = []
-            for i in 0u64..items.len() {
-                let mapped = iter_call_cb(mut vm, mut doc, a0, [items[i].clone(), .Num(i.to_f64())])
-                match collect_iterable_items(vm, mapped) {
-                    .Ok(sub) => {
-                        for j in 0u64..sub.len() {
-                            out.push(sub[j].clone())
-                        }
-                    }
-                    .Err(_) => out.push(move mapped),
+            loop {
+                let (done, val) = iter_next_rec(mut vm, mut doc, oid, 0u32)?
+                if vm.fuel_hit {
+                    return .Err("FuelExhausted")
                 }
+                if vm.uncaught_err.is_some() {
+                    iter_close_rec(mut vm, mut doc, oid, 0u32)
+                    break
+                }
+                if done {
+                    break
+                }
+                out.push(move val)
             }
-            .Ok(.Obj(make_iter_obj(mut vm, move out)))
+            .Ok(.Arr(alloc_arr(mut vm, move out)))
+        }
+        "map" | "filter" | "flatMap" => {
+            if !iter_is_callable(a0) {
+                iter_close_rec(mut vm, mut doc, oid, 0u32)
+                return .Err("TypeError: Iterator.$method callback must be a function")
+            }
+            let stg = make_iter_stage(mut vm, method, oid)
+            obj_set(mut vm, stg, "__iter_cb", move a0)
+            .Ok(.Obj(stg))
         }
         "take" => {
             let nf = js_val_to_num(a0)
             if nf < 0.0 || nf != nf {
+                iter_close_rec(mut vm, mut doc, oid, 0u32)
                 return .Err("RangeError: Iterator.prototype.take limit must be non-negative")
             }
-            let lim = nf.to_u64()
-            let count = if lim < items.len() { lim } else { items.len() }
-            let out: Vec<JsVal> = []
-            for i in 0u64..count {
-                out.push(items[i].clone())
-            }
-            .Ok(.Obj(make_iter_obj(mut vm, move out)))
+            let lim = if nf == (1.0 / 0.0) { nf } else { nf.to_i64().to_f64() }
+            let stg = make_iter_stage(mut vm, "take", oid)
+            obj_set(mut vm, stg, "__iter_rem", .Num(lim))
+            .Ok(.Obj(stg))
         }
         "drop" => {
             let nf = js_val_to_num(a0)
             if nf < 0.0 || nf != nf {
+                iter_close_rec(mut vm, mut doc, oid, 0u32)
                 return .Err("RangeError: Iterator.prototype.drop limit must be non-negative")
             }
-            let skip = nf.to_u64()
-            let out: Vec<JsVal> = []
-            if skip < items.len() {
-                for i in skip..items.len() {
-                    out.push(items[i].clone())
-                }
-            }
-            .Ok(.Obj(make_iter_obj(mut vm, move out)))
+            let skip = if nf == (1.0 / 0.0) { nf } else { nf.to_i64().to_f64() }
+            let stg = make_iter_stage(mut vm, "drop", oid)
+            obj_set(mut vm, stg, "__iter_skip", .Num(skip))
+            .Ok(.Obj(stg))
         }
         "reduce" => {
-            let has_init = args.len() > 1u64
-            if items.is_empty() && !has_init {
-                return .Err("TypeError: Reduce of empty iterator with no initial value")
+            if !iter_is_callable(a0) {
+                iter_close_rec(mut vm, mut doc, oid, 0u32)
+                return .Err("TypeError: Iterator.prototype.reduce callback must be a function")
             }
-            let acc: JsVal = if has_init { args[1u64].clone() } else { items[0u64].clone() }
-            let start: u64 = if has_init { 0u64 } else { 1u64 }
-            for i in start..items.len() {
-                acc = iter_call_cb(mut vm, mut doc, a0, [acc, items[i].clone(), .Num(i.to_f64())])
+            let has_init = args.len() > 1u64
+            let acc: JsVal = if has_init {
+                args[1u64].clone()
+            } else {
+                let (d0, v0) = iter_next_rec(mut vm, mut doc, oid, 0u32)?
+                if d0 {
+                    return .Err("TypeError: Reduce of empty iterator with no initial value")
+                }
+                move v0
+            }
+            let idx: f64 = if has_init { 0.0 } else { 1.0 }
+            loop {
+                let (done, val) = iter_next_rec(mut vm, mut doc, oid, 0u32)?
+                if done {
+                    break
+                }
+                acc = iter_call_cb(mut vm, mut doc, a0, [acc, move val, .Num(idx)])
+                idx += 1.0
+                if vm.fuel_hit {
+                    return .Err("FuelExhausted")
+                }
+                if vm.uncaught_err.is_some() {
+                    iter_close_rec(mut vm, mut doc, oid, 0u32)
+                    break
+                }
             }
             .Ok(move acc)
         }
         "forEach" => {
-            for i in 0u64..items.len() {
-                let _ = iter_call_cb(mut vm, mut doc, a0, [items[i].clone(), .Num(i.to_f64())])
+            if !iter_is_callable(a0) {
+                iter_close_rec(mut vm, mut doc, oid, 0u32)
+                return .Err("TypeError: Iterator.prototype.forEach callback must be a function")
+            }
+            let idx: f64 = 0.0
+            loop {
+                let (done, val) = iter_next_rec(mut vm, mut doc, oid, 0u32)?
+                if done {
+                    break
+                }
+                let _ = iter_call_cb(mut vm, mut doc, a0, [move val, .Num(idx)])
+                idx += 1.0
+                if vm.fuel_hit {
+                    return .Err("FuelExhausted")
+                }
+                if vm.uncaught_err.is_some() {
+                    iter_close_rec(mut vm, mut doc, oid, 0u32)
+                    break
+                }
             }
             .Ok(.Undefined)
         }
         "some" => {
-            for i in 0u64..items.len() {
-                if js_val_is_truthy(iter_call_cb(mut vm, mut doc, a0, [items[i].clone(), .Num(i.to_f64())])) {
+            if !iter_is_callable(a0) {
+                iter_close_rec(mut vm, mut doc, oid, 0u32)
+                return .Err("TypeError: Iterator.prototype.some callback must be a function")
+            }
+            let idx: f64 = 0.0
+            loop {
+                let (done, val) = iter_next_rec(mut vm, mut doc, oid, 0u32)?
+                if done {
+                    break
+                }
+                let hit = js_val_is_truthy(iter_call_cb(mut vm, mut doc, a0, [move val, .Num(idx)]))
+                idx += 1.0
+                if vm.fuel_hit {
+                    return .Err("FuelExhausted")
+                }
+                if vm.uncaught_err.is_some() {
+                    iter_close_rec(mut vm, mut doc, oid, 0u32)
+                    return .Ok(.Bool(false))
+                }
+                if hit {
+                    iter_close_rec(mut vm, mut doc, oid, 0u32)
                     return .Ok(.Bool(true))
                 }
             }
             .Ok(.Bool(false))
         }
         "every" => {
-            for i in 0u64..items.len() {
-                if !js_val_is_truthy(iter_call_cb(mut vm, mut doc, a0, [items[i].clone(), .Num(i.to_f64())])) {
+            if !iter_is_callable(a0) {
+                iter_close_rec(mut vm, mut doc, oid, 0u32)
+                return .Err("TypeError: Iterator.prototype.every callback must be a function")
+            }
+            let idx: f64 = 0.0
+            loop {
+                let (done, val) = iter_next_rec(mut vm, mut doc, oid, 0u32)?
+                if done {
+                    break
+                }
+                let ok = js_val_is_truthy(iter_call_cb(mut vm, mut doc, a0, [move val, .Num(idx)]))
+                idx += 1.0
+                if vm.fuel_hit {
+                    return .Err("FuelExhausted")
+                }
+                if vm.uncaught_err.is_some() {
+                    iter_close_rec(mut vm, mut doc, oid, 0u32)
+                    return .Ok(.Bool(false))
+                }
+                if !ok {
+                    iter_close_rec(mut vm, mut doc, oid, 0u32)
                     return .Ok(.Bool(false))
                 }
             }
             .Ok(.Bool(true))
         }
         "find" => {
-            for i in 0u64..items.len() {
-                if js_val_is_truthy(iter_call_cb(mut vm, mut doc, a0, [items[i].clone(), .Num(i.to_f64())])) {
-                    return .Ok(items[i].clone())
+            if !iter_is_callable(a0) {
+                iter_close_rec(mut vm, mut doc, oid, 0u32)
+                return .Err("TypeError: Iterator.prototype.find callback must be a function")
+            }
+            let idx: f64 = 0.0
+            loop {
+                let (done, val) = iter_next_rec(mut vm, mut doc, oid, 0u32)?
+                if done {
+                    break
+                }
+                let hit = js_val_is_truthy(iter_call_cb(mut vm, mut doc, a0, [val.clone(), .Num(idx)]))
+                idx += 1.0
+                if vm.fuel_hit {
+                    return .Err("FuelExhausted")
+                }
+                if vm.uncaught_err.is_some() {
+                    iter_close_rec(mut vm, mut doc, oid, 0u32)
+                    return .Ok(.Undefined)
+                }
+                if hit {
+                    iter_close_rec(mut vm, mut doc, oid, 0u32)
+                    return .Ok(move val)
                 }
             }
             .Ok(.Undefined)
