@@ -787,3 +787,386 @@ pub fn cabi_media_uc_parse_chunk_range(
     }
     1i32
 }
+
+// GARGO Wave 2 zero-alloc Pure-Blood C-ABI fast paths for FINAL_LIBRARY="xul":
+//   - fb_media_uc_reverse_bytes           (toolkit/components/url-classifier/RiceDeltaDecoder.cpp ReverseByte)
+//   - fb_media_uc_should_url_escape       (toolkit/components/url-classifier/nsUrlClassifierUtils.cpp ShouldURLEscape)
+//   - fb_media_uc_special_encode          (toolkit/components/url-classifier/nsUrlClassifierUtils.cpp SpecialEncode)
+//   - fb_media_uc_cleanup_hostname        (toolkit/components/url-classifier/nsUrlClassifierUtils.cpp CleanupHostname)
+//   - fb_media_uc_is_test_table           (toolkit/components/url-classifier/nsUrlClassifierUtils.cpp IsMozTestTable/IsTestTable)
+//   - fb_media_ebml_id_len                (media/libmkv/EbmlWriter.c Ebml_WriteID)
+//   - fb_media_ebml_encode_len            (media/libmkv/EbmlWriter.c Ebml_WriteLen)
+//   - fb_media_ebml_encode_uint_size      (media/libmkv/EbmlWriter.c Ebml_SerializeUnsigned)
+//   - fb_media_places_round_ms            (toolkit/components/places/Helpers.cpp RoundToMilliseconds)
+//   - fb_media_places_is_on_boundary      (toolkit/components/places/SQLFunctions.cpp isOnBoundary)
+//   - fb_media_places_next_search_candidate (toolkit/components/places/SQLFunctions.cpp goToNextSearchCandidate)
+//   - fb_media_places_reverse_u16         (toolkit/components/places/Helpers.cpp ReverseString)
+
+priv fn media_write_u8(addr: u64, off: u64, v: u8) needs { std.Unsafe } {
+    std.ffi.MutPtr.write(std.ffi.MutPtr.from_raw<u8>(addr + off), v)
+}
+
+priv fn media_hex_upper(nibble: u8) -> u8 {
+    if nibble < 10u8 { 48u8 + nibble } else { 55u8 + nibble }
+}
+
+priv fn media_should_url_escape_b(c: u8) -> bool {
+    c <= 32u8 || c == 37u8 || c == 35u8 || c >= 127u8
+}
+
+// In-place bit-reversal of every byte (RiceDeltaDecoder.cpp ReverseByte).
+// Returns 0 on success, negative on null/oversize.
+@export("fb_media_uc_reverse_bytes")
+pub fn cabi_media_uc_reverse_bytes(
+    buf_ptr: Option<std.ffi.MutPtr<u8>>,
+    len: u64,
+) -> i32 {
+    if len > FB_CABI_MAX_INPUT_BYTES {
+        return FB_HTML5_ERR_TOO_LARGE
+    }
+    if len == 0u64 {
+        return 0i32
+    }
+    let .Some(bp) = buf_ptr else { return FB_HTML5_ERR_INVALID }
+    let addr = std.ffi.MutPtr.raw(bp)
+    if addr == 0u64 {
+        return FB_HTML5_ERR_INVALID
+    }
+    provide { std.Unsafe } {
+        for i in 0u64..len {
+            let b = media_read_u8(addr, i)
+            let r1 = ((b & 0xF0u8) >> 4u8) | ((b & 0x0Fu8) << 4u8)
+            let r2 = ((r1 & 0xCCu8) >> 2u8) | ((r1 & 0x33u8) << 2u8)
+            let r3 = ((r2 & 0xAAu8) >> 1u8) | ((r2 & 0x55u8) << 1u8)
+            media_write_u8(addr, i, r3)
+        }
+    }
+    0i32
+}
+
+// Single-byte SafeBrowsing URL escape predicate (nsUrlClassifierUtils.cpp ShouldURLEscape).
+@export("fb_media_uc_should_url_escape")
+pub fn cabi_media_uc_should_url_escape(c: u8) -> i32 {
+    if media_should_url_escape_b(c) { 1i32 } else { 0i32 }
+}
+
+// Single-pass zero-alloc SafeBrowsing SpecialEncode.
+// Writes encoded bytes into dst_ptr[0..dst_cap], exact encoded length into out_len,
+// and changed flag (1 if any byte escaped, else 0) into out_changed.
+// Returns 0 on success, FB_HTML5_ERR_TOO_LARGE if dst_cap is insufficient, FB_HTML5_ERR_INVALID on null.
+@export("fb_media_uc_special_encode")
+pub fn cabi_media_uc_special_encode(
+    src_ptr: Option<std.ffi.Ptr<u8>>,
+    src_len: u64,
+    fold_slashes: u8,
+    dst_ptr: Option<std.ffi.MutPtr<u8>>,
+    dst_cap: u64,
+    out_len: Option<std.ffi.MutPtr<u64>>,
+    out_changed: Option<std.ffi.MutPtr<u8>>,
+) -> i32 {
+    let .Some(lp) = out_len else { return FB_HTML5_ERR_INVALID }
+    let .Some(cp) = out_changed else { return FB_HTML5_ERR_INVALID }
+    if std.ffi.MutPtr.raw(lp) == 0u64 || std.ffi.MutPtr.raw(cp) == 0u64 {
+        return FB_HTML5_ERR_INVALID
+    }
+    if src_len > FB_CABI_MAX_INPUT_BYTES {
+        return FB_HTML5_ERR_TOO_LARGE
+    }
+    if src_len == 0u64 {
+        provide { std.Unsafe } {
+            std.ffi.MutPtr.write(lp, 0u64)
+            std.ffi.MutPtr.write(cp, 0u8)
+        }
+        return 0i32
+    }
+    let .Some(sp) = src_ptr else { return FB_HTML5_ERR_INVALID }
+    let .Some(dp) = dst_ptr else { return FB_HTML5_ERR_INVALID }
+    let saddr = std.ffi.Ptr.raw(sp)
+    let daddr = std.ffi.MutPtr.raw(dp)
+    if saddr == 0u64 || daddr == 0u64 {
+        return FB_HTML5_ERR_INVALID
+    }
+    let fold = fold_slashes != 0u8
+    provide { std.Unsafe } {
+        let last: u8 = 0u8
+        let w: u64 = 0u64
+        let changed: u8 = 0u8
+        let overflow = false
+        for i in 0u64..src_len {
+            let c = media_read_u8(saddr, i)
+            if media_should_url_escape_b(c) {
+                if w + 3u64 <= dst_cap && !overflow {
+                    media_write_u8(daddr, w, 37u8)
+                    media_write_u8(daddr, w + 1u64, media_hex_upper(c >> 4u8))
+                    media_write_u8(daddr, w + 2u64, media_hex_upper(c & 0x0Fu8))
+                } else {
+                    overflow = true
+                }
+                w += 3u64
+                changed = 1u8
+            } else if fold && c == 47u8 && last == 47u8 {
+                // Skip duplicate slash without setting changed (matches Gecko).
+            } else {
+                if w < dst_cap && !overflow {
+                    media_write_u8(daddr, w, c)
+                } else {
+                    overflow = true
+                }
+                w += 1u64
+            }
+            last = c
+        }
+        std.ffi.MutPtr.write(lp, w)
+        std.ffi.MutPtr.write(cp, changed)
+        if overflow {
+            return FB_HTML5_ERR_TOO_LARGE
+        }
+    }
+    0i32
+}
+
+// Single-pass zero-alloc SafeBrowsing CleanupHostname.
+// Drops leading/repeated '.' bytes and strips trailing '.' bytes.
+@export("fb_media_uc_cleanup_hostname")
+pub fn cabi_media_uc_cleanup_hostname(
+    src_ptr: Option<std.ffi.Ptr<u8>>,
+    src_len: u64,
+    dst_ptr: Option<std.ffi.MutPtr<u8>>,
+    dst_cap: u64,
+    out_len: Option<std.ffi.MutPtr<u64>>,
+) -> i32 {
+    let .Some(lp) = out_len else { return FB_HTML5_ERR_INVALID }
+    if std.ffi.MutPtr.raw(lp) == 0u64 {
+        return FB_HTML5_ERR_INVALID
+    }
+    if src_len > FB_CABI_MAX_INPUT_BYTES {
+        return FB_HTML5_ERR_TOO_LARGE
+    }
+    if src_len == 0u64 {
+        provide { std.Unsafe } { std.ffi.MutPtr.write(lp, 0u64) }
+        return 0i32
+    }
+    let .Some(sp) = src_ptr else { return FB_HTML5_ERR_INVALID }
+    let .Some(dp) = dst_ptr else { return FB_HTML5_ERR_INVALID }
+    let saddr = std.ffi.Ptr.raw(sp)
+    let daddr = std.ffi.MutPtr.raw(dp)
+    if saddr == 0u64 || daddr == 0u64 {
+        return FB_HTML5_ERR_INVALID
+    }
+    if dst_cap < src_len {
+        return FB_HTML5_ERR_TOO_LARGE
+    }
+    provide { std.Unsafe } {
+        let last: u8 = 0u8
+        let w: u64 = 0u64
+        for i in 0u64..src_len {
+            let c = media_read_u8(saddr, i)
+            if c == 46u8 && (last == 0u8 || last == 46u8) {
+                // skip
+            } else {
+                media_write_u8(daddr, w, c)
+                w += 1u64
+            }
+            last = c
+        }
+        while w > 0u64 && media_read_u8(daddr, w - 1u64) == 46u8 {
+            w -= 1u64
+        }
+        std.ffi.MutPtr.write(lp, w)
+    }
+    0i32
+}
+
+// Classifies SafeBrowsing table name prefix (nsUrlClassifierUtils.cpp IsMozTestTable / IsTestTable).
+// Returns 2 for "moztest-*", 1 for "test*", 0 otherwise.
+@export("fb_media_uc_is_test_table")
+pub fn cabi_media_uc_is_test_table(
+    src_ptr: Option<std.ffi.Ptr<u8>>,
+    src_len: u64,
+) -> i32 {
+    if src_len < 4u64 {
+        return 0i32
+    }
+    let .Some(sp) = src_ptr else { return 0i32 }
+    let addr = std.ffi.Ptr.raw(sp)
+    if addr == 0u64 {
+        return 0i32
+    }
+    provide { std.Unsafe } {
+        if src_len >= 8u64
+            && media_read_u8(addr, 0u64) == 109u8
+            && media_read_u8(addr, 1u64) == 111u8
+            && media_read_u8(addr, 2u64) == 122u8
+            && media_read_u8(addr, 3u64) == 116u8
+            && media_read_u8(addr, 4u64) == 101u8
+            && media_read_u8(addr, 5u64) == 115u8
+            && media_read_u8(addr, 6u64) == 116u8
+            && media_read_u8(addr, 7u64) == 45u8 {
+            return 2i32
+        }
+        if media_read_u8(addr, 0u64) == 116u8
+            && media_read_u8(addr, 1u64) == 101u8
+            && media_read_u8(addr, 2u64) == 115u8
+            && media_read_u8(addr, 3u64) == 116u8 {
+            return 1i32
+        }
+    }
+    0i32
+}
+
+// Byte length of an EBML element class ID (media/libmkv/EbmlWriter.c Ebml_WriteID).
+@export("fb_media_ebml_id_len")
+pub fn cabi_media_ebml_id_len(class_id: u64) -> u32 {
+    if class_id >= 0x01000000u64 {
+        4u32
+    } else if class_id >= 0x00010000u64 {
+        3u32
+    } else if class_id >= 0x00000100u64 {
+        2u32
+    } else {
+        1u32
+    }
+}
+
+// EBML variable-length integer encoder matching media/libmkv/EbmlWriter.c Ebml_WriteLen.
+@export("fb_media_ebml_encode_len")
+pub fn cabi_media_ebml_encode_len(
+    val: i64,
+    out_size: Option<std.ffi.MutPtr<u32>>,
+    out_val: Option<std.ffi.MutPtr<u64>>,
+) -> i32 {
+    let .Some(sp) = out_size else { return FB_HTML5_ERR_INVALID }
+    let .Some(vp) = out_val else { return FB_HTML5_ERR_INVALID }
+    if std.ffi.MutPtr.raw(sp) == 0u64 || std.ffi.MutPtr.raw(vp) == 0u64 {
+        return FB_HTML5_ERR_INVALID
+    }
+    let size: u32 = 1u32
+    let min_val: i64 = 0xFFi64
+    while size < 8u32 {
+        if val < min_val {
+            break
+        }
+        min_val = min_val << 7i64
+        size += 1u32
+    }
+    let marker = 0x80u64 << ((size - 1u32).to_u64() * 7u64)
+    let encoded = val.to_u64() | marker
+    provide { std.Unsafe } {
+        std.ffi.MutPtr.write(sp, size)
+        std.ffi.MutPtr.write(vp, encoded)
+    }
+    0i32
+}
+
+// Byte width for EBML unsigned payload matching media/libmkv/EbmlWriter.c Ebml_SerializeUnsigned.
+@export("fb_media_ebml_encode_uint_size")
+pub fn cabi_media_ebml_encode_uint_size(ui: u64) -> u32 {
+    let size: u32 = 1u32
+    let min_val: u64 = 0x7Fu64
+    while size < 4u32 {
+        if ui < min_val {
+            return size
+        }
+        min_val = min_val << 7u64
+        size += 1u32
+    }
+    4u32
+}
+
+// Truncates microsecond PRTime to millisecond precision (toolkit/components/places/Helpers.cpp RoundToMilliseconds).
+@export("fb_media_places_round_ms")
+pub fn cabi_media_places_round_ms(time_us: i64) -> i64 {
+    time_us - (time_us % 1000i64)
+}
+
+// Checks whether a UTF-8 position is on a word boundary matching SQLFunctions.cpp isOnBoundary.
+@export("fb_media_places_is_on_boundary")
+pub fn cabi_media_places_is_on_boundary(prev_byte: u8, cur_byte: u8) -> i32 {
+    if cur_byte >= 97u8 && cur_byte <= 122u8 {
+        let p_low = prev_byte | 0x20u8
+        if p_low >= 97u8 && p_low <= 122u8 {
+            return 0i32
+        }
+    }
+    1i32
+}
+
+// Scans UTF-8 bytes for the next potential candidate matching SQLFunctions.cpp goToNextSearchCandidate.
+// Returns byte offset from src_ptr in [0, src_len].
+@export("fb_media_places_next_search_candidate")
+pub fn cabi_media_places_next_search_candidate(
+    src_ptr: Option<std.ffi.Ptr<u8>>,
+    src_len: u64,
+    search_for: u32,
+) -> u64 {
+    if src_len == 0u64 {
+        return 0u64
+    }
+    let .Some(sp) = src_ptr else { return 0u64 }
+    let addr = std.ffi.Ptr.raw(sp)
+    if addr == 0u64 {
+        return 0u64
+    }
+    provide { std.Unsafe } {
+        let i: u64 = 0u64
+        if search_for < 128u32 {
+            let target = (search_for | 0x20u32).to_u8()
+            let special: u8 = if target == 105u8 {
+                0xC4u8
+            } else if target == 107u8 {
+                0xE2u8
+            } else {
+                0xFFu8
+            }
+            while i < src_len {
+                let b = media_read_u8(addr, i)
+                if (b | 0x20u8) == target || b == special {
+                    return i
+                }
+                i += 1u64
+            }
+        } else {
+            while i < src_len {
+                if media_read_u8(addr, i) >= 128u8 {
+                    return i
+                }
+                i += 1u64
+            }
+        }
+    }
+    src_len
+}
+
+// Zero-alloc UTF-16 code-unit reversal matching toolkit/components/places/Helpers.cpp ReverseString.
+@export("fb_media_places_reverse_u16")
+pub fn cabi_media_places_reverse_u16(
+    src_ptr: Option<std.ffi.Ptr<u16>>,
+    src_len: u64,
+    dst_ptr: Option<std.ffi.MutPtr<u16>>,
+    dst_cap: u64,
+) -> i32 {
+    if src_len > FB_CABI_MAX_INPUT_BYTES / 2u64 {
+        return FB_HTML5_ERR_TOO_LARGE
+    }
+    if src_len == 0u64 {
+        return 0i32
+    }
+    if dst_cap < src_len {
+        return FB_HTML5_ERR_TOO_LARGE
+    }
+    let .Some(sp) = src_ptr else { return FB_HTML5_ERR_INVALID }
+    let .Some(dp) = dst_ptr else { return FB_HTML5_ERR_INVALID }
+    let saddr = std.ffi.Ptr.raw(sp)
+    let daddr = std.ffi.MutPtr.raw(dp)
+    if saddr == 0u64 || daddr == 0u64 {
+        return FB_HTML5_ERR_INVALID
+    }
+    provide { std.Unsafe } {
+        for i in 0u64..src_len {
+            let src_idx = src_len - 1u64 - i
+            let u = std.ffi.Ptr.read(std.ffi.Ptr.from_raw<u16>(saddr + src_idx * 2u64))
+            std.ffi.MutPtr.write(std.ffi.MutPtr.from_raw<u16>(daddr + i * 2u64), u)
+        }
+    }
+    0i32
+}
