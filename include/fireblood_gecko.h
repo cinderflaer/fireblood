@@ -30637,6 +30637,57 @@ int32_t fb_sec_ndb_import_file_type_ok(uint32_t cert_type, uint32_t ca_type, uin
 int32_t fb_sec_ndb_import_file_read_ok(int32_t bytes_read, int32_t file_size);
 int32_t fb_sec_ndb_set_trust_bit(uint32_t trusted_bits, uint32_t flag_mask);
 uint32_t fb_sec_ndb_ca_list_action(uint32_t num_certs, uint32_t first_signed_second, uint32_t last_signed_prev);
+/* ---------- Wave 114: CacheFileIOManager4 / CacheIndex4 / WebSocketChannel5 / nsNSSCertificateDB3 / SSLServerCertVerification2 (50 exports) ---------- */
+uint32_t fb_net_cfio4_doom_pinning_action(uint32_t pin_restriction, uint32_t pin_status, uint32_t no_rest, uint32_t doom_non_pinned, uint32_t doom_pinned, uint32_t status_non_pinned, uint32_t status_pinned);
+int32_t fb_net_cfio4_doom_move_not_found(uint32_t rv, uint32_t not_found_rv);
+uint32_t fb_net_cfio4_doom_by_key_guard(uint32_t shutting_down, uint32_t has_cache_dir);
+int32_t fb_net_cfio4_release_handle_leak(uint32_t is_invalid, uint32_t is_doomed, uint32_t shutting_down, uint32_t ignore_shutdown_lag, uint32_t past_lag);
+int32_t fb_net_cfio4_truncate_closed_or_killed(uint32_t is_closed, uint32_t has_callback, uint32_t cb_killed);
+int32_t fb_net_cfio4_truncate_skip_shutdown(uint32_t shutting_down, uint32_t has_fd);
+int32_t fb_net_cfio4_truncate_hard_limit(uint32_t over_limit_evicting, uint32_t on_hard_limit);
+int32_t fb_net_cfio4_truncate_free_space_low(int64_t free_kb, int64_t eof_pos, int64_t file_size, int64_t limit);
+int32_t fb_net_cfio4_entry_info_alt_valid(uint32_t parse_ok, int64_t alt_offset, int64_t data_size);
+int32_t fb_net_cfio4_cache_dir_ready(uint32_t has_inst, uint32_t has_dir);
+int32_t fb_net_cidx4_change_state_evict(uint32_t shutting_down, uint32_t removing_all, uint32_t new_is_shutdown, uint32_t old_is_read, uint32_t old_is_build, uint32_t old_is_update);
+int32_t fb_net_cidx4_notify_consumption_ok(uint32_t state_ready, uint32_t state_writing, uint32_t blocked, uint32_t obs_len);
+uint32_t fb_net_cidx4_buf_size_clamp(uint32_t size, uint32_t max_size);
+int32_t fb_net_cidx4_release_buf_skip(uint32_t has_buf, uint32_t rw_pending);
+int32_t fb_net_cidx4_open_any_pending(uint32_t has_idx, uint32_t has_jrn, uint32_t has_tmp);
+int32_t fb_net_cidx4_data_written_done(uint32_t skip_entries, uint32_t process_entries);
+int32_t fb_net_cidx4_run_shutdown_noop(uint32_t state_ready, uint32_t shutting_down);
+int32_t fb_net_cidx4_telemetry_ready(uint32_t total_written, uint32_t limit, uint32_t state_ready, uint32_t needs_update, uint32_t shutting_down);
+int32_t fb_net_cidx4_index_file_empty(int64_t file_size);
+int32_t fb_net_cidx4_parse_select_journal(uint32_t index_valid);
+int32_t fb_net_wsc5_ext_win_default(int32_t bits);
+int32_t fb_net_wsc5_response_version_ok(uint32_t failed, uint32_t maj, uint32_t min, uint32_t status);
+int32_t fb_net_wsc5_accept_invalid(uint32_t failed, uint32_t is_empty, uint32_t equals_secret);
+int32_t fb_net_wsc5_stop_abort_needed(uint32_t failed, uint32_t recvd_transport);
+int32_t fb_net_wsc5_input_is_closed(uint32_t count);
+int32_t fb_net_wsc5_output_done(uint32_t amt_sent, uint32_t to_send);
+uint32_t fb_net_wsc5_output_to_send(uint32_t total_len, uint32_t sent);
+int32_t fb_net_wsc5_upgrade_ready_start(uint32_t recvd_transport);
+int32_t fb_net_wsc5_transport_got_upgrade(uint32_t got_upgrade_ok);
+int32_t fb_net_wsc5_output_loop_continue(uint32_t has_cur_out, uint32_t has_sock_out);
+int32_t fb_sec_ndb2_base64_non_empty(uint64_t len);
+int32_t fb_sec_ndb2_span_len_valid(uint64_t len, uint64_t max_uint);
+int32_t fb_sec_ndb2_nickname_append_num(int32_t count);
+int32_t fb_sec_ndb2_verify_use_ssl_server(uint32_t host_is_void, uint32_t usage, uint32_t tls_server_usage);
+int32_t fb_sec_ndb2_verify_is_ev(uint32_t ev_status, uint32_t ev_val);
+uint32_t fb_sec_ndb2_is_trusted_peer_flag(uint32_t trust_type, uint32_t ssl_flag, uint32_t email_flag);
+int32_t fb_sec_ndb2_p12_notify_added(uint32_t succeeded, uint32_t has_obs);
+int32_t fb_sec_ndb2_export_p12_empty(uint32_t is_empty);
+int32_t fb_sec_ndb2_pkcs7_empty(uint32_t is_empty);
+int32_t fb_sec_ndb2_verify_chain_non_empty(uint32_t is_empty);
+int32_t fb_sec_scv_override_allowed_combine(uint32_t hsts_enabled, uint32_t statically_pinned);
+int32_t fb_sec_scv_reneg_check_needed(uint32_t handshake_completed);
+uint32_t fb_sec_scv_sct_log_state_status(uint32_t state, uint32_t admissible_val, uint32_t retired_val);
+int32_t fb_sec_scv_ct_non_compliant_report(uint32_t has_policy, uint32_t is_compliant);
+uint32_t fb_sec_scv_ev_status_bucket(uint32_t verify_ok, uint32_t is_ev);
+int32_t fb_sec_scv_collect_ct_telemetry(uint32_t verify_ok, uint32_t is_insuff_ct, uint64_t chain_len);
+int32_t fb_sec_scv_dispatch_args_valid(uint32_t has_task, uint32_t chain_empty);
+int32_t fb_sec_scv_dispatch_is_oom(uint32_t nrv, uint32_t oom_rv);
+int32_t fb_sec_scv_chain_success_non_empty(uint32_t verify_ok, uint64_t chain_len);
+int32_t fb_sec_scv_root_bin_valid(int32_t bin_id, int32_t fail_val);
 /* ---------- GARGO Wave 4: PLDHashTable / nsTArray / Props / WildCard ---------- */
 
 
