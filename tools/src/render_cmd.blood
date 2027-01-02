@@ -192,16 +192,20 @@ priv fn is_non_ttf_alias(low: str) -> bool {
         || low == "emoji"
 }
 
+pub struct FontStackMatchQuery {
+    pub stack: str
+    pub generic_kw: str
+    pub generic_default_fam: str
+    pub generic_default_file: str
+}
+
 // Per W3C CSS Fonts L4 §5.2, walks a CSS `font-family` stack in priority order
 // and skips uninstalled families that Fontconfig merely maps to the generic default.
 pub fn resolve_font_stack_via_fc_match(
-    stack: str,
-    generic_kw: str,
-    generic_default_fam: str,
-    generic_default_file: str,
+    q: FontStackMatchQuery,
 ) -> (str, str) needs { std.sys.Fs, std.sys.Process } {
-    if (!stack.is_empty()) {
-        let fams = fireblood_gecko_render.parse_font_family_list(stack)
+    if (!q.stack.is_empty()) {
+        let fams = fireblood_gecko_render.parse_font_family_list(q.stack)
         let probes: u64 = 0
         for i in 0u64..fams.len() {
             if (probes >= 6u64) {
@@ -209,8 +213,8 @@ pub fn resolve_font_stack_via_fc_match(
             }
             let fam = fams[i]
             let low = ascii_lower_cmd(fam)
-            if (low == generic_kw) {
-                return (generic_default_fam.clone(), generic_default_file.clone())
+            if (low == q.generic_kw) {
+                return (q.generic_default_fam.clone(), q.generic_default_file.clone())
             }
             if (is_non_ttf_alias(low) || low.contains("emoji") || low.starts_with("var(")) {
                 continue
@@ -221,14 +225,14 @@ pub fn resolve_font_stack_via_fc_match(
                 continue
             }
             let mlow = ascii_lower_cmd(mfam)
-            let dlow = ascii_lower_cmd(generic_default_fam)
+            let dlow = ascii_lower_cmd(q.generic_default_fam)
             if (mlow == dlow && low != dlow && !low.starts_with("${dlow} ")) {
                 continue
             }
             return (move mfam, move mpath)
         }
     }
-    (generic_default_fam.clone(), generic_default_file.clone())
+    (q.generic_default_fam.clone(), q.generic_default_file.clone())
 }
 
 pub fn discover_ttf_via_fc_match(pattern: str) -> str needs { std.sys.Fs, std.sys.Process } {
@@ -238,7 +242,7 @@ pub fn discover_ttf_via_fc_match(pattern: str) -> str needs { std.sys.Fs, std.sy
 
 /// Discovers candidate font files covering `:charset=<hex_cp>` via `fc-list`,
 /// preferring `.ttf` over `.otf` over `.ttc` and capping results to avoid slow scans.
-pub fn fc_list_font_files_for_charset(hex_cp: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+pub fn fc_list_font_files_for_charset(hex_cp: str) -> Vec<str> needs { std.sys.Process } {
     let cmd = std.sys.command("fc-list")
     cmd.args.push(":charset=$hex_cp")
     cmd.args.push("file")
@@ -977,10 +981,97 @@ priv fn rc_has_parent_traversal(path: str) -> bool {
     false
 }
 
+priv const MAX_LOCAL_CSS_BYTES: u64 = 1_048_576u64
+
+priv fn load_safe_local_asset(
+    raw: str,
+    eff_dir: str,
+    base_prefix: str,
+    max_bytes: u64,
+) -> Option<(str, Vec<u8>)> needs { std.sys.Fs } {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()
+        || trimmed.starts_with("data:")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("//")) {
+        return .None
+    }
+    let rel = if (trimmed.starts_with("file://")) { trimmed[7u64..trimmed.len()].clone() } else { trimmed.clone() }
+    if (rc_has_parent_traversal(rel)) { return .None }
+    let q = rel.find("?") catch { NotFound { .. } => rel.len() }
+    let no_q = rel[0u64..q].clone()
+    let h = no_q.find("#") catch { NotFound { .. } => no_q.len() }
+    let clean = no_q[0u64..h].clone()
+    if (clean.is_empty()) { return .None }
+    let cand = if (clean.starts_with("/")) { clean.clone() } else { std.path.join(eff_dir, clean) }
+    let abs = std.sys.Fs.resolve(cand) catch { std.sys.IoError { .. } => return .None }
+    if (!abs.starts_with(base_prefix)) { return .None }
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(abs)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(st) = st_opt else { return .None }
+    if (st.kind != .File || st.len == 0u64 || st.len > max_bytes) { return .None }
+    let bytes = std.sys.Fs.read(abs) catch { std.sys.IoError { .. } => return .None }
+    .Some((clean, move bytes))
+}
+
+priv fn inline_local_attr_image(
+    mut doc: fireblood_gecko_html5.HtmlDocument,
+    tag_want: str,
+    attr_want: str,
+    base_dir: str,
+) -> u64 needs { std.sys.Fs } {
+    if (base_dir.is_empty()) { return 0u64 }
+    let base_abs = std.sys.Fs.resolve(base_dir) catch { std.sys.IoError { .. } => return 0u64 }
+    let base_prefix = if (base_abs.ends_with("/")) { base_abs.clone() } else { "${base_abs}/" }
+    let eff_dir = resolve_poster_base_dir(doc, base_abs, base_prefix)
+    let resolved: u64 = 0u64
+    let n = doc.nodes.len()
+    for i in 0u64..n {
+        if (doc.nodes[i].kind != .Element) { continue }
+        if (ascii_lower_cmd(doc.nodes[i].tag) != tag_want) { continue }
+        let nid = i.to_u32()
+        let raw = fireblood_gecko_html5.node_attr(doc, nid, attr_want) ?? ""
+        let .Some((clean, bytes)) = load_safe_local_asset(raw, eff_dir, base_prefix, MAX_LOCAL_POSTER_BYTES) else {
+            continue
+        }
+        let mime = poster_mime_for_path(clean)
+        if (mime.is_empty()) { continue }
+        let .Some(b64) = rc_base64_encode(bytes.view_of()) else { continue }
+        let data_uri = "data:${mime};base64,${b64}"
+        for a in 0u64..doc.nodes[i].attrs.len() {
+            if (ascii_lower_cmd(doc.nodes[i].attrs[a].name) == attr_want) {
+                doc.nodes[i].attrs[a].value = data_uri
+                resolved += 1u64
+                break
+            }
+        }
+    }
+    resolved
+}
+
 /// Safely inlines relative or `file://` `<video poster="...">` assets located strictly
 /// inside `base_dir` (honoring in-root `<base href="...">`, rejecting traversal, non-image
 /// extensions, non-regular files, and files > 4 MiB).
 pub fn resolve_local_video_posters(
+    mut doc: fireblood_gecko_html5.HtmlDocument,
+    base_dir: str,
+) -> u64 needs { std.sys.Fs } {
+    inline_local_attr_image(mut doc, "video", "poster", base_dir)
+}
+
+/// Safely inlines relative or `file://` `<img src="...">` assets located strictly inside
+/// `base_dir` (honoring in-root `<base href="...">`, rejecting traversal, symlinks escaping
+/// `base_dir`, non-image extensions, non-regular files, and files > 4 MiB).
+pub fn resolve_local_images(
+    mut doc: fireblood_gecko_html5.HtmlDocument,
+    base_dir: str,
+) -> u64 needs { std.sys.Fs } {
+    inline_local_attr_image(mut doc, "img", "src", base_dir)
+}
+
+/// Safely inlines relative or `file://` non-alternate `<link rel="stylesheet" href="...">`
+/// stylesheets strictly inside `base_dir` (<= 1 MiB, valid UTF-8, `.css` extension).
+pub fn resolve_local_stylesheets(
     mut doc: fireblood_gecko_html5.HtmlDocument,
     base_dir: str,
 ) -> u64 needs { std.sys.Fs } {
@@ -992,38 +1083,52 @@ pub fn resolve_local_video_posters(
     let n = doc.nodes.len()
     for i in 0u64..n {
         if (doc.nodes[i].kind != .Element) { continue }
-        if (ascii_lower_cmd(doc.nodes[i].tag) != "video") { continue }
+        if (ascii_lower_cmd(doc.nodes[i].tag) != "link") { continue }
         let nid = i.to_u32()
-        let raw = (fireblood_gecko_html5.node_attr(doc, nid, "poster") ?? "").trim()
-        if (raw.is_empty() || raw.starts_with("data:") || raw.starts_with("http://") || raw.starts_with("https://") || raw.starts_with("//")) {
+        let rel = fireblood_gecko_html5.node_attr(doc, nid, "rel") ?? ""
+        if (!rd_is_stylesheet_rel(rel)) { continue }
+        if (fireblood_gecko_html5.node_attr(doc, nid, "disabled").is_some()) { continue }
+        let href = fireblood_gecko_html5.node_attr(doc, nid, "href") ?? ""
+        let .Some((clean, bytes)) = load_safe_local_asset(href, eff_dir, base_prefix, MAX_LOCAL_CSS_BYTES) else {
             continue
         }
-        let rel = if (raw.starts_with("file://")) { raw[7u64..raw.len()].clone() } else { raw.clone() }
-        if (rc_has_parent_traversal(rel)) { continue }
-        let q = rel.find("?") catch { NotFound { .. } => rel.len() }
-        let no_q = rel[0u64..q].clone()
-        let h = no_q.find("#") catch { NotFound { .. } => no_q.len() }
-        let clean = no_q[0u64..h].clone()
-        let mime = poster_mime_for_path(clean)
-        if (mime.is_empty()) { continue }
-        let cand = if (clean.starts_with("/")) { clean.clone() } else { std.path.join(eff_dir, clean) }
-        let abs = std.sys.Fs.resolve(cand) catch { std.sys.IoError { .. } => continue }
-        if (!abs.starts_with(base_prefix)) { continue }
-        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(abs)?) } catch { std.sys.IoError { .. } => .None }
-        let .Some(st) = st_opt else { continue }
-        if (st.kind != .File || st.len == 0u64 || st.len > MAX_LOCAL_POSTER_BYTES) { continue }
-        let bytes = std.sys.Fs.read(abs) catch { std.sys.IoError { .. } => continue }
-        let .Some(b64) = rc_base64_encode(bytes.view_of()) else { continue }
-        let data_uri = "data:${mime};base64,${b64}"
+        if (!ascii_lower_cmd(clean).ends_with(".css")) { continue }
+        let css_text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => continue }
+        let text_id = doc.nodes.len().to_u32()
+        doc.nodes.push(fireblood_gecko_html5.HtmlNode {
+            kind: .Text,
+            tag: "",
+            text: move css_text,
+            attrs: [],
+            parent: nid,
+            first_child: fireblood_gecko_html5.NO_NODE,
+            last_child: fireblood_gecko_html5.NO_NODE,
+            prev_sibling: fireblood_gecko_html5.NO_NODE,
+            next_sibling: fireblood_gecko_html5.NO_NODE,
+            shadow_root: fireblood_gecko_html5.NO_NODE,
+            shadow_mode: 0u8,
+        })
+        doc.nodes[i].tag = "style"
+        doc.nodes[i].first_child = text_id
+        doc.nodes[i].last_child = text_id
         for a in 0u64..doc.nodes[i].attrs.len() {
-            if (ascii_lower_cmd(doc.nodes[i].attrs[a].name) == "poster") {
-                doc.nodes[i].attrs[a].value = data_uri
-                resolved += 1u64
-                break
+            let an = ascii_lower_cmd(doc.nodes[i].attrs[a].name)
+            if (an == "rel" || an == "href") {
+                doc.nodes[i].attrs[a].value = ""
             }
         }
+        resolved += 1u64
     }
     resolved
+}
+
+pub fn resolve_local_document_assets(
+    mut doc: fireblood_gecko_html5.HtmlDocument,
+    base_dir: str,
+) -> u64 needs { std.sys.Fs } {
+    resolve_local_stylesheets(mut doc, base_dir)
+        + resolve_local_images(mut doc, base_dir)
+        + resolve_local_video_posters(mut doc, base_dir)
 }
 
 pub fn run_render_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
@@ -1085,7 +1190,7 @@ pub fn run_render_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
     let _ = prune_non_matching_doc_styles(mut doc, opts.width, opts.height, opts.dpr_bp, opts.dark_mode)
     let _ = resolve_document_srcset_urls(mut doc, opts.dpr_bp, opts.width, opts.height, opts.dark_mode)
     let base_dir = std.path.parent(opts.input_path) catch { NotFound { .. } => "." }
-    let _ = resolve_local_video_posters(mut doc, base_dir)
+    let _ = resolve_local_document_assets(mut doc, base_dir)
     let ext = fireblood_gecko_render.build_external_styles_from_css_dpr(doc, opts.width, opts.height, opts.dark_mode, opts.dpr_bp.to_u32())
     let (sans_stack, serif_stack, mono_stack) = fireblood_gecko_render.extract_document_font_families(doc, ext)
     let t_css = std.sys.Clock.now()
@@ -1108,7 +1213,12 @@ pub fn run_render_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
     } else if (use_pure_resolve) {
         resolve_css_stack_via_index(font_idx, sans_stack, "sans-serif", 400, false)
     } else {
-        let (f, p) = resolve_font_stack_via_fc_match(sans_stack, "sans-serif", def_sans_fam, def_sans_file)
+        let (f, p) = resolve_font_stack_via_fc_match(FontStackMatchQuery {
+            stack: sans_stack.clone(),
+            generic_kw: "sans-serif",
+            generic_default_fam: def_sans_fam.clone(),
+            generic_default_file: def_sans_file.clone(),
+        })
         (f, p, 0u32)
     }
     let bold_q = if (!sans_fam.is_empty() && sans_fam != def_sans_fam) { sans_fam.clone() } else { "sans-serif" }
@@ -1147,7 +1257,12 @@ pub fn run_render_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
     let (serif_fam, serif_path, serif_face) = if (use_pure_resolve) {
         resolve_css_stack_via_index(font_idx, serif_stack, "serif", 400, false)
     } else {
-        let (f, p) = resolve_font_stack_via_fc_match(serif_stack, "serif", def_serif_fam, def_serif_file)
+        let (f, p) = resolve_font_stack_via_fc_match(FontStackMatchQuery {
+            stack: serif_stack.clone(),
+            generic_kw: "serif",
+            generic_default_fam: def_serif_fam.clone(),
+            generic_default_file: def_serif_file.clone(),
+        })
         (f, p, 0u32)
     }
     let serif_bold_q = if (!serif_fam.is_empty() && serif_fam != def_serif_fam) { serif_fam.clone() } else { "serif" }
@@ -1188,7 +1303,12 @@ pub fn run_render_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
     } else if (use_pure_resolve) {
         resolve_css_stack_via_index(font_idx, mono_stack, "monospace", 400, false)
     } else {
-        let (f, p) = resolve_font_stack_via_fc_match(mono_stack, "monospace", def_mono_fam, def_mono_file)
+        let (f, p) = resolve_font_stack_via_fc_match(FontStackMatchQuery {
+            stack: mono_stack.clone(),
+            generic_kw: "monospace",
+            generic_default_fam: def_mono_fam.clone(),
+            generic_default_file: def_mono_file.clone(),
+        })
         (f, p, 0u32)
     }
     let mono_q = if (!mono_fam.is_empty() && mono_fam != def_mono_fam) { mono_fam.clone() } else { "monospace" }
