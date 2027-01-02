@@ -18375,6 +18375,133 @@ int32_t fb_net_dl_cleanup_temp(
     uint8_t has_loc,
     uint8_t is_temp);
 
+/* Wave 70: 28 exports across 10 netwerk & security/manager/ssl files */
+int32_t fb_net_bcs_read_action(
+    uint32_t status,
+    uint32_t closed_status,
+    uint8_t is_closed,
+    uint8_t is_nonblocking);
+
+int32_t fb_net_bcs_async_wait_action(
+    uint8_t has_callback,
+    uint8_t is_closed);
+
+int32_t fb_net_bcs_close_action(
+    uint8_t is_closed);
+
+uint64_t fb_net_abstream_slice_offset(
+    uint64_t buflen,
+    uint64_t byte_offset);
+
+uint64_t fb_net_abstream_slice_len(
+    uint64_t buflen,
+    uint64_t offset,
+    uint64_t req_len);
+
+int32_t fb_net_abstream_len_too_large(
+    uint64_t len);
+
+uint64_t fb_net_abstream_available(
+    uint8_t has_buf,
+    uint64_t buf_len,
+    uint64_t pos);
+
+uint32_t fb_net_abstream_chunk_len(
+    uint32_t req_count,
+    uint32_t remaining);
+
+int32_t fb_net_sloader_content_len_status(
+    int64_t content_length,
+    uint64_t size_max);
+
+int32_t fb_net_sloader_should_replace(
+    uint32_t rv,
+    uint32_t adopted_status);
+
+uint64_t fb_net_prestream_available(
+    uint64_t avail,
+    uint32_t mlen);
+
+uint32_t fb_net_prestream_read_len(
+    uint32_t mlen,
+    uint32_t req_count);
+
+int32_t fb_net_prestream_async_wait_mode(
+    uint32_t mlen,
+    uint8_t has_cb,
+    uint8_t has_target);
+
+int32_t fb_net_lci_is_anon(
+    uint32_t load_flags,
+    uint32_t anon_flag);
+
+int32_t fb_net_ischan_need_avail(
+    int64_t content_length);
+
+int32_t fb_net_ischan_avail_action(
+    uint32_t rv,
+    uint32_t closed_status,
+    uint8_t failed);
+
+int32_t fb_http_quic_should_cancel(
+    int32_t error_code);
+
+uint32_t fb_http_quic_sec_state(
+    uint32_t base_secure,
+    uint32_t cert_overridden,
+    uint8_t has_override,
+    uint32_t override_cat,
+    uint32_t error_unset);
+
+uint16_t fb_http_quic_proto_byte(
+    uint16_t proto_version);
+
+int32_t fb_http_connbase_can_change_state(
+    uint32_t next_state,
+    uint32_t cur_state);
+
+int32_t fb_http_connbase_should_skip_addr_metric(
+    uint8_t is_public,
+    uint8_t non_local_disabled,
+    uint8_t using_proxy);
+
+int32_t fb_http_connbase_tunnel_action(
+    uint32_t state,
+    uint32_t st_uninit,
+    uint32_t st_setting_up,
+    uint32_t st_request,
+    uint8_t using_connect);
+
+int32_t fb_http_connbase_handoff_action(
+    uint8_t handed_off,
+    uint8_t has_connect_start);
+
+int32_t fb_http_nulltx_try_claim(
+    uint8_t claimed);
+
+int32_t fb_http_nulltx_status_kind(
+    uint32_t status,
+    uint32_t resolving,
+    uint32_t resolved,
+    uint32_t connecting,
+    uint32_t connected,
+    uint32_t tls_start,
+    uint32_t tls_end);
+
+int32_t fb_http_nulltx_distributor_active(
+    uint8_t rv_ok,
+    uint8_t is_active);
+
+int32_t fb_sec_qwac_digest_action(
+    uint32_t digest_alg,
+    uint32_t sha256,
+    uint32_t sha384,
+    uint32_t sha512,
+    uint32_t sha1);
+
+int32_t fb_sec_qwac_rsa_bits_ok(
+    uint32_t modulus_bits);
+
 /* ---------- GARGO Wave 4: PLDHashTable / nsTArray / Props / WildCard ---------- */
 
 
