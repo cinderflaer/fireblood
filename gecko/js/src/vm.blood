@@ -256,6 +256,7 @@ pub struct PendingFinally {
     pub tag: u32
     pub kind: u8
     pub val: JsVal
+    pub target_tries: u64
 }
 
 pub struct GenState {
@@ -1015,6 +1016,7 @@ priv fn vm_do_return(mut vm: JsVm, move ret: JsVal) -> bool {
                 tag: h.finally_pc,
                 kind: 1u8,
                 val: move ret,
+                target_tries: 0u64,
             })
             vm.frames[fi].pc = h.finally_pc
             return false
@@ -1063,12 +1065,37 @@ priv fn vm_throw_val(mut vm: JsVm, move val: JsVal) -> bool {
             tag: h.finally_pc,
             kind: 2u8,
             val: move val,
+            target_tries: 0u64,
         })
         vm.frames[top_i].pc = h.finally_pc
         true
     } else {
         vm_throw_val(mut vm, move val)
     }
+}
+
+priv fn vm_do_jump_through(mut vm: JsVm, target: u32, target_tries: u64) {
+    let cur_depth = vm.frames.len()
+    let fi = cur_depth - 1u64
+    while vm.tries.len() > target_tries && !vm.tries.is_empty() && vm.tries[vm.tries.len() - 1u64].frame_depth == cur_depth {
+        let h = vm.tries.pop() catch { NotFound { .. } => break }
+        if h.has_finally {
+            while vm.stack.len() > h.stack_depth {
+                vm.stack.pop() catch { NotFound { .. } => break }
+            }
+            vm.frames[fi].env_id = h.env_id
+            vm.pending_finally.push(PendingFinally {
+                frame_depth: cur_depth,
+                tag: h.finally_pc,
+                kind: 3u8,
+                val: .Num(target.to_f64()),
+                target_tries: target_tries,
+            })
+            vm.frames[fi].pc = h.finally_pc
+            return
+        }
+    }
+    vm.frames[fi].pc = target
 }
 
 priv fn get_prop_val(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, recv: JsVal, prop: str) -> Result<JsVal, str> needs { std.sys.Random } {
@@ -2462,8 +2489,8 @@ priv fn call_native(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, k
                 _ => .Bool(false),
             }
         }
-        .DecodeUri => .Str(js_decode_uri(js_val_to_str(arg0), false)),
-        .DecodeUriComponent => .Str(js_decode_uri(js_val_to_str(arg0), true)),
+        .DecodeUri => .Str(match js_decode_uri(js_val_to_str(arg0), false) { .Ok(d) => d, .Err(_) => "" }),
+        .DecodeUriComponent => .Str(match js_decode_uri(js_val_to_str(arg0), true) { .Ok(d) => d, .Err(_) => "" }),
         .EncodeUri => .Str(js_encode_uri(js_val_to_str(arg0), false)),
         .EncodeUriComponent => .Str(js_encode_uri(js_val_to_str(arg0), true)),
         .RequestAnimationFrame => {
@@ -2702,33 +2729,84 @@ priv fn js_encode_uri(s: str, is_component: bool) -> str {
     out.to_str() catch { Malformed { .. } => s.clone() }
 }
 
-priv fn js_decode_uri(s: str, is_component: bool) -> str {
+priv fn js_decode_pct_byte(raw: [u8], pos: u64) -> Result<u8, str> {
+    if pos + 2u64 >= raw.len() || raw[pos] != 37u8 {
+        return .Err("URIError: URI malformed")
+    }
+    let hi = js_is_hex_digit(raw[pos + 1u64])
+    let lo = js_is_hex_digit(raw[pos + 2u64])
+    if hi < 0 || lo < 0 {
+        return .Err("URIError: URI malformed")
+    }
+    .Ok(((hi << 4) | lo).to_u8())
+}
+
+priv fn js_decode_uri(s: str, is_component: bool) -> Result<str, str> {
     let raw = std.bytes.of_str(s)
     let n = raw.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0u64
     while i < n {
         let b = raw[i]
-        if b == 37u8 && i + 2u64 < n {
-            let hi = js_is_hex_digit(raw[i + 1u64])
-            let lo = js_is_hex_digit(raw[i + 2u64])
-            if hi >= 0 && lo >= 0 {
-                let dec = ((hi << 4) | lo).to_u8()
-                if !is_component && (dec == 59u8 || dec == 44u8 || dec == 47u8 || dec == 63u8 || dec == 58u8 || dec == 64u8 || dec == 38u8 || dec == 61u8 || dec == 43u8 || dec == 36u8 || dec == 35u8) {
-                    out.push_byte(raw[i])
-                    out.push_byte(raw[i + 1u64])
-                    out.push_byte(raw[i + 2u64])
-                } else {
-                    out.push_byte(dec)
-                }
-                i += 3u64
-                continue
-            }
+        if b != 37u8 {
+            out.push_byte(b)
+            i += 1u64
+            continue
         }
-        out.push_byte(b)
-        i += 1u64
+        let dec = js_decode_pct_byte(raw.view_of(), i)?
+        if dec < 0x80u8 {
+            if !is_component && (dec == 59u8 || dec == 44u8 || dec == 47u8 || dec == 63u8 || dec == 58u8 || dec == 64u8 || dec == 38u8 || dec == 61u8 || dec == 43u8 || dec == 36u8 || dec == 35u8) {
+                out.push_byte(raw[i])
+                out.push_byte(raw[i + 1u64])
+                out.push_byte(raw[i + 2u64])
+            } else {
+                out.push_byte(dec)
+            }
+            i += 3u64
+            continue
+        }
+        let seq_len: u64 = if dec >= 0xC2u8 && dec <= 0xDFu8 {
+            2u64
+        } else if dec >= 0xE0u8 && dec <= 0xEFu8 {
+            3u64
+        } else if dec >= 0xF0u8 && dec <= 0xF4u8 {
+            4u64
+        } else {
+            return .Err("URIError: URI malformed")
+        }
+        if i + seq_len * 3u64 > n {
+            return .Err("URIError: URI malformed")
+        }
+        let cp: u32 = if seq_len == 2u64 {
+            (dec & 0x1Fu8).to_u32()
+        } else if seq_len == 3u64 {
+            (dec & 0x0Fu8).to_u32()
+        } else {
+            (dec & 0x07u8).to_u32()
+        }
+        let seq: Vec<u8> = [dec]
+        for k in 1u64..seq_len {
+            let cb = js_decode_pct_byte(raw.view_of(), i + k * 3u64)?
+            if (cb & 0xC0u8) != 0x80u8 {
+                return .Err("URIError: URI malformed")
+            }
+            cp = (cp << 6u32) | (cb & 0x3Fu8).to_u32()
+            seq.push(cb)
+        }
+        if (seq_len == 3u64 && cp < 0x800u32)
+            || (seq_len == 4u64 && cp < 0x10000u32)
+            || (cp >= 0xD800u32 && cp <= 0xDFFFu32)
+            || cp > 0x10FFFFu32
+        {
+            return .Err("URIError: URI malformed")
+        }
+        for k in 0u64..seq_len {
+            out.push_byte(seq[k])
+        }
+        i += seq_len * 3u64
     }
-    out.to_str() catch { Malformed { .. } => s.clone() }
+    let ds = out.to_str() catch { Malformed { .. } => return .Err("URIError: URI malformed") }
+    .Ok(ds)
 }
 
 priv fn vm_make_bound_method(mut vm: JsVm, move recv: JsVal, method: str) -> JsVal {
@@ -3988,6 +4066,7 @@ priv fn gen_step(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, oid:
             tag: g_pf[pi].tag,
             kind: g_pf[pi].kind,
             val: g_pf[pi].val.clone(),
+            target_tries: saved_tries + g_pf[pi].target_tries,
         })
     }
 
@@ -4049,7 +4128,8 @@ priv fn gen_step(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, oid:
         while vm.pending_finally.len() > saved_pf {
             let pf = vm.pending_finally.pop() catch { NotFound { .. } => break }
             if pf.frame_depth == saved_depth + 1u64 {
-                new_pf.push(PendingFinally { frame_depth: 0u64, tag: pf.tag, kind: pf.kind, val: move pf.val })
+                let rel_t = if pf.target_tries >= saved_tries { pf.target_tries - saved_tries } else { 0u64 }
+                new_pf.push(PendingFinally { frame_depth: 0u64, tag: pf.tag, kind: pf.kind, val: move pf.val, target_tries: rel_t })
             }
         }
         let rev_pf: Vec<PendingFinally> = []
@@ -4061,6 +4141,7 @@ priv fn gen_step(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, oid:
                 tag: new_pf[np].tag,
                 kind: new_pf[np].kind,
                 val: new_pf[np].val.clone(),
+                target_tries: new_pf[np].target_tries,
             })
         }
         vm.frames.pop() catch { NotFound { .. } => CallFrame { chunk_is_top: false, func_id: 0u32, pc: 0u32, env_id: 0u32, fn_env_id: 0u32, base_stack: 0u64, return_to_sync: false } }
@@ -6851,8 +6932,20 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
         .Window => {
             match method {
                 "matchMedia" => .Ok(call_native(mut vm, mut doc, .MatchMedia, args)),
-                "decodeURI" => .Ok(call_native(mut vm, mut doc, .DecodeUri, args)),
-                "decodeURIComponent" => .Ok(call_native(mut vm, mut doc, .DecodeUriComponent, args)),
+                "decodeURI" => {
+                    let s = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+                    match js_decode_uri(s, false) {
+                        .Ok(ds) => .Ok(.Str(move ds)),
+                        .Err(e) => .Err(e.clone()),
+                    }
+                }
+                "decodeURIComponent" => {
+                    let s = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+                    match js_decode_uri(s, true) {
+                        .Ok(ds) => .Ok(.Str(move ds)),
+                        .Err(e) => .Err(e.clone()),
+                    }
+                }
                 "encodeURI" => .Ok(call_native(mut vm, mut doc, .EncodeUri, args)),
                 "encodeURIComponent" => .Ok(call_native(mut vm, mut doc, .EncodeUriComponent, args)),
                 "requestAnimationFrame" => .Ok(call_native(mut vm, mut doc, .RequestAnimationFrame, args)),
@@ -9489,6 +9582,20 @@ priv fn vm_invoke_callee(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocume
                 .Err(msg) => { let _ = vm_throw_val(mut vm, .Str(move msg)) }
             }
         }
+        .NativeFn(.DecodeUri) => {
+            let s = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+            match js_decode_uri(s, false) {
+                .Ok(out) => vm.stack.push(.Str(move out))
+                .Err(msg) => { let _ = vm_throw_val(mut vm, .Str(move msg)) }
+            }
+        }
+        .NativeFn(.DecodeUriComponent) => {
+            let s = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
+            match js_decode_uri(s, true) {
+                .Ok(out) => vm.stack.push(.Str(move out))
+                .Err(msg) => { let _ = vm_throw_val(mut vm, .Str(move msg)) }
+            }
+        }
         .NativeFn(.Atob) => {
             let s = if args.len() > 0u64 { js_val_to_str(args[0u64].clone()) } else { "" }
             match js_atob_strict(s) {
@@ -10862,9 +10969,27 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                             if !vm_throw_val(mut vm, move pf.val) {
                                 return false
                             }
+                        } else if pf.kind == 3u8 {
+                            let target_pc = match pf.val { .Num(n) => n.to_u32(), _ => 0u32 }
+                            vm_do_jump_through(mut vm, target_pc, pf.target_tries)
                         }
                     }
                 }
+            }
+            .FinallyCancel(tag) => {
+                let cur_depth = vm.frames.len()
+                if !vm.pending_finally.is_empty() {
+                    let pi = vm.pending_finally.len() - 1u64
+                    if vm.pending_finally[pi].frame_depth == cur_depth && vm.pending_finally[pi].tag == tag {
+                        vm.pending_finally.pop() catch { NotFound { .. } => PendingFinally { frame_depth: 0u64, tag: 0u32, kind: 0u8, val: .Undefined, target_tries: 0u64 } }
+                    }
+                }
+            }
+            .JumpThrough { target, try_pops } => {
+                let cur_t = vm.tries.len()
+                let pops = try_pops.to_u64()
+                let target_tries = if cur_t > pops { cur_t - pops } else { 0u64 }
+                vm_do_jump_through(mut vm, target, target_tries)
             }
             .Yield => {
                 let yv = pop_val(mut vm)

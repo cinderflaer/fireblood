@@ -12,6 +12,8 @@ priv struct LoopCtx {
     pub is_switch: bool
     pub scope_depth: u32
     pub is_label_block: bool
+    pub try_depth: u64
+    pub finally_depth: u64
 }
 
 priv struct ParamInit {
@@ -42,6 +44,9 @@ pub struct Compiler {
     priv class_id_stack: Vec<u32>
     priv scope_depth: u32
     priv pending_label: str
+    priv try_scope_depths: Vec<u32>
+    priv try_loop_depths: Vec<u64>
+    priv finally_tags: Vec<u32>
 }
 
 pub fn Compiler.new(move tokens: Vec<Token>, base_func_id: u32) -> Compiler {
@@ -64,6 +69,9 @@ pub fn Compiler.new(move tokens: Vec<Token>, base_func_id: u32) -> Compiler {
         class_id_stack: [],
         scope_depth: 0u32,
         pending_label: "",
+        try_scope_depths: [],
+        try_loop_depths: [],
+        finally_tags: [],
     }
 }
 
@@ -82,6 +90,8 @@ priv fn empty_loop_ctx() -> LoopCtx {
         is_switch: false,
         scope_depth: 0u32,
         is_label_block: false,
+        try_depth: 0u64,
+        finally_depth: 0u64,
     }
 }
 
@@ -513,7 +523,90 @@ priv fn patch_jump(mut chunk: Chunk, pc: u32, target: u32) {
         .JumpIfTrueKeep(_) => { chunk.code[idx] = .JumpIfTrueKeep(target) }
         .JumpIfNullishKeep(_) => { chunk.code[idx] = .JumpIfNullishKeep(target) }
         .JumpIfNotNullishKeep(_) => { chunk.code[idx] = .JumpIfNotNullishKeep(target) }
+        .JumpThrough { target: _, try_pops } => { chunk.code[idx] = .JumpThrough { target: target, try_pops: try_pops } }
         _ => {}
+    }
+}
+
+priv fn scan_try_clauses(c: Compiler) -> u8 {
+    if c.pos >= c.tokens.len() || !(c.tokens[c.pos].kind is .LBrace) {
+        return 0u8
+    }
+    let p = skip_balanced_from(c.tokens.view_of(), c.pos)
+    let flags: u8 = 0u8
+    if p < c.tokens.len() && c.tokens[p].kind is .KwCatch {
+        flags |= 1u8
+        p += 1u64
+        if p < c.tokens.len() && c.tokens[p].kind is .LParen {
+            p = skip_balanced_from(c.tokens.view_of(), p)
+        }
+        if p < c.tokens.len() && c.tokens[p].kind is .LBrace {
+            p = skip_balanced_from(c.tokens.view_of(), p)
+        } else {
+            return flags
+        }
+    }
+    if p < c.tokens.len() && c.tokens[p].kind is .KwFinally {
+        flags |= 2u8
+    }
+    flags
+}
+
+priv fn emit_loop_jump(mut c: Compiler, mut chunk: Chunk, tidx: u64, is_continue: bool) {
+    let target_fin = c.loops[tidx].finally_depth
+    let fi = c.finally_tags.len()
+    while fi > target_fin {
+        fi -= 1u64
+        chunk.emit(.FinallyCancel(c.finally_tags[fi]))
+    }
+    let target_sd = c.loops[tidx].scope_depth
+    let target_td = c.loops[tidx].try_depth
+    if c.try_scope_depths.len() > target_td {
+        let try_pops = (c.try_scope_depths.len() - target_td).to_u32()
+        let outer_sd = c.try_scope_depths[target_td]
+        let outer_ld = c.try_loop_depths[target_td]
+        let j_tramp = chunk.emit(.JumpThrough { target: 0u32, try_pops: try_pops })
+        let tramp_pc = chunk.code.len().to_u32()
+        patch_jump(mut chunk, j_tramp, tramp_pc)
+        let k = outer_ld
+        while k > tidx + 1u64 {
+            k -= 1u64
+            if c.loops[k].is_switch {
+                chunk.emit(.Pop)
+            }
+        }
+        if outer_sd > target_sd {
+            let pops = outer_sd - target_sd
+            for _p in 0u32..pops {
+                chunk.emit(.PopScope)
+            }
+        }
+        let jp = chunk.emit(.Jump(0u32))
+        if is_continue {
+            c.loops[tidx].continues.push(jp)
+        } else {
+            c.loops[tidx].breaks.push(jp)
+        }
+        return
+    }
+    let k = c.loops.len()
+    while k > tidx + 1u64 {
+        k -= 1u64
+        if c.loops[k].is_switch {
+            chunk.emit(.Pop)
+        }
+    }
+    if c.scope_depth > target_sd {
+        let pops = c.scope_depth - target_sd
+        for _p in 0u32..pops {
+            chunk.emit(.PopScope)
+        }
+    }
+    let jp = chunk.emit(.Jump(0u32))
+    if is_continue {
+        c.loops[tidx].continues.push(jp)
+    } else {
+        c.loops[tidx].breaks.push(jp)
     }
 }
 
@@ -608,12 +701,18 @@ priv fn compile_func_body_full(mut c: Compiler, name: str, params_raw: [str], is
         param_ids.push(fchunk.add_name(params_raw[i]))
     }
     let saved_loops = std.mem.take(mut c.loops)
+    let saved_try_sds = std.mem.take(mut c.try_scope_depths)
+    let saved_try_lds = std.mem.take(mut c.try_loop_depths)
+    let saved_fin_tags = std.mem.take(mut c.finally_tags)
     let saved_async = c.in_async
     let saved_gen = c.in_gen
     let saved_scope_depth = c.scope_depth
     let saved_pending_label = c.pending_label.clone()
     let p_inits = std.mem.take(mut c.param_inits)
     c.loops = []
+    c.try_scope_depths = []
+    c.try_loop_depths = []
+    c.finally_tags = []
     c.in_async = is_async
     c.in_gen = is_gen
     c.scope_depth = 0u32
@@ -668,6 +767,9 @@ priv fn compile_func_body_full(mut c: Compiler, name: str, params_raw: [str], is
         fchunk.emit(.Return)
     }
     c.loops = move saved_loops
+    c.try_scope_depths = move saved_try_sds
+    c.try_loop_depths = move saved_try_lds
+    c.finally_tags = move saved_fin_tags
     c.in_async = saved_async
     c.in_gen = saved_gen
     c.scope_depth = saved_scope_depth
@@ -2145,7 +2247,7 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
             compile_stmt(mut c, mut chunk)
             c.pending_label = prev_lbl
         } else {
-            c.loops.push(LoopCtx { label: lbl, breaks: [], continues: [], continue_target: 0u32, is_switch: false, scope_depth: c.scope_depth, is_label_block: true })
+            c.loops.push(LoopCtx { label: lbl, breaks: [], continues: [], continue_target: 0u32, is_switch: false, scope_depth: c.scope_depth, is_label_block: true, try_depth: c.try_scope_depths.len(), finally_depth: c.finally_tags.len() })
             c.depth += 1u32
             compile_stmt(mut c, mut chunk)
             c.depth -= 1u32
@@ -2160,7 +2262,7 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
     if c_match(mut c, .KwDo) {
         let lbl = take_pending_label(mut c)
         let body_pc = chunk.code.len().to_u32()
-        c.loops.push(LoopCtx { label: lbl, breaks: [], continues: [], continue_target: 0u32, is_switch: false, scope_depth: c.scope_depth, is_label_block: false })
+        c.loops.push(LoopCtx { label: lbl, breaks: [], continues: [], continue_target: 0u32, is_switch: false, scope_depth: c.scope_depth, is_label_block: false, try_depth: c.try_scope_depths.len(), finally_depth: c.finally_tags.len() })
         c.depth += 1u32
         compile_stmt(mut c, mut chunk)
         c.depth -= 1u32
@@ -2188,7 +2290,7 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
         compile_expr(mut c, mut chunk)
         c_expect(mut c, .RParen, "Expected ')' after while condition")
         let j_exit = chunk.emit(.JumpIfFalse(0u32))
-        c.loops.push(LoopCtx { label: lbl, breaks: [], continues: [], continue_target: loop_start, is_switch: false, scope_depth: c.scope_depth, is_label_block: false })
+        c.loops.push(LoopCtx { label: lbl, breaks: [], continues: [], continue_target: loop_start, is_switch: false, scope_depth: c.scope_depth, is_label_block: false, try_depth: c.try_scope_depths.len(), finally_depth: c.finally_tags.len() })
         c.depth += 1u32
         compile_stmt(mut c, mut chunk)
         c.depth -= 1u32
@@ -2279,7 +2381,7 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
             } else {
                 chunk.emit(.Pop)
             }
-            c.loops.push(LoopCtx { label: lbl, breaks: [], continues: [], continue_target: 0u32, is_switch: false, scope_depth: c.scope_depth, is_label_block: false })
+            c.loops.push(LoopCtx { label: lbl, breaks: [], continues: [], continue_target: 0u32, is_switch: false, scope_depth: c.scope_depth, is_label_block: false, try_depth: c.try_scope_depths.len(), finally_depth: c.finally_tags.len() })
             c.depth += 1u32
             compile_stmt(mut c, mut chunk)
             c.depth -= 1u32
@@ -2374,7 +2476,7 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
                 chunk.emit(.DeclVar { name: iter_vars[vi], is_const: false, is_block: true })
             }
         }
-        c.loops.push(LoopCtx { label: lbl, breaks: [], continues: [], continue_target: update_pc, is_switch: false, scope_depth: c.scope_depth, is_label_block: false })
+        c.loops.push(LoopCtx { label: lbl, breaks: [], continues: [], continue_target: update_pc, is_switch: false, scope_depth: c.scope_depth, is_label_block: false, try_depth: c.try_scope_depths.len(), finally_depth: c.finally_tags.len() })
         c.depth += 1u32
         compile_stmt(mut c, mut chunk)
         c.depth -= 1u32
@@ -2423,7 +2525,7 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
         compile_expr(mut c, mut chunk)
         c_expect(mut c, .RParen, "Expected ')' after switch value")
         c_expect(mut c, .LBrace, "Expected '{' after switch")
-        c.loops.push(LoopCtx { label: lbl, breaks: [], continues: [], continue_target: 0u32, is_switch: true, scope_depth: c.scope_depth, is_label_block: false })
+        c.loops.push(LoopCtx { label: lbl, breaks: [], continues: [], continue_target: 0u32, is_switch: true, scope_depth: c.scope_depth, is_label_block: false, try_depth: c.try_scope_depths.len(), finally_depth: c.finally_tags.len() })
         // Pre-scan switch clauses so ALL case tests run before non-final `default:` (ECMA-262 §14.12.2).
         let sw_clause_def: Vec<bool> = []
         let sw_test_pos: Vec<u64> = []
@@ -2549,22 +2651,7 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
             return
         }
         if target_opt is .Some(tidx) {
-            let k = c.loops.len()
-            while k > tidx + 1u64 {
-                k -= 1u64
-                if c.loops[k].is_switch {
-                    chunk.emit(.Pop)
-                }
-            }
-            let target_sd = c.loops[tidx].scope_depth
-            if c.scope_depth > target_sd {
-                let pops = c.scope_depth - target_sd
-                for _p in 0u32..pops {
-                    chunk.emit(.PopScope)
-                }
-            }
-            let jp = chunk.emit(.Jump(0u32))
-            c.loops[tidx].breaks.push(jp)
+            emit_loop_jump(mut c, mut chunk, tidx, false)
         }
         return
     }
@@ -2595,29 +2682,30 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
             return
         }
         if target_opt is .Some(tidx) {
-            let k = c.loops.len()
-            while k > tidx + 1u64 {
-                k -= 1u64
-                if c.loops[k].is_switch {
-                    chunk.emit(.Pop)
-                }
-            }
-            let target_sd = c.loops[tidx].scope_depth
-            if c.scope_depth > target_sd {
-                let pops = c.scope_depth - target_sd
-                for _p in 0u32..pops {
-                    chunk.emit(.PopScope)
-                }
-            }
-            let jp = chunk.emit(.Jump(0u32))
-            c.loops[tidx].continues.push(jp)
+            emit_loop_jump(mut c, mut chunk, tidx, true)
         }
         return
     }
     if c_match(mut c, .KwTry) {
+        let saved_try_depth = c.try_scope_depths.len()
+        let saved_sd = c.scope_depth
+        let saved_ld = c.loops.len()
+        let ahead_flags = scan_try_clauses(c)
+        let has_catch_ahead = (ahead_flags & 1u8) != 0u8
+        let has_finally_ahead = (ahead_flags & 2u8) != 0u8
         let outer_enter_pc = chunk.emit(.Nop)
         let enter_pc = chunk.emit(.TryEnter { catch_pc: 0u32, finally_pc: 0u32, has_catch: false, has_finally: false })
+        if has_catch_ahead && has_finally_ahead {
+            c.try_scope_depths.push(saved_sd)
+            c.try_loop_depths.push(saved_ld)
+        }
+        c.try_scope_depths.push(saved_sd)
+        c.try_loop_depths.push(saved_ld)
         compile_block(mut c, mut chunk, true)
+        while c.try_scope_depths.len() > saved_try_depth {
+            c.try_scope_depths.pop() catch { NotFound { .. } => break }
+            c.try_loop_depths.pop() catch { NotFound { .. } => break }
+        }
         chunk.emit(.TryExit)
         let exit_outer_try_pc = chunk.emit(.Nop)
         let j_after_try = chunk.emit(.Jump(0u32))
@@ -2639,7 +2727,12 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
             } else {
                 .None
             }
+            if has_finally_ahead {
+                c.try_scope_depths.push(saved_sd)
+                c.try_loop_depths.push(saved_ld)
+            }
             chunk.emit(.PushScope)
+            c.scope_depth += 1u32
             if err_name is .Some(en) {
                 let ni = chunk.add_name(en)
                 chunk.emit(.DeclVar { name: ni, is_const: false, is_block: true })
@@ -2648,6 +2741,11 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
             }
             compile_block(mut c, mut chunk, false)
             chunk.emit(.PopScope)
+            c.scope_depth -= 1u32
+            while c.try_scope_depths.len() > saved_try_depth {
+                c.try_scope_depths.pop() catch { NotFound { .. } => break }
+                c.try_loop_depths.pop() catch { NotFound { .. } => break }
+            }
         }
         let exit_outer_catch_pc = chunk.emit(.Nop)
         let j_after_catch = chunk.emit(.Jump(0u32))
@@ -2656,7 +2754,9 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
         if c_match(mut c, .KwFinally) {
             has_finally = true
             finally_pc = chunk.code.len().to_u32()
+            c.finally_tags.push(finally_pc)
             compile_block(mut c, mut chunk, true)
+            c.finally_tags.pop() catch { NotFound { .. } => 0u32 }
             chunk.emit(.FinallyEnd(finally_pc))
         }
         let end_pc = chunk.code.len().to_u32()
