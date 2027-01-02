@@ -232,6 +232,13 @@ pub struct TryHandler {
     pub env_id: u32
 }
 
+pub struct PendingFinally {
+    pub frame_depth: u64
+    pub tag: u32
+    pub kind: u8
+    pub val: JsVal
+}
+
 pub struct JsVm {
     pub cfg: JsEnvConfig
     pub funcs: Vec<FuncProto>
@@ -307,6 +314,7 @@ pub struct JsVm {
     priv stack: Vec<JsVal>
     priv frames: Vec<CallFrame>
     priv tries: Vec<TryHandler>
+    priv pending_finally: Vec<PendingFinally>
     priv top_chunk: Chunk
 }
 
@@ -455,6 +463,7 @@ pub fn JsVm.new(cfg: JsEnvConfig) -> JsVm {
         stack: [],
         frames: [],
         tries: [],
+        pending_finally: [],
         top_chunk: Chunk.new(),
     }
 }
@@ -693,6 +702,21 @@ priv fn js_same_value_zero(a: JsVal, b: JsVal) -> bool {
     }
 }
 
+priv fn js_same_value(a: JsVal, b: JsVal) -> bool {
+    match (a, b) {
+        (.Num(x), .Num(y)) => {
+            if x != x && y != y {
+                true
+            } else if x == 0.0 && y == 0.0 {
+                (1.0 / x) == (1.0 / y)
+            } else {
+                x == y
+            }
+        }
+        _ => js_strict_eq(a, b),
+    }
+}
+
 priv fn js_strict_eq(a: JsVal, b: JsVal) -> bool {
     match (a, b) {
         (.Undefined, .Undefined) => true,
@@ -892,6 +916,41 @@ priv fn lookup_global(vm: JsVm, env_id: u32, name: str) -> JsVal {
     }
 }
 
+priv fn vm_discard_pending_above(mut vm: JsVm, max_depth: u64) {
+    while !vm.pending_finally.is_empty() && vm.pending_finally[vm.pending_finally.len() - 1u64].frame_depth > max_depth {
+        vm.pending_finally.pop() catch { NotFound { .. } => break }
+    }
+}
+
+priv fn vm_do_return(mut vm: JsVm, move ret: JsVal) -> bool {
+    let cur_depth = vm.frames.len()
+    while !vm.tries.is_empty() && vm.tries[vm.tries.len() - 1u64].frame_depth == cur_depth {
+        let h = vm.tries.pop() catch { NotFound { .. } => break }
+        if h.has_finally {
+            while vm.stack.len() > h.stack_depth {
+                vm.stack.pop() catch { NotFound { .. } => break }
+            }
+            let fi = cur_depth - 1u64
+            vm.frames[fi].env_id = h.env_id
+            vm.pending_finally.push(PendingFinally {
+                frame_depth: cur_depth,
+                tag: h.finally_pc,
+                kind: 1u8,
+                val: move ret,
+            })
+            vm.frames[fi].pc = h.finally_pc
+            return false
+        }
+    }
+    vm_discard_pending_above(mut vm, cur_depth - 1u64)
+    let frame = vm.frames.pop() catch { NotFound { .. } => return true }
+    while vm.stack.len() > frame.base_stack {
+        vm.stack.pop() catch { NotFound { .. } => break }
+    }
+    vm.stack.push(move ret)
+    frame.return_to_sync
+}
+
 priv fn vm_throw_val(mut vm: JsVm, move val: JsVal) -> bool {
     if vm.tries.is_empty() {
         vm.uncaught_err = .Some(js_val_to_str(val))
@@ -913,6 +972,7 @@ priv fn vm_throw_val(mut vm: JsVm, move val: JsVal) -> bool {
         vm.uncaught_err = .Some(js_val_to_str(val))
         return false
     }
+    vm_discard_pending_above(mut vm, h.frame_depth)
     let top_i = vm.frames.len() - 1u64
     vm.frames[top_i].env_id = h.env_id
     if h.has_catch {
@@ -920,6 +980,12 @@ priv fn vm_throw_val(mut vm: JsVm, move val: JsVal) -> bool {
         vm.frames[top_i].pc = h.catch_pc
         true
     } else if h.has_finally {
+        vm.pending_finally.push(PendingFinally {
+            frame_depth: h.frame_depth,
+            tag: h.finally_pc,
+            kind: 2u8,
+            val: move val,
+        })
         vm.frames[top_i].pc = h.finally_pc
         true
     } else {
@@ -5604,6 +5670,10 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
             } else if method == "getOwnPropertySymbols" {
                 let target: JsVal = if args.len() > 0u64 { args[0u64].clone() } else { .Undefined }
                 .Ok(vm_get_own_property_symbols(mut vm, target))
+            } else if method == "is" {
+                let a: JsVal = if args.len() > 0u64 { args[0u64].clone() } else { .Undefined }
+                let b: JsVal = if args.len() > 1u64 { args[1u64].clone() } else { .Undefined }
+                .Ok(.Bool(js_same_value(a, b)))
             } else {
                 .Ok(.Undefined)
             }
@@ -7348,11 +7418,38 @@ priv fn vm_delete_prop_on_recv(mut vm: JsVm, mut doc: fireblood_gecko_html5.Html
             mo_notify(mut vm, doc, nid, "attributes", attr)
             .Ok(true)
         }
+        .Arr(aid) => {
+            if prop == "length" {
+                return .Ok(false)
+            }
+            let ai = aid.to_u64()
+            if ai < vm.arrs.len() {
+                let idx = std.num.parse_u64(prop) catch {
+                    Malformed { .. } => return .Ok(true)
+                    std.Overflow { .. } => return .Ok(true)
+                }
+                if idx < vm.arrs[ai].items.len() {
+                    vm.arrs[ai].items[idx] = .Undefined
+                }
+            }
+            .Ok(true)
+        }
         .Obj(oid) => {
             if obj_get_own(vm, oid, "__is_proxy").is_some() {
                 return proxy_delete_trap(mut vm, mut doc, oid, prop)
             }
+            if prop.starts_with("__") {
+                return .Ok(false)
+            }
             if oid.to_u64() < vm.objs.len() {
+                if obj_get_own(vm, oid, prop).is_none() {
+                    return .Ok(true)
+                }
+                if obj_get_own(vm, oid, "__is_frozen").is_some()
+                    || obj_get_own(vm, oid, "__is_sealed").is_some()
+                    || obj_get_own(vm, oid, "__nc_$prop").is_some() {
+                    return .Ok(false)
+                }
                 let nk: Vec<str> = []
                 let nv: Vec<JsVal> = []
                 for i in 0u64..vm.objs[oid.to_u64()].keys.len() {
@@ -7602,8 +7699,27 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                     }
                     .Obj(oid) => {
                         if obj_get_own(vm, oid, "__is_typed_array").is_some() {
-                            let idx = js_val_to_num(key).to_i64()
-                            vm.stack.push(ta_get_index(mut vm, oid, idx))
+                            if key is .Num(kf) {
+                                if kf == kf && kf >= 0.0 && kf < 4294967296.0 && kf.to_u64().to_f64() == kf {
+                                    vm.stack.push(ta_get_index(mut vm, oid, kf.to_i64()))
+                                } else {
+                                    vm.stack.push(.Undefined)
+                                }
+                            } else {
+                                let pk = vm_prop_key_from_val(vm, key.clone())
+                                if pk == "length" || pk == "byteLength" || pk == "byteOffset" || pk == "buffer" || pk == "BYTES_PER_ELEMENT" {
+                                    vm.stack.push(vm_obj_get_with_getter(mut vm, mut doc, oid, pk))
+                                } else {
+                                    let kf2 = js_val_to_num(key)
+                                    if kf2 == kf2 && kf2 >= 0.0 && kf2 < 4294967296.0 && kf2.to_u64().to_f64() == kf2 {
+                                        vm.stack.push(ta_get_index(mut vm, oid, kf2.to_i64()))
+                                    } else if pk == "NaN" || pk == "undefined" || pk == "null" {
+                                        vm.stack.push(.Undefined)
+                                    } else {
+                                        vm.stack.push(vm_obj_get_with_getter(mut vm, mut doc, oid, pk))
+                                    }
+                                }
+                            }
                         } else if obj_get_own(vm, oid, "__is_proxy").is_some() {
                             let pk = vm_prop_key_from_val(vm, key)
                             match proxy_get_trap(mut vm, mut doc, oid, pk, .Obj(oid)) {
@@ -7618,16 +7734,20 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                         }
                     }
                     .Str(s) => {
-                        let idx = js_val_to_num(key).to_i64()
-                        if idx >= 0 && idx.to_u64() < s.len() {
-                            let u = idx.to_u64()
-                            if s.is_char_boundary(u) && s.is_char_boundary(u + 1u64) {
-                                vm.stack.push(.Str(s[u..(u + 1u64)].clone()))
+                        if key is .Str(ks) && ks == "length" {
+                            vm.stack.push(.Num(s.len().to_f64()))
+                        } else {
+                            let kf = if key is .Num(n) { n } else { js_val_to_num(key) }
+                            if kf == kf && kf >= 0.0 && kf < 4294967296.0 {
+                                let u = kf.to_u64()
+                                if u.to_f64() == kf && u < s.len() && s.is_char_boundary(u) && s.is_char_boundary(u + 1u64) {
+                                    vm.stack.push(.Str(s[u..(u + 1u64)].clone()))
+                                } else {
+                                    vm.stack.push(.Undefined)
+                                }
                             } else {
                                 vm.stack.push(.Undefined)
                             }
-                        } else {
-                            vm.stack.push(.Undefined)
                         }
                     }
                     other => {
@@ -7661,8 +7781,10 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                     }
                     .Obj(oid) => {
                         if obj_get_own(vm, oid, "__is_typed_array").is_some() {
-                            let idx = js_val_to_num(key).to_i64()
-                            ta_set_index(mut vm, oid, idx, val)
+                            let kf = if key is .Num(n) { n } else { js_val_to_num(key) }
+                            if kf == kf && kf >= 0.0 && kf < 4294967296.0 && kf.to_u64().to_f64() == kf {
+                                ta_set_index(mut vm, oid, kf.to_i64(), val)
+                            }
                         } else if obj_get_own(vm, oid, "__is_proxy").is_some() {
                             let pk = vm_prop_key_from_val(vm, key)
                             match proxy_set_trap(mut vm, mut doc, oid, pk, val, .Obj(oid)) {
@@ -8460,6 +8582,24 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
             .TryExit => {
                 vm.tries.pop() catch { NotFound { .. } => TryHandler { catch_pc: 0u32, finally_pc: 0u32, has_catch: false, has_finally: false, frame_depth: 0u64, stack_depth: 0u64, env_id: 0u32 } }
             }
+            .FinallyEnd(tag) => {
+                let cur_depth = vm.frames.len()
+                if !vm.pending_finally.is_empty() {
+                    let pi = vm.pending_finally.len() - 1u64
+                    if vm.pending_finally[pi].frame_depth == cur_depth && vm.pending_finally[pi].tag == tag {
+                        let pf = vm.pending_finally.pop() catch { NotFound { .. } => continue }
+                        if pf.kind == 1u8 {
+                            if vm_do_return(mut vm, move pf.val) {
+                                return true
+                            }
+                        } else if pf.kind == 2u8 {
+                            if !vm_throw_val(mut vm, move pf.val) {
+                                return false
+                            }
+                        }
+                    }
+                }
+            }
             .Throw => {
                 let v = pop_val(mut vm)
                 if !vm_throw_val(mut vm, move v) {
@@ -8483,12 +8623,7 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
             .Pop => { pop_val(mut vm) }
             .Return => {
                 let ret = pop_val(mut vm)
-                let frame = vm.frames.pop() catch { NotFound { .. } => break }
-                while vm.stack.len() > frame.base_stack {
-                    vm.stack.pop() catch { NotFound { .. } => break }
-                }
-                vm.stack.push(move ret)
-                if frame.return_to_sync {
+                if vm_do_return(mut vm, move ret) {
                     return true
                 }
             }
@@ -8513,6 +8648,7 @@ pub fn JsVm.eval_script(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocumen
     vm.stack.clear()
     vm.frames.clear()
     vm.tries.clear()
+    vm.pending_finally.clear()
     vm.frames.push(CallFrame {
         chunk_is_top: true,
         func_id: 0u32,
