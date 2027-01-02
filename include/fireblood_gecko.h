@@ -41369,6 +41369,58 @@ int32_t fb_mod_isc4_no_editor_or_empty(int32_t has_ed, int32_t empty);
 int32_t fb_mod_prof10_parent_has_speeds(int32_t is_parent, uint64_t len);
 int32_t fb_mod_prof10_no_rw_main_thr(int32_t has_rw, int32_t is_main);
 
+/* Wave 110: +50 fb_mod_* exports (2151 -> 2201) */
+int32_t fb_mod_ehab2_bytes_left_zero(uint32_t bytes_left);
+int32_t fb_mod_ehab2_words_left_zero(uint32_t words_left);
+int32_t fb_mod_ehab2_reg_is_sp(uint32_t reg, uint32_t r_sp);
+int32_t fb_mod_ehab2_is_addsp(uint32_t insn, uint32_t mask, uint32_t pat);
+int32_t fb_mod_ehab2_is_popn(uint32_t insn, uint32_t mask, uint32_t pat);
+int32_t fb_mod_ehab2_is_finish(uint32_t insn, uint32_t pat);
+int32_t fb_mod_ehab2_pc_is_zero(uint32_t pc);
+int32_t fb_mod_ehab2_is_movsp(uint32_t insn, uint32_t mask, uint32_t pat);
+int32_t fb_mod_ehab2_is_popfdd(uint32_t insn, uint32_t mask, uint32_t pat);
+int32_t fb_mod_ehab2_is_popfdd8(uint32_t insn, uint32_t mask, uint32_t pat);
+int32_t fb_mod_ehab2_is_addspbig(uint32_t insn, uint32_t pat);
+int32_t fb_mod_ehab2_is_popmask(uint32_t insn, uint32_t mask, uint32_t pat);
+int32_t fb_mod_ehab2_is_poplo(uint32_t insn, uint32_t pat);
+int32_t fb_mod_ehab2_is_popfdx(uint32_t insn, uint32_t pat);
+int32_t fb_mod_ehab2_is_popfdx8(uint32_t insn, uint32_t mask, uint32_t pat);
+int32_t fb_mod_ehab2_phdr_is_exidx(uint32_t p_type, uint32_t exidx_type);
+int32_t fb_mod_ehab2_phdr_offset_zero(uint64_t p_offset);
+int32_t fb_mod_pathu_depth_nonpos(int32_t depth);
+int32_t fb_mod_pathu_empty_or_first_empty(int32_t code);
+int32_t fb_mod_pathu_disallow_empty(int32_t allow_empty, int32_t is_empty);
+int32_t fb_mod_pathu_disallow_parent(int32_t allow_parent, int32_t is_parent);
+int32_t fb_mod_pathu_disallow_current(int32_t allow_cur, int32_t is_cur);
+int32_t fb_mod_sbox5_rtc_create_fail(int32_t code);
+int32_t fb_mod_sbox5_opts_parse_fail(int32_t code);
+int32_t fb_mod_sbox5_not_sandbox(int32_t code);
+int32_t fb_mod_sbox5_has_filename(int32_t is_void, uint64_t len);
+int32_t fb_mod_sbox5_exn_undef_or_wrap_fail(int32_t code);
+int32_t fb_mod_obfs3_pout_null_a(uint64_t ptr);
+int32_t fb_mod_obfs3_pout_null_b(uint64_t ptr);
+int32_t fb_mod_obfs3_zbuf_null(uint64_t ptr);
+int32_t fb_mod_obfs3_vfs_exists(uint64_t ptr);
+int32_t fb_mod_obfs3_porig_null(uint64_t ptr);
+int32_t fb_mod_timi_stats_valid(double n, double sum_vals);
+int32_t fb_mod_timi_var_zero(double temp, double n);
+int32_t fb_mod_timi_seq_mismatch(uint32_t seq_a, uint32_t seq_b);
+int32_t fb_mod_timi_seq_match(uint32_t seq_a, uint32_t seq_b);
+int32_t fb_mod_sbp_is_carray_text(int32_t atype, int32_t text_kind);
+int32_t fb_mod_sbp_rc_not_ok(int32_t rc, int32_t ok);
+int32_t fb_mod_sbp_rc_not_mismatch(int32_t rc, int32_t mismatch);
+int32_t fb_mod_sbp_idx_zero(int32_t idx);
+int32_t fb_mod_xpct2_sz_verbose_a(uint64_t sz_ptr, int32_t verbose);
+int32_t fb_mod_xpct2_sz_ne_fmt(uint64_t sz_ptr, uint64_t fmt_ptr);
+int32_t fb_mod_xpct2_sz_verbose_b(uint64_t sz_ptr, int32_t verbose);
+int32_t fb_mod_xpct2_sz_verbose_c(uint64_t sz_ptr, int32_t verbose);
+int32_t fb_mod_vacm_auto_os_a(int32_t in_auto, int32_t has_os);
+int32_t fb_mod_vacm_auto_os_b(int32_t in_auto, int32_t has_os);
+int32_t fb_mod_vacm_auto_os_c(int32_t in_auto, int32_t has_os);
+int32_t fb_mod_vacm_is_singleton(uint64_t mgr_ptr, uint64_t self_ptr);
+int32_t fb_mod_tqu_unreg_and_empty(int32_t registered, int32_t empty);
+int32_t fb_mod_tqu_shutdown_not_running(int32_t is_shutdown, int32_t is_running);
+
 #ifdef __cplusplus
 }
 #endif
