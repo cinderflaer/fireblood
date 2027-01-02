@@ -261,6 +261,7 @@ pub struct GenState {
     pub tries: Vec<TryHandler>
     pub pending_finally: Vec<PendingFinally>
     pub status: u8
+    pub is_async: bool
 }
 
 pub struct JsVm {
@@ -276,6 +277,7 @@ pub struct JsVm {
     pub session_storage_keys: Vec<str>
     pub perf_entries: Vec<u32>
     pub perf_observers: Vec<u32>
+    pub animations: Vec<u32>
     pub array_buffers: Vec<Vec<u8>>
     pub wasm_modules: Vec<Vec<u8>>
     pub wasm_instances: Vec<fireblood_gecko_wasm_interp.WasmInstance>
@@ -434,6 +436,7 @@ pub fn JsVm.new(cfg: JsEnvConfig) -> JsVm {
         session_storage_keys: [],
         perf_entries: [],
         perf_observers: [],
+        animations: [],
         array_buffers: [],
         wasm_modules: [],
         wasm_instances: [],
@@ -3292,6 +3295,7 @@ priv fn vm_alloc_gen_obj(mut vm: JsVm, closure_id: u32, args: [JsVal], this_val:
         env_decl(mut vm, fenv, pname, move aval)
     }
     let gid = vm.generators.len().to_u32()
+    let is_async = vm.funcs[cl.func_id.to_u64()].is_async
     vm.generators.push(GenState {
         func_id: cl.func_id,
         env_id: fenv,
@@ -3301,6 +3305,7 @@ priv fn vm_alloc_gen_obj(mut vm: JsVm, closure_id: u32, args: [JsVal], this_val:
         tries: [],
         pending_finally: [],
         status: 0u8,
+        is_async: is_async,
     })
     let oid = alloc_obj(mut vm)
     let iter_fn = alloc_obj(mut vm)
@@ -3319,6 +3324,56 @@ priv fn make_iter_result(mut vm: JsVm, move value: JsVal, done: bool) -> JsVal {
     .Obj(oid)
 }
 
+priv fn gen_wrap_result(mut vm: JsVm, is_async: bool, move res: JsVal) -> JsVal {
+    if is_async {
+        .Obj(make_promise_obj(mut vm, true, move res))
+    } else {
+        move res
+    }
+}
+
+priv fn gen_wrap_err(mut vm: JsVm, is_async: bool, move msg: str) -> Result<JsVal, str> {
+    if is_async {
+        .Ok(.Obj(make_promise_obj(mut vm, false, .Str(move msg))))
+    } else {
+        .Err(move msg)
+    }
+}
+
+priv fn vm_apply_anim_final(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, aoid: u32) {
+    if obj_get_own(vm, aoid, "__anim_node") is .Some(.Num(nf))
+        && obj_get_own(vm, aoid, "__anim_final") is .Some(.Obj(foid))
+        && foid.to_u64() < vm.objs.len()
+    {
+        let nid = nf.to_u32()
+        let fi = foid.to_u64()
+        let n = vm.objs[fi].keys.len()
+        let ks: Vec<str> = []
+        let vs: Vec<JsVal> = []
+        for i in 0u64..n {
+            ks.push(vm.objs[fi].keys[i].clone())
+            vs.push(vm.objs[fi].vals[i].clone())
+        }
+        for i in 0u64..n {
+            let k = ks[i]
+            if k != "offset" && k != "easing" && k != "composite" && !k.starts_with("__") {
+                dom_style_set_property(mut doc, nid, dom_camel_to_kebab(k), js_val_to_str(vs[i].clone()))
+            }
+        }
+        vm.dom_mutations += 1u32
+    }
+}
+
+priv fn vm_remove_animation(mut vm: JsVm, aoid: u32) {
+    let kept: Vec<u32> = []
+    for i in 0u64..vm.animations.len() {
+        if vm.animations[i] != aoid {
+            kept.push(vm.animations[i])
+        }
+    }
+    vm.animations = move kept
+}
+
 priv fn gen_step(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, oid: u32, mode: u8, move arg: JsVal) -> Result<JsVal, str> needs { std.sys.Random } {
     let .Some(.Num(gf)) = obj_get_own(vm, oid, "__gen_id") else {
         return .Ok(make_iter_result(mut vm, .Undefined, true))
@@ -3327,20 +3382,23 @@ priv fn gen_step(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, oid:
     if gi >= vm.generators.len() {
         return .Ok(make_iter_result(mut vm, .Undefined, true))
     }
+    let is_async = vm.generators[gi].is_async
     let status = vm.generators[gi].status
     if status == 2u8 {
         if mode == 2u8 {
-            return .Err(js_val_to_str(arg))
+            return gen_wrap_err(mut vm, is_async, js_val_to_str(arg))
         }
-        return .Ok(make_iter_result(mut vm, if mode == 1u8 { move arg } else { .Undefined }, true))
+        let r = make_iter_result(mut vm, if mode == 1u8 { move arg } else { .Undefined }, true)
+        return .Ok(gen_wrap_result(mut vm, is_async, move r))
     }
     if status == 0u8 && mode == 1u8 {
         vm.generators[gi].status = 2u8
-        return .Ok(make_iter_result(mut vm, move arg, true))
+        let r = make_iter_result(mut vm, move arg, true)
+        return .Ok(gen_wrap_result(mut vm, is_async, move r))
     }
     if status == 0u8 && mode == 2u8 {
         vm.generators[gi].status = 2u8
-        return .Err(js_val_to_str(arg))
+        return gen_wrap_err(mut vm, is_async, js_val_to_str(arg))
     }
 
     let saved_depth = vm.frames.len()
@@ -3474,7 +3532,8 @@ priv fn gen_step(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, oid:
         vm.generators[gi].tries = move rev_tries
         vm.generators[gi].pending_finally = move rev_pf
         vm.generators[gi].status = 1u8
-        return .Ok(make_iter_result(mut vm, move yielded, false))
+        let r = make_iter_result(mut vm, move yielded, false)
+        return .Ok(gen_wrap_result(mut vm, is_async, move r))
     }
 
     vm.generators[gi].status = 2u8
@@ -3492,7 +3551,8 @@ priv fn gen_step(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, oid:
         while vm.frames.len() > saved_depth {
             vm.frames.pop() catch { NotFound { .. } => break }
         }
-        .Ok(make_iter_result(mut vm, move ret_val, true))
+        let r = make_iter_result(mut vm, move ret_val, true)
+        .Ok(gen_wrap_result(mut vm, is_async, move r))
     } else {
         while vm.stack.len() > saved_stack {
             vm.stack.pop() catch { NotFound { .. } => break }
@@ -3505,7 +3565,7 @@ priv fn gen_step(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, oid:
         } else {
             let emsg = (vm.uncaught_err ?? "RuntimeError").clone()
             vm.uncaught_err = .None
-            .Err(emsg)
+            gen_wrap_err(mut vm, is_async, move emsg)
         }
     }
 }
@@ -5515,14 +5575,88 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                 }
                 "animate" => {
                     let aoid = alloc_obj(mut vm)
+                    let final_oid = alloc_obj(mut vm)
+                    if args.len() > 0u64 {
+                        match args[0u64] {
+                            .Arr(kaid) if kaid.to_u64() < vm.arrs.len() => {
+                                let kn = vm.arrs[kaid.to_u64()].items.len()
+                                if kn > 0u64 && vm.arrs[kaid.to_u64()].items[kn - 1u64] is .Obj(koid) && koid.to_u64() < vm.objs.len() {
+                                    let ki = koid.to_u64()
+                                    let klen = vm.objs[ki].keys.len()
+                                    let ks: Vec<str> = []
+                                    let vs: Vec<JsVal> = []
+                                    for i in 0u64..klen {
+                                        ks.push(vm.objs[ki].keys[i].clone())
+                                        vs.push(vm.objs[ki].vals[i].clone())
+                                    }
+                                    for i in 0u64..klen {
+                                        obj_set(mut vm, final_oid, ks[i].clone(), vs[i].clone())
+                                    }
+                                }
+                            }
+                            .Obj(koid) if koid.to_u64() < vm.objs.len() => {
+                                let ki = koid.to_u64()
+                                let klen = vm.objs[ki].keys.len()
+                                let ks: Vec<str> = []
+                                let vs: Vec<JsVal> = []
+                                for i in 0u64..klen {
+                                    ks.push(vm.objs[ki].keys[i].clone())
+                                    vs.push(vm.objs[ki].vals[i].clone())
+                                }
+                                for i in 0u64..klen {
+                                    match vs[i] {
+                                        .Arr(vaid) if vaid.to_u64() < vm.arrs.len() && !vm.arrs[vaid.to_u64()].items.is_empty() => {
+                                            let vn = vm.arrs[vaid.to_u64()].items.len()
+                                            obj_set(mut vm, final_oid, ks[i].clone(), vm.arrs[vaid.to_u64()].items[vn - 1u64].clone())
+                                        }
+                                        _ => obj_set(mut vm, final_oid, ks[i].clone(), vs[i].clone()),
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let fill_mode = if args.len() > 1u64 && args[1u64] is .Obj(opts) {
+                        match obj_get_own(vm, opts, "fill") { .Some(.Str(fs)) => fs, _ => "none" }
+                    } else {
+                        "none"
+                    }
+                    let dur_ms = if args.len() > 1u64 {
+                        match args[1u64] {
+                            .Num(d) => d,
+                            .Obj(opts) => js_val_to_num(obj_get_own(vm, opts, "duration") ?? .Num(0.0)),
+                            _ => 0.0,
+                        }
+                    } else {
+                        0.0
+                    }
                     obj_set(mut vm, aoid, "__is_animation", .Bool(true))
-                    obj_set(mut vm, aoid, "playState", .Str("finished"))
+                    obj_set(mut vm, aoid, "__anim_node", .Num(nid.to_f64()))
+                    obj_set(mut vm, aoid, "__anim_final", .Obj(final_oid))
+                    obj_set(mut vm, aoid, "__anim_fill", .Str(fill_mode.clone()))
+                    let is_active = dur_ms > 0.0
+                    obj_set(mut vm, aoid, "playState", .Str(if is_active { "running" } else { "finished" }))
                     obj_set(mut vm, aoid, "onfinish", .Null)
+                    if fill_mode == "forwards" || fill_mode == "both" {
+                        vm_apply_anim_final(mut vm, mut doc, aoid)
+                    }
+                    if is_active {
+                        vm.animations.push(aoid)
+                    }
                     let p = make_promise_obj(mut vm, true, .Obj(aoid))
                     obj_set(mut vm, aoid, "finished", .Obj(p))
                     .Ok(.Obj(aoid))
                 }
-                "getAnimations" => .Ok(.Arr(alloc_arr(mut vm, []))),
+                "getAnimations" => {
+                    let out: Vec<JsVal> = []
+                    for i in 0u64..vm.animations.len() {
+                        let aoid = vm.animations[i]
+                        if obj_get_own(vm, aoid, "__anim_node") is .Some(.Num(nf)) && nf.to_u32() == nid {
+                            out.push(.Obj(aoid))
+                        }
+                    }
+                    .Ok(.Arr(alloc_arr(mut vm, move out)))
+                }
                 "assignedNodes" | "assignedElements" => {
                     let elem_only = method == "assignedElements"
                     let out: Vec<JsVal> = []
@@ -5606,7 +5740,13 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                     }
                 }
                 "hasFocus" => .Ok(.Bool(true)),
-                "getAnimations" => .Ok(.Arr(alloc_arr(mut vm, []))),
+                "getAnimations" => {
+                    let out: Vec<JsVal> = []
+                    for i in 0u64..vm.animations.len() {
+                        out.push(.Obj(vm.animations[i]))
+                    }
+                    .Ok(.Arr(alloc_arr(mut vm, move out)))
+                }
                 "createDocumentFragment" => .Ok(call_native(mut vm, mut doc, .CreateDocumentFragment, args)),
                 "createRange" => .Ok(call_native(mut vm, mut doc, .CreateRange, args)),
                 "createTreeWalker" => js_make_tree_walker_obj(mut vm, args),
@@ -6822,7 +6962,7 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
             u8array_static_method(mut vm, method, args)
         }
         .NativeFn(.IteratorCtor) => {
-            iter_static_method(mut vm, method, args)
+            iter_static_method(mut vm, mut doc, method, args)
         }
         .NativeFn(.ReflectObj) => {
             reflect_call_method(mut vm, mut doc, method, args)
@@ -7373,6 +7513,14 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                     "next" => gen_step(mut vm, mut doc, oid, 0u8, move arg0),
                     "return" => gen_step(mut vm, mut doc, oid, 1u8, move arg0),
                     "throw" => gen_step(mut vm, mut doc, oid, 2u8, move arg0),
+                    "map" | "filter" | "flatMap" | "take" | "drop" | "reduce" | "toArray" | "forEach" | "some" | "every" | "find" => {
+                        let items: Vec<JsVal> = []
+                        if !gen_drain_into(mut vm, mut doc, oid, mut items) {
+                            return .Err("FuelExhausted")
+                        }
+                        let tmp_iter = make_iter_obj(mut vm, move items)
+                        iter_call_method(mut vm, mut doc, tmp_iter, method, args)
+                    }
                     _ => .Ok(.Undefined),
                 }
             }
@@ -7441,10 +7589,16 @@ priv fn vm_call_method(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument
                 return match method {
                     "cancel" => {
                         obj_set(mut vm, oid, "playState", .Str("idle"))
+                        vm_remove_animation(mut vm, oid)
                         .Ok(.Undefined)
                     }
                     "finish" => {
                         obj_set(mut vm, oid, "playState", .Str("finished"))
+                        let fill_m = match obj_get_own(vm, oid, "__anim_fill") { .Some(.Str(fs)) => fs, _ => "none" }
+                        if fill_m == "forwards" || fill_m == "both" {
+                            vm_apply_anim_final(mut vm, mut doc, oid)
+                        }
+                        vm_remove_animation(mut vm, oid)
                         .Ok(.Undefined)
                     }
                     "pause" => {
@@ -8086,7 +8240,8 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                 }
             }
             .LoadVar(ni) => {
-                let name = if is_top { vm.top_chunk.names[ni.to_u64()].clone() } else { vm.funcs[fid].chunk.names[ni.to_u64()].clone() }
+                let nui = ni.to_u64()
+                let name = if is_top { vm.top_chunk.names[nui] } else { vm.funcs[fid].chunk.names[nui] }
                 let eidx = env_id.to_u64()
                 let hit = false
                 if eidx < vm.envs.len() {
@@ -8104,14 +8259,15 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                 }
             }
             .StoreVar(ni) => {
-                let name = if is_top { vm.top_chunk.names[ni.to_u64()].clone() } else { vm.funcs[fid].chunk.names[ni.to_u64()].clone() }
+                let nui = ni.to_u64()
                 let val: JsVal = if vm.stack.is_empty() { .Undefined } else { vm.stack[vm.stack.len() - 1u64].clone() }
                 let eidx = env_id.to_u64()
                 let hit = false
                 if eidx < vm.envs.len() {
                     let en = vm.envs[eidx].keys.len()
                     for ei in 0u64..en {
-                        if vm.envs[eidx].keys[ei] == name {
+                        let nm = if is_top { vm.top_chunk.names[nui] } else { vm.funcs[fid].chunk.names[nui] }
+                        if vm.envs[eidx].keys[ei] == nm {
                             vm.envs[eidx].vals[ei] = val.clone()
                             hit = true
                             break
@@ -8119,6 +8275,7 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                     }
                 }
                 if !hit {
+                    let name = if is_top { vm.top_chunk.names[nui].clone() } else { vm.funcs[fid].chunk.names[nui].clone() }
                     env_set(mut vm, env_id, name, move val)
                 }
             }
@@ -8129,14 +8286,15 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                 env_decl(mut vm, target_env, name, move val)
             }
             .GetProp(ni) => {
-                let prop = if is_top { vm.top_chunk.names[ni.to_u64()].clone() } else { vm.funcs[fid].chunk.names[ni.to_u64()].clone() }
+                let nui = ni.to_u64()
                 let recv = pop_val(mut vm)
                 if recv is .Obj(oid) && oid.to_u64() < vm.objs.len() && !vm.objs[oid.to_u64()].has_special && vm.objs[oid.to_u64()].proto == NO_PROTO {
                     let oi = oid.to_u64()
                     let own_len = vm.objs[oi].keys.len()
+                    let prop_v = if is_top { vm.top_chunk.names[nui] } else { vm.funcs[fid].chunk.names[nui] }
                     let found = false
                     for ki in 0u64..own_len {
-                        if vm.objs[oi].keys[ki] == prop {
+                        if vm.objs[oi].keys[ki] == prop_v {
                             vm.stack.push(vm.objs[oi].vals[ki].clone())
                             found = true
                             break
@@ -8146,6 +8304,7 @@ priv fn vm_run_loop(mut vm: JsVm, mut doc: fireblood_gecko_html5.HtmlDocument, s
                         vm.stack.push(.Undefined)
                     }
                 } else {
+                    let prop = if is_top { vm.top_chunk.names[nui].clone() } else { vm.funcs[fid].chunk.names[nui].clone() }
                     match get_prop_val(mut vm, mut doc, recv, prop) {
                         .Ok(v) => { vm.stack.push(move v) }
                         .Err(msg) => {
