@@ -169,6 +169,15 @@ pub struct ActiveViewportState {
     pub dpr_bp: i64
 }
 
+pub struct PendingViewportSpec {
+    pub html: str
+    pub url: str
+    pub width: u32
+    pub height: u32
+    pub dark: bool
+    pub dpr_bp: i64
+}
+
 pub struct RenderDaemonState {
     pub font_idx: fireblood_gecko_render.SystemFontIndex
     pub use_pure_resolve: bool
@@ -190,6 +199,7 @@ pub struct RenderDaemonState {
     pub cache_dir: str
     pub disk_cache_enabled: bool
     pub viewport: Option<ActiveViewportState>
+    pub pending_viewport: Option<PendingViewportSpec>
     pub pending_dpr_bp: i64
     pub pending_bmp: bool
 }
@@ -572,6 +582,7 @@ pub fn render_daemon_state_new(cache_dir: str, disk_cache_enabled: bool) -> Rend
         cache_dir: cache_dir.clone(),
         disk_cache_enabled: disk_cache_enabled,
         viewport: .None,
+        pending_viewport: .None,
         pending_dpr_bp: 10000,
         pending_bmp: false,
     }
@@ -1450,6 +1461,72 @@ priv fn paint_active_tile(
     cv
 }
 
+pub fn ensure_active_viewport_hydrated(
+    mut state: RenderDaemonState,
+) needs { std.sys.Fs, std.sys.Process } {
+    if (state.viewport.is_some()) {
+        return
+    }
+    let .Some(spec) = std.mem.replace(mut state.pending_viewport, .None) else {
+        return
+    }
+    let doc = fireblood_gecko_html5.parse_html(spec.html)
+    let dpr_bp = if (spec.dpr_bp >= 10000 && spec.dpr_bp <= 30000) { spec.dpr_bp } else { 10000 }
+    let _ = prune_non_matching_doc_styles(mut doc, spec.width, spec.height, dpr_bp, spec.dark)
+    let _ = resolve_document_srcset_urls(mut doc, dpr_bp, spec.width, spec.height, spec.dark)
+    let cssom_hash = fireblood_gecko_render.document_cssom_hash(doc, spec.width, spec.height, spec.dark)
+    let ext = fireblood_gecko_render.build_external_styles_from_css_cached(doc, spec.width, spec.height, spec.dark, cssom_hash, mut state.session.cssom_cache)
+    let (sans_stack, serif_stack, mono_stack) = fireblood_gecko_render.extract_document_font_families(doc, ext)
+    let has_emoji = fireblood_gecko_render.has_potential_emoji_utf8(spec.html)
+    let has_embedded = spec.html.contains("@font-face") && spec.html.contains("data:")
+    let needs_alt = state.use_pure_resolve && !fireblood_gecko_render.extract_alt_sans_font_families(ext, sans_stack).is_empty()
+    let use_default_fonts = !has_emoji && !has_embedded && !needs_alt && sans_stack.is_empty() && serif_stack.is_empty() && mono_stack.is_empty()
+    let cf_vec: Vec<fireblood_gecko_render.RenderFonts> = []
+    let cf_key = ""
+    let cf_slots: Vec<CustomFontSlotPair> = []
+    if (!use_default_fonts) {
+        let stacks = DocFontStacks { sans: sans_stack, serif: serif_stack, mono: mono_stack, has_emoji: has_emoji, has_embedded: has_embedded }
+        let (cfonts, ck, cs) = take_or_build_custom_doc_fonts(mut state, doc, mut ext, spec.html, stacks)
+        cf_vec.push(move cfonts)
+        cf_key = ck
+        cf_slots = move cs
+    }
+    let bg = fireblood_gecko_render.resolve_document_backdrop(doc, ext, spec.dark)
+    let tree = if (!cf_vec.is_empty()) {
+        fireblood_gecko_render.layout_document_full_mode(doc, cf_vec[0u64], ext, spec.width, spec.height, spec.dark)
+    } else {
+        fireblood_gecko_render.layout_document_full_mode(doc, state.session.fonts, ext, spec.width, spec.height, spec.dark)
+    }
+    let (doc_w, doc_h) = fireblood_gecko_render.doc_scroll_bounds(tree, spec.width, spec.height)
+    if (dpr_bp > 10000) {
+        fireblood_gecko_render.scale_tree_for_dpr(mut tree, mut ext, dpr_bp)
+    }
+    let raw_hash = fireblood_gecko_render.fnv1a64_str(0xcbf29ce484222325u64, spec.html)
+    state.viewport = .Some(ActiveViewportState {
+        doc: move doc,
+        ext: move ext,
+        tree: move tree,
+        custom_fonts: move cf_vec,
+        custom_font_key: cf_key,
+        custom_font_slots: move cf_slots,
+        js_vm: [],
+        bg: bg,
+        width: spec.width,
+        height: spec.height,
+        dark: spec.dark,
+        cssom_hash: cssom_hash,
+        hover_nid: fireblood_gecko_html5.NO_NODE,
+        focus_nid: fireblood_gecko_html5.NO_NODE,
+        doc_w: doc_w,
+        doc_h: doc_h,
+        raw_hash: raw_hash,
+        raw_len: spec.html.len(),
+        last_scroll_x: 0,
+        last_scroll_y: 0,
+        dpr_bp: dpr_bp,
+    })
+}
+
 pub fn render_daemon_scroll_tile(
     mut state: RenderDaemonState,
     tile_x: i64,
@@ -1457,8 +1534,9 @@ pub fn render_daemon_scroll_tile(
     tile_w: u32,
     tile_h: u32,
     want_bmp: bool,
-) -> Result<(DaemonRenderOutcome, u32, u32), str> needs { std.sys.Clock } {
+) -> Result<(DaemonRenderOutcome, u32, u32), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let t0 = std.sys.Clock.now()
+    ensure_active_viewport_hydrated(mut state)
     let .Some(av) = std.mem.replace(mut state.viewport, .None) else {
         return .Err("no active viewport for tile")
     }
@@ -1564,8 +1642,9 @@ pub fn render_daemon_scroll(
     scroll_y: i64,
     width: u32,
     height: u32,
-) -> Result<DaemonRenderOutcome, str> needs { std.sys.Clock } {
+) -> Result<DaemonRenderOutcome, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let t0 = std.sys.Clock.now()
+    ensure_active_viewport_hydrated(mut state)
     let .Some(av) = std.mem.replace(mut state.viewport, .None) else {
         return .Err("no active viewport for scroll")
     }
@@ -1662,8 +1741,9 @@ pub fn render_daemon_set_state(
     focus_nid: u32,
     scroll_x: i64,
     scroll_y: i64,
-) -> Result<(bool, DaemonRenderOutcome), str> needs { std.sys.Clock } {
+) -> Result<(bool, DaemonRenderOutcome), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let t0 = std.sys.Clock.now()
+    ensure_active_viewport_hydrated(mut state)
     let .Some(av) = std.mem.replace(mut state.viewport, .None) else {
         return .Err("no active viewport for set_state")
     }
@@ -1699,6 +1779,7 @@ pub fn render_daemon_init_js(
     scroll_y: i64,
 ) -> DaemonRenderOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let t0 = std.sys.Clock.now()
+    state.pending_viewport = .None
     let doc = fireblood_gecko_html5.parse_html(html)
     let js_cfg = fireblood_gecko_js.JsEnvConfig.default_screen(width, height, dark)
     let vm = fireblood_gecko_js.JsVm.new(js_cfg)
@@ -1762,8 +1843,9 @@ pub fn render_daemon_js_click(
     node_id: u32,
     scroll_x: i64,
     scroll_y: i64,
-) -> Result<(u32, DaemonRenderOutcome), str> needs { std.sys.Clock, std.sys.Random } {
+) -> Result<(u32, DaemonRenderOutcome), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let t0 = std.sys.Clock.now()
+    ensure_active_viewport_hydrated(mut state)
     let .Some(av) = std.mem.replace(mut state.viewport, .None) else {
         return .Err("no active viewport for js_click")
     }
@@ -1788,8 +1870,9 @@ pub fn render_daemon_js_input(
     value: str,
     scroll_x: i64,
     scroll_y: i64,
-) -> Result<(u32, DaemonRenderOutcome), str> needs { std.sys.Clock, std.sys.Random } {
+) -> Result<(u32, DaemonRenderOutcome), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let t0 = std.sys.Clock.now()
+    ensure_active_viewport_hydrated(mut state)
     let .Some(av) = std.mem.replace(mut state.viewport, .None) else {
         return .Err("no active viewport for js_input")
     }
@@ -2084,6 +2167,16 @@ pub fn render_daemon_execute_scrolled(
             }
             if (!vp_matches) {
                 park_active_custom_fonts(mut state)
+                state.pending_viewport = .Some(PendingViewportSpec {
+                    html: html.clone(),
+                    url: url.clone(),
+                    width: width,
+                    height: height,
+                    dark: dark,
+                    dpr_bp: state.pending_dpr_bp,
+                })
+            } else {
+                state.pending_viewport = .None
             }
             let dw = if (cached_dw >= width.to_u64().to_i64()) { cached_dw } else { width.to_u64().to_i64() }
             let dh = if (cached_dh >= height.to_u64().to_i64()) { cached_dh } else { height.to_u64().to_i64() }
@@ -2128,6 +2221,16 @@ pub fn render_daemon_execute_scrolled(
                 }
                 if (!vp_matches) {
                     park_active_custom_fonts(mut state)
+                    state.pending_viewport = .Some(PendingViewportSpec {
+                        html: html.clone(),
+                        url: url.clone(),
+                        width: width,
+                        height: height,
+                        dark: dark,
+                        dpr_bp: state.pending_dpr_bp,
+                    })
+                } else {
+                    state.pending_viewport = .None
                 }
                 ram_png_cache_put(mut state.ram_png, raw_hash, raw_len, width, height, dark, dw, dh, png.clone())
                 let t1 = std.sys.Clock.now()
@@ -2146,6 +2249,7 @@ pub fn render_daemon_execute_scrolled(
     }
 
     // Tier 2: Reuse persistent Layer 1 CompiledCssomCache + Layer 2 incremental session across same-origin pages.
+    state.pending_viewport = .None
     let doc = fireblood_gecko_html5.parse_html(html)
     let _ = prune_non_matching_doc_styles(mut doc, width, height, state.pending_dpr_bp, dark)
     let _ = resolve_document_srcset_urls(mut doc, state.pending_dpr_bp, width, height, dark)
@@ -2645,6 +2749,7 @@ pub fn run_render_daemon_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs,
             let vy = rd_json_i64_or(obj, "y", 0)
             let sx = rd_json_i64_or(obj, "scroll_x", 0)
             let sy = rd_json_i64_or(obj, "scroll_y", 0)
+            ensure_active_viewport_hydrated(mut state)
             let hit = render_daemon_hit_test(state, vx, vy, sx, sy)
             if (!rd_write_response(rd_hit_test_json(req_id, hit), empty_png.view_of())) { return 0u8 }
             continue
