@@ -18114,6 +18114,58 @@ int32_t fb_gfx_cmxs_values_empty(int32_t is_empty);
 int32_t fb_gfx_cmxs_rv_failed(int32_t failed);
 int32_t fb_gfx_cmxs_wrap_parens(int32_t is_parenless);
 int32_t fb_gfx_cmxs_is_nested_negate(int32_t is_math, int32_t is_negate);
+
+/* Wave 57 gfx/image/layout zero-alloc Pure-Blood helpers (1852..1901 -> 1,901 fb_gfx_*) */
+int32_t fb_gfx_rsgr_is_enabled(int32_t prof_enabled, int32_t ensure_ok);
+int32_t fb_gfx_rsgr_has_profiler_shots(int32_t has_shots);
+int32_t fb_gfx_rsgr_readback_format(int32_t supports_bgra, int32_t bgra_fmt, int32_t rgba_fmt);
+int32_t fb_gfx_rsgr_dest_buffer_len(int32_t stride, int32_t height);
+int32_t fb_gfx_rsgr_has_current_item(int32_t has_item);
+int32_t fb_gfx_rsgr_should_destroy(int32_t is_enabled, int32_t has_shots);
+int32_t fb_gfx_rsgr_need_alloc_shots(int32_t has_shots);
+int32_t fb_gfx_rcsn_has_apz(int32_t has_apz);
+int32_t fb_gfx_rcsn_send_apz_failed(int32_t sent_ok);
+int32_t fb_gfx_rcsn_has_bridge_child(int32_t has_child);
+int32_t fb_gfx_ipcs_has_child(int32_t has_child);
+int32_t fb_gfx_ipcs_has_bridge_to_destroy(int32_t has_bridge);
+int32_t fb_gfx_sfbs_need_create_typeface(int32_t has_tf);
+int32_t fb_gfx_sfbs_should_unref_typeface(int32_t cas_ok);
+int32_t fb_gfx_sfbs_has_glyph_path(int32_t has_path);
+int32_t fb_gfx_sfbs_is_skia_backend(int32_t backend, int32_t skia);
+int32_t fb_gfx_vrth_need_start_thread(int32_t has_thread);
+int32_t fb_gfx_vrth_rv_failed(int32_t failed);
+int32_t fb_gfx_vrth_has_thread(int32_t has_thread);
+int32_t fb_gfx_vrth_is_ns_thread(int32_t is_ns);
+int32_t fb_gfx_vrth_delay_is_zero(uint32_t delay_ms);
+int32_t fb_gfx_vrth_not_started(int32_t started);
+int32_t fb_gfx_vrth_timed_out(int32_t elapsed_gt_timeout);
+uint64_t fb_gfx_wrtp_next_window_id(uint64_t cur);
+int32_t fb_gfx_wrtp_border_style_code(int32_t s, int32_t c_none, int32_t c_solid, int32_t c_double, int32_t c_dotted, int32_t c_dashed, int32_t c_hidden, int32_t c_groove, int32_t c_ridge, int32_t c_inset, int32_t c_outset);
+int32_t fb_gfx_wrtp_repeat_mode_code(int32_t r, int32_t c_stretch, int32_t c_repeat, int32_t c_round, int32_t c_space);
+int32_t fb_gfx_wrtp_image_rendering_pixelated(int32_t r, int32_t c_crisp, int32_t c_optspeed, int32_t c_pixelated);
+int32_t fb_gfx_rpts_need_instance(int32_t has_inst);
+int32_t fb_gfx_rpts_has_timer(int32_t has_timer);
+int32_t fb_gfx_rpts_callback_mismatch(int32_t same_cb, int32_t same_data);
+int32_t fb_gfx_rpts_has_service(int32_t has_rs);
+int32_t fb_gfx_rpts_has_callback(int32_t has_cb);
+int32_t fb_gfx_ccsr_is_readonly(int32_t is_ro);
+int32_t fb_gfx_ccsr_has_sheet(int32_t has_sheet);
+int32_t fb_gfx_ccsr_should_notify_change(int32_t cb_ok, int32_t has_sheet);
+int32_t fb_gfx_cmxp_values_empty(int32_t is_empty);
+int32_t fb_gfx_cmxp_rv_failed(int32_t failed);
+int32_t fb_gfx_cmxp_wrap_parens(int32_t is_parenless);
+int32_t fb_gfx_cmxp_is_nested_invert(int32_t is_math, int32_t is_invert);
+int32_t fb_gfx_cir_has_child_sheet(int32_t has_child);
+int32_t fb_gfx_cir_has_owner_sheet(int32_t has_sheet);
+int32_t fb_gfx_cir_should_note_twice(int32_t has_child, int32_t is_owner);
+int32_t fb_gfx_cir_has_media_sheet(int32_t has_sheet);
+int32_t fb_gfx_cir_should_drop_child(int32_t has_child);
+int32_t fb_gfx_sesn_has_pseudo_state(int32_t has_state);
+int32_t fb_gfx_sesn_attr_already_changed(int32_t changed);
+int32_t fb_gfx_sesn_should_record_attr_name(int32_t contains);
+int32_t fb_gfx_sesn_has_attrs(int32_t has_attrs);
+int32_t fb_gfx_sesn_has_id(int32_t has_id);
+int32_t fb_gfx_sesn_has_custom_state(uint32_t flags, uint32_t custom_bit);
 /* Wave 5 widget/accessible/ipc zero-alloc Pure-Blood replacements */
 uint8_t fb_widget_rotate_rect(
     int32_t x,
