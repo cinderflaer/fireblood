@@ -14,6 +14,8 @@ const SA_ANON_MIN_BYTES: u64 = 16384u64
 const SA_RO_MIN_BYTES: u64 = 262144u64
 const SA_FALLBACK_MIN_BYTES: u64 = 262144u64
 const SA_STACK_GUARD_BYTES: u64 = 2097152u64
+const SA_MAX_PM_READS: u64 = 64u64
+const SA_MAX_MADVISE_CALLS: u64 = 32u64
 const SA_STATE_BSS_SIZE: u64 = 65536u64
 const SA_MAPS_BUF_LEN: u64 = 512u64
 
@@ -105,21 +107,23 @@ pub fn self_advise_is_safe_ro_data(line: u64, start: u64, len: u64) -> bool need
     false
 }
 
-priv fn advise_vma_smart(start: u64, end: u64, pm_fd: i64, pm_buf: u64) -> u64 needs { Sys } {
+priv fn advise_vma_smart(start: u64, end: u64, pm_fd: i64, pm_buf: u64, mut pm_reads: u64, mut madv_calls: u64) -> u64 needs { Sys } {
     let va = start
     let run_open = false
     let run_start: u64 = 0u64
     let advised_total: u64 = 0u64
 
-    while va < end {
+    while va < end && pm_reads < SA_MAX_PM_READS && madv_calls < SA_MAX_MADVISE_CALLS {
         let rem_pages = (end - va) >> 12u64
         let npages = if rem_pages > 64u64 { 64u64 } else { rem_pages }
         let nbytes = npages << 3u64
         let pm_off = ((va >> 12u64) << 3u64).to_i64()
+        pm_reads += 1u64
         let nread = Sys.fb_raw_pread64(pm_fd, pm_buf, nbytes, pm_off)
         if nread < 8i64 {
-            if run_open && va > run_start {
+            if run_open && va > run_start && madv_calls < SA_MAX_MADVISE_CALLS {
                 let flen = va - run_start
+                madv_calls += 1u64
                 if Sys.fb_raw_madvise(run_start, flen, SA_MADV_PAGEOUT) == 0i64 {
                     advised_total += flen
                 }
@@ -128,7 +132,7 @@ priv fn advise_vma_smart(start: u64, end: u64, pm_fd: i64, pm_buf: u64) -> u64 n
         }
         let got_entries = nread.to_u64() >> 3u64
         let idx: u64 = 0u64
-        while idx < got_entries {
+        while idx < got_entries && madv_calls < SA_MAX_MADVISE_CALLS {
             let ent = abi_read_u64(pm_buf + (idx << 3u64))
             let is_cold = (ent & PTE_PRESENT_MASK) != 0u64 && (ent & PTE_SOFT_DIRTY_MASK) == 0u64
             let page_va = va + (idx << 12u64)
@@ -139,6 +143,7 @@ priv fn advise_vma_smart(start: u64, end: u64, pm_fd: i64, pm_buf: u64) -> u64 n
                 }
             } else if run_open {
                 let rlen = page_va - run_start
+                madv_calls += 1u64
                 if Sys.fb_raw_madvise(run_start, rlen, SA_MADV_PAGEOUT) == 0i64 {
                     advised_total += rlen
                 }
@@ -150,8 +155,9 @@ priv fn advise_vma_smart(start: u64, end: u64, pm_fd: i64, pm_buf: u64) -> u64 n
         va += got_entries << 12u64
     }
 
-    if run_open && end > run_start {
+    if run_open && end > run_start && madv_calls < SA_MAX_MADVISE_CALLS {
         let flen = end - run_start
+        madv_calls += 1u64
         if Sys.fb_raw_madvise(run_start, flen, SA_MADV_PAGEOUT) == 0i64 {
             advised_total += flen
         }
@@ -215,7 +221,7 @@ priv fn handle_ro_file_vma(line: u64, len: u64, p0: u64, start_val: u64, end_val
     }
 }
 
-priv fn advise_maps_line(line: u64, len: u64, ctx: SelfAdviseCtx) -> u64 needs { Sys } {
+priv fn advise_maps_line(line: u64, len: u64, ctx: SelfAdviseCtx, mut pm_reads: u64, mut madv_calls: u64) -> u64 needs { Sys } {
     let i: u64 = 0u64
     let start_val: u64 = 0u64
     let s_digits: u64 = 0u64
@@ -267,9 +273,7 @@ priv fn advise_maps_line(line: u64, len: u64, ctx: SelfAdviseCtx) -> u64 needs {
     let psp = abi_read_u8(line + p0 + 4u64)
     let ok_rwp = pr == 114u8 && pw == 119u8 && px == 45u8 && pp == 112u8 && psp == 32u8
     if !ok_rwp {
-        if ctx.advice == SA_MODE_SMART && ctx.ro_enabled != 0i32 && pr == 114u8 && pw == 45u8 && px == 45u8 && pp == 112u8 && psp == 32u8 {
-            return handle_ro_file_vma(line, len, p0, start_val, end_val)
-        }
+        // Never evict hot `.ja`/`omni.ja`/`.ttf`/`.otf`/`.woff2`/`.so` read-only file pages inside SIGRT62.
         return 0u64
     }
 
@@ -339,15 +343,22 @@ priv fn advise_maps_line(line: u64, len: u64, ctx: SelfAdviseCtx) -> u64 needs {
         return 0u64
     }
 
+    if madv_calls >= SA_MAX_MADVISE_CALLS {
+        return 0u64
+    }
     if ctx.advice == SA_MODE_SMART {
         if ctx.pm_fd >= 0i64 {
-            return advise_vma_smart(start_val, end_val, ctx.pm_fd, ctx.pm_buf)
+            return advise_vma_smart(start_val, end_val, ctx.pm_fd, ctx.pm_buf, mut pm_reads, mut madv_calls)
         }
-        if vlen >= SA_FALLBACK_MIN_BYTES && Sys.fb_raw_madvise(start_val, vlen, SA_MADV_PAGEOUT) == 0i64 {
-            return vlen
+        if vlen >= SA_FALLBACK_MIN_BYTES {
+            madv_calls += 1u64
+            if Sys.fb_raw_madvise(start_val, vlen, SA_MADV_PAGEOUT) == 0i64 {
+                return vlen
+            }
         }
         return 0u64
     }
+    madv_calls += 1u64
     if Sys.fb_raw_madvise(start_val, vlen, ctx.advice) == 0i64 {
         vlen
     } else {
@@ -391,8 +402,13 @@ pub fn self_advise_run(advice: i32) -> u64 needs { Sys } {
     let carry: u64 = 0u64
     let skip_line = false
     let total_bytes: u64 = 0u64
+    let pm_reads: u64 = 0u64
+    let madv_calls: u64 = 0u64
 
     while true {
+        if madv_calls >= SA_MAX_MADVISE_CALLS || (advice == 22i32 && pm_reads >= SA_MAX_PM_READS) {
+            break
+        }
         let space = SA_MAPS_BUF_LEN - carry
         let nread = Sys.fb_raw_read(fd, buf + carry, space)
         if nread <= 0i64 {
@@ -405,8 +421,8 @@ pub fn self_advise_run(advice: i32) -> u64 needs { Sys } {
 
         while pos < buf_len {
             if abi_read_u8(buf + pos) == 10u8 {
-                if !in_skip {
-                    total_bytes += advise_maps_line(buf + line_start, pos - line_start, ctx)
+                if !in_skip && madv_calls < SA_MAX_MADVISE_CALLS {
+                    total_bytes += advise_maps_line(buf + line_start, pos - line_start, ctx, mut pm_reads, mut madv_calls)
                 }
                 in_skip = false
                 line_start = pos + 1u64

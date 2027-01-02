@@ -395,3 +395,180 @@ pub fn same_site(psl: PublicSuffixList, host_a: str, host_b: str, include_privat
     let b_s = if b.ends_with(".") { b[0..b.len() - 1u64].clone() } else { b }
     a_s == b_s
 }
+
+// ---------------------------------------------------------------------------
+// Zero-allocation, zero-lock O(log N) static lookups over `rules_sorted.blood`
+// (for C-ABI hot paths like `fb_psl_registrable_domain`).
+// ---------------------------------------------------------------------------
+
+priv fn cmp_slice_key(blob: str, ls: u64, le: u64, key: str) -> i32 {
+    let slen = le - ls
+    let klen = key.len()
+    let min_len = if slen < klen { slen } else { klen }
+    for i in 0u64..min_len {
+        let a = blob.byte(ls + i)
+        let b = key.byte(i)
+        if a < b { return -1i32 }
+        if a > b { return 1i32 }
+    }
+    if slen < klen { -1i32 } else if slen > klen { 1i32 } else { 0i32 }
+}
+
+priv fn sorted_blob_contains(blob: str, key: str) -> bool {
+    let n = blob.len()
+    if n == 0u64 || key.len() == 0u64 { return false }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let ls = mid
+        while ls > 0u64 && blob.byte(ls - 1u64) != '\n' {
+            ls -= 1u64
+        }
+        let le = mid
+        while le < n && blob.byte(le) != '\n' {
+            le += 1u64
+        }
+        let c = cmp_slice_key(blob, ls, le, key)
+        if c == 0i32 { return true }
+        if c < 0i32 {
+            if le >= n { return false }
+            lo = le + 1u64
+        } else {
+            if ls == 0u64 { return false }
+            hi = ls - 1u64
+        }
+    }
+    false
+}
+
+priv fn lookup_static_flag(icann_blob: str, priv_blob: str, key: str, include_private: bool, kind_bit: u8) -> u8 {
+    let flags: u8 = 0u8
+    if sorted_blob_contains(icann_blob, key) {
+        flags = flags | RULE_ICANN | kind_bit
+    }
+    if include_private && sorted_blob_contains(priv_blob, key) {
+        flags = flags | RULE_PRIVATE | kind_bit
+    }
+    flags
+}
+
+priv fn match_normalized_static(norm: str, include_private: bool) -> SuffixInfo {
+    let starts = label_starts(norm)
+    let nlabels = starts.len()
+    let n = norm.len()
+
+    for i in 0u64..nlabels {
+        let cand = norm[starts[i]..n]
+        let flags = lookup_static_flag(PSL_EXC_ICANN, PSL_EXC_PRIVATE, cand, include_private, RULE_EXCEPTION)
+        if flags != 0u8 {
+            let ps_idx = if i + 1u64 < nlabels { i + 1u64 } else { i }
+            return SuffixInfo {
+                start: starts[ps_idx],
+                is_icann: (flags & RULE_ICANN) != 0u8,
+                is_private: (flags & RULE_PRIVATE) != 0u8,
+                is_wildcard: false,
+                is_exception: true,
+                is_prevailing_default: false,
+            }
+        }
+    }
+
+    let best_found = false
+    let best_start: u64 = starts[nlabels - 1u64]
+    let best_flags: u8 = 0u8
+    let best_wild = false
+    let best_label_count: u64 = 0u64
+
+    for i in 0u64..nlabels {
+        let cand = norm[starts[i]..n]
+        let cur_len = nlabels - i
+        if cur_len > best_label_count {
+            let flags = lookup_static_flag(PSL_EXACT_ICANN, PSL_EXACT_PRIVATE, cand, include_private, RULE_EXACT)
+            if flags != 0u8 {
+                best_found = true
+                best_start = starts[i]
+                best_flags = flags
+                best_wild = false
+                best_label_count = cur_len
+            }
+        }
+        if i > 0u64 {
+            let wild_len = (nlabels - i) + 1u64
+            if wild_len > best_label_count {
+                let flags = lookup_static_flag(PSL_WILD_ICANN, PSL_WILD_PRIVATE, cand, include_private, RULE_WILDCARD)
+                if flags != 0u8 {
+                    best_found = true
+                    best_start = starts[i - 1u64]
+                    best_flags = flags
+                    best_wild = true
+                    best_label_count = wild_len
+                }
+            }
+        }
+    }
+
+    if best_found {
+        return SuffixInfo {
+            start: best_start,
+            is_icann: (best_flags & RULE_ICANN) != 0u8,
+            is_private: (best_flags & RULE_PRIVATE) != 0u8,
+            is_wildcard: best_wild,
+            is_exception: false,
+            is_prevailing_default: false,
+        }
+    }
+
+    SuffixInfo {
+        start: starts[nlabels - 1u64],
+        is_icann: false,
+        is_private: false,
+        is_wildcard: false,
+        is_exception: false,
+        is_prevailing_default: true,
+    }
+}
+
+pub fn public_suffix_static(host: str, include_private: bool) -> Option<str> {
+    let (norm, had_dot) = normalize_host(host)?
+    let info = match_normalized_static(norm, include_private)
+    .Some(append_optional_dot(norm[info.start..norm.len()].clone(), had_dot))
+}
+
+pub fn registrable_domain_static(host: str, include_private: bool) -> Option<str> {
+    let (norm, had_dot) = normalize_host(host)?
+    let info = match_normalized_static(norm, include_private)
+    if info.start == 0u64 { return .None }
+    let p = info.start - 1u64
+    let reg_start: u64 = 0u64
+    while p > 0u64 {
+        p -= 1u64
+        if norm.byte(p) == '.' {
+            reg_start = p + 1u64
+            break
+        }
+    }
+    .Some(append_optional_dot(norm[reg_start..norm.len()].clone(), had_dot))
+}
+
+pub fn is_public_suffix_static(host: str, include_private: bool) -> bool {
+    let (norm, _) = match normalize_host(host) {
+        .Some(v) => v
+        .None => return false
+    }
+    match_normalized_static(norm, include_private).start == 0u64
+}
+
+pub fn same_site_static(host_a: str, host_b: str, include_private: bool) -> bool {
+    let a = match registrable_domain_static(host_a, include_private) {
+        .Some(v) => v
+        .None => return false
+    }
+    let b = match registrable_domain_static(host_b, include_private) {
+        .Some(v) => v
+        .None => return false
+    }
+    let a_s = if a.ends_with(".") { a[0..a.len() - 1u64].clone() } else { a }
+    let b_s = if b.ends_with(".") { b[0..b.len() - 1u64].clone() } else { b }
+    a_s == b_s
+}
