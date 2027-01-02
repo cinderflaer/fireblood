@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="/flake.nix"><img src="https://img.shields.io/badge/Pure%20Blood-v0.0.26-e51e3b?style=flat-square" alt="Pure Blood v0.0.26"></a>
+  <a href="/flake.nix"><img src="https://img.shields.io/badge/Pure%20Blood-v0.0.30-e51e3b?style=flat-square" alt="Pure Blood v0.0.30"></a>
   <!-- BLOOD-STATS:START -->
   <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood-99.7%25-e51e3b?style=flat-square" alt="Pure Blood 99.7%"></a>
   <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood%20LOC-598,800-b8142c?style=flat-square" alt="598,800 lines of Pure Blood"></a>
@@ -25,11 +25,11 @@
 
 <br>
 
-Octopus is a low-RAM browser runtime, drop-in `LD_PRELOAD` allocator, working-set reaper daemon, universal bounded preconnect/hover-preload/audio-skip cache engine, and **Code-Mode Browser-Use MCP server** for Gecko/Fission. All six packages (`50` source and test `.blood` files, `57` total `.blood` files) compile with **Pure Blood `v0.0.26`** with zero Gecko C++ rebuilds, zero `.c`/`.h` helpers, zero Python, and zero Shell scripts.
+Octopus is a low-RAM browser runtime, drop-in `LD_PRELOAD` allocator, working-set reaper daemon, universal bounded preconnect/hover-preload/audio-skip cache engine, Pure-Blood HTML/CSS/JS/SVG/render stack, and **Code-Mode Browser-Use MCP server** for Gecko/Fission. The workspace (`workspace.blood`) builds with **Pure Blood `v0.0.30`** — live file/LOC percentages are updated automatically in the badges above.
 
 > *Formerly Fireblood — internal CLI, package, extension ID, and profile paths remain `fireblood*` for backwards compatibility.*
 
-> **Status:** `v0.1.9` ships `51/51` passing Linux workspace tests, `5/5` native Windows tests, and `0` `blood lint` findings across all six packages. Verification runs inside disposable [`vsection v0.0.4`](https://github.com/cinderflaer/Vsection) rootless FHS sandboxes via [`/system.conf`](/system.conf), and [`/.github/workflows/release.yml`](/.github/workflows/release.yml) builds Linux tarballs plus Windows Inno Setup `.exe` installers.
+> **Status:** CI runs workspace checks, lint, and tests inside disposable [`vsection`](https://github.com/cinderflaer/Vsection) rootless FHS sandboxes via [`/system.conf`](/system.conf), and [`/.github/workflows/release.yml`](/.github/workflows/release.yml) builds Linux tarballs plus Windows Inno Setup `.exe` installers.
 
 <table width="100%">
   <tr>
