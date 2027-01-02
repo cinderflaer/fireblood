@@ -25627,6 +25627,58 @@ uint8_t fb_widget_wsn2_gpnb_diff_pre(uint8_t diff_node, uint8_t is_pre);
 uint8_t fb_widget_wsn2_ginb_skip(uint8_t is_set, uint8_t is_end, uint8_t is_nbsp, uint8_t is_pre);
 uint8_t fb_widget_wsn2_ginb_diff_pre(uint8_t diff_node, uint8_t is_pre);
 
+/* Wave 91: HTMLEditorObjectResizer.cpp (50 exports: fb_widget_hor_*) */
+uint8_t fb_widget_hor_cr_no_resizer(uint8_t has_resizer);
+uint8_t fb_widget_hor_cr_attr_fail(uint8_t failed);
+uint8_t fb_widget_hor_cr_style_fail(uint8_t failed);
+uint8_t fb_widget_hor_cs_is_img(uint8_t is_img);
+uint8_t fb_widget_hor_sarp_no_tl(uint8_t has_tl);
+uint8_t fb_widget_hor_sarp_destroyed(uint8_t destroyed);
+uint8_t fb_widget_hor_sarp_tl_diff(uint8_t same_tl);
+int32_t fb_widget_hor_sarp_tl_x(int32_t x, int32_t rw);
+int32_t fb_widget_hor_sarp_tl_y(int32_t y, int32_t rh);
+int32_t fb_widget_hor_sarp_mid_x(int32_t x, int32_t w, int32_t rw);
+int32_t fb_widget_hor_sarp_right_x(int32_t x, int32_t w, int32_t rw);
+int32_t fb_widget_hor_sarp_mid_y(int32_t y, int32_t h, int32_t rh);
+int32_t fb_widget_hor_sarp_bot_y(int32_t y, int32_t h, int32_t rh);
+uint8_t fb_widget_hor_sarp_handle_diff(uint8_t same_el);
+uint8_t fb_widget_hor_sarp_rv_fail(uint8_t failed);
+uint8_t fb_widget_hor_rr_cant_handle(uint8_t can_handle);
+uint8_t fb_widget_hor_rri_no_obj(uint8_t has_obj);
+uint8_t fb_widget_hor_rri_obj_diff(uint8_t same_obj);
+uint8_t fb_widget_hor_rri_rv_fail(uint8_t failed);
+uint8_t fb_widget_hor_sri_has_obj(uint8_t has_obj);
+uint8_t fb_widget_hor_sri_no_parent(uint8_t has_parent);
+uint8_t fb_widget_hor_sri_host_bad(uint8_t has_host, uint8_t is_desc);
+uint8_t fb_widget_hor_sri_slot_bad(uint8_t has_slot, uint8_t same_obj);
+uint8_t fb_widget_hor_sri_br_diff(uint8_t same_br);
+uint8_t fb_widget_hor_sri_no_listener(uint8_t has_listener);
+uint8_t fb_widget_hor_hr_cant_handle(uint8_t can_handle);
+uint8_t fb_widget_hor_hri_no_obj(uint8_t has_obj);
+uint8_t fb_widget_hor_hri_no_listener(uint8_t has_listener);
+uint8_t fb_widget_hor_hsi_has_shadow(uint8_t has_shadow);
+uint8_t fb_widget_hor_hsi_has_info(uint8_t has_info);
+uint8_t fb_widget_hor_sr_preserve(uint8_t has_obj, uint8_t is_img);
+uint8_t fb_widget_hor_sr_destroyed_rv(int32_t rv, int32_t destroyed_rv);
+uint8_t fb_widget_hor_sr_no_listener(uint8_t has_listener);
+uint8_t fb_widget_hor_drag_kind(uint8_t is_resizer, uint8_t is_grabber);
+uint8_t fb_widget_hor_stop_moving_grab(uint8_t is_moving, uint8_t grab_clicked);
+uint8_t fb_widget_hor_stop_handle_fail(uint8_t not_canceled, uint8_t failed);
+uint8_t fb_widget_hor_stop_do_final(uint8_t not_canceled);
+int32_t fb_widget_hor_info_x(uint8_t kind, int32_t x, int32_t w);
+int32_t fb_widget_hor_info_y(uint8_t kind, int32_t y, int32_t h);
+int32_t fb_widget_hor_info_offset(int32_t pos, int32_t off);
+int32_t fb_widget_hor_info_diff(int32_t cur, int32_t orig);
+uint8_t fb_widget_hor_info_pos_diff(int32_t diff);
+uint8_t fb_widget_hor_ssp_is_img(uint8_t is_img);
+int32_t fb_widget_hor_inc_delta(int32_t cur, int32_t orig);
+int32_t fb_widget_hor_inc_scaled(int32_t cur, int32_t orig, int32_t factor);
+int32_t fb_widget_hor_inc_max(int32_t xi, int32_t yi);
+uint8_t fb_widget_hor_drag_exceeded(int32_t dx, int32_t dy, int32_t tx, int32_t ty);
+uint8_t fb_widget_hor_final_should_set(uint8_t is_abs, int32_t cur, int32_t orig);
+int32_t fb_widget_hor_final_adj(int32_t pos, uint8_t is_abs, int32_t border, int32_t margin);
+uint8_t fb_widget_hor_final_css_mode(uint8_t css_enabled, uint8_t is_abs);
+
 /* Wave 47: StandardURL, Cache2 Metadata/Chunk/Telemetry/AltData & TXTToHTML (Pure Blood) */
 int32_t fb_url_is_ascii_domain_safe(
     const uint8_t *host_ptr,
