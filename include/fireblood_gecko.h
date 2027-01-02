@@ -28762,6 +28762,57 @@ int32_t fb_http_ehp2_should_build_policy_container(uint32_t csp_empty, uint32_t 
 int32_t fb_http_ehp2_content_policy_ok(uint32_t rv_failed, uint32_t cp_rejected);
 int32_t fb_http_ehp2_has_hash_key(uint32_t has_key);
 
+/* ---------- Wave 103: HttpConnMgr4 / Http2Session2 / HttpConn2 / SSLTokensCache2 / ProtocolProxyService2 (50 exports) ---------- */
+int32_t fb_http_cmgr4_use_inner_conn_attempt(uint32_t tunnel_enabled, uint32_t caps_happy_eyeballs, uint32_t using_https_proxy, uint32_t using_connect, uint32_t is_webtransport);
+int32_t fb_http_cmgr4_try_inner_restrict_block(uint32_t disallow_spdy, uint32_t allow_keepalive, uint32_t restrict_conns);
+int32_t fb_http_cmgr4_h2_disallow_flags(uint32_t h2_enabled, uint32_t disallow_spdy);
+int32_t fb_http_cmgr4_h3_disallow_flags(uint32_t h3_enabled, uint32_t disallow_h3);
+uint32_t fb_http_cmgr4_dispatch_h2_existing_act(uint32_t is_ws_or_wt, uint32_t allow_keepalive, uint32_t allow_spdy_no_ka, uint32_t is_experienced);
+int32_t fb_http_cmgr4_should_wait_blockers(uint32_t load_as_blocking, uint32_t load_unblocked, uint32_t blocker_count);
+int32_t fb_http_cmgr4_rate_pacing_allow(uint32_t run_now, uint32_t active_conns, uint32_t spdy_h3_active, uint32_t min_parallelism, uint32_t load_as_blocking, uint32_t load_unblocked);
+uint32_t fb_http_cmgr4_idle_step_action(uint32_t succeeded, uint32_t is_lna_denied);
+int32_t fb_http_cmgr4_step35_should_try(uint32_t only_reused, uint32_t use_inner);
+int32_t fb_http_cmgr4_step4_reuse_urgent(uint32_t is_urgent_start, uint32_t idle_all_urgent, uint32_t active_len, uint32_t max_persist);
+uint32_t fb_http_h2s2_read_timeout_act(uint32_t ping_threshold, uint32_t elapsed_since_read, uint32_t ping_sent_epoch, uint32_t elapsed_since_ping, uint32_t ping_timeout);
+uint32_t fb_http_h2s2_recent_remaining_sec(uint32_t threshold_sec, uint32_t elapsed_sec);
+uint32_t fb_http_h2s2_next_ping_epoch(uint32_t raw_now);
+int32_t fb_http_h2s2_reg_stream_should_goaway(uint32_t new_id, uint32_t max_stream_id);
+int32_t fb_http_h2s2_reg_stream_count_trr(uint32_t new_id, uint32_t is_trr_channel);
+int32_t fb_http_h2s2_add_stream_resched(uint32_t closed, uint32_t should_goaway, uint32_t has_http_trans);
+int32_t fb_http_h2s2_create_forces_dontreuse(uint32_t allow_keepalive, uint32_t is_null_trans);
+int32_t fb_http_h2s2_wt_limit_exceeded(uint32_t is_wt, uint32_t ongoing, uint32_t max_sessions);
+int32_t fb_http_h2s2_need_write_callbacks(uint32_t write_queue_sz, uint32_t output_used, uint32_t output_sent);
+int32_t fb_http_h2s2_flush_should_realign(uint32_t output_sent, uint32_t min_cleanup, uint32_t output_size, uint32_t output_used, uint32_t tail_room);
+uint32_t fb_http_hcon2_ech_label(uint32_t ech_used, uint32_t handshake_ok);
+uint32_t fb_http_hcon2_ech_retry_act(uint32_t pr_err, uint32_t err_retry_with, uint32_t err_retry_without);
+int32_t fb_http_hcon2_conn_port(uint32_t conn_has_routed, int32_t origin_port, int32_t routed_port);
+int32_t fb_http_hcon2_should_remove_altsvc(uint32_t trans_has_routed, int32_t trans_routed_port, int32_t conn_port);
+int32_t fb_http_hcon2_experienced_promote(uint32_t has_first_trans, uint32_t is_experienced);
+int32_t fb_http_hcon2_bad_socket_err(uint32_t failed, uint32_t is_would_block);
+int32_t fb_http_hcon2_should_check_lna_now(uint32_t is_local, uint32_t is_private, uint32_t first_hop_ssl, uint32_t defer_pref, uint32_t npn_complete);
+uint32_t fb_http_hcon2_next_conn_state_on_activate(uint32_t npn_complete);
+int32_t fb_http_hcon2_response_timeout_enabled(uint32_t global_enabled, uint32_t timeout_val, uint32_t trans_enabled);
+int32_t fb_http_hcon2_need_tunnel_on_add(uint32_t using_https_proxy, uint32_t has_tls_layer, uint32_t using_connect, uint32_t is_http_trans);
+int32_t fb_net_stkc2_token_len_ok(uint32_t token_len, uint32_t max_token_size);
+int32_t fb_net_stkc2_ev_status_flag(uint32_t raw_byte);
+uint32_t fb_net_stkc2_builtin_root_state(uint32_t raw_byte);
+int32_t fb_net_stkc2_insert_server_cert_ok(uint32_t offset, uint32_t token_len, uint32_t cert_len, uint32_t max_token_size);
+uint32_t fb_net_stkc2_record_size_add_u32(uint32_t total, uint32_t item);
+int32_t fb_net_stkc2_entry_should_evict_oldest(uint32_t cur_len, uint32_t max_per_entry);
+int32_t fb_net_stkc2_should_insert_after(int64_t new_exp, int64_t existing_exp);
+uint32_t fb_net_stkc2_queue_delete_action(uint32_t db_active, uint32_t load_complete, uint32_t has_timer);
+uint32_t fb_net_stkc2_refcount_next(uint32_t cur_ref);
+int32_t fb_net_stkc2_refcount_dec_zero(uint32_t cur_ref);
+int32_t fb_net_pps2_async_process_allows_proxy(uint32_t protocol_flags, uint32_t allows_proxy_flag);
+uint32_t fb_net_pps2_process_next_done(uint32_t has_request, uint32_t next_idx, uint32_t filters_len);
+int32_t fb_net_pps2_continue_filter_loop(uint32_t applied_ok, uint32_t called_back);
+uint32_t fb_net_pps2_filter_result_action(uint32_t duplicate, uint32_t has_request, uint32_t processing_in_loop, uint32_t next_idx, uint32_t filters_len);
+int32_t fb_net_pps2_pref_int_value(uint32_t failed, int32_t temp);
+int32_t fb_net_pps2_pref_bool_value(uint32_t failed, uint32_t temp);
+uint32_t fb_net_pps2_reload_net_pac_action(uint32_t is_pac, uint32_t is_wpad_or_sys, uint32_t spec_empty, uint32_t is_file_or_data);
+uint32_t fb_net_pps2_on_async_pac_action(uint32_t system_wpad_setting, uint32_t result_ok, uint32_t uri_empty);
+int32_t fb_net_pps2_normalize_proxy_type(int32_t raw_type, int32_t direct4x, int32_t count, int32_t direct);
+int32_t fb_net_pps2_normalize_socks_version(int32_t raw_ver, int32_t socks_v5, int32_t socks_v4);
 /* ---------- GARGO Wave 4: PLDHashTable / nsTArray / Props / WildCard ---------- */
 
 
