@@ -1069,8 +1069,107 @@ pub fn resolve_local_images(
     inline_local_attr_image(mut doc, "img", "src", base_dir)
 }
 
+priv fn css_asset_mime_for_path(p: str) -> str {
+    let img = poster_mime_for_path(p)
+    if (!img.is_empty()) { return img }
+    let low = ascii_lower_cmd(p)
+    if (low.ends_with(".woff2")) { "font/woff2" }
+    else if (low.ends_with(".woff")) { "font/woff" }
+    else if (low.ends_with(".ttf")) { "font/ttf" }
+    else if (low.ends_with(".otf")) { "font/otf" }
+    else { "" }
+}
+
+priv fn rc_is_ascii_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+priv fn rc_ascii_eq_url_open(css: str, pos: u64) -> bool {
+    if (pos + 4u64 > css.len()) { return false }
+    let b0 = css.byte(pos)
+    let b1 = css.byte(pos + 1u64)
+    let b2 = css.byte(pos + 2u64)
+    let b3 = css.byte(pos + 3u64)
+    (b0 == 'u' || b0 == 'U') && (b1 == 'r' || b1 == 'R') && (b2 == 'l' || b2 == 'L') && b3 == '('
+}
+
+/// Safely inlines relative or `file://` CSS `url(...)` image/font references inside a local
+/// stylesheet, strictly confined to `base_prefix` (<= 4 MiB per asset, <= 8 MiB total output).
+pub fn inline_local_css_urls(
+    css: str,
+    css_dir: str,
+    base_prefix: str,
+) -> str needs { std.sys.Fs } {
+    if (css.is_empty() || css_dir.is_empty() || base_prefix.is_empty()) {
+        return css.clone()
+    }
+    let n = css.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pos: u64 = 0u64
+    let inlined_bytes: u64 = 0u64
+    let max_total: u64 = 8_388_608u64
+    while (pos < n) {
+        let prev_ident = pos > 0u64 && rc_is_ascii_ident_byte(css.byte(pos - 1u64))
+        if (!prev_ident && inlined_bytes < max_total && rc_ascii_eq_url_open(css, pos)) {
+            let cur = pos + 4u64
+            while (cur < n && (css.byte(cur) == ' ' || css.byte(cur) == '\t' || css.byte(cur) == '\n' || css.byte(cur) == '\r')) {
+                cur += 1u64
+            }
+            let quote: u8 = if (cur < n && (css.byte(cur) == '"' || css.byte(cur) == '\'')) {
+                let q = css.byte(cur)
+                cur += 1u64
+                q
+            } else {
+                0u8
+            }
+            let val_start = cur
+            let val_end = cur
+            let close_pos = n
+            if (quote != 0u8) {
+                while (cur < n && css.byte(cur) != quote) { cur += 1u64 }
+                val_end = cur
+                if (cur < n) { cur += 1u64 }
+                while (cur < n && (css.byte(cur) == ' ' || css.byte(cur) == '\t' || css.byte(cur) == '\n' || css.byte(cur) == '\r')) {
+                    cur += 1u64
+                }
+                if (cur < n && css.byte(cur) == ')') { close_pos = cur }
+            } else {
+                while (cur < n && css.byte(cur) != ')') { cur += 1u64 }
+                val_end = cur
+                if (cur < n && css.byte(cur) == ')') { close_pos = cur }
+            }
+            if (close_pos < n && val_end > val_start) {
+                let raw_url = css[val_start..val_end].trim()
+                if (!raw_url.starts_with("#") && !raw_url.starts_with("data:")) {
+                    if (load_safe_local_asset(raw_url, css_dir, base_prefix, MAX_LOCAL_POSTER_BYTES) is .Some((clean, bytes))) {
+                        let mime = css_asset_mime_for_path(clean)
+                        if (!mime.is_empty()) {
+                            if (rc_base64_encode(bytes.view_of()) is .Some(b64)) {
+                                let est = b64.len() + mime.len() + 20u64
+                                if (inlined_bytes + est <= max_total) {
+                                    out.push_str("url(\"data:${mime};base64,${b64}\")")
+                                    inlined_bytes += est
+                                    pos = close_pos + 1u64
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+                out.push_str(css[pos..(close_pos + 1u64)])
+                pos = close_pos + 1u64
+                continue
+            }
+        }
+        out.push_byte(css.byte(pos))
+        pos += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => css.clone() }
+}
+
 /// Safely inlines relative or `file://` non-alternate `<link rel="stylesheet" href="...">`
-/// stylesheets strictly inside `base_dir` (<= 1 MiB, valid UTF-8, `.css` extension).
+/// stylesheets strictly inside `base_dir` (<= 1 MiB, valid UTF-8, `.css` extension), and
+/// inlines safe local CSS `url(...)` image/font assets relative to each stylesheet.
 pub fn resolve_local_stylesheets(
     mut doc: fireblood_gecko_html5.HtmlDocument,
     base_dir: str,
@@ -1093,7 +1192,11 @@ pub fn resolve_local_stylesheets(
             continue
         }
         if (!ascii_lower_cmd(clean).ends_with(".css")) { continue }
-        let css_text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => continue }
+        let css_raw = std.text.from_utf8(bytes) catch { std.Malformed { .. } => continue }
+        let css_cand = if (clean.starts_with("/")) { clean.clone() } else { std.path.join(eff_dir, clean) }
+        let css_abs = std.sys.Fs.resolve(css_cand) catch { std.sys.IoError { .. } => continue }
+        let css_dir = std.path.parent(css_abs) catch { NotFound { .. } => continue }
+        let css_text = inline_local_css_urls(css_raw, css_dir, base_prefix)
         let text_id = doc.nodes.len().to_u32()
         doc.nodes.push(fireblood_gecko_html5.HtmlNode {
             kind: .Text,
