@@ -1244,6 +1244,311 @@ priv fn sample_gradient_stops(stops: [GradientStop], t: f64, from_col: Color, to
     stops[last].color
 }
 
+// Pure f64 premultiplied RGBA gradient interpolation (returns pr, pg, pb, pa in 0..255).
+// Eliminates intermediate u8 quantization drift across multi-layer stacked gradients.
+priv fn lerp_premul_f64(c0: Color, c1: Color, t: f64) -> (f64, f64, f64, f64) {
+    let a0 = c0.a.to_f64()
+    let a1 = c1.a.to_f64()
+    let a = a0 + (a1 - a0) * t
+    if (a <= 0.0001) {
+        return (0.0, 0.0, 0.0, 0.0)
+    }
+    let pr0 = c0.r.to_f64() * (a0 / 255.0)
+    let pg0 = c0.g.to_f64() * (a0 / 255.0)
+    let pb0 = c0.b.to_f64() * (a0 / 255.0)
+    let pr1 = c1.r.to_f64() * (a1 / 255.0)
+    let pg1 = c1.g.to_f64() * (a1 / 255.0)
+    let pb1 = c1.b.to_f64() * (a1 / 255.0)
+    (
+        pr0 + (pr1 - pr0) * t,
+        pg0 + (pg1 - pg0) * t,
+        pb0 + (pb1 - pb0) * t,
+        a,
+    )
+}
+
+priv fn sample_gradient_stops_premul_f64(stops: [GradientStop], t: f64, from_col: Color, to_col: Color) -> (f64, f64, f64, f64) {
+    if (stops.len() == 0) {
+        return lerp_premul_f64(from_col, to_col, t)
+    }
+    if (stops.len() == 1) {
+        let c = stops[0].color
+        let a = c.a.to_f64()
+        let af = a / 255.0
+        return (c.r.to_f64() * af, c.g.to_f64() * af, c.b.to_f64() * af, a)
+    }
+    let t_bp = t * 10000.0
+    if (t_bp <= stops[0].pos_bp.to_f64()) {
+        let c = stops[0].color
+        let a = c.a.to_f64()
+        let af = a / 255.0
+        return (c.r.to_f64() * af, c.g.to_f64() * af, c.b.to_f64() * af, a)
+    }
+    let last = stops.len() - 1
+    if (t_bp >= stops[last].pos_bp.to_f64()) {
+        let c = stops[last].color
+        let a = c.a.to_f64()
+        let af = a / 255.0
+        return (c.r.to_f64() * af, c.g.to_f64() * af, c.b.to_f64() * af, a)
+    }
+    for i in 0..last {
+        let p0 = stops[i].pos_bp.to_f64()
+        let p1 = stops[i + 1].pos_bp.to_f64()
+        if (t_bp >= p0 && t_bp <= p1) {
+            let span = p1 - p0
+            let u = if (span > 0.001) { (t_bp - p0) / span } else { 0.0 }
+            return lerp_premul_f64(stops[i].color, stops[i + 1].color, u)
+        }
+    }
+    let c = stops[last].color
+    let a = c.a.to_f64()
+    let af = a / 255.0
+    (c.r.to_f64() * af, c.g.to_f64() * af, c.b.to_f64() * af, a)
+}
+
+priv fn blend_premul_acc_f64(mut acc: Vec<f64>, idx: u64, pr: f64, pg: f64, pb: f64, sa: f64) {
+    if (sa <= 0.0001) {
+        return
+    }
+    if (sa >= 254.9999) {
+        acc[idx] = pr
+        acc[idx + 1u64] = pg
+        acc[idx + 2u64] = pb
+        acc[idx + 3u64] = 255.0
+        return
+    }
+    let inv = 1.0 - sa / 255.0
+    acc[idx] = pr + acc[idx] * inv
+    acc[idx + 1u64] = pg + acc[idx + 1u64] * inv
+    acc[idx + 2u64] = pb + acc[idx + 2u64] * inv
+    acc[idx + 3u64] = sa + acc[idx + 3u64] * inv
+}
+
+/// Evaluates a linear-gradient directly into an f64 premultiplied RGBA accumulator (zero u8 drift).
+pub fn blend_linear_gradient_f64(
+    mut acc: Vec<f64>,
+    acc_w: i64,
+    acc_h: i64,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    radius: i64,
+    angle_deg: i64,
+    corner_mode: u8,
+    interp_oklab: bool,
+    from_col: Color,
+    to_col: Color,
+    stops: [GradientStop],
+    opacity: f64,
+) {
+    if (w <= 0 || h <= 0 || acc_w <= 0 || acc_h <= 0 || opacity <= 0.001) {
+        return
+    }
+    let max_r = if (w < h) { w / 2 } else { h / 2 }
+    let r = clamp_i64(radius, 0, max_r)
+    let x0 = clamp_i64(x, 0, acc_w)
+    let y0 = clamp_i64(y, 0, acc_h)
+    let x1 = clamp_i64(x + w, 0, acc_w)
+    let y1 = clamp_i64(y + h, 0, acc_h)
+    if (x0 >= x1 || y0 >= y1) {
+        return
+    }
+    let fw = w.to_f64()
+    let fh = h.to_f64()
+    let deg = ((angle_deg % 360) + 360) % 360
+    let (dx_dir, dy_dir): (f64, f64) = if (corner_mode >= 1u8 && corner_mode <= 4u8) {
+        let diag = (fw * fw + fh * fh).sqrt()
+        let inv_d = if (diag > 0.001) { 1.0 / diag } else { 1.0 }
+        let nx = fh * inv_d
+        let ny = fw * inv_d
+        if (corner_mode == 1u8) { (nx, -ny) }
+        else if (corner_mode == 2u8) { (nx, ny) }
+        else if (corner_mode == 3u8) { (-nx, ny) }
+        else { (-nx, -ny) }
+    } else if (deg == 0) {
+        (0.0, -1.0)
+    } else if (deg == 90) {
+        (1.0, 0.0)
+    } else if (deg == 180) {
+        (0.0, 1.0)
+    } else if (deg == 270) {
+        (-1.0, 0.0)
+    } else if (deg == 45) {
+        (0.70710678, -0.70710678)
+    } else if (deg == 135) {
+        (0.70710678, 0.70710678)
+    } else if (deg == 225) {
+        (-0.70710678, 0.70710678)
+    } else if (deg == 315) {
+        (-0.70710678, -0.70710678)
+    } else {
+        let q = deg.to_f64() * 0.017453292519943295
+        let pi = 3.141592653589793
+        let a = if (q > pi) { q - 2.0 * pi } else { q }
+        let a2 = a * a
+        let sin_a = a * (1.0 - a2 / 6.0 + a2 * a2 / 120.0 - a2 * a2 * a2 / 5040.0)
+        let cos_a = 1.0 - a2 / 2.0 + a2 * a2 / 24.0 - a2 * a2 * a2 / 720.0
+        (sin_a, -cos_a)
+    }
+    let abs_dx = if (dx_dir < 0.0) { -dx_dir } else { dx_dir }
+    let abs_dy = if (dy_dir < 0.0) { -dy_dir } else { dy_dir }
+    let grad_len = fw * abs_dx + fh * abs_dy
+    let inv_len = if (grad_len > 0.001) { 1.0 / grad_len } else { 1.0 }
+    let cx_mid = x.to_f64() + fw * 0.5
+    let cy_mid = y.to_f64() + fh * 0.5
+    let oklab_ramp: Vec<Color> = if (interp_oklab) {
+        build_oklab_gradient_ramp(stops, from_col, to_col)
+    } else {
+        []
+    }
+    let rx0 = x * 4
+    let ry0 = y * 4
+    let rx1 = (x + w) * 4
+    let ry1 = (y + h) * 4
+    let r4 = r * 4
+    let stride = acc_w.to_u64() * 4u64
+    let eff_op = if (opacity > 1.0) { 1.0 } else { opacity }
+    let py = y0
+    while (py < y1) {
+        let in_corner_y = r > 0 && (py < y + r || py >= y + h - r)
+        let row_b = py.to_u64() * stride
+        let px = x0
+        while (px < x1) {
+            let proj = (px.to_f64() + 0.5 - cx_mid) * dx_dir + (py.to_f64() + 0.5 - cy_mid) * dy_dir
+            let t = proj * inv_len + 0.5
+            if (t < 0.0) { t = 0.0 }
+            if (t > 1.0) { t = 1.0 }
+            let (pr, pg, pb, sa) = if (interp_oklab) {
+                let ri = clamp_i64((t * 511.0 + 0.5).to_i64(), 0, 511).to_u64()
+                let sc = oklab_ramp[ri]
+                let a = sc.a.to_f64()
+                let af = a / 255.0
+                (sc.r.to_f64() * af, sc.g.to_f64() * af, sc.b.to_f64() * af, a)
+            } else {
+                sample_gradient_stops_premul_f64(stops, t, from_col, to_col)
+            }
+            pr *= eff_op
+            pg *= eff_op
+            pb *= eff_op
+            sa *= eff_op
+            if (sa > 0.0001) {
+                let idx = row_b + px.to_u64() * 4u64
+                if (!in_corner_y || (px >= x + r && px < x + w - r)) {
+                    blend_premul_acc_f64(mut acc, idx, pr, pg, pb, sa)
+                } else {
+                    let hits: i64 = 0
+                    let sy: i64 = 0
+                    while (sy < 4) {
+                        let sx: i64 = 0
+                        while (sx < 4) {
+                            if (point_in_rounded_rect(px * 4 + sx, py * 4 + sy, rx0, ry0, rx1, ry1, r4)) {
+                                hits += 1
+                            }
+                            sx += 1
+                        }
+                        sy += 1
+                    }
+                    if (hits > 0) {
+                        let cov = hits.to_f64() / 16.0
+                        blend_premul_acc_f64(mut acc, idx, pr * cov, pg * cov, pb * cov, sa * cov)
+                    }
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+/// Evaluates a radial-gradient directly into an f64 premultiplied RGBA accumulator (zero u8 drift).
+pub fn blend_radial_gradient_f64(
+    mut acc: Vec<f64>,
+    acc_w: i64,
+    acc_h: i64,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    radius: i64,
+    cx_off: f64,
+    cy_off: f64,
+    rx_f: f64,
+    ry_f: f64,
+    stops: [GradientStop],
+    opacity: f64,
+) {
+    if (w <= 0 || h <= 0 || acc_w <= 0 || acc_h <= 0 || opacity <= 0.001 || stops.len() == 0 || rx_f <= 0.001 || ry_f <= 0.001) {
+        return
+    }
+    let max_r = if (w < h) { w / 2 } else { h / 2 }
+    let r = clamp_i64(radius, 0, max_r)
+    let x0 = clamp_i64(x, 0, acc_w)
+    let y0 = clamp_i64(y, 0, acc_h)
+    let x1 = clamp_i64(x + w, 0, acc_w)
+    let y1 = clamp_i64(y + h, 0, acc_h)
+    if (x0 >= x1 || y0 >= y1) {
+        return
+    }
+    let cx = x.to_f64() + cx_off
+    let cy = y.to_f64() + cy_off
+    let inv_rx = 1.0 / rx_f
+    let inv_ry = 1.0 / ry_f
+    let from_col = stops[0].color
+    let to_col = stops[stops.len() - 1].color
+    let rx0 = x * 4
+    let ry0 = y * 4
+    let rx1 = (x + w) * 4
+    let ry1 = (y + h) * 4
+    let r4 = r * 4
+    let stride = acc_w.to_u64() * 4u64
+    let eff_op = if (opacity > 1.0) { 1.0 } else { opacity }
+    let py = y0
+    while (py < y1) {
+        let in_corner_y = r > 0 && (py < y + r || py >= y + h - r)
+        let ny = (py.to_f64() + 0.5 - cy) * inv_ry
+        let ny2 = ny * ny
+        let row_b = py.to_u64() * stride
+        let px = x0
+        while (px < x1) {
+            let nx = (px.to_f64() + 0.5 - cx) * inv_rx
+            let t = (nx * nx + ny2).sqrt()
+            if (t < 0.0) { t = 0.0 }
+            if (t > 1.0) { t = 1.0 }
+            let (pr, pg, pb, sa) = sample_gradient_stops_premul_f64(stops, t, from_col, to_col)
+            pr *= eff_op
+            pg *= eff_op
+            pb *= eff_op
+            sa *= eff_op
+            if (sa > 0.0001) {
+                let idx = row_b + px.to_u64() * 4u64
+                if (!in_corner_y || (px >= x + r && px < x + w - r)) {
+                    blend_premul_acc_f64(mut acc, idx, pr, pg, pb, sa)
+                } else {
+                    let hits: i64 = 0
+                    let sy: i64 = 0
+                    while (sy < 4) {
+                        let sx: i64 = 0
+                        while (sx < 4) {
+                            if (point_in_rounded_rect(px * 4 + sx, py * 4 + sy, rx0, ry0, rx1, ry1, r4)) {
+                                hits += 1
+                            }
+                            sx += 1
+                        }
+                        sy += 1
+                    }
+                    if (hits > 0) {
+                        let cov = hits.to_f64() / 16.0
+                        blend_premul_acc_f64(mut acc, idx, pr * cov, pg * cov, pb * cov, sa * cov)
+                    }
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
 priv fn cv_clamp01(v: f64) -> f64 {
     if (v < 0.0) { 0.0 } else if (v > 1.0) { 1.0 } else { v }
 }
