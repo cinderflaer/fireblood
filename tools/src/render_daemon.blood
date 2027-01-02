@@ -654,15 +654,22 @@ pub fn font_face_matches_doc_codepoints(unicode_range: str, doc_cps: [u32]) -> b
     false
 }
 
+priv struct DocFontStacks {
+    sans: str
+    serif: str
+    mono: str
+}
+
 priv fn build_custom_doc_fonts_only(
     mut state: RenderDaemonState,
     doc: fireblood_gecko_html5.HtmlDocument,
     mut ext: fireblood_gecko_render.ExternalStyleMap,
     html: str,
-    sans_stack: str,
-    serif_stack: str,
-    mono_stack: str,
+    stacks: DocFontStacks,
 ) -> fireblood_gecko_render.RenderFonts needs { std.sys.Fs, std.sys.Process } {
+    let sans_stack = stacks.sans
+    let serif_stack = stacks.serif
+    let mono_stack = stacks.mono
     let (sans_fam, reg_path, reg_face) = if (state.use_pure_resolve) {
         resolve_css_stack_via_index(state.font_idx, sans_stack, "sans-serif", 400, false)
     } else {
@@ -1121,9 +1128,11 @@ priv fn store_and_paint_viewport(
     move doc: fireblood_gecko_html5.HtmlDocument,
     move ext: fireblood_gecko_render.ExternalStyleMap,
     move custom_fonts: Vec<fireblood_gecko_render.RenderFonts>,
+    move js_vm: Vec<fireblood_gecko_js.JsVm>,
     width: u32,
     height: u32,
     dark: bool,
+    cssom_hash: u64,
     raw_hash: u64,
     raw_len: u64,
     scroll_x: i64,
@@ -1151,12 +1160,12 @@ priv fn store_and_paint_viewport(
         ext: move ext,
         tree: move tree,
         custom_fonts: move custom_fonts,
-        js_vm: [],
+        js_vm: move js_vm,
         bg: bg,
         width: width,
         height: height,
         dark: dark,
-        cssom_hash: fireblood_gecko_render.document_cssom_hash(doc, width, height, dark),
+        cssom_hash: cssom_hash,
         hover_nid: fireblood_gecko_html5.NO_NODE,
         focus_nid: fireblood_gecko_html5.NO_NODE,
         doc_w: doc_w,
@@ -1302,54 +1311,59 @@ pub fn render_daemon_init_js(
     width: u32,
     height: u32,
     dark: bool,
+    scroll_x: i64,
+    scroll_y: i64,
 ) -> DaemonRenderOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let t0 = std.sys.Clock.now()
     let doc = fireblood_gecko_html5.parse_html(html)
     let js_cfg = fireblood_gecko_js.JsEnvConfig.default_screen(width, height, dark)
     let vm = fireblood_gecko_js.JsVm.new(js_cfg)
     let _ = fireblood_gecko_js.execute_scripts_with_vm(mut vm, mut doc)
+    let dpr_bp = if (state.pending_dpr_bp >= 10000 && state.pending_dpr_bp <= 30000) { state.pending_dpr_bp } else { 10000 }
+    let _ = prune_non_matching_doc_styles(mut doc, width, height, dpr_bp, dark)
+    let _ = resolve_document_srcset_urls(mut doc, dpr_bp, width)
     let cssom_hash = fireblood_gecko_render.document_cssom_hash(doc, width, height, dark)
     let ext = fireblood_gecko_render.build_external_styles_from_css_cached(doc, width, height, dark, cssom_hash, mut state.session.cssom_cache)
-    let bg = fireblood_gecko_render.resolve_document_backdrop(doc, ext, dark)
-    let tree = fireblood_gecko_render.layout_document_full_mode(doc, state.session.fonts, ext, width, height, dark)
-    let (doc_w, doc_h) = fireblood_gecko_render.doc_scroll_bounds(tree, width, height)
+    let (sans_stack, serif_stack, mono_stack) = fireblood_gecko_render.extract_document_font_families(doc, ext)
+    let has_emoji = fireblood_gecko_render.has_potential_emoji_utf8(html)
+    let has_embedded = html.contains("@font-face") && html.contains("data:")
+    let needs_alt = state.use_pure_resolve && !fireblood_gecko_render.extract_alt_sans_font_families(ext, sans_stack).is_empty()
+    let use_default_fonts = !has_emoji && !has_embedded && !needs_alt && sans_stack.is_empty() && serif_stack.is_empty() && mono_stack.is_empty()
+    let cf_vec: Vec<fireblood_gecko_render.RenderFonts> = []
+    if (!use_default_fonts) {
+        let stacks = DocFontStacks { sans: sans_stack, serif: serif_stack, mono: mono_stack }
+        let cfonts = build_custom_doc_fonts_only(mut state, doc, mut ext, html, stacks)
+        cf_vec.push(move cfonts)
+    }
     let raw_hash = fireblood_gecko_render.fnv1a64_str(0xcbf29ce484222325u64, html)
     let jsv: Vec<fireblood_gecko_js.JsVm> = []
     jsv.push(move vm)
-    let av = ActiveViewportState {
-        doc: move doc,
-        ext: move ext,
-        tree: move tree,
-        custom_fonts: [],
-        js_vm: move jsv,
-        bg: bg,
-        width: width,
-        height: height,
-        dark: dark,
-        cssom_hash: cssom_hash,
-        hover_nid: fireblood_gecko_html5.NO_NODE,
-        focus_nid: fireblood_gecko_html5.NO_NODE,
-        doc_w: doc_w,
-        doc_h: doc_h,
-        raw_hash: raw_hash,
-        raw_len: html.len(),
-        last_scroll_x: 0,
-        last_scroll_y: 0,
-        dpr_bp: 10000,
-    }
-    let cv = paint_active_viewport(mut av, mut state.session.fonts, width, height, 0, 0, doc_h > height.to_u64().to_i64())
-    state.viewport = .Some(move av)
-    let png = fireblood_gecko_render.encode_canvas_png(cv)
+    let (cv, doc_w, doc_h, sx, sy) = store_and_paint_viewport(
+        mut state,
+        move doc,
+        move ext,
+        move cf_vec,
+        move jsv,
+        width,
+        height,
+        dark,
+        cssom_hash,
+        raw_hash,
+        html.len(),
+        scroll_x,
+        scroll_y,
+    )
+    let img = encode_frame_bytes(cv, state.pending_bmp)
     let t1 = std.sys.Clock.now()
     DaemonRenderOutcome {
-        png: move png,
+        png: move img,
         cache_hit: "js_init",
         elapsed_us: if (t1 >= t0) { (t1 - t0) / 1000u64 } else { 0u64 },
         cssom_hits: state.session.cssom_hits,
         doc_w: doc_w,
         doc_h: doc_h,
-        scroll_x: 0,
-        scroll_y: 0,
+        scroll_x: sx,
+        scroll_y: sy,
     }
 }
 
@@ -1778,7 +1792,8 @@ pub fn render_daemon_execute_scrolled(
             (move res.canvas, lbl, dw, dh, 0i64, 0i64)
         } else {
             let empty_cf: Vec<fireblood_gecko_render.RenderFonts> = []
-            let (cv, dw, dh, csx, csy) = store_and_paint_viewport(mut state, move doc, move ext, move empty_cf, width, height, dark, raw_hash, raw_len, scroll_x, scroll_y)
+            let empty_js: Vec<fireblood_gecko_js.JsVm> = []
+            let (cv, dw, dh, csx, csy) = store_and_paint_viewport(mut state, move doc, move ext, move empty_cf, move empty_js, width, height, dark, cssom_hash, raw_hash, raw_len, scroll_x, scroll_y)
             (move cv, "cold", dw, dh, csx, csy)
         }
     } else {
@@ -1788,10 +1803,12 @@ pub fn render_daemon_execute_scrolled(
             state.session.cssom_misses += 1u64
             state.session.seen_cssom_hashes.insert(cssom_hash, 1u64)
         }
-        let cfonts = build_custom_doc_fonts_only(mut state, doc, mut ext, html, sans_stack, serif_stack, mono_stack)
+        let stacks = DocFontStacks { sans: sans_stack, serif: serif_stack, mono: mono_stack }
+        let cfonts = build_custom_doc_fonts_only(mut state, doc, mut ext, html, stacks)
         let cf_vec: Vec<fireblood_gecko_render.RenderFonts> = []
         cf_vec.push(move cfonts)
-        let (cv, dw, dh, csx, csy) = store_and_paint_viewport(mut state, move doc, move ext, move cf_vec, width, height, dark, raw_hash, raw_len, scroll_x, scroll_y)
+        let empty_js: Vec<fireblood_gecko_js.JsVm> = []
+        let (cv, dw, dh, csx, csy) = store_and_paint_viewport(mut state, move doc, move ext, move cf_vec, move empty_js, width, height, dark, cssom_hash, raw_hash, raw_len, scroll_x, scroll_y)
         (move cv, "cold", dw, dh, csx, csy)
     }
 
@@ -2272,7 +2289,7 @@ pub fn run_render_daemon_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs,
         state.pending_dpr_bp = dpr_bp
         state.pending_bmp = want_bmp
         let res = if (enable_js) {
-            render_daemon_init_js(mut state, html, width, height, dark)
+            render_daemon_init_js(mut state, html, width, height, dark, sx, sy)
         } else {
             render_daemon_execute_scrolled(mut state, html, url, width, height, dark, sx, sy)
         }
@@ -2392,7 +2409,7 @@ test "render_daemon unified tie-in: sticky offset, viewport scrollbar, and Canva
         let dir = td.path().clone()
         let st = render_daemon_state_new(dir, false)
         let html = "<!doctype html><html><head><style>body{margin:0;background:#111}.wrap{height:900px}.stk{position:sticky;top:0;width:320px;height:36px;background:#e05a3a}</style><script>var cv=document.getElementById('cv');if(cv){var ctx=cv.getContext('2d');if(ctx){ctx.fillStyle='#22c55e';ctx.fillRect(0,0,60,40);}}</script></head><body><div class=\"wrap\"><div class=\"stk\">Sticky</div><canvas id=\"cv\" width=\"60\" height=\"40\"></canvas></div></body></html>"
-        let r0 = render_daemon_init_js(mut st, html, 320u32, 200u32, true)
+        let r0 = render_daemon_init_js(mut st, html, 320u32, 200u32, true, 0, 0)
         assert(r0.doc_h >= 900 && r0.png.len() > 64u64)
         let has_canvas = match st.viewport {
             .Some(av) => !av.js_vm.is_empty() && !av.js_vm[0u64].canvases.is_empty()
@@ -2418,7 +2435,7 @@ test "render_daemon live :hover/:focus restyle and JS counter click + input upda
         let dir = td.path().clone()
         let st = render_daemon_state_new(dir, false)
         let html = "<!doctype html><html><head><style>body{margin:0;background:#111;color:#eee}button{width:140px;height:40px;background:#222;color:#fff}button:hover{background:#e05a3a}input{width:160px;height:28px;background:#1c1c1f;color:#fff}</style><script>var n=0;var btn=document.getElementById('inc');if(btn){btn.addEventListener('click',function(){n+=1;document.getElementById('out').textContent='Count: '+n;});}var q=document.getElementById('q');if(q){q.addEventListener('input',function(){document.getElementById('echo').textContent=q.value;});}</script></head><body><button id=\"inc\">Inc</button><p id=\"out\">Count: 0</p><input id=\"q\" type=\"text\"><p id=\"echo\"></p></body></html>"
-        let r0 = render_daemon_init_js(mut st, html, 320u32, 200u32, true)
+        let r0 = render_daemon_init_js(mut st, html, 320u32, 200u32, true, 0, 0)
         assert(r0.cache_hit == "js_init")
         assert(r0.png.len() > 64u64)
 
