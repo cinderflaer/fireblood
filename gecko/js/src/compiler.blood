@@ -523,6 +523,7 @@ priv fn patch_jump(mut chunk: Chunk, pc: u32, target: u32) {
         .JumpIfTrueKeep(_) => { chunk.code[idx] = .JumpIfTrueKeep(target) }
         .JumpIfNullishKeep(_) => { chunk.code[idx] = .JumpIfNullishKeep(target) }
         .JumpIfNotNullishKeep(_) => { chunk.code[idx] = .JumpIfNotNullishKeep(target) }
+        .IterNext(_) => { chunk.code[idx] = .IterNext(target) }
         .JumpThrough { target: _, try_pops } => { chunk.code[idx] = .JumpThrough { target: target, try_pops: try_pops } }
         _ => {}
     }
@@ -1692,6 +1693,21 @@ priv fn compile_unary(mut c: Compiler, mut chunk: Chunk) {
             chunk.code[ncode - 1u64] = .DeleteProp(ni)
         } else if ncode > 0u64 && chunk.code[ncode - 1u64] is .GetIndex {
             chunk.code[ncode - 1u64] = .DeleteIndex
+        } else if ncode >= 4u64
+            && chunk.code[ncode - 3u64] is .Jump(_)
+            && chunk.code[ncode - 2u64] is .Pop
+            && chunk.code[ncode - 1u64] is .PushUndefined
+        {
+            if chunk.code[ncode - 4u64] is .GetProp(ni) {
+                chunk.code[ncode - 4u64] = .DeleteProp(ni)
+                chunk.code[ncode - 1u64] = .PushBool(true)
+            } else if chunk.code[ncode - 4u64] is .GetIndex {
+                chunk.code[ncode - 4u64] = .DeleteIndex
+                chunk.code[ncode - 1u64] = .PushBool(true)
+            } else {
+                chunk.emit(.Pop)
+                chunk.emit(.PushBool(true))
+            }
         } else {
             chunk.emit(.Pop)
             chunk.emit(.PushBool(true))
@@ -1984,6 +2000,30 @@ priv fn compile_assignment(mut c: Compiler, mut chunk: Chunk) {
                     chunk.emit(.Swap)
                     chunk.emit(.Pop)
                     patch_jump(mut chunk, j_done, chunk.code.len().to_u32())
+                    return
+                }
+                .GetIndex => {
+                    chunk.code.pop() catch { NotFound { .. } => .Nop }
+                    let obj_ni = chunk.add_name(next_tmp_name(mut c, "lo"))
+                    let key_ni = chunk.add_name(next_tmp_name(mut c, "lk"))
+                    chunk.emit(.DeclVar { name: key_ni, is_const: true, is_block: true })
+                    chunk.emit(.DeclVar { name: obj_ni, is_const: true, is_block: true })
+                    chunk.emit(.LoadVar(obj_ni))
+                    chunk.emit(.LoadVar(key_ni))
+                    chunk.emit(.GetIndex)
+                    let j_skip = if is_and {
+                        chunk.emit(.JumpIfFalseKeep(0u32))
+                    } else if is_or {
+                        chunk.emit(.JumpIfTrueKeep(0u32))
+                    } else {
+                        chunk.emit(.JumpIfNotNullishKeep(0u32))
+                    }
+                    chunk.emit(.Pop)
+                    chunk.emit(.LoadVar(obj_ni))
+                    chunk.emit(.LoadVar(key_ni))
+                    compile_assignment(mut c, mut chunk)
+                    chunk.emit(.SetIndex)
+                    patch_jump(mut chunk, j_skip, chunk.code.len().to_u32())
                     return
                 }
                 _ => {
@@ -2344,10 +2384,73 @@ priv fn compile_stmt(mut c: Compiler, mut chunk: Chunk) {
             compile_expr(mut c, mut chunk)
             c_expect(mut c, .RParen, "Expected ')' after for-in/of clause")
             if is_of {
-                chunk.emit(.ToIterArr)
-            } else {
-                chunk.emit(.ObjKeys)
+                chunk.emit(.IterOpen)
+                let iter_ni = chunk.add_name(next_tmp_name(mut c, "it"))
+                chunk.emit(.DeclVar { name: iter_ni, is_const: true, is_block: true })
+                let try_enter_pc = chunk.emit(.TryEnter { catch_pc: 0u32, finally_pc: 0u32, has_catch: false, has_finally: true })
+                let cond_pc = chunk.code.len().to_u32()
+                chunk.emit(.LoadVar(iter_ni))
+                let j_exit = chunk.emit(.IterNext(0u32))
+                let iter_scoped = is_decl && is_block
+                if iter_scoped {
+                    chunk.emit(.PushScope)
+                    c.scope_depth += 1u32
+                }
+                if is_await_of {
+                    chunk.emit(.AwaitVal)
+                }
+                if is_decl {
+                    emit_bind_node(mut c, mut chunk, nodes.view_of(), root, is_const, is_block)
+                } else if nodes[root.to_u64()].kind.clone() is .Ident(bname) {
+                    let bni = chunk.add_name(bname)
+                    chunk.emit(.StoreVar(bni))
+                    chunk.emit(.Pop)
+                } else {
+                    chunk.emit(.Pop)
+                }
+                c.loops.push(LoopCtx { label: lbl, breaks: [], continues: [], continue_target: 0u32, is_switch: false, scope_depth: c.scope_depth, is_label_block: false, try_depth: c.try_scope_depths.len(), finally_depth: c.finally_tags.len() })
+                c.depth += 1u32
+                compile_stmt(mut c, mut chunk)
+                c.depth -= 1u32
+                let cont_pc = chunk.code.len().to_u32()
+                if iter_scoped {
+                    chunk.emit(.PopScope)
+                    c.scope_depth -= 1u32
+                }
+                chunk.emit(.Jump(cond_pc))
+                let lctx = c.loops.pop() catch { NotFound { .. } => empty_loop_ctx() }
+                let end_pc = chunk.code.len().to_u32()
+                if iter_scoped && !lctx.breaks.is_empty() {
+                    let break_pop_pc = chunk.code.len().to_u32()
+                    chunk.emit(.PopScope)
+                    end_pc = chunk.code.len().to_u32()
+                    for bi in 0..lctx.breaks.len() {
+                        patch_jump(mut chunk, lctx.breaks[bi], break_pop_pc)
+                    }
+                } else {
+                    for bi in 0..lctx.breaks.len() {
+                        patch_jump(mut chunk, lctx.breaks[bi], end_pc)
+                    }
+                }
+                patch_jump(mut chunk, j_exit, end_pc)
+                for ci in 0..lctx.continues.len() {
+                    patch_jump(mut chunk, lctx.continues[ci], cont_pc)
+                }
+                chunk.emit(.TryExit)
+                chunk.emit(.LoadVar(iter_ni))
+                chunk.emit(.IterClose)
+                let j_done = chunk.emit(.Jump(0u32))
+                let fin_pc = chunk.code.len().to_u32()
+                patch_try(mut chunk, try_enter_pc, 0u32, fin_pc, false, true)
+                chunk.emit(.LoadVar(iter_ni))
+                chunk.emit(.IterClose)
+                chunk.emit(.FinallyEnd(fin_pc))
+                patch_jump(mut chunk, j_done, chunk.code.len().to_u32())
+                chunk.emit(.PopScope)
+                c.scope_depth -= 1u32
+                return
             }
+            chunk.emit(.ObjKeys)
             let iter_ni = chunk.add_name(next_tmp_name(mut c, "it"))
             let idx_ni = chunk.add_name(next_tmp_name(mut c, "i"))
             chunk.emit(.DeclVar { name: iter_ni, is_const: true, is_block: true })
